@@ -166,10 +166,9 @@ pub pure fn emit_kir_module(m ir.IrModule) Text {
         ei += 1
     }
 
-    // 2.5 Emit tiny local atomic RMW/CAS helper wrappers (each executes the exact native Kova
-    //     `atomic_*` instruction with args in clean ABI registers %p0/%p1/%p2, preventing any
-    //     backend scratch-register alias overlap on ARMv8.0 LL/SC lowering!)
+    // 2.5 Emit tiny local atomic RMW/CAS & memory-builtin helper wrappers
     emit_atomic_helpers(tb, m, cc_name)
+    emit_mem_helpers(tb, m, cc_name)
 
     // 3. Defined functions
     fi = 0
@@ -237,6 +236,143 @@ pure fn emit_atomic_helpers(tb text.TextBuilder, m ir.IrModule, cc_name Text) {
             ii += 1
         }
         fi += 1
+    }
+}
+
+/// Emits pure-SSA freestanding KIR helpers for `__builtin_{memcpy,memmove,memset,memcmp}`.
+/// Using ordinary SSA loops guarantees zero hardcoded-register clobbers across x86_64/AArch64
+/// and full compatibility with both hosted and `-ffreestanding -nostdinc` builds.
+pure fn emit_mem_helpers(tb text.TextBuilder, m ir.IrModule, cc_name Text) {
+    var need_cpy = false
+    var need_mov = false
+    var need_set = false
+    var need_cmp = false
+    var fi = 0
+    while fi < len(m.funcs) {
+        let f = m.funcs[fi]
+        var ii = 0
+        while ii < len(f.insts) {
+            match f.insts[ii].op {
+                ir.IrOp.IntrinMemcpyDyn => { need_cpy = true }
+                ir.IrOp.IntrinMemmoveDyn => { need_mov = true }
+                ir.IrOp.IntrinMemsetDyn => { need_set = true }
+                ir.IrOp.IntrinMemcmpDyn => { need_cmp = true }
+                _ => {}
+            }
+            ii += 1
+        }
+        fi += 1
+    }
+    if need_cpy {
+        tb.push(f"\nlocal fn @__anvil_builtin_memcpy(ptr<as0>, ptr<as0>, i64) -> () cc({cc_name}) {{\n")
+        tb.push("bb0(ptr<as0> %p0, ptr<as0> %p1, i64 %p2):\n")
+        tb.push("    %d0 = bitcast.i64 %p0\n")
+        tb.push("    %s0 = bitcast.i64 %p1\n")
+        tb.push("    %z0 = const.i64 0\n")
+        tb.push("    jmp bb1(%z0)\n")
+        tb.push("bb1(i64 %i):\n")
+        tb.push("    %c = icmp.ult.i1 %i, %p2\n")
+        tb.push("    br %c, bb2(), bb3()\n")
+        tb.push("bb2():\n")
+        tb.push("    %sa = add.wrap.i64 %s0, %i\n")
+        tb.push("    %sp = bitcast.ptr<as0> %sa\n")
+        tb.push("    %b = load.i8 %sp, align 1\n")
+        tb.push("    %da = add.wrap.i64 %d0, %i\n")
+        tb.push("    %dp = bitcast.ptr<as0> %da\n")
+        tb.push("    store %dp, %b, align 1\n")
+        tb.push("    %one = const.i64 1\n")
+        tb.push("    %ni = add.wrap.i64 %i, %one\n")
+        tb.push("    jmp bb1(%ni)\n")
+        tb.push("bb3():\n")
+        tb.push("    ret\n}\n")
+    }
+    if need_mov {
+        tb.push(f"\nlocal fn @__anvil_builtin_memmove(ptr<as0>, ptr<as0>, i64) -> () cc({cc_name}) {{\n")
+        tb.push("bb0(ptr<as0> %p0, ptr<as0> %p1, i64 %p2):\n")
+        tb.push("    %d0 = bitcast.i64 %p0\n")
+        tb.push("    %s0 = bitcast.i64 %p1\n")
+        tb.push("    %gt = icmp.ugt.i1 %d0, %s0\n")
+        tb.push("    %z0 = const.i64 0\n")
+        tb.push("    br %gt, bb4(%p2), bb1(%z0)\n")
+        tb.push("bb1(i64 %i):\n")
+        tb.push("    %c = icmp.ult.i1 %i, %p2\n")
+        tb.push("    br %c, bb2(), bb3()\n")
+        tb.push("bb2():\n")
+        tb.push("    %sa = add.wrap.i64 %s0, %i\n")
+        tb.push("    %sp = bitcast.ptr<as0> %sa\n")
+        tb.push("    %b = load.i8 %sp, align 1\n")
+        tb.push("    %da = add.wrap.i64 %d0, %i\n")
+        tb.push("    %dp = bitcast.ptr<as0> %da\n")
+        tb.push("    store %dp, %b, align 1\n")
+        tb.push("    %one = const.i64 1\n")
+        tb.push("    %ni = add.wrap.i64 %i, %one\n")
+        tb.push("    jmp bb1(%ni)\n")
+        tb.push("bb4(i64 %k):\n")
+        tb.push("    %cb = icmp.ugt.i1 %k, %z0\n")
+        tb.push("    br %cb, bb5(), bb3()\n")
+        tb.push("bb5():\n")
+        tb.push("    %one2 = const.i64 1\n")
+        tb.push("    %nk = sub.wrap.i64 %k, %one2\n")
+        tb.push("    %sa2 = add.wrap.i64 %s0, %nk\n")
+        tb.push("    %sp2 = bitcast.ptr<as0> %sa2\n")
+        tb.push("    %b2 = load.i8 %sp2, align 1\n")
+        tb.push("    %da2 = add.wrap.i64 %d0, %nk\n")
+        tb.push("    %dp2 = bitcast.ptr<as0> %da2\n")
+        tb.push("    store %dp2, %b2, align 1\n")
+        tb.push("    jmp bb4(%nk)\n")
+        tb.push("bb3():\n")
+        tb.push("    ret\n}\n")
+    }
+    if need_set {
+        tb.push(f"\nlocal fn @__anvil_builtin_memset(ptr<as0>, i64, i64) -> () cc({cc_name}) {{\n")
+        tb.push("bb0(ptr<as0> %p0, i64 %p1, i64 %p2):\n")
+        tb.push("    %d0 = bitcast.i64 %p0\n")
+        tb.push("    %bv = trunc.i8 %p1\n")
+        tb.push("    %z0 = const.i64 0\n")
+        tb.push("    jmp bb1(%z0)\n")
+        tb.push("bb1(i64 %i):\n")
+        tb.push("    %c = icmp.ult.i1 %i, %p2\n")
+        tb.push("    br %c, bb2(), bb3()\n")
+        tb.push("bb2():\n")
+        tb.push("    %da = add.wrap.i64 %d0, %i\n")
+        tb.push("    %dp = bitcast.ptr<as0> %da\n")
+        tb.push("    store %dp, %bv, align 1\n")
+        tb.push("    %one = const.i64 1\n")
+        tb.push("    %ni = add.wrap.i64 %i, %one\n")
+        tb.push("    jmp bb1(%ni)\n")
+        tb.push("bb3():\n")
+        tb.push("    ret\n}\n")
+    }
+    if need_cmp {
+        tb.push(f"\nlocal fn @__anvil_builtin_memcmp(ptr<as0>, ptr<as0>, i64) -> (i64) cc({cc_name}) {{\n")
+        tb.push("bb0(ptr<as0> %p0, ptr<as0> %p1, i64 %p2):\n")
+        tb.push("    %a0 = bitcast.i64 %p0\n")
+        tb.push("    %b0 = bitcast.i64 %p1\n")
+        tb.push("    %z0 = const.i64 0\n")
+        tb.push("    jmp bb1(%z0)\n")
+        tb.push("bb1(i64 %i):\n")
+        tb.push("    %c = icmp.ult.i1 %i, %p2\n")
+        tb.push("    br %c, bb2(), bb4()\n")
+        tb.push("bb2():\n")
+        tb.push("    %aa = add.wrap.i64 %a0, %i\n")
+        tb.push("    %ap = bitcast.ptr<as0> %aa\n")
+        tb.push("    %ab = load.i8 %ap, align 1\n")
+        tb.push("    %ax = zext.i64 %ab\n")
+        tb.push("    %ba = add.wrap.i64 %b0, %i\n")
+        tb.push("    %bp = bitcast.ptr<as0> %ba\n")
+        tb.push("    %bb = load.i8 %bp, align 1\n")
+        tb.push("    %bx = zext.i64 %bb\n")
+        tb.push("    %df = sub.wrap.i64 %ax, %bx\n")
+        tb.push("    %ne = icmp.ne.i1 %df, %z0\n")
+        tb.push("    br %ne, bb3(), bb5()\n")
+        tb.push("bb3():\n")
+        tb.push("    ret %df\n")
+        tb.push("bb5():\n")
+        tb.push("    %one = const.i64 1\n")
+        tb.push("    %ni = add.wrap.i64 %i, %one\n")
+        tb.push("    jmp bb1(%ni)\n")
+        tb.push("bb4():\n")
+        tb.push("    ret %z0\n}\n")
     }
 }
 
@@ -1012,25 +1148,29 @@ pure fn emit_kir_inst(
             }
         }
         ir.IrOp.IntrinMemcpyDyn | ir.IrOp.IntrinMemmoveDyn => {
-            let nm = if ins.op == ir.IrOp.IntrinMemcpyDyn { "memcpy" } else { "memmove" }
+            let fn_nm = if ins.op == ir.IrOp.IntrinMemcpyDyn {
+                "__anvil_builtin_memcpy"
+            } else {
+                "__anvil_builtin_memmove"
+            }
             let dp = tmp_id; let sp = tmp_id + 1; tmp_id += 2
             let len_r = if len(ins.args) > 0 { vref(ins.args[0], aliases) } else { "%v0" }
             tb.push(f"    %t{dp} = bitcast.ptr<as0> {vref(ins.a0, aliases)}\n")
             tb.push(f"    %t{sp} = bitcast.ptr<as0> {vref(ins.a1, aliases)}\n")
-            tb.push(f"    intrin.{nm} %t{dp}, %t{sp}, {len_r}\n")
+            tb.push(f"    call.void @{fn_nm}(%t{dp}, %t{sp}, {len_r})\n")
         }
         ir.IrOp.IntrinMemsetDyn => {
             let dp = tmp_id; tmp_id += 1
             let len_r = if len(ins.args) > 0 { vref(ins.args[0], aliases) } else { "%v0" }
             tb.push(f"    %t{dp} = bitcast.ptr<as0> {vref(ins.a0, aliases)}\n")
-            tb.push(f"    intrin.memset %t{dp}, {vref(ins.a1, aliases)}, {len_r}\n")
+            tb.push(f"    call.void @__anvil_builtin_memset(%t{dp}, {vref(ins.a1, aliases)}, {len_r})\n")
         }
         ir.IrOp.IntrinMemcmpDyn => {
             let ap = tmp_id; let bp = tmp_id + 1; tmp_id += 2
             let len_r = if len(ins.args) > 0 { vref(ins.args[0], aliases) } else { "%v0" }
             tb.push(f"    %t{ap} = bitcast.ptr<as0> {vref(ins.a0, aliases)}\n")
             tb.push(f"    %t{bp} = bitcast.ptr<as0> {vref(ins.a1, aliases)}\n")
-            tb.push(f"    %v{vid} = intrin.memcmp.i64 %t{ap}, %t{bp}, {len_r}\n")
+            tb.push(f"    %v{vid} = call.i64 @__anvil_builtin_memcmp(%t{ap}, %t{bp}, {len_r})\n")
         }
         _ => {}
     }
