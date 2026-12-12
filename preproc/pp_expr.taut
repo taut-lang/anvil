@@ -1,0 +1,543 @@
+// preproc/pp_expr.taut — Complete 64-Bit Signed & Unsigned `#if` / `#elif` Constant Expression Evaluator
+//
+// Implements ISO C 6.10.1 / C++ [cpp.cond]:
+//   - Full operator precedence (`?:`, `||`, `&&`, `|`, `^`, `&`, `== !=`, `< <= > >=`, `<< >>`, `+ -`, `* / %`, unary `+ - ~ !`)
+//   - Exact 64-bit signed & unsigned integer semantics (unsigned promotion & comparisons!)
+//   - Short-circuit evaluation (`0 && (1 / 0)` and `1 ? 42 : (1 / 0)` never fault!)
+//   - Hex (`0x`), octal (`0`), binary (`0b`), digit separators (`'`), char literals (`'a'`, `'\n'`, `'\x41'`)
+//   - Unknown identifiers evaluate to `0` (signed)
+
+import std.text
+
+pub record PpVal {
+    val         Int
+    is_unsigned Bool
+}
+
+record PpExprTok {
+    kind Int   // 0=EOF, 1=NUM, 2=OP, 3=LPAREN, 4=RPAREN, 5=QMARK, 6=COLON, 7=COMMA
+    text Text
+    num  Int
+    is_u Bool
+}
+
+const ET_EOF    Int = 0
+const ET_NUM    Int = 1
+const ET_OP     Int = 2
+const ET_LPAREN Int = 3
+const ET_RPAREN Int = 4
+const ET_QMARK  Int = 5
+const ET_COLON  Int = 6
+const ET_COMMA  Int = 7
+
+pure fn pp_is_digit(b Int) Bool { b >= 48 && b <= 57 }
+pure fn pp_is_alpha(b Int) Bool { (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 }
+pure fn pp_is_alnum(b Int) Bool { pp_is_alpha(b) || pp_is_digit(b) }
+
+pure fn pp_hex_val(b Int) Int {
+    if b >= 48 && b <= 57 { b - 48 }
+    else if b >= 65 && b <= 70 { b - 55 }
+    else if b >= 97 && b <= 102 { b - 87 }
+    else { -1 }
+}
+
+/// Unsigned 64-bit less-than comparison via sign-bit flip (`^ INT64_MIN`).
+pub pure fn u64_lt(a Int, b Int) Bool {
+    let flip = -9223372036854775807 - 1
+    (a ^ flip) < (b ^ flip)
+}
+
+pub pure fn u64_le(a Int, b Int) Bool {
+    a == b || u64_lt(a, b)
+}
+
+/// Unsigned 64-bit right shift by `sh` (0..63).
+pub pure fn u64_shr(a Int, sh Int) Int {
+    let s = sh & 63
+    if s == 0 { return a }
+    let shifted = a >> s
+    let mask = (1 << (64 - s)) - 1
+    shifted & mask
+}
+
+/// Unsigned 64-bit division (`a / b`, `b != 0`) using restoring binary long division.
+pub pure fn u64_div(a Int, b Int) Int {
+    if b == 0 { return 0 }
+    if !u64_lt(a, 0) && !u64_lt(b, 0) {
+        // Both non-negative in signed i64
+        if a >= 0 && b > 0 { return a / b }
+    }
+    var q = 0
+    var r = 0
+    var bit = 63
+    while bit >= 0 {
+        let bval = u64_shr(a, bit) & 1
+        r = (r << 1) | bval
+        if !u64_lt(r, b) {
+            r = r.wrapping_sub(b)
+            q = q | (1 << bit)
+        }
+        bit -= 1
+    }
+    q
+}
+
+pub pure fn u64_rem(a Int, b Int) Int {
+    if b == 0 { return 0 }
+    let q = u64_div(a, b)
+    a.wrapping_sub(q.wrapping_mul(b))
+}
+
+/// Parses a C/C++ integer literal (`0x`, `0b`, octal `0`, decimal, `'` sep, `u`/`l`/`ll` suffix).
+pub pure fn parse_c_int_literal(s Text) (Int, Bool) {
+    let n = s.len()
+    var i = 0
+    var base = 10
+    if n >= 2 && s.byte_at(0) == 48 {
+        let b1 = s.byte_at(1)
+        if b1 == 120 || b1 == 88 { // 0x / 0X
+            base = 16
+            i = 2
+        } else if b1 == 98 || b1 == 66 { // 0b / 0B
+            base = 2
+            i = 2
+        } else if pp_is_digit(b1) || b1 == 39 {
+            base = 8
+            i = 1
+        }
+    }
+    var acc = 0
+    var is_u = false
+    while i < n {
+        let ch = s.byte_at(i)
+        if ch == 39 { // '\'' digit separator
+            i += 1
+            continue
+        }
+        if ch == 117 || ch == 85 { // u / U
+            is_u = true
+            i += 1
+            continue
+        }
+        if ch == 108 || ch == 76 || ch == 119 || ch == 87 || ch == 98 || ch == 66 { // l/L/wb/WB
+            i += 1
+            continue
+        }
+        let d = pp_hex_val(ch)
+        if d >= 0 && d < base {
+            acc = acc.wrapping_mul(base).wrapping_add(d)
+        }
+        i += 1
+    }
+    (acc, is_u)
+}
+
+pure fn parse_char_escape(s Text, inout i Int) Int {
+    let n = s.len()
+    if i >= n { return 0 }
+    let ch = s.byte_at(i)
+    i += 1
+    match ch {
+        110 => 10  // \n
+        114 => 13  // \r
+        116 => 9   // \t
+        48 => {    // octal \0...
+            var acc = 0
+            var cnt = 0
+            while i < n && cnt < 2 {
+                let d = s.byte_at(i)
+                if d >= 48 && d <= 55 {
+                    acc = acc * 8 + (d - 48)
+                    i += 1
+                    cnt += 1
+                } else {
+                    break
+                }
+            }
+            acc
+        }
+        120 => {   // \xHH
+            var acc = 0
+            while i < n {
+                let d = pp_hex_val(s.byte_at(i))
+                if d >= 0 {
+                    acc = (acc * 16 + d) & 255
+                    i += 1
+                } else {
+                    break
+                }
+            }
+            acc
+        }
+        97 => 7    // \a
+        98 => 8    // \b
+        102 => 12  // \f
+        118 => 11  // \v
+        92 => 92   // \\
+        39 => 39   // \'
+        34 => 34   // \"
+        63 => 63   // \?
+        _ => {
+            if ch >= 49 && ch <= 55 {
+                var acc = ch - 48
+                var cnt = 0
+                while i < n && cnt < 2 {
+                    let d = s.byte_at(i)
+                    if d >= 48 && d <= 55 {
+                        acc = acc * 8 + (d - 48)
+                        i += 1
+                        cnt += 1
+                    } else {
+                        break
+                    }
+                }
+                acc
+            } else {
+                ch
+            }
+        }
+    }
+}
+
+pure fn tokenize_pp_expr(src Text) List[PpExprTok] {
+    var out List[PpExprTok] = []
+    let n = src.len()
+    var i = 0
+    while i < n {
+        let b = src.byte_at(i)
+        if b == 32 || b == 9 || b == 13 || b == 10 {
+            i += 1
+            continue
+        }
+        // Char literal `'a'` or `L'a'`
+        if b == 39 || ((b == 76 || b == 117 || b == 85) && i + 1 < n && src.byte_at(i + 1) == 39) {
+            if b != 39 { i += 1 }
+            i += 1 // skip opening '
+            var cv = 0
+            if i < n && src.byte_at(i) == 92 {
+                i += 1
+                cv = parse_char_escape(src, i)
+            } else if i < n {
+                cv = src.byte_at(i)
+                i += 1
+            }
+            while i < n && src.byte_at(i) != 39 {
+                i += 1
+            }
+            if i < n { i += 1 }
+            out.push(PpExprTok { kind = ET_NUM, text = "", num = cv, is_u = false })
+            continue
+        }
+        if pp_is_digit(b) {
+            let st = i
+            i += 1
+            while i < n && (pp_is_alnum(src.byte_at(i)) || src.byte_at(i) == 39) {
+                i += 1
+            }
+            let (nv, nu) = parse_c_int_literal(src[st..i])
+            out.push(PpExprTok { kind = ET_NUM, text = src[st..i], num = nv, is_u = nu })
+            continue
+        }
+        if pp_is_alpha(b) {
+            let st = i
+            i += 1
+            while i < n && pp_is_alnum(src.byte_at(i)) {
+                i += 1
+            }
+            let id = src[st..i]
+            // C++ / C23 `true` = 1, `false` = 0; any other unexpanded ident = 0
+            let nv = if id == "true" { 1 } else { 0 }
+            out.push(PpExprTok { kind = ET_NUM, text = id, num = nv, is_u = false })
+            continue
+        }
+        if b == 40 {
+            out.push(PpExprTok { kind = ET_LPAREN, text = "(", num = 0, is_u = false })
+            i += 1
+            continue
+        }
+        if b == 41 {
+            out.push(PpExprTok { kind = ET_RPAREN, text = ")", num = 0, is_u = false })
+            i += 1
+            continue
+        }
+        if b == 63 {
+            out.push(PpExprTok { kind = ET_QMARK, text = "?", num = 0, is_u = false })
+            i += 1
+            continue
+        }
+        if b == 58 {
+            out.push(PpExprTok { kind = ET_COLON, text = ":", num = 0, is_u = false })
+            i += 1
+            continue
+        }
+        if b == 44 {
+            out.push(PpExprTok { kind = ET_COMMA, text = ",", num = 0, is_u = false })
+            i += 1
+            continue
+        }
+        // Two-char operators
+        if i + 1 < n {
+            let b2 = src.byte_at(i + 1)
+            let pair = src[i..i + 2]
+            if pair == "||" || pair == "&&" || pair == "==" || pair == "!="
+                || pair == "<=" || pair == ">=" || pair == "<<" || pair == ">>"
+            {
+                out.push(PpExprTok { kind = ET_OP, text = pair, num = 0, is_u = false })
+                i += 2
+                continue
+            }
+            discard b2
+        }
+        out.push(PpExprTok { kind = ET_OP, text = src[i..i + 1], num = 0, is_u = false })
+        i += 1
+    }
+    out.push(PpExprTok { kind = ET_EOF, text = "", num = 0, is_u = false })
+    out
+}
+
+pure fn e_tok(toks List[PpExprTok], pos Int) PpExprTok {
+    if pos >= 0 && pos < len(toks) {
+        toks[pos]
+    } else {
+        PpExprTok { kind = ET_EOF, text = "", num = 0, is_u = false }
+    }
+}
+
+pure fn eval_comma(toks List[PpExprTok], inout pos Int, eval Bool) Result[PpVal, Text] {
+    var v = eval_ternary(toks, pos, eval)?
+    while e_tok(toks, pos).kind == ET_COMMA {
+        pos += 1
+        v = eval_ternary(toks, pos, eval)?
+    }
+    Ok(v)
+}
+
+pure fn eval_ternary(toks List[PpExprTok], inout pos Int, eval Bool) Result[PpVal, Text] {
+    let cond = eval_lor(toks, pos, eval)?
+    if e_tok(toks, pos).kind == ET_QMARK {
+        pos += 1
+        let take_t = eval && cond.val != 0
+        let take_f = eval && cond.val == 0
+        let tv = eval_comma(toks, pos, take_t)?
+        if e_tok(toks, pos).kind != ET_COLON {
+            return Err("expected `:` in preprocessor ternary expression")
+        }
+        pos += 1
+        let fv = eval_ternary(toks, pos, take_f)?
+        let is_u = tv.is_unsigned || fv.is_unsigned
+        if cond.val != 0 {
+            return Ok(PpVal { val = tv.val, is_unsigned = is_u })
+        }
+        return Ok(PpVal { val = fv.val, is_unsigned = is_u })
+    }
+    Ok(cond)
+}
+
+pure fn eval_lor(toks List[PpExprTok], inout pos Int, eval Bool) Result[PpVal, Text] {
+    var lhs = eval_land(toks, pos, eval)?
+    while e_tok(toks, pos).kind == ET_OP && e_tok(toks, pos).text == "||" {
+        pos += 1
+        let rhs = eval_land(toks, pos, eval && lhs.val == 0)?
+        lhs = PpVal { val = if lhs.val != 0 || rhs.val != 0 { 1 } else { 0 }, is_unsigned = false }
+    }
+    Ok(lhs)
+}
+
+pure fn eval_land(toks List[PpExprTok], inout pos Int, eval Bool) Result[PpVal, Text] {
+    var lhs = eval_bitor(toks, pos, eval)?
+    while e_tok(toks, pos).kind == ET_OP && e_tok(toks, pos).text == "&&" {
+        pos += 1
+        let rhs = eval_bitor(toks, pos, eval && lhs.val != 0)?
+        lhs = PpVal { val = if lhs.val != 0 && rhs.val != 0 { 1 } else { 0 }, is_unsigned = false }
+    }
+    Ok(lhs)
+}
+
+pure fn eval_bitor(toks List[PpExprTok], inout pos Int, eval Bool) Result[PpVal, Text] {
+    var lhs = eval_bitxor(toks, pos, eval)?
+    while e_tok(toks, pos).kind == ET_OP && e_tok(toks, pos).text == "|" {
+        pos += 1
+        let rhs = eval_bitxor(toks, pos, eval)?
+        lhs = PpVal { val = lhs.val | rhs.val, is_unsigned = lhs.is_unsigned || rhs.is_unsigned }
+    }
+    Ok(lhs)
+}
+
+pure fn eval_bitxor(toks List[PpExprTok], inout pos Int, eval Bool) Result[PpVal, Text] {
+    var lhs = eval_bitand(toks, pos, eval)?
+    while e_tok(toks, pos).kind == ET_OP && e_tok(toks, pos).text == "^" {
+        pos += 1
+        let rhs = eval_bitand(toks, pos, eval)?
+        lhs = PpVal { val = lhs.val ^ rhs.val, is_unsigned = lhs.is_unsigned || rhs.is_unsigned }
+    }
+    Ok(lhs)
+}
+
+pure fn eval_bitand(toks List[PpExprTok], inout pos Int, eval Bool) Result[PpVal, Text] {
+    var lhs = eval_eq(toks, pos, eval)?
+    while e_tok(toks, pos).kind == ET_OP && e_tok(toks, pos).text == "&" {
+        pos += 1
+        let rhs = eval_eq(toks, pos, eval)?
+        lhs = PpVal { val = lhs.val & rhs.val, is_unsigned = lhs.is_unsigned || rhs.is_unsigned }
+    }
+    Ok(lhs)
+}
+
+pure fn eval_eq(toks List[PpExprTok], inout pos Int, eval Bool) Result[PpVal, Text] {
+    var lhs = eval_rel(toks, pos, eval)?
+    while e_tok(toks, pos).kind == ET_OP
+        && (e_tok(toks, pos).text == "==" || e_tok(toks, pos).text == "!=")
+    {
+        let op = e_tok(toks, pos).text
+        pos += 1
+        let rhs = eval_rel(toks, pos, eval)?
+        let res = if op == "==" { lhs.val == rhs.val } else { lhs.val != rhs.val }
+        lhs = PpVal { val = if res { 1 } else { 0 }, is_unsigned = false }
+    }
+    Ok(lhs)
+}
+
+pure fn eval_rel(toks List[PpExprTok], inout pos Int, eval Bool) Result[PpVal, Text] {
+    var lhs = eval_shift(toks, pos, eval)?
+    while e_tok(toks, pos).kind == ET_OP
+        && (e_tok(toks, pos).text == "<" || e_tok(toks, pos).text == "<="
+        || e_tok(toks, pos).text == ">" || e_tok(toks, pos).text == ">=")
+    {
+        let op = e_tok(toks, pos).text
+        pos += 1
+        let rhs = eval_shift(toks, pos, eval)?
+        let is_u = lhs.is_unsigned || rhs.is_unsigned
+        let res = if is_u {
+            match op {
+                "<" => u64_lt(lhs.val, rhs.val)
+                "<=" => u64_le(lhs.val, rhs.val)
+                ">" => u64_lt(rhs.val, lhs.val)
+                _ => u64_le(rhs.val, lhs.val)
+            }
+        } else {
+            match op {
+                "<" => lhs.val < rhs.val
+                "<=" => lhs.val <= rhs.val
+                ">" => lhs.val > rhs.val
+                _ => lhs.val >= rhs.val
+            }
+        }
+        lhs = PpVal { val = if res { 1 } else { 0 }, is_unsigned = false }
+    }
+    Ok(lhs)
+}
+
+pure fn eval_shift(toks List[PpExprTok], inout pos Int, eval Bool) Result[PpVal, Text] {
+    var lhs = eval_add(toks, pos, eval)?
+    while e_tok(toks, pos).kind == ET_OP
+        && (e_tok(toks, pos).text == "<<" || e_tok(toks, pos).text == ">>")
+    {
+        let op = e_tok(toks, pos).text
+        pos += 1
+        let rhs = eval_add(toks, pos, eval)?
+        let sh = rhs.val & 63
+        let rv = if op == "<<" {
+            lhs.val << sh
+        } else if lhs.is_unsigned {
+            u64_shr(lhs.val, sh)
+        } else {
+            lhs.val >> sh
+        }
+        lhs = PpVal { val = rv, is_unsigned = lhs.is_unsigned }
+    }
+    Ok(lhs)
+}
+
+pure fn eval_add(toks List[PpExprTok], inout pos Int, eval Bool) Result[PpVal, Text] {
+    var lhs = eval_mul(toks, pos, eval)?
+    while e_tok(toks, pos).kind == ET_OP
+        && (e_tok(toks, pos).text == "+" || e_tok(toks, pos).text == "-")
+    {
+        let op = e_tok(toks, pos).text
+        pos += 1
+        let rhs = eval_mul(toks, pos, eval)?
+        let rv = if op == "+" {
+            lhs.val.wrapping_add(rhs.val)
+        } else {
+            lhs.val.wrapping_sub(rhs.val)
+        }
+        lhs = PpVal { val = rv, is_unsigned = lhs.is_unsigned || rhs.is_unsigned }
+    }
+    Ok(lhs)
+}
+
+pure fn eval_mul(toks List[PpExprTok], inout pos Int, eval Bool) Result[PpVal, Text] {
+    var lhs = eval_unary(toks, pos, eval)?
+    while e_tok(toks, pos).kind == ET_OP
+        && (e_tok(toks, pos).text == "*" || e_tok(toks, pos).text == "/" || e_tok(toks, pos).text == "%")
+    {
+        let op = e_tok(toks, pos).text
+        pos += 1
+        let rhs = eval_unary(toks, pos, eval)?
+        let is_u = lhs.is_unsigned || rhs.is_unsigned
+        if op == "*" {
+            lhs = PpVal { val = lhs.val.wrapping_mul(rhs.val), is_unsigned = is_u }
+        } else if !eval {
+            lhs = PpVal { val = 0, is_unsigned = is_u }
+        } else if rhs.val == 0 {
+            return Err("division by zero in preprocessor `#if` expression")
+        } else if op == "/" {
+            let rv = if is_u { u64_div(lhs.val, rhs.val) } else { lhs.val / rhs.val }
+            lhs = PpVal { val = rv, is_unsigned = is_u }
+        } else {
+            let rv = if is_u { u64_rem(lhs.val, rhs.val) } else { lhs.val % rhs.val }
+            lhs = PpVal { val = rv, is_unsigned = is_u }
+        }
+    }
+    Ok(lhs)
+}
+
+pure fn eval_unary(toks List[PpExprTok], inout pos Int, eval Bool) Result[PpVal, Text] {
+    let t = e_tok(toks, pos)
+    if t.kind == ET_OP {
+        if t.text == "+" {
+            pos += 1
+            return eval_unary(toks, pos, eval)
+        }
+        if t.text == "-" {
+            pos += 1
+            let v = eval_unary(toks, pos, eval)?
+            return Ok(PpVal { val = 0.wrapping_sub(v.val), is_unsigned = v.is_unsigned })
+        }
+        if t.text == "~" {
+            pos += 1
+            let v = eval_unary(toks, pos, eval)?
+            return Ok(PpVal { val = v.val ^ -1, is_unsigned = v.is_unsigned })
+        }
+        if t.text == "!" {
+            pos += 1
+            let v = eval_unary(toks, pos, eval)?
+            return Ok(PpVal { val = if v.val == 0 { 1 } else { 0 }, is_unsigned = false })
+        }
+    }
+    if t.kind == ET_LPAREN {
+        pos += 1
+        let v = eval_comma(toks, pos, eval)?
+        if e_tok(toks, pos).kind != ET_RPAREN {
+            return Err("expected `)` in preprocessor `#if` expression")
+        }
+        pos += 1
+        return Ok(v)
+    }
+    if t.kind == ET_NUM {
+        pos += 1
+        return Ok(PpVal { val = t.num, is_unsigned = t.is_u })
+    }
+    Err(f"unexpected token `{t.text}` in preprocessor `#if` expression")
+}
+
+/// Evaluates an already macro-expanded `#if` / `#elif` expression string.
+pub pure fn eval_pp_if_expr(expr_text Text) Result[Bool, Text] {
+    let toks = tokenize_pp_expr(expr_text)
+    if len(toks) <= 1 {
+        return Err("empty `#if` expression")
+    }
+    var pos = 0
+    let v = eval_comma(toks, pos, true)?
+    Ok(v.val != 0)
+}

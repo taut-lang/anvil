@@ -1,0 +1,1433 @@
+// sema/checker.taut — Semantic Analyzer, Record/Enum Layout Builder, `_Generic` & C++ Method Resolver
+//
+// Single source of semantic truth for Anvil:
+//   - Resolves every `AstType` -> `SemaType` (incl. `typeof`, `typeof_unqual`, `_BitInt`, `auto`)
+//   - Computes exact struct/union/bitfield layouts via verified `layout.compute_struct_layout`
+//     (flattening anonymous structs/unions & detecting HFA float aggregates for C-ABI!)
+//   - Checks all `_Static_assert` / `static_assert` declarations at compile time
+//   - Selects C11 `_Generic` branches at compile time
+//   - Resolves C++ namespaces, member methods (`this` injection), constructors, and `_Z` Itanium mangling
+//   - Emits `-Wall` unused-variable warnings (honoring `-Werror` and `-Wno-unused-variable`)
+
+import std.collections
+import layout
+import options
+import abi
+import front
+
+record LocalVarInfo {
+    type_id     Int
+    is_const    Bool
+    has_cval    Bool
+    cval        Int
+    used        Bool
+    name        Text
+    file        Text
+    line        Int
+    col         Int
+}
+
+record CheckCtx {
+    scopes       List[collections.Map[Text, LocalVarInfo]]
+    cur_ret_ty   Int
+    cur_rec_id   Int   // >= 0 inside a C++ member method
+    fn_scopes    List[Text]
+}
+
+pure fn ctx_push(inout ctx CheckCtx) {
+    ctx.scopes.push(collections.Map[Text, LocalVarInfo].new())
+}
+
+pure fn ctx_pop(inout ctx CheckCtx, inout cu CheckedUnit) {
+    if len(ctx.scopes) == 0 { return }
+    // Check unused local variables if -Wall is enabled!
+    if cu.opts.warn_all {
+        let top = ctx.scopes[len(ctx.scopes) - 1]
+        let keys = top.keys()
+        var ki = 0
+        while ki < len(keys) {
+            let k = keys[ki]
+            match top.get(k) {
+                Some(lv) => {
+                    if !lv.used && lv.name != "this" && !lv.name.starts_with("_") {
+                        cu.diags.warning(
+                            cu.opts,
+                            "W_UNUSED_VAR",
+                            "unused-variable",
+                            lv.file,
+                            lv.line,
+                            lv.col,
+                            f"unused variable `{lv.name}`",
+                        )
+                    }
+                }
+                None => {}
+            }
+            ki += 1
+        }
+    }
+    discard ctx.scopes.pop()
+}
+
+pure fn ctx_define(inout ctx CheckCtx, name Text, info LocalVarInfo) {
+    if len(ctx.scopes) == 0 || name.is_empty() { return }
+    let idx = len(ctx.scopes) - 1
+    var sc = ctx.scopes[idx]
+    sc.set(name, info)
+    ctx.scopes[idx] = sc
+}
+
+pure fn ctx_lookup_mark_used(inout ctx CheckCtx, name Text) Option[LocalVarInfo] {
+    var i = len(ctx.scopes) - 1
+    while i >= 0 {
+        match ctx.scopes[i].get(name) {
+            Some(info) => {
+                var upd = info
+                upd.used = true
+                var sc = ctx.scopes[i]
+                sc.set(name, upd)
+                ctx.scopes[i] = sc
+                return Some(upd)
+            }
+            None => {}
+        }
+        i -= 1
+    }
+    None
+}
+
+pure fn ctx_local_consts(ctx CheckCtx) collections.Map[Text, Int] {
+    var m = collections.Map[Text, Int].new()
+    var i = 0
+    while i < len(ctx.scopes) {
+        let ks = ctx.scopes[i].keys()
+        var j = 0
+        while j < len(ks) {
+            let k = ks[j]
+            match ctx.scopes[i].get(k) {
+                Some(lv) => {
+                    if lv.has_cval && lv.is_const {
+                        m.set(k, lv.cval)
+                    }
+                }
+                None => {}
+            }
+            j += 1
+        }
+        i += 1
+    }
+    m
+}
+
+/// Resolves an `AstType` ID into a canonical `SemaType` ID in `CheckedUnit`.
+pub pure fn resolve_ast_type(inout cu CheckedUnit, ast_ty_id Int) Int {
+    if ast_ty_id < 0 || ast_ty_id >= len(cu.unit.types) {
+        return cu.ty_int
+    }
+    let at = cu.unit.types[ast_ty_id]
+    let res_id = match at.kind {
+        front.AstTypeKind.Void => cu.ty_void
+        front.AstTypeKind.Bool => cu.ty_bool
+        front.AstTypeKind.Char => cu.ty_char
+        front.AstTypeKind.SChar => cu.ty_schar
+        front.AstTypeKind.UChar => cu.ty_uchar
+        front.AstTypeKind.Short => cu.ty_short
+        front.AstTypeKind.UShort => cu.ty_ushort
+        front.AstTypeKind.Int => cu.ty_int
+        front.AstTypeKind.UInt => cu.ty_uint
+        front.AstTypeKind.Long => cu.ty_long
+        front.AstTypeKind.ULong => cu.ty_ulong
+        front.AstTypeKind.LLong => cu.ty_llong
+        front.AstTypeKind.ULLong => cu.ty_ullong
+        front.AstTypeKind.Float => cu.ty_float
+        front.AstTypeKind.Double => cu.ty_double
+        front.AstTypeKind.LDouble => cu.ty_ldouble
+        front.AstTypeKind.NullPtrType => cu.ty_nullptr
+        front.AstTypeKind.Auto => cu.ty_int
+        front.AstTypeKind.BitInt => {
+            let bw = match eval_const_int(cu, at.expr_id, collections.Map[Text, Int].new()) {
+                Some(w) => if w > 0 && w <= 64 { w } else { 32 }
+                None => 32
+            }
+            let sz = if bw <= 8 { 1 } else if bw <= 16 { 2 } else if bw <= 32 { 4 } else { 8 }
+            var st = make_sema_type(SemaTypeKind.BitInt, sz, sz, !at.is_unsigned)
+            st.bit_width = bw
+            cu.add_type(st)
+        }
+        front.AstTypeKind.Ptr | front.AstTypeKind.Ref => {
+            let inner = resolve_ast_type(cu, at.inner)
+            cu.make_ptr(inner)
+        }
+        front.AstTypeKind.Array => {
+            let elem = resolve_ast_type(cu, at.inner)
+            let cnt = if at.expr_id >= 0 {
+                match eval_const_int(cu, at.expr_id, collections.Map[Text, Int].new()) {
+                    Some(v) => v
+                    None => -1
+                }
+            } else {
+                -1
+            }
+            cu.make_array(elem, cnt)
+        }
+        front.AstTypeKind.Func => {
+            let ret = resolve_ast_type(cu, at.inner)
+            var ptys List[Int] = []
+            var pi = 0
+            while pi < len(at.params) {
+                let pt = resolve_ast_type(cu, at.params[pi])
+                // Array parameters decay to pointers per ISO C 6.7.6.3p7
+                let decayed = if cu.type_of(pt).kind == SemaTypeKind.Array {
+                    cu.make_ptr(cu.type_of(pt).inner)
+                } else {
+                    pt
+                }
+                ptys.push(decayed)
+                pi += 1
+            }
+            var ft = make_sema_type(SemaTypeKind.Func, cu.opts.target.ptr_size, cu.opts.target.ptr_size, false)
+            ft.inner = ret
+            ft.param_tys = ptys
+            ft.is_variadic = at.is_variadic
+            cu.add_type(ft)
+        }
+        front.AstTypeKind.StructRef | front.AstTypeKind.UnionRef => {
+            let is_u = at.kind == front.AstTypeKind.UnionRef
+            let rid = ensure_record_slot(cu, at.tag_name, is_u)
+            let r = cu.records[rid]
+            var rt = make_sema_type(
+                if is_u { SemaTypeKind.Union } else { SemaTypeKind.Struct },
+                r.size,
+                r.align,
+                false,
+            )
+            rt.rec_id = rid
+            cu.add_type(rt)
+        }
+        front.AstTypeKind.EnumRef => {
+            match cu.enum_by_name.get(at.tag_name) {
+                Some(eid) => {
+                    let en = cu.enums[eid]
+                    var et = make_sema_type(SemaTypeKind.Enum, en.size, en.align, en.is_signed)
+                    et.enum_id = eid
+                    cu.add_type(et)
+                }
+                None => cu.ty_int
+            }
+        }
+        front.AstTypeKind.TypedefRef => {
+            match cu.typedef_map.get(at.tag_name) {
+                Some(tid) => tid
+                None => {
+                    match cu.rec_by_name.get(at.tag_name) {
+                        Some(rid) => {
+                            let r = cu.records[rid]
+                            var rt = make_sema_type(
+                                if r.is_union { SemaTypeKind.Union } else { SemaTypeKind.Struct },
+                                r.size,
+                                r.align,
+                                false,
+                            )
+                            rt.rec_id = rid
+                            cu.add_type(rt)
+                        }
+                        None => match cu.enum_by_name.get(at.tag_name) {
+                            Some(eid) => {
+                                let en = cu.enums[eid]
+                                var et = make_sema_type(SemaTypeKind.Enum, en.size, en.align, en.is_signed)
+                                et.enum_id = eid
+                                cu.add_type(et)
+                            }
+                            None => cu.ty_int
+                        }
+                    }
+                }
+            }
+        }
+        front.AstTypeKind.TypeofType => {
+            let inner = resolve_ast_type(cu, at.inner)
+            if at.is_unqual {
+                var cp = cu.type_of(inner)
+                cp.is_const = false
+                cu.add_type(cp)
+            } else {
+                inner
+            }
+        }
+        front.AstTypeKind.TypeofExpr => {
+            let inner = infer_expr_type_quick(cu, at.expr_id)
+            if at.is_unqual {
+                var cp = cu.type_of(inner)
+                cp.is_const = false
+                cu.add_type(cp)
+            } else {
+                inner
+            }
+        }
+    }
+
+    if at.is_const && !cu.type_of(res_id).is_const {
+        var cp = cu.type_of(res_id)
+        cp.is_const = true
+        return cu.add_type(cp)
+    }
+    res_id
+}
+
+pure fn ensure_record_slot(inout cu CheckedUnit, name Text, is_union Bool) Int {
+    match cu.rec_by_name.get(name) {
+        Some(id) => id
+        None => {
+            let id = len(cu.records)
+            cu.records.push(SemaRecord {
+                    name,
+                    scopes = [],
+                    is_union,
+                    is_complete = false,
+                    size = 0,
+                    align = 1,
+                    has_flex_array = false,
+                    fields = [],
+                    is_hfa = false,
+                    hfa_lanes = 0,
+                    hfa_lane_bytes = 0,
+                    ctor_fn_id = -1,
+            })
+            cu.rec_by_name.set(name, id)
+            id
+        }
+    }
+}
+
+/// Detects Homogeneous Floating-point Aggregates (1..=4 identical `float` or `double` fields).
+pure fn detect_hfa(cu CheckedUnit, fields List[SemaField], is_union Bool) (Bool, Int, Int) {
+    if is_union || len(fields) == 0 || len(fields) > 4 {
+        return (false, 0, 0)
+    }
+    var lane_sz = 0
+    var i = 0
+    while i < len(fields) {
+        let f = fields[i]
+        if f.is_bitfield { return (false, 0, 0) }
+        let ft = cu.type_of(f.type_id)
+        let fsz = if ft.kind == SemaTypeKind.Float {
+            4
+        } else if ft.kind == SemaTypeKind.Double {
+            8
+        } else {
+            return (false, 0, 0)
+        }
+        if lane_sz == 0 {
+            lane_sz = fsz
+        } else if lane_sz != fsz {
+            return (false, 0, 0)
+        }
+        i += 1
+    }
+    (true, len(fields), lane_sz)
+}
+
+/// Computes exact physical layout for a `DeclKind.Record` via `layout.compute_struct_layout`/`compute_union_layout`,
+/// flattening any anonymous nested structs/unions so `s.inner_field` resolves directly!
+pure fn finalize_record_decl(inout cu CheckedUnit, d front.DeclNode) {
+    let rid = ensure_record_slot(cu, d.name, d.is_union)
+    var inputs List[layout.StructFieldInput] = []
+    var raw_types List[Int] = []
+    var raw_names List[Text] = []
+    let empty_c = collections.Map[Text, Int].new()
+
+    var fi = 0
+    while fi < len(d.fields) {
+        let fl = d.fields[fi]
+        let ft_id = resolve_ast_type(cu, fl.type_id)
+        let ft = cu.type_of(ft_id)
+        let is_flex = ft.kind == SemaTypeKind.Array && ft.array_len < 0
+        let fsz = if ft.size >= 0 && ft.size <= layout.MAX_LAYOUT_SIZE { ft.size } else { 0 }
+        let fal = layout.normalize_pow2_align(if ft.align > 0 { ft.align } else { 1 })
+        var ex_al = 0
+        if fl.align_expr >= 0 {
+            match eval_const_int(cu, fl.align_expr, empty_c) {
+                Some(v) => { if v >= 1 && v <= 128 { ex_al = v } }
+                None => {}
+            }
+        }
+        var bw = 0
+        if fl.is_bitfield {
+            match eval_const_int(cu, fl.bit_width_expr, empty_c) {
+                Some(v) => {
+                    if v < 0 || v > 64 {
+                        cu.diags.error("E_SEMA_BITFIELD", d.file, d.line, d.col, f"invalid bitfield width `{v}`")
+                    } else {
+                        bw = v
+                    }
+                }
+                None => {
+                    cu.diags.error(
+                        "E_SEMA_BITFIELD",
+                        d.file,
+                        d.line,
+                        d.col,
+                        "bitfield width is not an integer constant expression"
+                    )
+                }
+            }
+        }
+        inputs.push(layout.StructFieldInput {
+                size = fsz,
+                align = fal,
+                explicit_align = ex_al,
+                is_bitfield = fl.is_bitfield,
+                bit_width = bw,
+                is_signed = ft.is_signed,
+                is_flex_array = is_flex,
+        })
+        raw_types.push(ft_id)
+        raw_names.push(fl.name)
+        fi += 1
+    }
+
+    let pk = if d.pack_align >= 0 && d.pack_align <= 128 { d.pack_align } else { 0 }
+    var rec_al = 0
+    if d.align_expr >= 0 {
+        match eval_const_int(cu, d.align_expr, empty_c) {
+            Some(v) => { if v >= 1 && v <= 128 { rec_al = v } }
+            None => {}
+        }
+    }
+
+    let lay_res = if d.is_union {
+        layout.compute_union_layout(inputs, pk, rec_al)
+    } else {
+        layout.compute_struct_layout(inputs, pk, rec_al)
+    }
+
+    match lay_res {
+        Ok(rlay) => {
+            var sfields List[SemaField] = []
+            var k = 0
+            while k < len(rlay.fields) {
+                let fo = rlay.fields[k]
+                let fnm = raw_names[k]
+                let ft_id = raw_types[k]
+                let ft = cu.type_of(ft_id)
+                // Flatten anonymous nested struct/union members!
+                if fnm.is_empty() && !fo.is_bitfield
+                    && (ft.kind == SemaTypeKind.Struct || ft.kind == SemaTypeKind.Union)
+                    && ft.rec_id >= 0 && ft.rec_id < len(cu.records)
+                {
+                    let inner_fs = cu.records[ft.rec_id].fields
+                    var ik = 0
+                    while ik < len(inner_fs) {
+                        let inf = inner_fs[ik]
+                        sfields.push(SemaField {
+                                name = inf.name,
+                                type_id = inf.type_id,
+                                byte_offset = fo.byte_offset + inf.byte_offset,
+                                bit_offset = inf.bit_offset,
+                                bit_width = inf.bit_width,
+                                storage_size = inf.storage_size,
+                                is_bitfield = inf.is_bitfield,
+                                is_signed = inf.is_signed,
+                        })
+                        ik += 1
+                    }
+                } else {
+                    sfields.push(SemaField {
+                            name = fnm,
+                            type_id = ft_id,
+                            byte_offset = fo.byte_offset,
+                            bit_offset = fo.bit_offset,
+                            bit_width = fo.bit_width,
+                            storage_size = fo.storage_size,
+                            is_bitfield = fo.is_bitfield,
+                            is_signed = fo.is_signed,
+                    })
+                }
+                k += 1
+            }
+            let (is_hfa, hfa_lanes, hfa_lb) = detect_hfa(cu, sfields, d.is_union)
+            // C++ empty struct/class has size 1 byte
+            let final_sz = if cu.opts.is_cxx && rlay.size == 0 { 1 } else { rlay.size }
+            cu.records[rid] = SemaRecord {
+                name = d.name,
+                scopes = d.scopes,
+                is_union = d.is_union,
+                is_complete = true,
+                size = final_sz,
+                align = rlay.align,
+                has_flex_array = rlay.has_flex_array,
+                fields = sfields,
+                is_hfa,
+                hfa_lanes,
+                hfa_lane_bytes = hfa_lb,
+                ctor_fn_id = cu.records[rid].ctor_fn_id,
+            }
+        }
+        Err(msg) => {
+            cu.diags.error("E_SEMA_LAYOUT", d.file, d.line, d.col, msg)
+        }
+    }
+}
+
+pure fn finalize_enum_decl(inout cu CheckedUnit, d front.DeclNode) {
+    let empty_c = collections.Map[Text, Int].new()
+    var vals = collections.Map[Text, Int].new()
+    var next_v = 0
+    var min_v = 0
+    var max_v = 0
+    var any = false
+
+    var i = 0
+    while i < len(d.enumerators) {
+        let en = d.enumerators[i]
+        let v = if en.val_expr >= 0 {
+            match eval_const_int(cu, en.val_expr, empty_c) {
+                Some(cv) => cv
+                None => {
+                    cu.diags.error(
+                        "E_SEMA_ENUM_VAL",
+                        d.file,
+                        d.line,
+                        d.col,
+                        f"enumerator `{en.name}` is not a constant expression"
+                    )
+                    next_v
+                }
+            }
+        } else {
+            next_v
+        }
+        vals.set(en.name, v)
+        cu.enumerator_vals.set(en.name, v)
+        if len(d.scopes) > 0 {
+            cu.enumerator_vals.set(join_scopes(d.scopes, en.name), v)
+        }
+        if !d.name.is_empty() {
+            cu.enumerator_vals.set(f"{d.name}::{en.name}", v)
+        }
+        if !any {
+            min_v = v
+            max_v = v
+            any = true
+        } else {
+            if v < min_v { min_v = v }
+            if v > max_v { max_v = v }
+        }
+        next_v = v.wrapping_add(1)
+        i += 1
+    }
+
+    let has_fixed = d.type_id >= 0
+    var raw_fixed_sz = 4
+    var fixed_signed = true
+    if d.type_id >= 0 {
+        let ft = cu.type_of(resolve_ast_type(cu, d.type_id))
+        raw_fixed_sz = ft.size
+        fixed_signed = ft.is_signed
+    }
+    let fixed_sz = if raw_fixed_sz == 1 || raw_fixed_sz == 2 || raw_fixed_sz == 4 || raw_fixed_sz == 8 {
+        raw_fixed_sz
+    } else {
+        4
+    }
+    let elay = layout.compute_enum_layout(min_v, max_v, has_fixed, fixed_sz, fixed_signed, cu.opts.short_enums)
+    let eid = len(cu.enums)
+    cu.enums.push(SemaEnum {
+            name = d.name,
+            size = elay.size,
+            align = elay.align,
+            is_signed = elay.is_signed,
+            values = vals,
+    })
+    cu.enum_by_name.set(d.name, eid)
+}
+
+/// Quick expression type lookup used during `sizeof(expr)` / `typeof(expr)` / `_Generic` before full body check.
+pub pure fn infer_expr_type_quick(inout cu CheckedUnit, expr_id Int) Int {
+    if expr_id < 0 || expr_id >= len(cu.unit.exprs) { return cu.ty_int }
+    let e = cu.unit.exprs[expr_id]
+    match e.kind {
+        front.ExprKind.IntLit => int_lit_type(cu, e)
+        front.ExprKind.FloatLit => if e.is_f32 { cu.ty_float } else { cu.ty_double }
+        front.ExprKind.StrLit => cu.make_array(cu.ty_char, e.text_val.len() + 1)
+        front.ExprKind.BoolLit => if cu.opts.bool_keyword { cu.ty_bool } else { cu.ty_int }
+        front.ExprKind.NullPtr => cu.ty_nullptr
+        front.ExprKind.Cast | front.ExprKind.CompoundLit => resolve_ast_type(cu, e.type_id)
+        front.ExprKind.SizeofType | front.ExprKind.SizeofExpr
+            | front.ExprKind.AlignofType | front.ExprKind.AlignofExpr => {
+            if cu.opts.target.size_t_size == 8 {
+                if cu.opts.target.long_size == 8 { cu.ty_ulong } else { cu.ty_ullong }
+            } else {
+                cu.ty_uint
+            }
+        }
+        front.ExprKind.Ident => {
+            match cu.global_by_name.get(e.text_val) {
+                Some(gid) => cu.globals[gid].type_id
+                None => cu.expr_types[expr_id]
+            }
+        }
+        front.ExprKind.Binary => {
+            let lt = infer_expr_type_quick(cu, e.a)
+            let rt = infer_expr_type_quick(cu, e.b)
+            if e.op == "==" || e.op == "!=" || e.op == "<" || e.op == "<="
+                || e.op == ">" || e.op == ">=" || e.op == "&&" || e.op == "||"
+            {
+                if cu.opts.is_cxx { cu.ty_bool } else { cu.ty_int }
+            } else if cu.is_pointer_like(lt) {
+                cu.decay_type(lt)
+            } else {
+                cu.usual_arith_conv(lt, rt)
+            }
+        }
+        front.ExprKind.Unary => {
+            if e.op == "&" {
+                cu.make_ptr(infer_expr_type_quick(cu, e.a))
+            } else if e.op == "*" {
+                let it = cu.type_of(infer_expr_type_quick(cu, e.a))
+                if it.inner >= 0 { it.inner } else { cu.ty_int }
+            } else {
+                cu.promote_integer(infer_expr_type_quick(cu, e.a))
+            }
+        }
+        _ => cu.expr_types[expr_id]
+    }
+}
+
+pure fn int_lit_type(cu CheckedUnit, e front.ExprNode) Int {
+    if e.int_suf == front.INT_SUF_LLONG {
+        return if e.is_unsigned { cu.ty_ullong } else { cu.ty_llong }
+    }
+    if e.int_suf == front.INT_SUF_LONG {
+        return if e.is_unsigned { cu.ty_ulong } else { cu.ty_long }
+    }
+    if e.is_unsigned {
+        if e.int_val > 4294967295 || e.int_val < 0 { cu.ty_ullong } else { cu.ty_uint }
+    } else {
+        if e.int_val > 2147483647 || e.int_val < -2147483648 { cu.ty_llong } else { cu.ty_int }
+    }
+}
+
+/// Resolves C11 `_Generic(ctrl, T1: e1, default: e2)` to the selected branch `Expr` ID.
+pub pure fn resolve_generic_selection(inout cu CheckedUnit, expr_id Int) Int {
+    if expr_id < 0 || expr_id >= len(cu.unit.exprs) { return -1 }
+    if cu.generic_selected[expr_id] >= 0 {
+        return cu.generic_selected[expr_id]
+    }
+    let e = cu.unit.exprs[expr_id]
+    // Controlling expression undergoes lvalue/array/function decay per ISO C11 6.5.1.1p2
+    let ctrl_raw = cu.expr_types[e.a]
+    let ctrl_ty = cu.decay_type(ctrl_raw)
+    var default_expr = -1
+    var matched_expr = -1
+    var i = 0
+    while i < len(e.gen_assocs) {
+        let ga = e.gen_assocs[i]
+        if ga.is_default {
+            default_expr = ga.expr_id
+        } else {
+            let aty = resolve_ast_type(cu, ga.type_id)
+            if cu.types_equal_unqual(ctrl_ty, aty) {
+                matched_expr = ga.expr_id
+                break
+            }
+        }
+        i += 1
+    }
+    let chosen = if matched_expr >= 0 { matched_expr } else { default_expr }
+    if chosen < 0 {
+        cu.diags.error("E_SEMA_GENERIC", e.file, e.line, e.col, "no matching type association in `_Generic` selection")
+    }
+    cu.generic_selected[expr_id] = chosen
+    chosen
+}
+
+pure fn check_expr(inout cu CheckedUnit, inout ctx CheckCtx, expr_id Int) Int {
+    if expr_id < 0 || expr_id >= len(cu.unit.exprs) { return cu.ty_int }
+    let e = cu.unit.exprs[expr_id]
+    let ty = match e.kind {
+        front.ExprKind.IntLit => int_lit_type(cu, e)
+        front.ExprKind.FloatLit => if e.is_f32 { cu.ty_float } else { cu.ty_double }
+        front.ExprKind.StrLit => cu.make_array(cu.ty_char, e.text_val.len() + 1)
+        front.ExprKind.BoolLit => if cu.opts.bool_keyword { cu.ty_bool } else { cu.ty_int }
+        front.ExprKind.NullPtr => cu.ty_nullptr
+        front.ExprKind.This => {
+            if ctx.cur_rec_id >= 0 {
+                let r = cu.records[ctx.cur_rec_id]
+                var rt = make_sema_type(
+                    if r.is_union { SemaTypeKind.Union } else { SemaTypeKind.Struct },
+                    r.size,
+                    r.align,
+                    false,
+                )
+                rt.rec_id = ctx.cur_rec_id
+                let rid_ty = cu.add_type(rt)
+                cu.make_ptr(rid_ty)
+            } else {
+                cu.ty_void_ptr
+            }
+        }
+        front.ExprKind.Ident => {
+            match ctx_lookup_mark_used(ctx, e.text_val) {
+                Some(lv) => lv.type_id
+                None => {
+                    // Implicit `this->field` inside C++ member functions!
+                    var found_mem = -1
+                    if ctx.cur_rec_id >= 0 {
+                        match cu.find_field(ctx.cur_rec_id, e.text_val) {
+                            Some(f) => { found_mem = f.type_id }
+                            None => {}
+                        }
+                    }
+                    if found_mem >= 0 {
+                        found_mem
+                    } else if cu.enumerator_vals.get(e.text_val).is_some() {
+                        cu.ty_int
+                    } else {
+                        // Look up scoped global / function first, then top-level
+                        let q_local = join_scopes(ctx.fn_scopes, e.text_val)
+                        match cu.global_by_name.get(q_local) {
+                            Some(gid) => cu.globals[gid].type_id
+                            None => match cu.global_by_name.get(e.text_val) {
+                                Some(gid) => cu.globals[gid].type_id
+                                None => match cu.fn_by_name.get(q_local) {
+                                    Some(fid) => func_sema_type(cu, fid)
+                                    None => match cu.fn_by_name.get(e.text_val) {
+                                        Some(fid) => func_sema_type(cu, fid)
+                                        None => {
+                                            cu.diags.error(
+                                                "E_SEMA_UNDEF",
+                                                e.file,
+                                                e.line,
+                                                e.col,
+                                                f"use of undeclared identifier `{e.text_val}`"
+                                            )
+                                            cu.ty_int
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        front.ExprKind.ScopedIdent => {
+            let qn = join_scopes(e.scopes, e.text_val)
+            match cu.enumerator_vals.get(qn) {
+                Some(_) => cu.ty_int
+                None => match cu.global_by_name.get(qn) {
+                    Some(gid) => cu.globals[gid].type_id
+                    None => match cu.fn_by_name.get(qn) {
+                        Some(fid) => func_sema_type(cu, fid)
+                        None => {
+                            cu.diags.error(
+                                "E_SEMA_UNDEF",
+                                e.file,
+                                e.line,
+                                e.col,
+                                f"use of undeclared scoped identifier `{qn}`"
+                            )
+                            cu.ty_int
+                        }
+                    }
+                }
+            }
+        }
+        front.ExprKind.Unary => {
+            let sub = check_expr(cu, ctx, e.a)
+            if e.op == "&" {
+                cu.make_ptr(sub)
+            } else if e.op == "*" {
+                let dt = cu.type_of(cu.decay_type(sub))
+                if dt.kind == SemaTypeKind.Ptr && dt.inner >= 0 { dt.inner } else { cu.ty_int }
+            } else if e.op == "!" {
+                if cu.opts.is_cxx { cu.ty_bool } else { cu.ty_int }
+            } else if e.op == "++pre" || e.op == "--pre" || e.op == "++post" || e.op == "--post" {
+                sub
+            } else {
+                if cu.is_float(sub) { sub } else { cu.promote_integer(sub) }
+            }
+        }
+        front.ExprKind.Binary => {
+            let lt_raw = check_expr(cu, ctx, e.a)
+            let rt_raw = check_expr(cu, ctx, e.b)
+            let lt = cu.decay_type(lt_raw)
+            let rt = cu.decay_type(rt_raw)
+            if e.op == "==" || e.op == "!=" || e.op == "<" || e.op == "<="
+                || e.op == ">" || e.op == ">=" || e.op == "&&" || e.op == "||"
+            {
+                if cu.opts.is_cxx { cu.ty_bool } else { cu.ty_int }
+            } else if e.op == "+" {
+                if cu.type_of(lt).kind == SemaTypeKind.Ptr { lt }
+                else if cu.type_of(rt).kind == SemaTypeKind.Ptr { rt }
+                else { cu.usual_arith_conv(lt, rt) }
+            } else if e.op == "-" {
+                if cu.type_of(lt).kind == SemaTypeKind.Ptr && cu.type_of(rt).kind == SemaTypeKind.Ptr {
+                    if cu.opts.target.ptr_size == 8 { cu.ty_llong } else { cu.ty_int }
+                } else if cu.type_of(lt).kind == SemaTypeKind.Ptr {
+                    lt
+                } else {
+                    cu.usual_arith_conv(lt, rt)
+                }
+            } else if e.op == "<<" || e.op == ">>" {
+                cu.promote_integer(lt)
+            } else {
+                cu.usual_arith_conv(lt, rt)
+            }
+        }
+        front.ExprKind.Assign => {
+            let lt = check_expr(cu, ctx, e.a)
+            discard check_expr(cu, ctx, e.b)
+            lt
+        }
+        front.ExprKind.Cond => {
+            discard check_expr(cu, ctx, e.a)
+            let tt = cu.decay_type(check_expr(cu, ctx, e.b))
+            let ft = cu.decay_type(check_expr(cu, ctx, e.c))
+            if cu.type_of(tt).kind == SemaTypeKind.Void || cu.type_of(ft).kind == SemaTypeKind.Void {
+                cu.ty_void
+            } else if cu.type_of(tt).kind == SemaTypeKind.Ptr {
+                tt
+            } else if cu.type_of(ft).kind == SemaTypeKind.Ptr {
+                ft
+            } else if cu.is_aggregate(tt) {
+                tt
+            } else {
+                cu.usual_arith_conv(tt, ft)
+            }
+        }
+        front.ExprKind.Comma => {
+            discard check_expr(cu, ctx, e.a)
+            check_expr(cu, ctx, e.b)
+        }
+        front.ExprKind.Index => {
+            let bt = cu.decay_type(check_expr(cu, ctx, e.a))
+            let it = cu.decay_type(check_expr(cu, ctx, e.b))
+            if cu.type_of(bt).kind == SemaTypeKind.Ptr && cu.type_of(bt).inner >= 0 {
+                cu.type_of(bt).inner
+            } else if cu.type_of(it).kind == SemaTypeKind.Ptr && cu.type_of(it).inner >= 0 {
+                cu.type_of(it).inner
+            } else {
+                cu.ty_int
+            }
+        }
+        front.ExprKind.Member => {
+            let bt = check_expr(cu, ctx, e.a)
+            let base_t = cu.type_of(bt)
+            let rec_t = if e.op == "->" && base_t.kind == SemaTypeKind.Ptr {
+                cu.type_of(base_t.inner)
+            } else {
+                base_t
+            }
+            if rec_t.rec_id >= 0 {
+                match cu.find_field(rec_t.rec_id, e.text_val) {
+                    Some(f) => f.type_id
+                    None => {
+                        // C++ member function access `obj.method`
+                        let mkey = f"{rec_t.rec_id}:{e.text_val}"
+                        match cu.method_map.get(mkey) {
+                            Some(fid) => func_sema_type(cu, fid)
+                            None => {
+                                cu.diags.error(
+                                    "E_SEMA_MEMBER",
+                                    e.file,
+                                    e.line,
+                                    e.col,
+                                    f"no member named `{e.text_val}`"
+                                )
+                                cu.ty_int
+                            }
+                        }
+                    }
+                }
+            } else {
+                cu.ty_int
+            }
+        }
+        front.ExprKind.Call => {
+            var ai = 0
+            while ai < len(e.args) {
+                discard check_expr(cu, ctx, e.args[ai])
+                ai += 1
+            }
+            // Check direct call, scoped call, or C++ member method call
+            let ce = cu.unit.exprs[e.a]
+            if ce.kind == front.ExprKind.Member {
+                let bt = check_expr(cu, ctx, ce.a)
+                let base_t = cu.type_of(bt)
+                let rec_t = if ce.op == "->" && base_t.kind == SemaTypeKind.Ptr {
+                    cu.type_of(base_t.inner)
+                } else {
+                    base_t
+                }
+                if rec_t.rec_id >= 0 {
+                    let mkey = f"{rec_t.rec_id}:{ce.text_val}"
+                    match cu.method_map.get(mkey) {
+                        Some(fid) => {
+                            cu.call_target_fn[expr_id] = fid
+                            cu.expr_types[expr_id] = cu.funcs[fid].ret_type
+                            return cu.funcs[fid].ret_type
+                        }
+                        None => {}
+                    }
+                }
+            }
+            if ce.kind == front.ExprKind.Ident {
+                // Check if local variable (function pointer!) shadows a function
+                let is_local = ctx_lookup_mark_used(ctx, ce.text_val).is_some()
+                if !is_local {
+                    let ql = join_scopes(ctx.fn_scopes, ce.text_val)
+                    let resolved_f = match cu.fn_by_name.get(ql) {
+                        Some(fid) => fid
+                        None => match cu.fn_by_name.get(ce.text_val) {
+                            Some(fid) => fid
+                            None => {
+                                // Implicit `this->method(...)` call inside a C++ member function
+                                if ctx.cur_rec_id >= 0 {
+                                    cu.method_map.get(f"{ctx.cur_rec_id}:{ce.text_val}").unwrap_or(-1)
+                                } else {
+                                    -1
+                                }
+                            }
+                        }
+                    }
+                    if resolved_f >= 0 {
+                        cu.call_target_fn[expr_id] = resolved_f
+                        cu.expr_types[expr_id] = cu.funcs[resolved_f].ret_type
+                        return cu.funcs[resolved_f].ret_type
+                    }
+                }
+            }
+            if ce.kind == front.ExprKind.ScopedIdent {
+                let qn = join_scopes(ce.scopes, ce.text_val)
+                match cu.fn_by_name.get(qn) {
+                    Some(fid) => {
+                        cu.call_target_fn[expr_id] = fid
+                        cu.expr_types[expr_id] = cu.funcs[fid].ret_type
+                        return cu.funcs[fid].ret_type
+                    }
+                    None => {}
+                }
+            }
+            // Indirect call through function pointer
+            let callee_ty = cu.type_of(check_expr(cu, ctx, e.a))
+            let ft = if callee_ty.kind == SemaTypeKind.Ptr {
+                cu.type_of(callee_ty.inner)
+            } else {
+                callee_ty
+            }
+            if ft.kind == SemaTypeKind.Func && ft.inner >= 0 { ft.inner } else { cu.ty_int }
+        }
+        front.ExprKind.Cast => {
+            discard check_expr(cu, ctx, e.a)
+            resolve_ast_type(cu, e.type_id)
+        }
+        front.ExprKind.CompoundLit => {
+            let ct = resolve_ast_type(cu, e.type_id)
+            discard check_expr(cu, ctx, e.a)
+            ct
+        }
+        front.ExprKind.InitList => {
+            var ii = 0
+            while ii < len(e.init_elems) {
+                discard check_expr(cu, ctx, e.init_elems[ii].value)
+                ii += 1
+            }
+            cu.ty_int
+        }
+        front.ExprKind.SizeofType | front.ExprKind.AlignofType => {
+            discard resolve_ast_type(cu, e.type_id)
+            size_t_sema_type(cu)
+        }
+        front.ExprKind.SizeofExpr | front.ExprKind.AlignofExpr => {
+            discard check_expr(cu, ctx, e.a)
+            size_t_sema_type(cu)
+        }
+        front.ExprKind.GenericSel => {
+            discard check_expr(cu, ctx, e.a)
+            let sel = resolve_generic_selection(cu, expr_id)
+            if sel >= 0 { check_expr(cu, ctx, sel) } else { cu.ty_int }
+        }
+        front.ExprKind.StmtExpr => {
+            check_stmt(cu, ctx, e.stmt_id)
+            // Type of GNU `({ ...; last_expr; })` is the type of the final expression statement
+            if e.stmt_id >= 0 && e.stmt_id < len(cu.unit.stmts) {
+                let blk = cu.unit.stmts[e.stmt_id]
+                if len(blk.stmts) > 0 {
+                    let last_s = cu.unit.stmts[blk.stmts[len(blk.stmts) - 1]]
+                    if last_s.kind == front.StmtKind.Expr && last_s.expr_a >= 0 {
+                        cu.expr_types[expr_id] = cu.expr_types[last_s.expr_a]
+                        return cu.expr_types[last_s.expr_a]
+                    }
+                }
+            }
+            cu.ty_void
+        }
+        front.ExprKind.VaStart | front.ExprKind.VaEnd | front.ExprKind.VaCopy => {
+            discard check_expr(cu, ctx, e.a)
+            if e.b >= 0 { discard check_expr(cu, ctx, e.b) }
+            cu.ty_void
+        }
+        front.ExprKind.VaArg => {
+            discard check_expr(cu, ctx, e.a)
+            resolve_ast_type(cu, e.type_id)
+        }
+        front.ExprKind.Throw => {
+            if e.a >= 0 { discard check_expr(cu, ctx, e.a) }
+            cu.ty_void
+        }
+        front.ExprKind.TypeidType | front.ExprKind.TypeidExpr => {
+            if e.a >= 0 { discard check_expr(cu, ctx, e.a) }
+            cu.ty_void_ptr
+        }
+    }
+    cu.expr_types[expr_id] = ty
+    ty
+}
+
+pure fn size_t_sema_type(cu CheckedUnit) Int {
+    if cu.opts.target.size_t_size == 8 {
+        if cu.opts.target.long_size == 8 { cu.ty_ulong } else { cu.ty_ullong }
+    } else {
+        cu.ty_uint
+    }
+}
+
+pure fn func_sema_type(inout cu CheckedUnit, fid Int) Int {
+    let f = cu.funcs[fid]
+    var ft = make_sema_type(SemaTypeKind.Func, cu.opts.target.ptr_size, cu.opts.target.ptr_size, false)
+    ft.inner = f.ret_type
+    ft.param_tys = f.param_types
+    ft.is_variadic = f.is_variadic
+    cu.add_type(ft)
+}
+
+pure fn deduce_array_or_auto_type(
+    inout cu CheckedUnit,
+    raw_ast_ty Int,
+    resolved_ty Int,
+    init_expr Int,
+    init_ty Int
+) Int {
+    if raw_ast_ty >= 0 && raw_ast_ty < len(cu.unit.types)
+        && cu.unit.types[raw_ast_ty].kind == front.AstTypeKind.Auto
+        && init_expr >= 0
+    {
+        return cu.decay_type(init_ty)
+    }
+    let rt = cu.type_of(resolved_ty)
+    if rt.kind == SemaTypeKind.Array && rt.array_len < 0 && init_expr >= 0 {
+        let ie = cu.unit.exprs[init_expr]
+        if ie.kind == front.ExprKind.StrLit {
+            return cu.make_array(rt.inner, ie.text_val.len() + 1)
+        }
+        if ie.kind == front.ExprKind.InitList {
+            // Compute highest designated or sequential index
+            var max_idx = 0
+            var cur_idx = 0
+            var ii = 0
+            while ii < len(ie.init_elems) {
+                let el = ie.init_elems[ii]
+                if len(el.desigs) > 0 && !el.desigs[0].is_field {
+                    match eval_const_int(cu, el.desigs[0].idx_expr, collections.Map[Text, Int].new()) {
+                        Some(idx_v) => { cur_idx = idx_v }
+                        None => {}
+                    }
+                }
+                if cur_idx + 1 > max_idx { max_idx = cur_idx + 1 }
+                cur_idx += 1
+                ii += 1
+            }
+            return cu.make_array(rt.inner, max_idx)
+        }
+    }
+    resolved_ty
+}
+
+pure fn check_stmt(inout cu CheckedUnit, inout ctx CheckCtx, stmt_id Int) {
+    if stmt_id < 0 || stmt_id >= len(cu.unit.stmts) { return }
+    let s = cu.unit.stmts[stmt_id]
+    match s.kind {
+        front.StmtKind.Empty | front.StmtKind.Break | front.StmtKind.Continue | front.StmtKind.Goto => {}
+        front.StmtKind.Expr => {
+            discard check_expr(cu, ctx, s.expr_a)
+        }
+        front.StmtKind.Block => {
+            ctx_push(ctx)
+            var i = 0
+            while i < len(s.stmts) {
+                check_stmt(cu, ctx, s.stmts[i])
+                i += 1
+            }
+            ctx_pop(ctx, cu)
+        }
+        front.StmtKind.VarDecl => {
+            var di = 0
+            while di < len(s.decls) {
+                let d = s.decls[di]
+                var vty = resolve_ast_type(cu, d.type_id)
+                var init_ty = vty
+                if d.init_expr >= 0 {
+                    init_ty = check_expr(cu, ctx, d.init_expr)
+                }
+                vty = deduce_array_or_auto_type(cu, d.type_id, vty, d.init_expr, init_ty)
+                cu.local_var_types.set(f"{stmt_id}:{di}", vty)
+                var has_cv = false
+                var cv = 0
+                if (d.is_const || d.is_constexpr) && d.init_expr >= 0 {
+                    match eval_const_int(cu, d.init_expr, ctx_local_consts(ctx)) {
+                        Some(v) => {
+                            has_cv = true
+                            cv = v
+                        }
+                        None => {}
+                    }
+                }
+                ctx_define(
+                    ctx,
+                    d.name,
+                    LocalVarInfo {
+                        type_id = vty,
+                        is_const = d.is_const || d.is_constexpr,
+                        has_cval = has_cv,
+                        cval = cv,
+                        used = false,
+                        name = d.name,
+                        file = s.file,
+                        line = s.line,
+                        col = s.col,
+                    },
+                )
+                di += 1
+            }
+        }
+        front.StmtKind.If => {
+            discard check_expr(cu, ctx, s.expr_a)
+            check_stmt(cu, ctx, s.stmt_a)
+            if s.stmt_b >= 0 { check_stmt(cu, ctx, s.stmt_b) }
+        }
+        front.StmtKind.While | front.StmtKind.DoWhile | front.StmtKind.Switch => {
+            discard check_expr(cu, ctx, s.expr_a)
+            check_stmt(cu, ctx, s.stmt_a)
+        }
+        front.StmtKind.For => {
+            ctx_push(ctx)
+            if s.stmt_a >= 0 { check_stmt(cu, ctx, s.stmt_a) }
+            if s.expr_a >= 0 { discard check_expr(cu, ctx, s.expr_a) }
+            if s.expr_b >= 0 { discard check_expr(cu, ctx, s.expr_b) }
+            if s.expr_c >= 0 { discard check_expr(cu, ctx, s.expr_c) }
+            check_stmt(cu, ctx, s.stmt_b)
+            ctx_pop(ctx, cu)
+        }
+        front.StmtKind.Case => {
+            discard check_expr(cu, ctx, s.expr_a)
+            if s.expr_b >= 0 { discard check_expr(cu, ctx, s.expr_b) }
+            check_stmt(cu, ctx, s.stmt_a)
+        }
+        front.StmtKind.Default | front.StmtKind.Label => {
+            check_stmt(cu, ctx, s.stmt_a)
+        }
+        front.StmtKind.Return => {
+            if s.expr_a >= 0 {
+                discard check_expr(cu, ctx, s.expr_a)
+            }
+        }
+        front.StmtKind.StaticAssert => {
+            match eval_const_int(cu, s.expr_a, ctx_local_consts(ctx)) {
+                Some(v) => {
+                    if v == 0 {
+                        let m = if s.label_name.is_empty() { "static assertion failed" } else { f"static assertion failed: {s.label_name}" }
+                        cu.diags.error("E_STATIC_ASSERT", s.file, s.line, s.col, m)
+                    }
+                }
+                None => {
+                    cu.diags.error(
+                        "E_STATIC_ASSERT",
+                        s.file,
+                        s.line,
+                        s.col,
+                        "`static_assert` condition is not an integer constant expression"
+                    )
+                }
+            }
+        }
+        front.StmtKind.TryCatch => {
+            check_stmt(cu, ctx, s.stmt_a)
+            if s.stmt_b >= 0 {
+                ctx_push(ctx)
+                if !s.label_name.is_empty() {
+                    let cty = if s.catch_type_id >= 0 { resolve_ast_type(cu, s.catch_type_id) } else { cu.ty_int }
+                    ctx_define(
+                        ctx,
+                        s.label_name,
+                        LocalVarInfo {
+                            type_id = cty,
+                            is_const = false,
+                            has_cval = false,
+                            cval = 0,
+                            used = true,
+                            name = s.label_name,
+                            file = s.file,
+                            line = s.line,
+                            col = s.col,
+                        },
+                    )
+                }
+                check_stmt(cu, ctx, s.stmt_b)
+                ctx_pop(ctx, cu)
+            }
+        }
+    }
+}
+
+/// Runs full semantic checking on a parsed `AstUnit`.
+pub pure fn check_unit(
+    unit front.AstUnit,
+    opts options.LangOptions,
+    initial_diags options.DiagBag
+) CheckedUnit {
+    var cu = CheckedUnit.new(unit, opts, initial_diags)
+    let empty_c = collections.Map[Text, Int].new()
+
+    // Pass 1: Types (records, enums, typedefs) in declaration order
+    var di = 0
+    while di < len(cu.unit.decls) {
+        let d = cu.unit.decls[di]
+        match d.kind {
+            front.DeclKind.Record => finalize_record_decl(cu, d)
+            front.DeclKind.Enum => finalize_enum_decl(cu, d)
+            front.DeclKind.Typedef => {
+                let tid = resolve_ast_type(cu, d.type_id)
+                cu.typedef_map.set(d.name, tid)
+            }
+            _ => {}
+        }
+        di += 1
+    }
+
+    // Pass 2: Globals, functions, C++ methods & top-level `static_assert`
+    di = 0
+    while di < len(cu.unit.decls) {
+        let d = cu.unit.decls[di]
+        match d.kind {
+            front.DeclKind.GlobalVar => {
+                var gty = resolve_ast_type(cu, d.type_id)
+                if d.init_expr >= 0 {
+                    let it = infer_expr_type_quick(cu, d.init_expr)
+                    gty = deduce_array_or_auto_type(cu, d.type_id, gty, d.init_expr, it)
+                }
+                var has_cv = false
+                var cv = 0
+                if d.init_expr >= 0 {
+                    match eval_const_int(cu, d.init_expr, empty_c) {
+                        Some(v) => {
+                            has_cv = true
+                            cv = v
+                        }
+                        None => {}
+                    }
+                }
+                var al_ov = 0
+                if d.align_expr >= 0 {
+                    match eval_const_int(cu, d.align_expr, empty_c) {
+                        Some(v) => { if v > 0 { al_ov = v } }
+                        None => {}
+                    }
+                }
+                let qn = join_scopes(d.scopes, d.name)
+                let mangled = if opts.is_cxx && !d.is_extern_c {
+                    abi.mangle_itanium_var(d.scopes, d.name, false)
+                } else {
+                    d.name
+                }
+                let gid = len(cu.globals)
+                cu.globals.push(SemaGlobal {
+                        decl_id = di,
+                        name = d.name,
+                        mangled_name = mangled,
+                        scopes = d.scopes,
+                        type_id = gty,
+                        is_static = d.is_static,
+                        is_extern = d.is_extern,
+                        is_const = d.is_const,
+                        is_constexpr = d.is_constexpr,
+                        init_expr = d.init_expr,
+                        has_const_val = has_cv,
+                        const_val = cv,
+                        align_override = al_ov,
+                })
+                cu.global_by_name.set(qn, gid)
+                if len(d.scopes) == 0 {
+                    cu.global_by_name.set(d.name, gid)
+                }
+            }
+            front.DeclKind.Func => {
+                let ret_ty = resolve_ast_type(cu, d.type_id)
+                var ptys List[Int] = []
+                var pnames List[Text] = []
+                var mangle_pcodes List[Text] = []
+                var owner_rid = -1
+
+                // Inject implicit `this` pointer as param 0 for C++ member functions/constructors!
+                if d.is_method && !d.owner_record.is_empty() {
+                    owner_rid = ensure_record_slot(cu, d.owner_record, false)
+                    let r = cu.records[owner_rid]
+                    var rt = make_sema_type(
+                        if r.is_union { SemaTypeKind.Union } else { SemaTypeKind.Struct },
+                        r.size,
+                        r.align,
+                        false,
+                    )
+                    rt.rec_id = owner_rid
+                    let this_ty = cu.make_ptr(cu.add_type(rt))
+                    ptys.push(this_ty)
+                    pnames.push("this")
+                }
+
+                var pi = 0
+                while pi < len(d.params) {
+                    let pr = d.params[pi]
+                    var pt = resolve_ast_type(cu, pr.type_id)
+                    if cu.type_of(pt).kind == SemaTypeKind.Array {
+                        pt = cu.make_ptr(cu.type_of(pt).inner)
+                    }
+                    ptys.push(pt)
+                    pnames.push(pr.name)
+                    mangle_pcodes.push(cu.mangle_type(pt))
+                    pi += 1
+                }
+
+                let qn = join_scopes(d.scopes, d.name)
+                let mangled = if opts.is_cxx && !d.is_extern_c {
+                    abi.mangle_itanium_fn(d.scopes, d.name, mangle_pcodes, d.is_const_meth, false)
+                } else {
+                    d.name
+                }
+
+                // Update existing forward declaration if body arrives later!
+                let existing = if d.is_method && owner_rid >= 0 {
+                    cu.method_map.get(f"{owner_rid}:{d.name}").unwrap_or(-1)
+                } else {
+                    cu.fn_by_name.get(qn).unwrap_or(-1)
+                }
+
+                if existing >= 0 && !cu.funcs[existing].has_body && d.has_body {
+                    var ef = cu.funcs[existing]
+                    ef.decl_id = di
+                    ef.has_body = true
+                    ef.body_stmt = d.body_stmt
+                    ef.param_names = pnames
+                    cu.funcs[existing] = ef
+                } else if existing < 0 {
+                    let fid = len(cu.funcs)
+                    cu.funcs.push(SemaFunc {
+                            decl_id = di,
+                            name = d.name,
+                            mangled_name = mangled,
+                            scopes = d.scopes,
+                            owner_rec_id = owner_rid,
+                            is_method = d.is_method,
+                            is_ctor = d.is_ctor,
+                            is_const_method = d.is_const_meth,
+                            is_static = d.is_static,
+                            is_extern = d.is_extern,
+                            is_extern_c = d.is_extern_c,
+                            is_variadic = d.is_variadic,
+                            has_body = d.has_body,
+                            ret_type = ret_ty,
+                            param_types = ptys,
+                            param_names = pnames,
+                            body_stmt = d.body_stmt,
+                    })
+                    if d.is_method && owner_rid >= 0 {
+                        cu.method_map.set(f"{owner_rid}:{d.name}", fid)
+                        if d.is_ctor {
+                            var rec = cu.records[owner_rid]
+                            rec.ctor_fn_id = fid
+                            cu.records[owner_rid] = rec
+                        }
+                    } else {
+                        cu.fn_by_name.set(qn, fid)
+                        if len(d.scopes) == 0 {
+                            cu.fn_by_name.set(d.name, fid)
+                        }
+                    }
+                }
+            }
+            front.DeclKind.StaticAssert => {
+                match eval_const_int(cu, d.init_expr, empty_c) {
+                    Some(v) => {
+                        if v == 0 {
+                            let m = if d.msg.is_empty() { "static assertion failed" } else { f"static assertion failed: {d.msg}" }
+                            cu.diags.error("E_STATIC_ASSERT", d.file, d.line, d.col, m)
+                        }
+                    }
+                    None => {
+                        cu.diags.error(
+                            "E_STATIC_ASSERT",
+                            d.file,
+                            d.line,
+                            d.col,
+                            "`static_assert` condition is not an integer constant expression"
+                        )
+                    }
+                }
+            }
+            _ => {}
+        }
+        di += 1
+    }
+
+    // Pass 3: Check function bodies & global initializer expressions
+    var gi = 0
+    while gi < len(cu.globals) {
+        let g = cu.globals[gi]
+        if g.init_expr >= 0 {
+            var gctx = CheckCtx { scopes = [], cur_ret_ty = cu.ty_void, cur_rec_id = -1, fn_scopes = g.scopes }
+            discard check_expr(cu, gctx, g.init_expr)
+        }
+        gi += 1
+    }
+
+    var fi = 0
+    while fi < len(cu.funcs) {
+        let f = cu.funcs[fi]
+        if f.has_body && f.body_stmt >= 0 {
+            var ctx = CheckCtx {
+                scopes = [],
+                cur_ret_ty = f.ret_type,
+                cur_rec_id = f.owner_rec_id,
+                fn_scopes = f.scopes,
+            }
+            ctx_push(ctx)
+            var pi = 0
+            while pi < len(f.param_names) {
+                let pn = f.param_names[pi]
+                if !pn.is_empty() {
+                    ctx_define(
+                        ctx,
+                        pn,
+                        LocalVarInfo {
+                            type_id = f.param_types[pi],
+                            is_const = false,
+                            has_cval = false,
+                            cval = 0,
+                            used = true, // params don't warn under -Wall (only -Wunused-parameter)
+                            name = pn,
+                            file = cu.unit.filename,
+                            line = 1,
+                            col = 1,
+                        },
+                    )
+                }
+                pi += 1
+            }
+            check_stmt(cu, ctx, f.body_stmt)
+            ctx_pop(ctx, cu)
+        }
+        fi += 1
+    }
+
+    cu
+}

@@ -1,0 +1,540 @@
+// front/parser_expr.taut — ISO C (C89–C23) & C++ (C++98–C++26) Expression & Initializer Parser
+//
+// Complete C/C++ precedence climbing + designated initializers (`.field = v`, `[i] = v`),
+// compound literals (`(T){ ... }`), C11 `_Generic(...)`, GNU `({...})` statement expressions,
+// `va_start`/`va_arg`/`va_end`/`va_copy`, C++ `throw`/`typeid`/casts/`ns::x`/`this`.
+
+import options
+
+/// Parses an initializer (either `{ ... }` with optional C99 designators or an assignment expression).
+pure fn parse_initializer(inout p Parser) Int {
+    if p_check(p, TokKind.LBrace) {
+        return parse_init_list(p)
+    }
+    parse_assign_expr(p)
+}
+
+pure fn parse_init_list(inout p Parser) Int {
+    let lb = p_advance(p) // '{'
+    var elems List[InitElem] = []
+    while !p_check(p, TokKind.RBrace) && !p_check(p, TokKind.Eof) {
+        var desigs List[Designator] = []
+        while p_check(p, TokKind.Dot) || p_check(p, TokKind.LBracket) {
+            let dt = p_peek(p)
+            if !p.opts.designated_init {
+                p.diags.pedantic_ext(
+                    p.opts,
+                    "E_C99_DESIG_INIT",
+                    dt.file,
+                    dt.line,
+                    dt.col,
+                    "designated initializers require C99 or C++20",
+                )
+            }
+            if p_match(p, TokKind.Dot) {
+                let fnm = if p_check(p, TokKind.Ident) { p_advance(p).text } else { "" }
+                desigs.push(Designator { is_field = true, field = fnm, idx_expr = -1 })
+            } else if p_match(p, TokKind.LBracket) {
+                let idx_e = parse_cond_expr(p)
+                discard p_expect(p, TokKind.RBracket, "`]` in array designator")
+                desigs.push(Designator { is_field = false, field = "", idx_expr = idx_e })
+            }
+        }
+        if len(desigs) > 0 {
+            discard p_expect(p, TokKind.Assign, "`=` after designator")
+        }
+        let val = parse_initializer(p)
+        elems.push(InitElem { desigs, value = val })
+        if !p_match(p, TokKind.Comma) { break }
+    }
+    discard p_expect(p, TokKind.RBrace, "`}` closing initializer list")
+    var e = make_empty_expr(ExprKind.InitList, lb.file, lb.line, lb.col)
+    e.init_elems = elems
+    p.unit.add_expr(e)
+}
+
+pub pure fn parse_expr(inout p Parser) Int {
+    var lhs = parse_assign_expr(p)
+    while p_check(p, TokKind.Comma) {
+        let ct = p_advance(p)
+        let rhs = parse_assign_expr(p)
+        var e = make_empty_expr(ExprKind.Comma, ct.file, ct.line, ct.col)
+        e.op = ","
+        e.a = lhs
+        e.b = rhs
+        lhs = p.unit.add_expr(e)
+    }
+    lhs
+}
+
+pure fn is_assign_op(k TokKind) Bool {
+    match k {
+        TokKind.Assign | TokKind.PlusEq | TokKind.MinusEq | TokKind.StarEq
+            | TokKind.SlashEq | TokKind.PercentEq | TokKind.AmpEq | TokKind.PipeEq
+            | TokKind.CaretEq | TokKind.ShlEq | TokKind.ShrEq => true
+        _ => false
+    }
+}
+
+pub pure fn parse_assign_expr(inout p Parser) Int {
+    if p.opts.is_cxx && p_check(p, TokKind.KwThrow) {
+        let tt = p_advance(p)
+        if !p.opts.cxx_exceptions {
+            p.diags.error(
+                "E_CXX_NO_EXCEPTIONS",
+                tt.file,
+                tt.line,
+                tt.col,
+                "cannot use `throw` with exceptions disabled (`-fno-exceptions`)"
+            )
+        }
+        var rv = -1
+        if !p_check(p, TokKind.Semi) && !p_check(p, TokKind.RParen) && !p_check(p, TokKind.Comma) {
+            rv = parse_assign_expr(p)
+        }
+        var e = make_empty_expr(ExprKind.Throw, tt.file, tt.line, tt.col)
+        e.a = rv
+        return p.unit.add_expr(e)
+    }
+    let lhs = parse_cond_expr(p)
+    if is_assign_op(p_peek(p).kind) {
+        let op_t = p_advance(p)
+        let rhs = parse_assign_expr(p)
+        var e = make_empty_expr(ExprKind.Assign, op_t.file, op_t.line, op_t.col)
+        e.op = op_t.text
+        e.a = lhs
+        e.b = rhs
+        return p.unit.add_expr(e)
+    }
+    lhs
+}
+
+pub pure fn parse_cond_expr(inout p Parser) Int {
+    let cond = parse_bin_expr(p, 1)
+    if p_check(p, TokKind.QMark) {
+        let qt = p_advance(p)
+        let th = parse_expr(p)
+        discard p_expect(p, TokKind.Colon, "`:` in ternary expression")
+        let el = parse_cond_expr(p)
+        var e = make_empty_expr(ExprKind.Cond, qt.file, qt.line, qt.col)
+        e.a = cond
+        e.b = th
+        e.c = el
+        return p.unit.add_expr(e)
+    }
+    cond
+}
+
+pure fn bin_prec(k TokKind) Int {
+    match k {
+        TokKind.PipePipe => 1
+        TokKind.AmpAmp => 2
+        TokKind.Pipe => 3
+        TokKind.Caret => 4
+        TokKind.Amp => 5
+        TokKind.Eq | TokKind.Ne => 6
+        TokKind.Lt | TokKind.Le | TokKind.Gt | TokKind.Ge | TokKind.Spaceship => 7
+        TokKind.Shl | TokKind.Shr => 8
+        TokKind.Plus | TokKind.Minus => 9
+        TokKind.Star | TokKind.Slash | TokKind.Percent => 10
+        _ => 0
+    }
+}
+
+pure fn parse_bin_expr(inout p Parser, min_prec Int) Int {
+    var lhs = parse_cast_expr(p)
+    while true {
+        let prec = bin_prec(p_peek(p).kind)
+        if prec < min_prec { break }
+        let op_t = p_advance(p)
+        let rhs = parse_bin_expr(p, prec + 1)
+        var e = make_empty_expr(ExprKind.Binary, op_t.file, op_t.line, op_t.col)
+        e.op = op_t.text
+        e.a = lhs
+        e.b = rhs
+        lhs = p.unit.add_expr(e)
+    }
+    lhs
+}
+
+pure fn looks_like_cast_or_compound(p Parser) Bool {
+    if !p_check(p, TokKind.LParen) { return false }
+    let nx = p_peek_at(p, 1)
+    match nx.kind {
+        TokKind.KwVoid | TokKind.KwBool | TokKind.KwChar | TokKind.KwShort | TokKind.KwInt
+            | TokKind.KwLong | TokKind.KwSigned | TokKind.KwUnsigned | TokKind.KwFloat
+            | TokKind.KwDouble | TokKind.KwStruct | TokKind.KwUnion | TokKind.KwClass
+            | TokKind.KwEnum | TokKind.KwConst | TokKind.KwVolatile | TokKind.KwRestrict
+            | TokKind.KwTypeof | TokKind.KwTypeofUnqual | TokKind.KwBitInt => true
+        TokKind.Ident => p_is_typedef_name(p, nx.text)
+        _ => false
+    }
+}
+
+pure fn parse_cast_expr(inout p Parser) Int {
+    if looks_like_cast_or_compound(p) {
+        let lp = p_advance(p)
+        let target_ty = parse_type_name(p)
+        discard p_expect(p, TokKind.RParen, "`)` closing cast type")
+        // C99 compound literal `(T){ ... }`
+        if p_check(p, TokKind.LBrace) {
+            if !p.opts.compound_literals {
+                p.diags.pedantic_ext(
+                    p.opts,
+                    "E_C99_COMPOUND_LIT",
+                    lp.file,
+                    lp.line,
+                    lp.col,
+                    "compound literals `(T){...}` require C99",
+                )
+            }
+            let init_id = parse_init_list(p)
+            var cl = make_empty_expr(ExprKind.CompoundLit, lp.file, lp.line, lp.col)
+            cl.type_id = target_ty
+            cl.a = init_id
+            let cl_id = p.unit.add_expr(cl)
+            return parse_postfix_tail(p, cl_id)
+        }
+        let operand = parse_cast_expr(p)
+        var ce = make_empty_expr(ExprKind.Cast, lp.file, lp.line, lp.col)
+        ce.type_id = target_ty
+        ce.a = operand
+        return p.unit.add_expr(ce)
+    }
+    parse_unary_expr(p)
+}
+
+pure fn parse_unary_expr(inout p Parser) Int {
+    let t = p_peek(p)
+    match t.kind {
+        TokKind.Plus | TokKind.Minus | TokKind.Tilde | TokKind.Bang
+            | TokKind.Star | TokKind.Amp => {
+            discard p_advance(p)
+            let op_e = parse_cast_expr(p)
+            var e = make_empty_expr(ExprKind.Unary, t.file, t.line, t.col)
+            e.op = t.text
+            e.a = op_e
+            p.unit.add_expr(e)
+        }
+        TokKind.PlusPlus | TokKind.MinusMinus => {
+            discard p_advance(p)
+            let op_e = parse_unary_expr(p)
+            var e = make_empty_expr(ExprKind.Unary, t.file, t.line, t.col)
+            e.op = if t.kind == TokKind.PlusPlus { "++pre" } else { "--pre" }
+            e.a = op_e
+            p.unit.add_expr(e)
+        }
+        TokKind.KwSizeof => {
+            discard p_advance(p)
+            if looks_like_cast_or_compound(p) {
+                discard p_advance(p) // '('
+                let ty = parse_type_name(p)
+                discard p_expect(p, TokKind.RParen, "`)` after sizeof(type)")
+                var e = make_empty_expr(ExprKind.SizeofType, t.file, t.line, t.col)
+                e.type_id = ty
+                p.unit.add_expr(e)
+            } else {
+                let op_e = parse_unary_expr(p)
+                var e = make_empty_expr(ExprKind.SizeofExpr, t.file, t.line, t.col)
+                e.a = op_e
+                p.unit.add_expr(e)
+            }
+        }
+        TokKind.KwAlignof => {
+            discard p_advance(p)
+            discard p_expect(p, TokKind.LParen, "`(` after alignof")
+            if is_type_starter(p) {
+                let ty = parse_type_name(p)
+                discard p_expect(p, TokKind.RParen, "`)` after alignof")
+                var e = make_empty_expr(ExprKind.AlignofType, t.file, t.line, t.col)
+                e.type_id = ty
+                p.unit.add_expr(e)
+            } else {
+                let op_e = parse_expr(p)
+                discard p_expect(p, TokKind.RParen, "`)` after alignof")
+                var e = make_empty_expr(ExprKind.AlignofExpr, t.file, t.line, t.col)
+                e.a = op_e
+                p.unit.add_expr(e)
+            }
+        }
+        TokKind.KwTypeid => {
+            discard p_advance(p)
+            if !p.opts.cxx_rtti {
+                p.diags.error(
+                    "E_CXX_NO_RTTI",
+                    t.file,
+                    t.line,
+                    t.col,
+                    "cannot use `typeid` with RTTI disabled (`-fno-rtti`)"
+                )
+            }
+            discard p_expect(p, TokKind.LParen, "`(` after `typeid`")
+            if is_type_starter(p) {
+                let ty = parse_type_name(p)
+                discard p_expect(p, TokKind.RParen, "`)`")
+                var e = make_empty_expr(ExprKind.TypeidType, t.file, t.line, t.col)
+                e.type_id = ty
+                let id = p.unit.add_expr(e)
+                parse_postfix_tail(p, id)
+            } else {
+                let op_e = parse_expr(p)
+                discard p_expect(p, TokKind.RParen, "`)`")
+                var e = make_empty_expr(ExprKind.TypeidExpr, t.file, t.line, t.col)
+                e.a = op_e
+                let id = p.unit.add_expr(e)
+                parse_postfix_tail(p, id)
+            }
+        }
+        TokKind.KwStaticCast | TokKind.KwReinterpretCast | TokKind.KwConstCast | TokKind.KwDynamicCast => {
+            let is_dyn = t.kind == TokKind.KwDynamicCast
+            discard p_advance(p)
+            if is_dyn && !p.opts.cxx_rtti {
+                p.diags.error(
+                    "E_CXX_NO_RTTI",
+                    t.file,
+                    t.line,
+                    t.col,
+                    "cannot use `dynamic_cast` with RTTI disabled (`-fno-rtti`)"
+                )
+            }
+            discard p_expect(p, TokKind.Lt, "`<` after C++ cast")
+            let target_ty = parse_type_name(p)
+            discard p_expect(p, TokKind.Gt, "`>` after C++ cast type")
+            discard p_expect(p, TokKind.LParen, "`(`")
+            let operand = parse_expr(p)
+            discard p_expect(p, TokKind.RParen, "`)`")
+            var ce = make_empty_expr(ExprKind.Cast, t.file, t.line, t.col)
+            ce.type_id = target_ty
+            ce.a = operand
+            let cid = p.unit.add_expr(ce)
+            parse_postfix_tail(p, cid)
+        }
+        _ => parse_postfix_expr(p)
+    }
+}
+
+pure fn parse_postfix_expr(inout p Parser) Int {
+    let base = parse_primary_expr(p)
+    parse_postfix_tail(p, base)
+}
+
+pure fn parse_postfix_tail(inout p Parser, base_in Int) Int {
+    var cur = base_in
+    while true {
+        let t = p_peek(p)
+        if p_match(p, TokKind.LBracket) {
+            let idx = parse_expr(p)
+            discard p_expect(p, TokKind.RBracket, "`]`")
+            var e = make_empty_expr(ExprKind.Index, t.file, t.line, t.col)
+            e.a = cur
+            e.b = idx
+            cur = p.unit.add_expr(e)
+        } else if p_match(p, TokKind.LParen) {
+            var args List[Int] = []
+            while !p_check(p, TokKind.RParen) && !p_check(p, TokKind.Eof) {
+                args.push(parse_assign_expr(p))
+                if !p_match(p, TokKind.Comma) { break }
+            }
+            discard p_expect(p, TokKind.RParen, "`)` closing call arguments")
+            var e = make_empty_expr(ExprKind.Call, t.file, t.line, t.col)
+            e.a = cur
+            e.args = args
+            cur = p.unit.add_expr(e)
+        } else if p_check(p, TokKind.Dot) || p_check(p, TokKind.Arrow) {
+            let op_t = p_advance(p)
+            let mname = if p_check(p, TokKind.Ident) { p_advance(p).text } else { "" }
+            var e = make_empty_expr(ExprKind.Member, op_t.file, op_t.line, op_t.col)
+            e.op = op_t.text
+            e.a = cur
+            e.text_val = mname
+            cur = p.unit.add_expr(e)
+        } else if p_check(p, TokKind.PlusPlus) || p_check(p, TokKind.MinusMinus) {
+            let op_t = p_advance(p)
+            var e = make_empty_expr(ExprKind.Unary, op_t.file, op_t.line, op_t.col)
+            e.op = if op_t.kind == TokKind.PlusPlus { "++post" } else { "--post" }
+            e.a = cur
+            cur = p.unit.add_expr(e)
+        } else {
+            break
+        }
+    }
+    cur
+}
+
+pure fn parse_primary_expr(inout p Parser) Int {
+    let t = p_peek(p)
+    match t.kind {
+        TokKind.IntLit | TokKind.CharLit => {
+            discard p_advance(p)
+            var e = make_empty_expr(ExprKind.IntLit, t.file, t.line, t.col)
+            e.int_val = t.int_val
+            e.is_unsigned = t.is_unsigned
+            e.int_suf = t.int_suf
+            e.text_val = t.text
+            p.unit.add_expr(e)
+        }
+        TokKind.FloatLit => {
+            discard p_advance(p)
+            var e = make_empty_expr(ExprKind.FloatLit, t.file, t.line, t.col)
+            e.float_bits = t.float_bits
+            e.is_f32 = t.is_f32
+            e.text_val = t.text
+            p.unit.add_expr(e)
+        }
+        TokKind.StrLit => {
+            discard p_advance(p)
+            var e = make_empty_expr(ExprKind.StrLit, t.file, t.line, t.col)
+            e.text_val = t.text
+            p.unit.add_expr(e)
+        }
+        TokKind.KwTrue | TokKind.KwFalse => {
+            discard p_advance(p)
+            var e = make_empty_expr(ExprKind.BoolLit, t.file, t.line, t.col)
+            e.int_val = if t.kind == TokKind.KwTrue { 1 } else { 0 }
+            p.unit.add_expr(e)
+        }
+        TokKind.KwNullptr => {
+            discard p_advance(p)
+            p.unit.add_expr(make_empty_expr(ExprKind.NullPtr, t.file, t.line, t.col))
+        }
+        TokKind.KwThis => {
+            discard p_advance(p)
+            p.unit.add_expr(make_empty_expr(ExprKind.This, t.file, t.line, t.col))
+        }
+        TokKind.KwGeneric => {
+            discard p_advance(p)
+            if !p.opts.c11_generic {
+                p.diags.pedantic_ext(p.opts, "E_C11_GENERIC", t.file, t.line, t.col, "`_Generic` requires C11")
+            }
+            discard p_expect(p, TokKind.LParen, "`(` after `_Generic`")
+            let ctrl = parse_assign_expr(p)
+            discard p_expect(p, TokKind.Comma, "`,` after `_Generic` controlling expression")
+            var assocs List[GenericAssoc] = []
+            while !p_check(p, TokKind.RParen) && !p_check(p, TokKind.Eof) {
+                if p_match(p, TokKind.KwDefault) {
+                    discard p_expect(p, TokKind.Colon, "`:` after `default`")
+                    let ae = parse_assign_expr(p)
+                    assocs.push(GenericAssoc { is_default = true, type_id = -1, expr_id = ae })
+                } else {
+                    let aty = parse_type_name(p)
+                    discard p_expect(p, TokKind.Colon, "`:` in `_Generic` association")
+                    let ae = parse_assign_expr(p)
+                    assocs.push(GenericAssoc { is_default = false, type_id = aty, expr_id = ae })
+                }
+                if !p_match(p, TokKind.Comma) { break }
+            }
+            discard p_expect(p, TokKind.RParen, "`)` closing `_Generic`")
+            var ge = make_empty_expr(ExprKind.GenericSel, t.file, t.line, t.col)
+            ge.a = ctrl
+            ge.gen_assocs = assocs
+            p.unit.add_expr(ge)
+        }
+        TokKind.LParen => {
+            discard p_advance(p)
+            // GNU statement expression `({ ... })`
+            if p_check(p, TokKind.LBrace) {
+                if !p.opts.gnu_extensions {
+                    p.diags.error(
+                        "E_GNU_STMT_EXPR",
+                        t.file,
+                        t.line,
+                        t.col,
+                        "GNU statement expressions `({...})` are disabled in strict ISO mode"
+                    )
+                } else {
+                    p.diags.pedantic_ext(
+                        p.opts,
+                        "E_GNU_STMT_EXPR",
+                        t.file,
+                        t.line,
+                        t.col,
+                        "ISO C forbids braced-groups within expressions `({...})`"
+                    )
+                }
+                let blk = parse_compound_stmt(p)
+                discard p_expect(p, TokKind.RParen, "`)` closing statement expression")
+                var se = make_empty_expr(ExprKind.StmtExpr, t.file, t.line, t.col)
+                se.stmt_id = blk
+                return p.unit.add_expr(se)
+            }
+            let inner = parse_expr(p)
+            discard p_expect(p, TokKind.RParen, "`)`")
+            inner
+        }
+        TokKind.Ident => {
+            discard p_advance(p)
+            // Built-in vararg intrinsics
+            if t.text == "__builtin_va_start" {
+                discard p_expect(p, TokKind.LParen, "`(`")
+                let ap = parse_assign_expr(p)
+                discard p_expect(p, TokKind.Comma, "`,`")
+                let last = parse_assign_expr(p)
+                discard p_expect(p, TokKind.RParen, "`)`")
+                var ve = make_empty_expr(ExprKind.VaStart, t.file, t.line, t.col)
+                ve.a = ap
+                ve.b = last
+                return p.unit.add_expr(ve)
+            }
+            if t.text == "__builtin_va_arg" {
+                discard p_expect(p, TokKind.LParen, "`(`")
+                let ap = parse_assign_expr(p)
+                discard p_expect(p, TokKind.Comma, "`,`")
+                let ty = parse_type_name(p)
+                discard p_expect(p, TokKind.RParen, "`)`")
+                var ve = make_empty_expr(ExprKind.VaArg, t.file, t.line, t.col)
+                ve.a = ap
+                ve.type_id = ty
+                return p.unit.add_expr(ve)
+            }
+            if t.text == "__builtin_va_end" {
+                discard p_expect(p, TokKind.LParen, "`(`")
+                let ap = parse_assign_expr(p)
+                discard p_expect(p, TokKind.RParen, "`)`")
+                var ve = make_empty_expr(ExprKind.VaEnd, t.file, t.line, t.col)
+                ve.a = ap
+                return p.unit.add_expr(ve)
+            }
+            if t.text == "__builtin_va_copy" {
+                discard p_expect(p, TokKind.LParen, "`(`")
+                let dst = parse_assign_expr(p)
+                discard p_expect(p, TokKind.Comma, "`,`")
+                let src = parse_assign_expr(p)
+                discard p_expect(p, TokKind.RParen, "`)`")
+                var ve = make_empty_expr(ExprKind.VaCopy, t.file, t.line, t.col)
+                ve.a = dst
+                ve.b = src
+                return p.unit.add_expr(ve)
+            }
+            // C++ scoped identifier `ns::inner::name`
+            if p.opts.is_cxx && p_check(p, TokKind.ColonColon) {
+                var scs List[Text] = [t.text]
+                while p_match(p, TokKind.ColonColon) {
+                    if p_check(p, TokKind.Ident) {
+                        scs.push(p_advance(p).text)
+                    } else {
+                        break
+                    }
+                }
+                let final_name = scs[len(scs) - 1]
+                var prefix List[Text] = []
+                var si = 0
+                while si + 1 < len(scs) {
+                    prefix.push(scs[si])
+                    si += 1
+                }
+                var se = make_empty_expr(ExprKind.ScopedIdent, t.file, t.line, t.col)
+                se.scopes = prefix
+                se.text_val = final_name
+                return p.unit.add_expr(se)
+            }
+            var id = make_empty_expr(ExprKind.Ident, t.file, t.line, t.col)
+            id.text_val = t.text
+            p.unit.add_expr(id)
+        }
+        _ => {
+            p.diags.error("E_PARSE_EXPR", t.file, t.line, t.col, f"expected expression, found `{t.text}`")
+            discard p_advance(p)
+            p.unit.add_expr(make_empty_expr(ExprKind.IntLit, t.file, t.line, t.col))
+        }
+    }
+}

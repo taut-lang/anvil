@@ -1,0 +1,1086 @@
+// front/parser.taut — ISO C (C89–C23) & C++ (C++98–C++26) Recursive-Descent Parser (Decls, Types & Stmts)
+//
+// Features:
+//   - Full inside-out C declarator parser (pointers, multi-dim arrays, function pointers, `qsort` callbacks)
+//   - Scoped typedef-name & C++ class/enum tag disambiguation
+//   - Structs/unions/classes with bitfields (`:N`, `:0`), anonymous structs/unions, flexible arrays,
+//     `_Alignas`/`alignas`, `#pragma pack(push/pop/N)`, and C++ member methods
+//   - C23 fixed-underlying-type enums (`enum E : uint8_t`), `typeof`/`typeof_unqual`, `_BitInt(N)`
+//   - Strict `LangOptions` enforcement (`-std=c89 -pedantic-errors`, `-fno-exceptions`, `-fno-rtti`)
+
+import std.collections
+import std.text
+import options
+
+record DeclStep {
+    kind        Int       // 1=Ptr, 2=Ref, 3=Array, 4=Func
+    is_const    Bool
+    is_volatile Bool
+    size_expr   Int       // Array size expr (-1 if unsized)
+    params      List[ParamItem]
+    is_variadic Bool
+}
+
+record DeclSpec {
+    base_type    Int
+    is_typedef   Bool
+    is_extern    Bool
+    is_static    Bool
+    is_inline    Bool
+    is_const     Bool
+    is_constexpr Bool
+    align_expr   Int
+    attr_pack    Int
+}
+
+record Parser {
+    toks           List[Token]
+    pos            Int
+    opts           options.LangOptions
+    unit           AstUnit
+    diags          options.DiagBag
+    typedef_scopes List[collections.Set[Text]]
+    cxx_tags       collections.Set[Text]
+    pack_stack     List[Int]
+    cur_pack       Int
+    scopes         List[Text]
+    in_extern_c    Bool
+    anon_counter   Int
+}
+
+pure fn p_peek(p Parser) Token {
+    if p.pos >= 0 && p.pos < len(p.toks) {
+        p.toks[p.pos]
+    } else {
+        p.toks[len(p.toks) - 1]
+    }
+}
+
+pure fn p_peek_at(p Parser, off Int) Token {
+    let idx = p.pos + off
+    if idx >= 0 && idx < len(p.toks) {
+        p.toks[idx]
+    } else {
+        p.toks[len(p.toks) - 1]
+    }
+}
+
+pure fn p_advance(inout p Parser) Token {
+    let t = p_peek(p)
+    if p.pos + 1 < len(p.toks) {
+        p.pos += 1
+    }
+    t
+}
+
+pure fn p_check(p Parser, k TokKind) Bool {
+    p_peek(p).kind == k
+}
+
+pure fn p_match(inout p Parser, k TokKind) Bool {
+    if p_peek(p).kind == k {
+        discard p_advance(p)
+        true
+    } else {
+        false
+    }
+}
+
+pure fn p_expect(inout p Parser, k TokKind, what Text) Bool {
+    if p_peek(p).kind == k {
+        discard p_advance(p)
+        true
+    } else {
+        let t = p_peek(p)
+        p.diags.error("E_PARSE_EXPECT", t.file, t.line, t.col, f"expected {what}, found `{t.text}`")
+        false
+    }
+}
+
+pure fn p_push_scope(inout p Parser) {
+    p.typedef_scopes.push(collections.Set[Text].new())
+}
+
+pure fn p_pop_scope(inout p Parser) {
+    if len(p.typedef_scopes) > 1 {
+        discard p.typedef_scopes.pop()
+    }
+}
+
+pure fn p_add_typedef(inout p Parser, name Text) {
+    if name.is_empty() || len(p.typedef_scopes) == 0 { return }
+    let idx = len(p.typedef_scopes) - 1
+    var sc = p.typedef_scopes[idx]
+    sc.insert(name)
+    p.typedef_scopes[idx] = sc
+}
+
+pure fn p_is_typedef_name(p Parser, name Text) Bool {
+    var i = len(p.typedef_scopes) - 1
+    while i >= 0 {
+        if p.typedef_scopes[i].contains(name) {
+            return true
+        }
+        i -= 1
+    }
+    if p.opts.is_cxx && p.cxx_tags.contains(name) {
+        return true
+    }
+    false
+}
+
+/// Applies `#pragma pack(...)` marker token to the parser's pack stack.
+pure fn handle_pragma_pack(inout p Parser, raw Text) {
+    // raw is e.g. `(push, 1)`, `(pop)`, `(2)`, `()`
+    var inner = raw.trim()
+    if inner.starts_with("(") && inner.ends_with(")") && inner.len() >= 2 {
+        inner = inner[1..inner.len() - 1].trim()
+    }
+    if inner.is_empty() {
+        p.cur_pack = 0
+        return
+    }
+    if inner == "pop" {
+        if len(p.pack_stack) > 0 {
+            match p.pack_stack.pop() {
+                Some(v) => { p.cur_pack = v }
+                None => { p.cur_pack = 0 }
+            }
+        } else {
+            p.cur_pack = 0
+        }
+        return
+    }
+    if inner.starts_with("push") {
+        p.pack_stack.push(p.cur_pack)
+        let parts = inner.split(",")
+        if len(parts) >= 2 {
+            let n_str = parts[len(parts) - 1].trim()
+            let nv = parse_small_pos_int(n_str)
+            if nv > 0 { p.cur_pack = nv }
+        }
+        return
+    }
+    let nv = parse_small_pos_int(inner)
+    if nv > 0 {
+        p.cur_pack = nv
+    }
+}
+
+pure fn parse_small_pos_int(s Text) Int {
+    let n = s.len()
+    if n == 0 { return 0 }
+    var acc = 0
+    var i = 0
+    while i < n {
+        let c = s.byte_at(i)
+        if c >= 48 && c <= 57 {
+            acc = acc * 10 + (c - 48)
+        } else {
+            return 0
+        }
+        i += 1
+    }
+    acc
+}
+
+pure fn consume_pragma_packs(inout p Parser) {
+    while p_check(p, TokKind.PragmaPack) {
+        let t = p_advance(p)
+        handle_pragma_pack(p, t.text)
+    }
+}
+
+/// Skips `[[...]]` C23/C++11 attributes and parses `__attribute__((...))` / `__extension__`.
+pure fn parse_attributes(inout p Parser, inout attr_pack Int, inout attr_align Int) {
+    while true {
+        // C23 / C++11 `[[ ... ]]`
+        if p_check(p, TokKind.LBracket) && p_peek_at(p, 1).kind == TokKind.LBracket {
+            let t = p_peek(p)
+            if !p.opts.c23_attrs {
+                p.diags.pedantic_ext(
+                    p.opts,
+                    "E_ATTRS_STD",
+                    t.file,
+                    t.line,
+                    t.col,
+                    "`[[...]]` attributes require C23 or C++11"
+                )
+            }
+            discard p_advance(p)
+            discard p_advance(p)
+            var dep = 2
+            while !p_check(p, TokKind.Eof) && dep > 0 {
+                if p_check(p, TokKind.LBracket) { dep += 1 }
+                else if p_check(p, TokKind.RBracket) { dep -= 1 }
+                discard p_advance(p)
+            }
+            continue
+        }
+        // GNU `__extension__`
+        if p_check(p, TokKind.Ident) && p_peek(p).text == "__extension__" {
+            discard p_advance(p)
+            continue
+        }
+        // GNU `__attribute__((...))`
+        if p_check(p, TokKind.Ident)
+            && (p_peek(p).text == "__attribute__" || p_peek(p).text == "__attribute")
+        {
+            discard p_advance(p)
+            if p_match(p, TokKind.LParen) && p_match(p, TokKind.LParen) {
+                var dep = 2
+                while !p_check(p, TokKind.Eof) && dep > 0 {
+                    let cur = p_peek(p)
+                    if cur.kind == TokKind.Ident && (cur.text == "packed" || cur.text == "__packed__") {
+                        attr_pack = 1
+                        discard p_advance(p)
+                        continue
+                    }
+                    if cur.kind == TokKind.Ident && (cur.text == "aligned" || cur.text == "__aligned__") {
+                        discard p_advance(p)
+                        if p_match(p, TokKind.LParen) {
+                            if p_check(p, TokKind.IntLit) {
+                                attr_align = p_advance(p).int_val
+                            }
+                            while !p_check(p, TokKind.RParen) && !p_check(p, TokKind.Eof) {
+                                discard p_advance(p)
+                            }
+                            discard p_match(p, TokKind.RParen)
+                        }
+                        continue
+                    }
+                    if cur.kind == TokKind.LParen { dep += 1 }
+                    else if cur.kind == TokKind.RParen { dep -= 1 }
+                    discard p_advance(p)
+                }
+            }
+            continue
+        }
+        break
+    }
+}
+
+pure fn is_type_starter(p Parser) Bool {
+    let t = p_peek(p)
+    match t.kind {
+        TokKind.KwVoid | TokKind.KwBool | TokKind.KwChar | TokKind.KwShort
+            | TokKind.KwInt | TokKind.KwLong | TokKind.KwSigned | TokKind.KwUnsigned
+            | TokKind.KwFloat | TokKind.KwDouble | TokKind.KwStruct | TokKind.KwUnion
+            | TokKind.KwClass | TokKind.KwEnum | TokKind.KwConst | TokKind.KwVolatile
+            | TokKind.KwRestrict | TokKind.KwAtomic | TokKind.KwStatic | TokKind.KwExtern
+            | TokKind.KwTypedef | TokKind.KwRegister | TokKind.KwAuto | TokKind.KwInline
+            | TokKind.KwConstexpr | TokKind.KwAlignas | TokKind.KwNoreturn | TokKind.KwThreadLocal
+            | TokKind.KwTypeof | TokKind.KwTypeofUnqual | TokKind.KwBitInt | TokKind.KwDecltype
+            | TokKind.KwMutable | TokKind.KwVirtual | TokKind.KwExplicit => true
+        TokKind.LBracket => p_peek_at(p, 1).kind == TokKind.LBracket
+        TokKind.Ident => {
+            if t.text == "__extension__" || t.text == "__attribute__" { return true }
+            // Check scoped type `ns1::ns2::Type` or typedef name
+            if p.opts.is_cxx && p_peek_at(p, 1).kind == TokKind.ColonColon {
+                var off = 0
+                while p_peek_at(p, off).kind == TokKind.Ident && p_peek_at(p, off + 1).kind == TokKind.ColonColon {
+                    off += 2
+                }
+                if p_peek_at(p, off).kind == TokKind.Ident {
+                    return p_is_typedef_name(p, p_peek_at(p, off).text)
+                }
+                return false
+            }
+            p_is_typedef_name(p, t.text)
+        }
+        _ => false
+    }
+}
+
+/// Parses declaration specifiers (`static`, `const`, `unsigned long long`, `struct S {...}`, `typeof(...)`, etc.).
+pure fn parse_decl_spec(inout p Parser) DeclSpec {
+    var is_typedef = false
+    var is_extern = false
+    var is_static = false
+    var is_inline = false
+    var is_const = false
+    var is_volatile = false
+    var is_constexpr = false
+    var align_expr = -1
+    var attr_pack = 0
+    var attr_align = 0
+
+    var has_void = false
+    var has_bool = false
+    var has_char = false
+    var has_short = false
+    var has_int = false
+    var long_cnt = 0
+    var has_signed = false
+    var has_unsigned = false
+    var has_float = false
+    var has_double = false
+    var has_auto = false
+    var custom_ty = -1
+
+    while true {
+        parse_attributes(p, attr_pack, attr_align)
+        let t = p_peek(p)
+        match t.kind {
+            TokKind.KwTypedef => {
+                is_typedef = true
+                discard p_advance(p)
+            }
+            TokKind.KwExtern => {
+                is_extern = true
+                discard p_advance(p)
+            }
+            TokKind.KwStatic => {
+                is_static = true
+                discard p_advance(p)
+            }
+            TokKind.KwInline => {
+                is_inline = true
+                discard p_advance(p)
+            }
+            TokKind.KwRegister | TokKind.KwNoreturn | TokKind.KwThreadLocal
+                | TokKind.KwMutable | TokKind.KwVirtual | TokKind.KwExplicit => {
+                discard p_advance(p)
+            }
+            TokKind.KwConst => {
+                is_const = true
+                discard p_advance(p)
+            }
+            TokKind.KwVolatile => {
+                is_volatile = true
+                discard p_advance(p)
+            }
+            TokKind.KwRestrict => { discard p_advance(p) }
+            TokKind.KwAtomic => {
+                discard p_advance(p)
+                if p_match(p, TokKind.LParen) {
+                    custom_ty = parse_type_name(p)
+                    discard p_expect(p, TokKind.RParen, "`)`")
+                }
+            }
+            TokKind.KwConstexpr => {
+                is_constexpr = true
+                is_const = true
+                discard p_advance(p)
+            }
+            TokKind.KwAlignas => {
+                discard p_advance(p)
+                discard p_expect(p, TokKind.LParen, "`(` after alignas")
+                if is_type_starter(p) {
+                    let ty_a = parse_type_name(p)
+                    var sz_e = make_empty_expr(ExprKind.AlignofType, t.file, t.line, t.col)
+                    sz_e.type_id = ty_a
+                    align_expr = p.unit.add_expr(sz_e)
+                } else {
+                    align_expr = parse_assign_expr(p)
+                }
+                discard p_expect(p, TokKind.RParen, "`)` after alignas")
+            }
+            TokKind.KwVoid => {
+                has_void = true
+                discard p_advance(p)
+            }
+            TokKind.KwBool => {
+                has_bool = true
+                discard p_advance(p)
+            }
+            TokKind.KwChar => {
+                has_char = true
+                discard p_advance(p)
+            }
+            TokKind.KwShort => {
+                has_short = true
+                discard p_advance(p)
+            }
+            TokKind.KwInt => {
+                has_int = true
+                discard p_advance(p)
+            }
+            TokKind.KwLong => {
+                long_cnt += 1
+                discard p_advance(p)
+            }
+            TokKind.KwSigned => {
+                has_signed = true
+                discard p_advance(p)
+            }
+            TokKind.KwUnsigned => {
+                has_unsigned = true
+                discard p_advance(p)
+            }
+            TokKind.KwFloat => {
+                has_float = true
+                discard p_advance(p)
+            }
+            TokKind.KwDouble => {
+                has_double = true
+                discard p_advance(p)
+            }
+            TokKind.KwAuto => {
+                has_auto = true
+                discard p_advance(p)
+            }
+            TokKind.KwBitInt => {
+                discard p_advance(p)
+                discard p_expect(p, TokKind.LParen, "`(` after _BitInt")
+                let w_e = parse_assign_expr(p)
+                discard p_expect(p, TokKind.RParen, "`)` after _BitInt")
+                var bt = make_simple_type(AstTypeKind.BitInt)
+                bt.expr_id = w_e
+                bt.is_unsigned = has_unsigned
+                custom_ty = p.unit.add_type(bt)
+            }
+            TokKind.KwTypeof | TokKind.KwTypeofUnqual | TokKind.KwDecltype => {
+                let is_uq = t.kind == TokKind.KwTypeofUnqual
+                discard p_advance(p)
+                discard p_expect(p, TokKind.LParen, "`(` after typeof")
+                if is_type_starter(p) {
+                    let inner = parse_type_name(p)
+                    discard p_expect(p, TokKind.RParen, "`)` after typeof")
+                    var tt = make_simple_type(AstTypeKind.TypeofType)
+                    tt.inner = inner
+                    tt.is_unqual = is_uq
+                    custom_ty = p.unit.add_type(tt)
+                } else {
+                    let e = parse_expr(p)
+                    discard p_expect(p, TokKind.RParen, "`)` after typeof")
+                    var tt = make_simple_type(AstTypeKind.TypeofExpr)
+                    tt.expr_id = e
+                    tt.is_unqual = is_uq
+                    custom_ty = p.unit.add_type(tt)
+                }
+            }
+            TokKind.KwStruct | TokKind.KwUnion | TokKind.KwClass => {
+                custom_ty = parse_record_spec(p)
+            }
+            TokKind.KwEnum => {
+                custom_ty = parse_enum_spec(p)
+            }
+            TokKind.Ident => {
+                let already_has_base = custom_ty >= 0 || has_void || has_bool || has_char
+                    || has_short || has_int || long_cnt > 0 || has_signed || has_unsigned
+                    || has_float || has_double
+                if !already_has_base && p.opts.is_cxx && p_peek_at(p, 1).kind == TokKind.ColonColon {
+                    var off = 0
+                    while p_peek_at(p, off).kind == TokKind.Ident && p_peek_at(p, off + 1).kind == TokKind.ColonColon {
+                        off += 2
+                    }
+                    if p_peek_at(p, off).kind == TokKind.Ident && p_is_typedef_name(p, p_peek_at(p, off).text) {
+                        var sc_k = 0
+                        while sc_k < off {
+                            discard p_advance(p)
+                            sc_k += 1
+                        }
+                        let ty_tok = p_advance(p)
+                        var td = make_simple_type(AstTypeKind.TypedefRef)
+                        td.tag_name = ty_tok.text
+                        custom_ty = p.unit.add_type(td)
+                    } else {
+                        break
+                    }
+                } else if !already_has_base && p_is_typedef_name(p, t.text) {
+                    discard p_advance(p)
+                    var td = make_simple_type(AstTypeKind.TypedefRef)
+                    td.tag_name = t.text
+                    custom_ty = p.unit.add_type(td)
+                } else {
+                    break
+                }
+            }
+            _ => { break }
+        }
+    }
+
+    var base_id = custom_ty
+    if base_id < 0 {
+        let kind = if has_void {
+            AstTypeKind.Void
+        } else if has_bool {
+            AstTypeKind.Bool
+        } else if has_float {
+            AstTypeKind.Float
+        } else if has_double {
+            if long_cnt > 0 { AstTypeKind.LDouble } else { AstTypeKind.Double }
+        } else if has_char {
+            if has_unsigned { AstTypeKind.UChar } else if has_signed { AstTypeKind.SChar } else { AstTypeKind.Char }
+        } else if has_short {
+            if has_unsigned { AstTypeKind.UShort } else { AstTypeKind.Short }
+        } else if long_cnt >= 2 {
+            if has_unsigned { AstTypeKind.ULLong } else { AstTypeKind.LLong }
+        } else if long_cnt == 1 {
+            if has_unsigned { AstTypeKind.ULong } else { AstTypeKind.Long }
+        } else if has_unsigned {
+            AstTypeKind.UInt
+        } else if has_auto && (p.opts.is_cxx && p.opts.std_year >= 2011 || p.opts.std_year >= 2023) {
+            AstTypeKind.Auto
+        } else {
+            AstTypeKind.Int
+        }
+        base_id = p.unit.add_type(make_simple_type(kind))
+    }
+
+    // Apply qualifiers & attribute alignment onto base type copy
+    var bt = p.unit.types[base_id]
+    if is_const { bt.is_const = true }
+    if is_volatile { bt.is_volatile = true }
+    if bt.kind == AstTypeKind.BitInt && has_unsigned { bt.is_unsigned = true }
+    if attr_align > 0 { bt.align_override = attr_align }
+    p.unit.types[base_id] = bt
+
+    if align_expr < 0 && attr_align > 0 {
+        let t = p_peek(p)
+        var ae = make_empty_expr(ExprKind.IntLit, t.file, t.line, t.col)
+        ae.int_val = attr_align
+        align_expr = p.unit.add_expr(ae)
+    }
+
+    DeclSpec {
+        base_type = base_id,
+        is_typedef,
+        is_extern,
+        is_static,
+        is_inline,
+        is_const,
+        is_constexpr,
+        align_expr,
+        attr_pack,
+    }
+}
+
+/// Parses `struct`/`union`/`class [Name] [{ fields & C++ methods }]`.
+pure fn parse_record_spec(inout p Parser) Int {
+    let kw = p_advance(p)
+    let is_union = kw.kind == TokKind.KwUnion
+    let is_class = kw.kind == TokKind.KwClass
+    var attr_pack = 0
+    var attr_align = 0
+    parse_attributes(p, attr_pack, attr_align)
+
+    var tag = ""
+    if p_check(p, TokKind.Ident) {
+        tag = p_advance(p).text
+    }
+    if tag.is_empty() {
+        tag = f"__anon_rec_{p.anon_counter}"
+        p.anon_counter += 1
+    }
+    if p.opts.is_cxx {
+        p.cxx_tags.insert(tag)
+    }
+
+    var decl_id = -1
+    if p_match(p, TokKind.LBrace) {
+        var rdecl = make_empty_decl(DeclKind.Record, kw.file, kw.line, kw.col)
+        rdecl.name = tag
+        rdecl.scopes = p.scopes
+        rdecl.is_union = is_union
+        rdecl.is_class = is_class
+        rdecl.pack_align = if attr_pack > 0 { attr_pack } else { p.cur_pack }
+
+        // Push record scope for C++ methods
+        var method_decls List[DeclNode] = []
+
+        while !p_check(p, TokKind.RBrace) && !p_check(p, TokKind.Eof) {
+            consume_pragma_packs(p)
+            if p_match(p, TokKind.Semi) { continue }
+            // C++ access specifiers `public:` / `private:` / `protected:`
+            if p.opts.is_cxx
+                && (p_check(p, TokKind.KwPublic) || p_check(p, TokKind.KwPrivate) || p_check(p, TokKind.KwProtected))
+            {
+                discard p_advance(p)
+                discard p_match(p, TokKind.Colon)
+                continue
+            }
+            // C++ constructor `TagName(...) { ... }`
+            if p.opts.is_cxx && p_check(p, TokKind.Ident) && p_peek(p).text == tag
+                && p_peek_at(p, 1).kind == TokKind.LParen
+            {
+                let ct = p_advance(p)
+                let (cparams, cvar) = parse_param_list(p)
+                // Optional member initializer list `: x(a), y(b)`
+                var init_stmts List[Int] = []
+                if p_match(p, TokKind.Colon) {
+                    while !p_check(p, TokKind.LBrace) && !p_check(p, TokKind.Semi) && !p_check(p, TokKind.Eof) {
+                        if p_check(p, TokKind.Ident) {
+                            let mtok = p_advance(p)
+                            let has_paren = p_match(p, TokKind.LParen)
+                            let has_brace = !has_paren && p_match(p, TokKind.LBrace)
+                            if has_paren || has_brace {
+                                let val_e = parse_assign_expr(p)
+                                if has_paren { discard p_expect(p, TokKind.RParen, "`)`") }
+                                else { discard p_expect(p, TokKind.RBrace, "`}`") }
+                                // Lower `: m(v)` to `this->m = v;` at start of constructor body!
+                                let this_e = p.unit.add_expr(make_empty_expr(ExprKind.This, mtok.file, mtok.line, mtok.col))
+                                var mem = make_empty_expr(ExprKind.Member, mtok.file, mtok.line, mtok.col)
+                                mem.op = "->"
+                                mem.a = this_e
+                                mem.text_val = mtok.text
+                                let mem_id = p.unit.add_expr(mem)
+                                var asg = make_empty_expr(ExprKind.Assign, mtok.file, mtok.line, mtok.col)
+                                asg.op = "="
+                                asg.a = mem_id
+                                asg.b = val_e
+                                let asg_id = p.unit.add_expr(asg)
+                                var es = make_empty_stmt(StmtKind.Expr, mtok.file, mtok.line, mtok.col)
+                                es.expr_a = asg_id
+                                init_stmts.push(p.unit.add_stmt(es))
+                            }
+                        } else {
+                            discard p_advance(p)
+                        }
+                        if !p_match(p, TokKind.Comma) { break }
+                    }
+                }
+                var md = make_empty_decl(DeclKind.Func, ct.file, ct.line, ct.col)
+                md.name = "<ctor>"
+                md.owner_record = tag
+                md.scopes = append_scope(p.scopes, tag)
+                md.type_id = p.unit.add_type(make_simple_type(AstTypeKind.Void))
+                md.params = cparams
+                md.is_variadic = cvar
+                md.is_method = true
+                md.is_ctor = true
+                if p_check(p, TokKind.LBrace) {
+                    let body_id = parse_compound_stmt(p)
+                    if len(init_stmts) > 0 {
+                        var blk = p.unit.stmts[body_id]
+                        var merged List[Int] = init_stmts
+                        var mi = 0
+                        while mi < len(blk.stmts) {
+                            merged.push(blk.stmts[mi])
+                            mi += 1
+                        }
+                        blk.stmts = merged
+                        p.unit.stmts[body_id] = blk
+                    }
+                    md.has_body = true
+                    md.body_stmt = body_id
+                } else {
+                    discard p_match(p, TokKind.Semi)
+                }
+                method_decls.push(md)
+                continue
+            }
+
+            if p_check(p, TokKind.KwStaticAssert) {
+                discard parse_static_assert_decl(p)
+                continue
+            }
+
+            let dspec = parse_decl_spec(p)
+            // Anonymous struct/union member: `struct { int a; };`
+            if p_match(p, TokKind.Semi) {
+                rdecl.fields.push(FieldItem {
+                        name = "",
+                        type_id = dspec.base_type,
+                        is_bitfield = false,
+                        bit_width_expr = -1,
+                        align_expr = dspec.align_expr,
+                })
+                continue
+            }
+
+            // Field list or C++ member function
+            while true {
+                var fname = ""
+                var ftype = dspec.base_type
+                var is_bf = false
+                var bf_w = -1
+                var m_params List[ParamItem] = []
+                var m_var = false
+                var is_fn_decl = false
+
+                if p_check(p, TokKind.Colon) {
+                    // Unnamed bitfield `: N` or `: 0`
+                    discard p_advance(p)
+                    is_bf = true
+                    bf_w = parse_cond_expr(p)
+                } else {
+                    let (dn, dt, dp, dv, is_fn) = parse_declarator(p, dspec.base_type)
+                    fname = dn
+                    ftype = dt
+                    m_params = dp
+                    m_var = dv
+                    is_fn_decl = is_fn
+                    if p_match(p, TokKind.Colon) {
+                        is_bf = true
+                        bf_w = parse_cond_expr(p)
+                    }
+                }
+
+                // Check C++ member function definition/declaration inside record
+                if is_fn_decl && p.opts.is_cxx {
+                    var is_cm = false
+                    if p_match(p, TokKind.KwConst) { is_cm = true }
+                    if p_match(p, TokKind.KwNoexcept) {}
+                    var md = make_empty_decl(DeclKind.Func, kw.file, kw.line, kw.col)
+                    md.name = fname
+                    md.owner_record = tag
+                    md.scopes = append_scope(p.scopes, tag)
+                    // Extract return type from Func AstType
+                    let fty_node = p.unit.types[ftype]
+                    md.type_id = if fty_node.kind == AstTypeKind.Func { fty_node.inner } else { dspec.base_type }
+                    md.params = m_params
+                    md.is_variadic = m_var
+                    md.is_static = dspec.is_static
+                    md.is_method = !dspec.is_static
+                    md.is_const_meth = is_cm
+                    if p_check(p, TokKind.LBrace) {
+                        md.has_body = true
+                        md.body_stmt = parse_compound_stmt(p)
+                    } else {
+                        discard p_match(p, TokKind.Semi)
+                    }
+                    method_decls.push(md)
+                    break
+                }
+
+                rdecl.fields.push(FieldItem {
+                        name = fname,
+                        type_id = ftype,
+                        is_bitfield = is_bf,
+                        bit_width_expr = bf_w,
+                        align_expr = dspec.align_expr,
+                })
+                if !p_match(p, TokKind.Comma) {
+                    discard p_expect(p, TokKind.Semi, "`;` after struct/union field")
+                    break
+                }
+            }
+        }
+        discard p_expect(p, TokKind.RBrace, "`}` closing record")
+        // Trailing `__attribute__((packed, aligned(N)))` after `}`
+        var trail_pack = 0
+        var trail_align = 0
+        parse_attributes(p, trail_pack, trail_align)
+        if trail_pack > 0 { rdecl.pack_align = trail_pack }
+        if trail_align > 0 {
+            var ae = make_empty_expr(ExprKind.IntLit, kw.file, kw.line, kw.col)
+            ae.int_val = trail_align
+            rdecl.align_expr = p.unit.add_expr(ae)
+        }
+        decl_id = p.unit.add_decl(rdecl)
+
+        // Emit collected C++ methods after the RecordDecl so sema knows the record first!
+        var mi = 0
+        while mi < len(method_decls) {
+            discard p.unit.add_decl(method_decls[mi])
+            mi += 1
+        }
+    }
+
+    var rt = make_simple_type(if is_union { AstTypeKind.UnionRef } else { AstTypeKind.StructRef })
+    rt.tag_name = tag
+    rt.decl_id = decl_id
+    p.unit.add_type(rt)
+}
+
+/// Parses `enum [class] [Name] [: UnderlyingType] [{ A = 1, B }]`.
+pure fn parse_enum_spec(inout p Parser) Int {
+    let kw = p_advance(p)
+    if p.opts.is_cxx && (p_check(p, TokKind.KwClass) || p_check(p, TokKind.KwStruct)) {
+        discard p_advance(p)
+    }
+    var tag = ""
+    if p_check(p, TokKind.Ident) {
+        tag = p_advance(p).text
+    }
+    if tag.is_empty() {
+        tag = f"__anon_enum_{p.anon_counter}"
+        p.anon_counter += 1
+    }
+    if p.opts.is_cxx {
+        p.cxx_tags.insert(tag)
+    }
+
+    // C23 / C++11 fixed underlying type: `enum E : uint8_t { ... }`
+    var fixed_ty = -1
+    if p_match(p, TokKind.Colon) {
+        if !p.opts.is_cxx && p.opts.std_year < 2023 {
+            p.diags.pedantic_ext(
+                p.opts,
+                "E_C23_FIXED_ENUM",
+                kw.file,
+                kw.line,
+                kw.col,
+                "enum fixed underlying type requires C23 or C++11"
+            )
+        }
+        fixed_ty = parse_type_name(p)
+    }
+
+    var decl_id = -1
+    if p_match(p, TokKind.LBrace) {
+        var ed = make_empty_decl(DeclKind.Enum, kw.file, kw.line, kw.col)
+        ed.name = tag
+        ed.scopes = p.scopes
+        ed.type_id = fixed_ty
+        while !p_check(p, TokKind.RBrace) && !p_check(p, TokKind.Eof) {
+            if !p_check(p, TokKind.Ident) {
+                let bt = p_advance(p)
+                p.diags.error("E_PARSE_ENUM", bt.file, bt.line, bt.col, f"expected enumerator name, found `{bt.text}`")
+                break
+            }
+            let ename = p_advance(p).text
+            var val_e = -1
+            if p_match(p, TokKind.Assign) {
+                val_e = parse_cond_expr(p)
+            }
+            ed.enumerators.push(EnumeratorItem { name = ename, val_expr = val_e })
+            if !p_match(p, TokKind.Comma) { break }
+        }
+        discard p_expect(p, TokKind.RBrace, "`}` closing enum")
+        decl_id = p.unit.add_decl(ed)
+    }
+
+    var et = make_simple_type(AstTypeKind.EnumRef)
+    et.tag_name = tag
+    et.decl_id = decl_id
+    p.unit.add_type(et)
+}
+
+/// Parses a function parameter list `(void)` or `(int a, const char *b, ...)`.
+pure fn parse_param_list(inout p Parser) (List[ParamItem], Bool) {
+    var params List[ParamItem] = []
+    var is_var = false
+    discard p_expect(p, TokKind.LParen, "`(`")
+    if p_match(p, TokKind.RParen) {
+        return (params, false)
+    }
+    // Special case `(void)`
+    if p_check(p, TokKind.KwVoid) && p_peek_at(p, 1).kind == TokKind.RParen {
+        discard p_advance(p)
+        discard p_advance(p)
+        return (params, false)
+    }
+    while !p_check(p, TokKind.RParen) && !p_check(p, TokKind.Eof) {
+        if p_match(p, TokKind.Ellipsis) {
+            is_var = true
+            break
+        }
+        let pspec = parse_decl_spec(p)
+        let (pname, pty, _, _, _) = parse_declarator(p, pspec.base_type)
+        params.push(ParamItem { name = pname, type_id = pty })
+        if !p_match(p, TokKind.Comma) { break }
+    }
+    discard p_expect(p, TokKind.RParen, "`)` closing parameter list")
+    (params, is_var)
+}
+
+/// Collects declarator wrapping steps in inside-out C order.
+pure fn parse_decl_steps(
+    inout p Parser,
+    inout steps List[DeclStep],
+    inout out_name Text,
+    inout out_fn_params List[ParamItem],
+    inout out_fn_var Bool,
+    inout out_is_fn Bool
+) {
+    // 1. Prefix pointers / references (`* const`, `&`)
+    var ptr_steps List[DeclStep] = []
+    while p_check(p, TokKind.Star) || (p.opts.is_cxx && p_check(p, TokKind.Amp)) {
+        let is_ref = p_peek(p).kind == TokKind.Amp
+        discard p_advance(p)
+        var ic = false
+        var iv = false
+        while p_check(p, TokKind.KwConst) || p_check(p, TokKind.KwVolatile) || p_check(p, TokKind.KwRestrict) {
+            let qt = p_advance(p)
+            if qt.kind == TokKind.KwConst { ic = true }
+            if qt.kind == TokKind.KwVolatile { iv = true }
+        }
+        ptr_steps.push(DeclStep {
+                kind = if is_ref { 2 } else { 1 },
+                is_const = ic,
+                is_volatile = iv,
+                size_expr = -1,
+                params = [],
+                is_variadic = false,
+        })
+    }
+
+    // 2. Direct declarator: `( nested )` or `ident` (or abstract/empty)
+    var inner_steps List[DeclStep] = []
+    var nested_is_fn = false
+    if p_check(p, TokKind.LParen) && !looks_like_param_list_start(p) {
+        discard p_advance(p)
+        parse_decl_steps(p, inner_steps, out_name, out_fn_params, out_fn_var, nested_is_fn)
+        discard p_expect(p, TokKind.RParen, "`)` closing nested declarator")
+    } else if p_check(p, TokKind.Ident) {
+        out_name = p_advance(p).text
+    }
+
+    // 3. Postfix suffixes (`[N]`, `(params...)`)
+    var post_steps List[DeclStep] = []
+    while true {
+        if p_match(p, TokKind.LBracket) {
+            // Skip C99 `[static const N]` qualifiers inside parameter array brackets
+            while p_check(p, TokKind.KwStatic) || p_check(p, TokKind.KwConst)
+                || p_check(p, TokKind.KwRestrict) || p_check(p, TokKind.KwVolatile)
+            {
+                discard p_advance(p)
+            }
+            var sz_e = -1
+            if !p_check(p, TokKind.RBracket) {
+                sz_e = parse_assign_expr(p)
+            }
+            discard p_expect(p, TokKind.RBracket, "`]`")
+            post_steps.push(DeclStep {
+                    kind = 3,
+                    is_const = false,
+                    is_volatile = false,
+                    size_expr = sz_e,
+                    params = [],
+                    is_variadic = false,
+            })
+        } else if p_check(p, TokKind.LParen) && (!p.opts.is_cxx || looks_like_param_list_start(p)) {
+            let (fps, fvar) = parse_param_list(p)
+            post_steps.push(DeclStep {
+                    kind = 4,
+                    is_const = false,
+                    is_volatile = false,
+                    size_expr = -1,
+                    params = fps,
+                    is_variadic = fvar,
+            })
+        } else {
+            break
+        }
+    }
+
+    // ISO C inside-out declarator wrapping order (innermost/closest-to-base_type FIRST,
+    // outermost/closest-to-identifier LAST):
+    //   1. `ptr_steps` (prefix `*` wraps `base_type`, e.g. `void *malloc(size_t)` -> `Func(Ptr(void))`)
+    //   2. `post_steps` reversed (`int a[2][3]` -> `Array(2, Array(3, int))`, `int *p[3]` -> `Array(3, Ptr(int))`)
+    //   3. `inner_steps` (`int (*ops[3])(int,int)` -> `Array(3, Ptr(Func(int,int)->int))`)
+    var j = 0
+    while j < len(ptr_steps) {
+        steps.push(ptr_steps[j])
+        j += 1
+    }
+    var k = len(post_steps) - 1
+    while k >= 0 {
+        steps.push(post_steps[k])
+        k -= 1
+    }
+    var m = 0
+    while m < len(inner_steps) {
+        steps.push(inner_steps[m])
+        m += 1
+    }
+    // Unused out params retained for signature compatibility; final `is_fn` is derived from `steps[last]` in `parse_declarator`
+    if false {
+        out_fn_params = []
+        out_fn_var = false
+        out_is_fn = false
+    }
+}
+
+pure fn looks_like_param_list_start(p Parser) Bool {
+    // At `(`, decide if this starts a function parameter list `(void)`, `()`, `(int ...)` vs grouped declarator `(*fp)`
+    let nx = p_peek_at(p, 1)
+    if nx.kind == TokKind.RParen || nx.kind == TokKind.Ellipsis {
+        return true
+    }
+    if nx.kind == TokKind.Star || nx.kind == TokKind.Amp || nx.kind == TokKind.LParen {
+        return false
+    }
+    // Check if nx starts a type
+    match nx.kind {
+        TokKind.KwVoid | TokKind.KwBool | TokKind.KwChar | TokKind.KwShort | TokKind.KwInt
+            | TokKind.KwLong | TokKind.KwSigned | TokKind.KwUnsigned | TokKind.KwFloat
+            | TokKind.KwDouble | TokKind.KwStruct | TokKind.KwUnion | TokKind.KwClass
+            | TokKind.KwEnum | TokKind.KwConst | TokKind.KwVolatile | TokKind.KwRestrict => true
+        TokKind.Ident => p_is_typedef_name(p, nx.text)
+        _ => false
+    }
+}
+
+/// Parses a full declarator (named or abstract) around `base_type`.
+/// Returns `(name, resolved_type_id, fn_params, is_variadic, is_direct_func)`.
+pure fn parse_declarator(inout p Parser, base_type Int) (Text, Int, List[ParamItem], Bool, Bool) {
+    var steps List[DeclStep] = []
+    var name = ""
+    var fn_params List[ParamItem] = []
+    var fn_var = false
+    var is_fn = false
+    parse_decl_steps(p, steps, name, fn_params, fn_var, is_fn)
+
+    var cur_ty = base_type
+    var i = 0
+    while i < len(steps) {
+        let st = steps[i]
+        if st.kind == 1 {
+            var pt = make_simple_type(AstTypeKind.Ptr)
+            pt.inner = cur_ty
+            pt.is_const = st.is_const
+            pt.is_volatile = st.is_volatile
+            cur_ty = p.unit.add_type(pt)
+        } else if st.kind == 2 {
+            var rt = make_simple_type(AstTypeKind.Ref)
+            rt.inner = cur_ty
+            rt.is_const = st.is_const
+            cur_ty = p.unit.add_type(rt)
+        } else if st.kind == 3 {
+            var at = make_simple_type(AstTypeKind.Array)
+            at.inner = cur_ty
+            at.expr_id = st.size_expr
+            cur_ty = p.unit.add_type(at)
+        } else if st.kind == 4 {
+            var ft = make_simple_type(AstTypeKind.Func)
+            ft.inner = cur_ty
+            var ptys List[Int] = []
+            var pi = 0
+            while pi < len(st.params) {
+                ptys.push(st.params[pi].type_id)
+                pi += 1
+            }
+            ft.params = ptys
+            ft.is_variadic = st.is_variadic
+            cur_ty = p.unit.add_type(ft)
+        }
+        i += 1
+    }
+    if len(steps) > 0 && steps[len(steps) - 1].kind == 4 {
+        let last = steps[len(steps) - 1]
+        is_fn = true
+        fn_params = last.params
+        fn_var = last.is_variadic
+    }
+    (name, cur_ty, fn_params, fn_var, is_fn)
+}
+
+/// Parses a type-name (used in casts, `sizeof(T)`, `_Generic`, `va_arg(ap, T)`).
+pub pure fn parse_type_name(inout p Parser) Int {
+    let ds = parse_decl_spec(p)
+    let (_, ty, _, _, _) = parse_declarator(p, ds.base_type)
+    ty
+}
+
+pure fn append_scope(scopes List[Text], extra Text) List[Text] {
+    var out List[Text] = []
+    var i = 0
+    while i < len(scopes) {
+        out.push(scopes[i])
+        i += 1
+    }
+    out.push(extra)
+    out
+}
+
+pure fn parse_static_assert_decl(inout p Parser) Int {
+    let kw = p_advance(p)
+    discard p_expect(p, TokKind.LParen, "`(` after static_assert")
+    let cond_e = parse_assign_expr(p)
+    var msg = ""
+    if p_match(p, TokKind.Comma) {
+        if p_check(p, TokKind.StrLit) {
+            msg = p_advance(p).text
+        }
+    }
+    discard p_expect(p, TokKind.RParen, "`)` after static_assert")
+    discard p_expect(p, TokKind.Semi, "`;` after static_assert")
+    var d = make_empty_decl(DeclKind.StaticAssert, kw.file, kw.line, kw.col)
+    d.init_expr = cond_e
+    d.msg = msg
+    p.unit.add_decl(d)
+}

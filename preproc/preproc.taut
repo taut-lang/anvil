@@ -1,0 +1,912 @@
+// preproc/preproc.taut — Complete 8-Phase ISO C (C89–C23) & C++ (C++98–C++26) Preprocessor
+//
+// Features:
+//   - Phase 1-3: trigraphs (`opts.trigraphs`), backslash-newline splicing, `/*...*/` & `//` comments
+//     (`//` strictly gated on `opts.line_comments`), digraphs (`opts.digraphs`), C++11 raw strings
+//   - Phase 4: `#define` (object/function/variadic `...`/`__VA_ARGS__`/`__VA_OPT__`/GNU `, ##__VA_ARGS__`),
+//     Dave Prosser hide-set blue-paint anti-recursion, `#` stringification, `##` token pasting, `#undef`
+//   - Conditionals: `#if`/`#ifdef`/`#ifndef`/`#elif`/`#elifdef`/`#elifndef`/`#else`/`#endif`, `defined`, `__has_include`
+//   - Includes: `#include`/`#include_next`, built-in freestanding + hosted headers, `-I`/`-isystem`/`-iquote`/`-idirafter`,
+//     `#pragma once`, `#pragma pack(push/pop/N)`, `#line`, `#error`, `#warning`, C23 `#embed`
+//   - Dynamic macros: `__FILE__`, `__LINE__`, `__COUNTER__`, `__DATE__`, `__TIME__`, `__BASE_FILE__`, `__INCLUDE_LEVEL__`
+//   - Dependency emission: `-M`/`-MM`/`-MD`/`-MMD`/`-MF`/`-MT`
+
+import std.collections
+import std.os.fs
+import std.text
+import options
+
+pub record PreprocResult {
+    output     Text
+    deps       List[Text]
+    diags      options.DiagBag
+}
+
+record CondFrame {
+    parent_active Bool
+    this_active   Bool
+    any_taken     Bool
+    saw_else      Bool
+}
+
+record PpState {
+    opts          options.LangOptions
+    macros        collections.Map[Text, PpMacro]
+    pragma_once   collections.Set[Text]
+    deps_seen     collections.Set[Text]
+    deps          List[Text]
+    diags         options.DiagBag
+    counter       Int
+    base_file     Text
+    include_depth Int
+}
+
+/// Hide-set blue-paint macro expander (terminates unconditionally on cyclic/self-referential macros!).
+fn expand_tokens(
+    toks List[PpTok],
+    cur_file Text,
+    cur_line Int,
+    inout st PpState,
+    depth Int
+) List[PpTok] {
+    if depth > 64 {
+        return toks
+    }
+    var out List[PpTok] = []
+    var i = 0
+    let n = len(toks)
+
+    while i < n {
+        let t = toks[i]
+        if t.kind != PP_IDENT {
+            out.push(t)
+            i += 1
+            continue
+        }
+
+        // Dynamic predefined macros
+        if t.text == "__LINE__" {
+            out.push(PpTok { kind = PP_NUM, text = Text.from_int(cur_line), hide_set = t.hide_set })
+            i += 1
+            continue
+        }
+        if t.text == "__FILE__" {
+            out.push(PpTok { kind = PP_STR, text = f"\"{cur_file}\"", hide_set = t.hide_set })
+            i += 1
+            continue
+        }
+        if t.text == "__BASE_FILE__" {
+            out.push(PpTok { kind = PP_STR, text = f"\"{st.base_file}\"", hide_set = t.hide_set })
+            i += 1
+            continue
+        }
+        if t.text == "__INCLUDE_LEVEL__" {
+            out.push(PpTok { kind = PP_NUM, text = Text.from_int(st.include_depth), hide_set = t.hide_set })
+            i += 1
+            continue
+        }
+        if t.text == "__COUNTER__" {
+            let cv = st.counter
+            st.counter += 1
+            out.push(PpTok { kind = PP_NUM, text = Text.from_int(cv), hide_set = t.hide_set })
+            i += 1
+            continue
+        }
+        if t.text == "__DATE__" {
+            out.push(PpTok { kind = PP_STR, text = "\"Dec 12 2026\"", hide_set = t.hide_set })
+            i += 1
+            continue
+        }
+        if t.text == "__TIME__" {
+            out.push(PpTok { kind = PP_STR, text = "\"00:00:00\"", hide_set = t.hide_set })
+            i += 1
+            continue
+        }
+
+        // Blue-paint hide-set check: NEVER re-expand a macro already in its own hide-set!
+        if str_list_contains(t.hide_set, t.text) {
+            out.push(t)
+            i += 1
+            continue
+        }
+
+        let m = match st.macros.get(t.text) {
+            Some(mac) => mac
+            None => {
+                out.push(t)
+                i += 1
+                continue
+            }
+        }
+
+        if !m.is_func {
+            // Object-like macro expansion: add macro name to hide-set of every replacement token, then rescan
+            let new_hs = hide_set_add(t.hide_set, m.name)
+            var repl List[PpTok] = []
+            var k = 0
+            while k < len(m.body) {
+                var bt = m.body[k]
+                bt.hide_set = hide_set_union(bt.hide_set, new_hs)
+                repl.push(bt)
+                k += 1
+            }
+            // Execute any `##` inside object-like macro body
+            let sub = subst_macro_body(m, [], [], [], [], st.opts)
+            repl = []
+            k = 0
+            while k < len(sub) {
+                var bt = sub[k]
+                bt.hide_set = hide_set_union(bt.hide_set, new_hs)
+                repl.push(bt)
+                k += 1
+            }
+            let rescanned = expand_tokens(repl, cur_file, cur_line, st, depth + 1)
+            var ri = 0
+            while ri < len(rescanned) {
+                out.push(rescanned[ri])
+                ri += 1
+            }
+            i += 1
+            continue
+        }
+
+        // Function-like macro: must be followed by `(` (ignoring whitespace)
+        var j = i + 1
+        while j < n && toks[j].kind == PP_SPACE { j += 1 }
+        if j >= n || toks[j].kind != PP_PUNCT || toks[j].text != "(" {
+            out.push(t)
+            i += 1
+            continue
+        }
+
+        // Parse comma-separated macro arguments balancing parentheses
+        j += 1 // skip '('
+        var raw_args List[List[PpTok]] = []
+        var cur_arg List[PpTok] = []
+        var paren_depth = 1
+        var rparen_hs List[Text] = []
+        var closed = false
+        while j < n && paren_depth > 0 {
+            let at = toks[j]
+            if at.kind == PP_PUNCT && at.text == "(" {
+                paren_depth += 1
+                cur_arg.push(at)
+            } else if at.kind == PP_PUNCT && at.text == ")" {
+                paren_depth -= 1
+                if paren_depth == 0 {
+                    rparen_hs = at.hide_set
+                    closed = true
+                } else {
+                    cur_arg.push(at)
+                }
+            } else if at.kind == PP_PUNCT && at.text == "," && paren_depth == 1 {
+                raw_args.push(trim_pp_spaces(cur_arg))
+                cur_arg = []
+            } else {
+                cur_arg.push(at)
+            }
+            j += 1
+        }
+        if !closed {
+            out.push(t)
+            i += 1
+            continue
+        }
+        if len(m.params) > 0 || m.is_variadic || len(trim_pp_spaces(cur_arg)) > 0 {
+            raw_args.push(trim_pp_spaces(cur_arg))
+        }
+
+        // Split fixed args vs variadic tail
+        let nfixed = len(m.params)
+        var fixed_raw List[List[PpTok]] = []
+        var fixed_exp List[List[PpTok]] = []
+        var ai = 0
+        while ai < nfixed {
+            let ra = if ai < len(raw_args) { raw_args[ai] } else { [] }
+            fixed_raw.push(ra)
+            fixed_exp.push(expand_tokens(ra, cur_file, cur_line, st, depth + 1))
+            ai += 1
+        }
+        var va_raw List[PpTok] = []
+        if m.is_variadic && len(raw_args) > nfixed {
+            var vi = nfixed
+            while vi < len(raw_args) {
+                if vi > nfixed {
+                    va_raw.push(PpTok { kind = PP_PUNCT, text = ",", hide_set = [] })
+                    va_raw.push(PpTok { kind = PP_SPACE, text = " ", hide_set = [] })
+                }
+                var vk = 0
+                while vk < len(raw_args[vi]) {
+                    va_raw.push(raw_args[vi][vk])
+                    vk += 1
+                }
+                vi += 1
+            }
+        }
+        let va_exp = expand_tokens(va_raw, cur_file, cur_line, st, depth + 1)
+
+        let combined_hs = hide_set_add(hide_set_intersect(t.hide_set, rparen_hs), m.name)
+        let sub_toks = subst_macro_body(m, fixed_raw, fixed_exp, va_raw, va_exp, st.opts)
+        var painted List[PpTok] = []
+        var sk = 0
+        while sk < len(sub_toks) {
+            var bt = sub_toks[sk]
+            bt.hide_set = hide_set_union(bt.hide_set, combined_hs)
+            painted.push(bt)
+            sk += 1
+        }
+        // Rescan painted replacement tokens + remaining tail (for chained function-like expansions)
+        let rescanned = expand_tokens(painted, cur_file, cur_line, st, depth + 1)
+        var ri = 0
+        while ri < len(rescanned) {
+            out.push(rescanned[ri])
+            ri += 1
+        }
+        i = j
+    }
+    out
+}
+
+pure fn parent_dir_of(path Text) Text {
+    let n = path.len()
+    var last_slash = -1
+    var i = 0
+    while i < n {
+        let c = path.byte_at(i)
+        if c == 47 || c == 92 {
+            last_slash = i
+        }
+        i += 1
+    }
+    if last_slash < 0 { "." } else if last_slash == 0 { "/" } else { path[..last_slash] }
+}
+
+/// Resolves `#include` / `#include_next` across search directories + built-in headers.
+/// Returns `(resolved_key, contents, is_system_header, search_slot)`.
+fn resolve_include_file(
+    inc_name Text,
+    is_angled Bool,
+    cur_file Text,
+    is_next Bool,
+    prev_slot Int,
+    opts options.LangOptions
+) Option[(Text, Text, Bool, Int)] {
+    // Build ordered search candidate list: `(dir_or_builtin, is_system)`
+    var dirs List[(Text, Bool)] = []
+    if !is_angled {
+        dirs.push((parent_dir_of(cur_file), false))
+        var q = 0
+        while q < len(opts.iquote_dirs) {
+            dirs.push((opts.iquote_dirs[q], false))
+            q += 1
+        }
+    }
+    var ii = 0
+    while ii < len(opts.include_dirs) {
+        dirs.push((opts.include_dirs[ii], false))
+        ii += 1
+    }
+    var si = 0
+    while si < len(opts.isystem_dirs) {
+        dirs.push((opts.isystem_dirs[si], true))
+        si += 1
+    }
+    // Built-in virtual slot sentinel `"<builtin>"`
+    dirs.push(("<builtin>", true))
+    var ai = 0
+    while ai < len(opts.idirafter_dirs) {
+        dirs.push((opts.idirafter_dirs[ai], true))
+        ai += 1
+    }
+
+    let start_idx = if is_next && prev_slot >= 0 { prev_slot + 1 } else { 0 }
+    var idx = start_idx
+    while idx < len(dirs) {
+        let (dir, is_sys) = dirs[idx]
+        if dir == "<builtin>" {
+            match lookup_builtin_header(inc_name, opts) {
+                Some(src) => {
+                    return Some((f"<builtin>/{inc_name}", src, true, idx))
+                }
+                None => {}
+            }
+        } else {
+            let full = if dir == "." { inc_name } else { f"{dir}/{inc_name}" }
+            if fs.is_file(full) {
+                match fs.read(full) {
+                    Ok(src) => { return Some((full, src, is_sys, idx)) }
+                    Err(_) => {}
+                }
+            }
+        }
+        idx += 1
+    }
+    None
+}
+
+/// Evaluates `defined(X)`, `defined X`, and `__has_include(...)` before macro expansion in `#if`.
+fn expand_if_condition(
+    cond_str Text,
+    cur_file Text,
+    cur_line Int,
+    inout st PpState
+) Text {
+    let raw = lex_pp_tokens(cond_str, st.opts)
+    var stage1 List[PpTok] = []
+    let n = len(raw)
+    var i = 0
+    while i < n {
+        let t = raw[i]
+        if t.kind == PP_IDENT && t.text == "defined" {
+            var j = i + 1
+            while j < n && raw[j].kind == PP_SPACE { j += 1 }
+            var has_lp = false
+            if j < n && raw[j].kind == PP_PUNCT && raw[j].text == "(" {
+                has_lp = true
+                j += 1
+                while j < n && raw[j].kind == PP_SPACE { j += 1 }
+            }
+            var is_def = false
+            if j < n && raw[j].kind == PP_IDENT {
+                let nm = raw[j].text
+                is_def = st.macros.get(nm).is_some()
+                    || nm == "__LINE__" || nm == "__FILE__" || nm == "__DATE__"
+                    || nm == "__TIME__" || nm == "__COUNTER__"
+                j += 1
+            }
+            if has_lp {
+                while j < n && raw[j].kind == PP_SPACE { j += 1 }
+                if j < n && raw[j].kind == PP_PUNCT && raw[j].text == ")" { j += 1 }
+            }
+            stage1.push(PpTok { kind = PP_NUM, text = if is_def { "1" } else { "0" }, hide_set = [] })
+            i = j
+            continue
+        }
+        if t.kind == PP_IDENT && t.text == "__has_include" {
+            var j = i + 1
+            while j < n && raw[j].kind == PP_SPACE { j += 1 }
+            if j < n && raw[j].kind == PP_PUNCT && raw[j].text == "(" {
+                j += 1
+                var inner = text.TextBuilder.new()
+                while j < n && !(raw[j].kind == PP_PUNCT && raw[j].text == ")") {
+                    inner.push(raw[j].text)
+                    j += 1
+                }
+                if j < n { j += 1 }
+                let spec = inner.finish().trim()
+                var found = false
+                if spec.len() >= 2 {
+                    let b0 = spec.byte_at(0)
+                    let b1 = spec.byte_at(spec.len() - 1)
+                    if (b0 == 34 && b1 == 34) || (b0 == 60 && b1 == 62) {
+                        let hn = spec[1..spec.len() - 1]
+                        found = resolve_include_file(hn, b0 == 60, cur_file, false, -1, st.opts).is_some()
+                    }
+                }
+                stage1.push(PpTok { kind = PP_NUM, text = if found { "1" } else { "0" }, hide_set = [] })
+                i = j
+                continue
+            }
+        }
+        stage1.push(t)
+        i += 1
+    }
+    let expanded = expand_tokens(stage1, cur_file, cur_line, st, 0)
+    pp_tokens_to_text(expanded)
+}
+
+pure fn parse_define_directive(rest Text, opts options.LangOptions) Option[PpMacro] {
+    let s = rest.trim_start()
+    let n = s.len()
+    if n == 0 || !pp_is_alpha(s.byte_at(0)) {
+        return None
+    }
+    var i = 1
+    while i < n && pp_is_alnum(s.byte_at(i)) {
+        i += 1
+    }
+    let name = s[..i]
+    // Function-like macro ONLY when `(` immediately follows macro name with ZERO whitespace!
+    if i < n && s.byte_at(i) == 40 {
+        i += 1
+        var params List[Text] = []
+        var is_var = false
+        var va_name = "__VA_ARGS__"
+        var cur = text.TextBuilder.new()
+        while i < n && s.byte_at(i) != 41 {
+            let c = s.byte_at(i)
+            if c == 44 {
+                let p = cur.finish().trim()
+                if p == "..." {
+                    is_var = true
+                } else if p.ends_with("...") && p.len() > 3 {
+                    is_var = true
+                    va_name = p[..p.len() - 3].trim()
+                } else if !p.is_empty() {
+                    params.push(p)
+                }
+                cur = text.TextBuilder.new()
+            } else {
+                cur.push_byte(c)
+            }
+            i += 1
+        }
+        let last_p = cur.finish().trim()
+        if last_p == "..." {
+            is_var = true
+        } else if last_p.ends_with("...") && last_p.len() > 3 {
+            is_var = true
+            va_name = last_p[..last_p.len() - 3].trim()
+        } else if !last_p.is_empty() {
+            params.push(last_p)
+        }
+        if i < n && s.byte_at(i) == 41 { i += 1 }
+        let body_str = s[i..n].trim()
+        let body_toks = lex_pp_tokens(body_str, opts)
+        return Some(PpMacro {
+                name,
+                is_func = true,
+                params,
+                is_variadic = is_var,
+                va_param = va_name,
+                body = body_toks,
+        })
+    }
+    let body_str = s[i..n].trim()
+    let body_toks = lex_pp_tokens(body_str, opts)
+    Some(PpMacro {
+            name,
+            is_func = false,
+            params = [],
+            is_variadic = false,
+            va_param = "__VA_ARGS__",
+            body = body_toks,
+    })
+}
+
+pure fn cond_is_active(stack List[CondFrame]) Bool {
+    if len(stack) == 0 {
+        true
+    } else {
+        stack[len(stack) - 1].this_active
+    }
+}
+
+fn preprocess_source_inner(
+    src Text,
+    filename Text,
+    search_slot Int,
+    inout st PpState,
+    out text.TextBuilder
+) {
+    if st.include_depth > 64 {
+        st.diags.error("E_PP_INCLUDE_DEPTH", filename, 1, 1, "#include nesting depth exceeds 64")
+        return
+    }
+    let p1 = apply_trigraphs(src, st.opts.trigraphs)
+    let p3 = strip_comments(p1, filename, st.opts, st.diags)
+    let lines = splice_physical_lines(p3)
+
+    var cond_stack List[CondFrame] = []
+    var virt_file = filename
+    var line_delta = 0
+
+    var li = 0
+    while li < len(lines) {
+        let (raw_line, phys_line) = lines[li]
+        let cur_line = phys_line + line_delta
+        let trimmed = raw_line.trim_start()
+        let active = cond_is_active(cond_stack)
+
+        // Check directive (`#` or digraph `%:`)
+        var is_dir = false
+        var after_hash = ""
+        if trimmed.starts_with("#") {
+            is_dir = true
+            after_hash = trimmed[1..trimmed.len()].trim_start()
+        } else if st.opts.digraphs && trimmed.starts_with("%:") && !trimmed.starts_with("%:%:") {
+            is_dir = true
+            after_hash = trimmed[2..trimmed.len()].trim_start()
+        }
+
+        if is_dir {
+            // Split directive keyword + remainder
+            var ki = 0
+            while ki < after_hash.len() && pp_is_alnum(after_hash.byte_at(ki)) {
+                ki += 1
+            }
+            let dkw = after_hash[..ki]
+            let rest = if ki < after_hash.len() { after_hash[ki..after_hash.len()].trim() } else { "" }
+
+            // Conditional directives are processed even inside inactive branches (to track nesting!)
+            if dkw == "if" || dkw == "ifdef" || dkw == "ifndef" {
+                var taken = false
+                if active {
+                    if dkw == "ifdef" {
+                        let nm = rest.trim()
+                        taken = st.macros.get(nm).is_some()
+                    } else if dkw == "ifndef" {
+                        let nm = rest.trim()
+                        taken = st.macros.get(nm).is_none()
+                    } else {
+                        let exp = expand_if_condition(rest, virt_file, cur_line, st)
+                        match eval_pp_if_expr(exp) {
+                            Ok(b) => { taken = b }
+                            Err(msg) => {
+                                st.diags.error("E_PP_IF_EXPR", virt_file, cur_line, 1, msg)
+                            }
+                        }
+                    }
+                }
+                cond_stack.push(CondFrame {
+                        parent_active = active,
+                        this_active = active && taken,
+                        any_taken = taken,
+                        saw_else = false,
+                })
+                out.push("\n")
+                li += 1
+                continue
+            }
+            if dkw == "elif" || dkw == "elifdef" || dkw == "elifndef" {
+                if len(cond_stack) == 0 {
+                    st.diags.error("E_PP_ELIF", virt_file, cur_line, 1, f"`#{dkw}` without matching `#if`")
+                } else {
+                    if (dkw == "elifdef" || dkw == "elifndef") && st.opts.std_year < 2023 {
+                        st.diags.pedantic_ext(
+                            st.opts,
+                            "E_C23_ELIFDEF",
+                            virt_file,
+                            cur_line,
+                            1,
+                            f"`#{dkw}` is a C23/C++23 extension",
+                        )
+                    }
+                    let top_idx = len(cond_stack) - 1
+                    var fr = cond_stack[top_idx]
+                    if fr.parent_active && !fr.any_taken && !fr.saw_else {
+                        var taken = false
+                        if dkw == "elifdef" {
+                            taken = st.macros.get(rest.trim()).is_some()
+                        } else if dkw == "elifndef" {
+                            taken = st.macros.get(rest.trim()).is_none()
+                        } else {
+                            let exp = expand_if_condition(rest, virt_file, cur_line, st)
+                            match eval_pp_if_expr(exp) {
+                                Ok(b) => { taken = b }
+                                Err(msg) => {
+                                    st.diags.error("E_PP_IF_EXPR", virt_file, cur_line, 1, msg)
+                                }
+                            }
+                        }
+                        fr.this_active = taken
+                        if taken { fr.any_taken = true }
+                    } else {
+                        fr.this_active = false
+                    }
+                    cond_stack[top_idx] = fr
+                }
+                out.push("\n")
+                li += 1
+                continue
+            }
+            if dkw == "else" {
+                if len(cond_stack) == 0 {
+                    st.diags.error("E_PP_ELSE", virt_file, cur_line, 1, "`#else` without matching `#if`")
+                } else {
+                    let top_idx = len(cond_stack) - 1
+                    var fr = cond_stack[top_idx]
+                    fr.this_active = fr.parent_active && !fr.any_taken && !fr.saw_else
+                    fr.saw_else = true
+                    fr.any_taken = true
+                    cond_stack[top_idx] = fr
+                }
+                out.push("\n")
+                li += 1
+                continue
+            }
+            if dkw == "endif" {
+                if len(cond_stack) == 0 {
+                    st.diags.error("E_PP_ENDIF", virt_file, cur_line, 1, "`#endif` without matching `#if`")
+                } else {
+                    discard cond_stack.pop()
+                }
+                out.push("\n")
+                li += 1
+                continue
+            }
+
+            if !active {
+                out.push("\n")
+                li += 1
+                continue
+            }
+
+            // Active directives
+            if dkw == "define" {
+                match parse_define_directive(rest, st.opts) {
+                    Some(mac) => { st.macros.set(mac.name, mac) }
+                    None => {
+                        st.diags.error("E_PP_DEFINE", virt_file, cur_line, 1, "malformed `#define` directive")
+                    }
+                }
+                out.push("\n")
+                li += 1
+                continue
+            }
+            if dkw == "undef" {
+                let nm = rest.trim()
+                if !nm.is_empty() {
+                    discard st.macros.remove(nm)
+                }
+                out.push("\n")
+                li += 1
+                continue
+            }
+            if dkw == "include" || dkw == "include_next" {
+                let is_next = dkw == "include_next"
+                var inc_spec = rest.trim()
+                if !(inc_spec.starts_with("\"") || inc_spec.starts_with("<")) {
+                    // Computed macro include: `#include HEADER`
+                    let tks = expand_tokens(lex_pp_tokens(inc_spec, st.opts), virt_file, cur_line, st, 0)
+                    inc_spec = pp_tokens_to_text(tks).trim()
+                }
+                if inc_spec.len() >= 2
+                    && ((inc_spec.starts_with("\"") && inc_spec.ends_with("\""))
+                    || (inc_spec.starts_with("<") && inc_spec.ends_with(">")))
+                {
+                    let is_angled = inc_spec.starts_with("<")
+                    let hname = inc_spec[1..inc_spec.len() - 1]
+                    match resolve_include_file(hname, is_angled, filename, is_next, search_slot, st.opts) {
+                        Some((rpath, hsrc, is_sys, slot)) => {
+                            if !is_sys || st.opts.dep_mode == options.DepMode.M
+                                || st.opts.dep_mode == options.DepMode.MD
+                            {
+                                if !rpath.starts_with("<builtin>/") && !st.deps_seen.contains(rpath) {
+                                    st.deps_seen.insert(rpath)
+                                    st.deps.push(rpath)
+                                }
+                            }
+                            if !st.pragma_once.contains(rpath) {
+                                st.include_depth += 1
+                                out.push(f"# 1 \"{rpath}\"\n")
+                                preprocess_source_inner(hsrc, rpath, slot, st, out)
+                                st.include_depth -= 1
+                                out.push(f"# {cur_line + 1} \"{virt_file}\"\n")
+                            }
+                        }
+                        None => {
+                            st.diags.error(
+                                "E_PP_INCLUDE",
+                                virt_file,
+                                cur_line,
+                                1,
+                                f"file not found: `{inc_spec}`",
+                            )
+                        }
+                    }
+                } else {
+                    st.diags.error("E_PP_INCLUDE", virt_file, cur_line, 1, f"invalid `#include` target `{rest}`")
+                }
+                li += 1
+                continue
+            }
+            if dkw == "pragma" {
+                let pr = rest.trim()
+                if pr == "once" {
+                    st.pragma_once.insert(filename)
+                } else if pr.starts_with("pack") {
+                    // Emit internal marker token so the parser updates `#pragma pack` stack accurately!
+                    let arg = pr[4..pr.len()].trim()
+                    out.push(f"__anvil_pragma_pack{arg}\n")
+                    li += 1
+                    continue
+                }
+                out.push("\n")
+                li += 1
+                continue
+            }
+            if dkw == "line" {
+                let exp_toks = expand_tokens(lex_pp_tokens(rest, st.opts), virt_file, cur_line, st, 0)
+                let exp = pp_tokens_to_text(exp_toks).trim()
+                var num_end = 0
+                while num_end < exp.len() && pp_is_digit(exp.byte_at(num_end)) {
+                    num_end += 1
+                }
+                if num_end > 0 {
+                    let (new_ln, _) = parse_c_int_literal(exp[..num_end])
+                    line_delta = new_ln - (phys_line + 1)
+                    let tail = exp[num_end..exp.len()].trim()
+                    if tail.len() >= 2 && tail.starts_with("\"") && tail.ends_with("\"") {
+                        virt_file = tail[1..tail.len() - 1]
+                    }
+                    out.push(f"# {new_ln} \"{virt_file}\"\n")
+                } else {
+                    out.push("\n")
+                }
+                li += 1
+                continue
+            }
+            if dkw == "error" {
+                st.diags.error("E_PP_ERROR", virt_file, cur_line, 1, f"#error {rest}")
+                out.push("\n")
+                li += 1
+                continue
+            }
+            if dkw == "warning" {
+                st.diags.warning(st.opts, "W_PP_WARNING", "cpp", virt_file, cur_line, 1, f"#warning {rest}")
+                out.push("\n")
+                li += 1
+                continue
+            }
+            if dkw == "embed" {
+                if !st.opts.c23_embed {
+                    st.diags.pedantic_ext(
+                        st.opts,
+                        "E_C23_EMBED",
+                        virt_file,
+                        cur_line,
+                        1,
+                        "`#embed` requires C23 (`-std=c23`)",
+                    )
+                }
+                let espec = rest.trim()
+                if espec.len() >= 2 && (espec.starts_with("\"") || espec.starts_with("<")) {
+                    let close_ch = if espec.starts_with("\"") { 34 } else { 62 }
+                    var end_q = 1
+                    while end_q < espec.len() && espec.byte_at(end_q) != close_ch {
+                        end_q += 1
+                    }
+                    let ename = espec[1..end_q]
+                    let full = f"{parent_dir_of(filename)}/{ename}"
+                    let target_p = if fs.is_file(full) { full } else { ename }
+                    match fs.read_bytes(target_p) {
+                        Ok(bs) => {
+                            var bi = 0
+                            while bi < bs.len() {
+                                if bi > 0 { out.push(", ") }
+                                out.push(Text.from_int(bs[bi] as Int))
+                                bi += 1
+                            }
+                            out.push("\n")
+                        }
+                        Err(_) => {
+                            st.diags.error("E_PP_EMBED", virt_file, cur_line, 1, f"`#embed` file not found: `{ename}`")
+                            out.push("\n")
+                        }
+                    }
+                } else {
+                    st.diags.error("E_PP_EMBED", virt_file, cur_line, 1, "malformed `#embed` directive")
+                    out.push("\n")
+                }
+                li += 1
+                continue
+            }
+            // Empty `#` null directive or unknown pragma
+            out.push("\n")
+            li += 1
+            continue
+        }
+
+        if !active {
+            out.push("\n")
+            li += 1
+            continue
+        }
+
+        // Normal code line: tokenize & macro-expand
+        let toks = lex_pp_tokens(raw_line, st.opts)
+        let exp = expand_tokens(toks, virt_file, cur_line, st, 0)
+        out.push(pp_tokens_to_text(exp))
+        out.push("\n")
+        li += 1
+    }
+
+    if len(cond_stack) > 0 {
+        st.diags.error("E_PP_UNTERMINATED_IF", virt_file, len(lines), 1, "unterminated `#if` conditional directive")
+    }
+}
+
+/// Runs the complete 8-phase preprocessor on `(filename, src)` under `opts`.
+pub fn preprocess_source(filename Text, src Text, opts options.LangOptions) PreprocResult {
+    var st = PpState {
+        opts,
+        macros = collections.Map[Text, PpMacro].new(),
+        pragma_once = collections.Set[Text].new(),
+        deps_seen = collections.Set[Text].new(),
+        deps = [],
+        diags = options.DiagBag.new(),
+        counter = 0,
+        base_file = filename,
+        include_depth = 0,
+    }
+
+    // 1. Install standard & target predefined macros
+    let predefs = options.synthesize_predefined_macros(opts)
+    var i = 0
+    while i < len(predefs) {
+        let pm = predefs[i]
+        let bt = lex_pp_tokens(pm.value, opts)
+        st.macros.set(
+            pm.name,
+            PpMacro {
+                name = pm.name,
+                is_func = false,
+                params = [],
+                is_variadic = false,
+                va_param = "__VA_ARGS__",
+                body = bt,
+            },
+        )
+        i += 1
+    }
+
+    // 2. Apply CLI `-D` definitions
+    i = 0
+    while i < len(opts.defines) {
+        let dm = opts.defines[i]
+        let bt = lex_pp_tokens(dm.value, opts)
+        st.macros.set(
+            dm.name,
+            PpMacro {
+                name = dm.name,
+                is_func = false,
+                params = [],
+                is_variadic = false,
+                va_param = "__VA_ARGS__",
+                body = bt,
+            },
+        )
+        i += 1
+    }
+
+    // 3. Apply CLI `-U` undefinitions
+    i = 0
+    while i < len(opts.undefines) {
+        discard st.macros.remove(opts.undefines[i])
+        i += 1
+    }
+
+    let out = text.TextBuilder.new()
+    out.push(f"# 1 \"{filename}\"\n")
+
+    // 4. Process `-include <file>` forced includes first
+    i = 0
+    while i < len(opts.force_includes) {
+        let inc_f = opts.force_includes[i]
+        match fs.read(inc_f) {
+            Ok(fsrc) => {
+                preprocess_source_inner(fsrc, inc_f, -1, st, out)
+            }
+            Err(_) => {
+                st.diags.error("E_PP_INCLUDE", filename, 1, 1, f"cannot open `-include` file `{inc_f}`")
+            }
+        }
+        i += 1
+    }
+
+    // 5. Preprocess primary translation unit
+    preprocess_source_inner(src, filename, -1, st, out)
+
+    PreprocResult {
+        output = out.finish(),
+        deps = st.deps,
+        diags = st.diags,
+    }
+}
+
+/// Formats Makefile dependency rule for `-M` / `-MM` / `-MD` / `-MMD`.
+pub pure fn format_depfile(target_name Text, primary_src Text, deps List[Text]) Text {
+    let tb = text.TextBuilder.new()
+    tb.push(target_name)
+    tb.push(": ")
+    tb.push(primary_src)
+    var i = 0
+    while i < len(deps) {
+        tb.push(" ")
+        tb.push(deps[i])
+        i += 1
+    }
+    tb.push("\n")
+    tb.finish()
+}

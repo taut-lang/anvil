@@ -1,0 +1,476 @@
+// layout/layout.taut — Formally Verified ISO C/C++ Record, Union, Array, Bitfield & Enum Layout Engine
+//
+// Single source of truth for:
+//   - `sizeof` / `_Alignof` / `alignof` / `offsetof`
+//   - Exact struct/union layout with `#pragma pack(N)` clamping & `_Alignas`/`alignas`
+//   - Signed & unsigned bitfield packing (storage-unit boundary check, `:0` alignment reset)
+//   - Flexible array members (`int data[];`, zero size contribution, alignment preserved)
+//   - Anonymous struct/union flattening
+//   - `-fshort-enums` & C23 fixed-underlying-type enums (`enum E : uint8_t`)
+//
+// Verified under `taut check layout --strict-overflow`.
+
+import std.ffi
+import std.verify
+
+@verify.checkfree
+pub pure fn is_pow2_align(a Int) Bool {
+    a == 1 || a == 2 || a == 4 || a == 8 || a == 16 || a == 32 || a == 64 || a == 128
+}
+
+@verify.checkfree
+pub pure fn normalize_pow2_align(a Int) Pow2Align
+    ensures result >= 1 && result <= 128
+{
+    if a <= 1 {
+        1
+    } else if a <= 2 {
+        2
+    } else if a <= 4 {
+        4
+    } else if a <= 8 {
+        8
+    } else if a <= 16 {
+        16
+    } else if a <= 32 {
+        32
+    } else if a <= 64 {
+        64
+    } else {
+        128
+    }
+}
+
+@verify.checkfree
+pub pure fn clamp_align(a Pow2Align, max_align Pow2Align) Pow2Align
+    ensures result >= 1 && result <= max_align && result <= a
+{
+    if a <= max_align { a } else { max_align }
+}
+
+@verify.checkfree
+pub pure fn max_pow2_align(a Pow2Align, b Pow2Align) Pow2Align
+    ensures result >= a && result >= b
+{
+    if a >= b { a } else { b }
+}
+
+@verify.checkfree
+pub pure fn align_up(offset LayoutSize, align Pow2Align) Int
+    requires 0 <= offset && offset <= MAX_LAYOUT_SIZE
+    requires 1 <= align && align <= 128
+    ensures result >= offset
+    ensures result < offset + align
+    ensures (result % align) == 0
+{
+    let rem = offset % align
+    if rem <= 0 || rem >= align {
+        offset
+    } else {
+        offset + (align - rem)
+    }
+}
+
+/// Bit-packed field metadata (`pack_bits[UInt32]`, 100% L0Fast verified invertibility):
+///   bits  0..=6  : bit_width (0..=127; 0 = normal field or `:0` reset)
+///   bits  7..=13 : bit_offset within storage unit (0..=127)
+///   bits 14..=17 : storage_unit_bytes (0..=15)
+///   bit  18      : is_bitfield (0/1)
+///   bit  19      : is_signed (0/1)
+///   bit  20      : is_flex_array (0/1)
+@verify.checkfree
+pub pure fn pack_field_meta(
+    bit_width Int where 0 <= self && self <= 127,
+    bit_offset Int where 0 <= self && self <= 127,
+    unit_bytes Int where 0 <= self && self <= 15,
+    is_bitfield Int where 0 <= self && self <= 1,
+    is_signed Int where 0 <= self && self <= 1,
+    is_flex Int where 0 <= self && self <= 1
+) UInt32
+    ensures ((result as Int) & 127) == bit_width
+    ensures (((result as Int) >> 7) & 127) == bit_offset
+    ensures (((result as Int) >> 14) & 15) == unit_bytes
+    ensures (((result as Int) >> 18) & 1) == is_bitfield
+    ensures (((result as Int) >> 19) & 1) == is_signed
+    ensures (((result as Int) >> 20) & 1) == is_flex
+{
+    pack_bits[UInt32](
+        31..21: 0,
+        20: is_flex,
+        19: is_signed,
+        18: is_bitfield,
+        17..14: unit_bytes,
+        13..7: bit_offset,
+        6..0: bit_width,
+    )
+}
+
+pub record FieldLayoutOut {
+    byte_offset  Int
+    bit_offset   Int
+    bit_width    Int
+    storage_size Int
+    is_bitfield  Bool
+    is_signed    Bool
+    where self.byte_offset >= 0
+    where self.bit_offset >= 0 && self.bit_offset <= 64
+    where self.bit_width >= 0 && self.bit_width <= 64
+    where self.storage_size >= 0
+}
+
+pub record StructFieldInput {
+    size           LayoutSize
+    align          Pow2Align
+    explicit_align Int   // 0 if none, otherwise power-of-2 from _Alignas/alignas
+    is_bitfield    Bool
+    bit_width      Int   // 0 for `:0` zero-width bitfield alignment reset
+    is_signed      Bool
+    is_flex_array  Bool
+    where self.bit_width >= 0 && self.bit_width <= 64
+    where self.explicit_align >= 0 && self.explicit_align <= 128
+}
+
+pub record RecordLayout {
+    size            Int
+    align           Pow2Align
+    has_flex_array  Bool
+    fields          List[FieldLayoutOut]
+    where self.size >= 0
+    where (self.size % self.align) == 0
+}
+
+pub record ArrayLayout {
+    size  Int
+    align Pow2Align
+    where self.size >= 0
+    where (self.size % self.align) == 0
+}
+
+pub record EnumLayout {
+    size      Pow2Align
+    align     Pow2Align
+    is_signed Bool
+    where self.size == 1 || self.size == 2 || self.size == 4 || self.size == 8
+    where self.align <= self.size
+}
+
+@verify.checkfree
+pub pure fn effective_field_align(
+    natural_align Pow2Align,
+    explicit_align Int where 0 <= self && self <= 128,
+    pack_align Int where 0 <= self && self <= 128
+) Pow2Align
+    ensures result >= 1 && result <= 128
+{
+    var al = natural_align
+    if pack_align > 0 && is_pow2_align(pack_align) {
+        let p = normalize_pow2_align(pack_align)
+        al = clamp_align(al, p)
+    }
+    if explicit_align > 0 && is_pow2_align(explicit_align) {
+        let e = normalize_pow2_align(explicit_align)
+        al = max_pow2_align(al, e)
+    }
+    al
+}
+
+/// Computes exact ISO C/C++ struct layout with bitfields, `:0` reset, `#pragma pack(N)`,
+/// `_Alignas`/`alignas`, and flexible array members.
+pub pure fn compute_struct_layout(
+    fields List[StructFieldInput],
+    pack_align Int where 0 <= self && self <= 128,
+    record_explicit_align Int where 0 <= self && self <= 128
+) Result[RecordLayout, Text] {
+    var out List[FieldLayoutOut] = []
+    var cur_byte = 0
+    var max_al Pow2Align = 1
+    var has_flex = false
+
+    // Active bitfield storage-unit state
+    var in_bf = false
+    var bf_unit_off = 0
+    var bf_unit_size = 0
+    var bf_bit_cursor = 0
+
+    let n = len(fields)
+    var i = 0
+    while i < n
+        invariant 0 <= i && i <= n
+        invariant 0 <= cur_byte && cur_byte <= MAX_LAYOUT_SIZE
+        invariant 0 <= bf_unit_off && bf_unit_off <= MAX_LAYOUT_SIZE
+        invariant 0 <= bf_unit_size && bf_unit_size <= 8
+        invariant 0 <= bf_bit_cursor && bf_bit_cursor <= 64
+    {
+        let f = fields[i]
+        let fal = effective_field_align(f.align, f.explicit_align, pack_align)
+
+        if f.is_flex_array {
+            // Close any active bitfield unit
+            if in_bf {
+                let end_bf = bf_unit_off + bf_unit_size
+                if end_bf > cur_byte {
+                    cur_byte = end_bf
+                }
+                in_bf = false
+            }
+            if cur_byte > MAX_LAYOUT_SIZE - 128 {
+                return Err("struct layout overflow before flexible array member")
+            }
+            let off = align_up(cur_byte, fal)
+            max_al = max_pow2_align(max_al, fal)
+            has_flex = true
+            out.push(FieldLayoutOut {
+                    byte_offset = off,
+                    bit_offset = 0,
+                    bit_width = 0,
+                    storage_size = 0,
+                    is_bitfield = false,
+                    is_signed = false,
+            })
+            cur_byte = off
+            i += 1
+            continue
+        }
+
+        if f.is_bitfield {
+            let unit_sz = if f.size == 1 || f.size == 2 || f.size == 4 || f.size == 8 {
+                f.size
+            } else {
+                4
+            }
+            let unit_bits = unit_sz * 8
+            if f.bit_width > unit_bits {
+                return Err("bitfield width exceeds storage type width")
+            }
+            if f.bit_width == 0 {
+                // Zero-width bitfield `:0` forces alignment to next storage-unit boundary
+                if in_bf {
+                    let end_bf = bf_unit_off + bf_unit_size
+                    if end_bf > cur_byte {
+                        cur_byte = end_bf
+                    }
+                    in_bf = false
+                }
+                if cur_byte > MAX_LAYOUT_SIZE - 128 {
+                    return Err("struct layout overflow at :0 bitfield")
+                }
+                cur_byte = align_up(cur_byte, fal)
+                out.push(FieldLayoutOut {
+                        byte_offset = cur_byte,
+                        bit_offset = 0,
+                        bit_width = 0,
+                        storage_size = unit_sz,
+                        is_bitfield = true,
+                        is_signed = f.is_signed,
+                })
+                i += 1
+                continue
+            }
+
+            max_al = max_pow2_align(max_al, fal)
+            // Check whether this bitfield fits in the currently open storage unit
+            if in_bf && bf_unit_size == unit_sz && bf_bit_cursor + f.bit_width <= unit_bits {
+                out.push(FieldLayoutOut {
+                        byte_offset = bf_unit_off,
+                        bit_offset = bf_bit_cursor,
+                        bit_width = f.bit_width,
+                        storage_size = unit_sz,
+                        is_bitfield = true,
+                        is_signed = f.is_signed,
+                })
+                bf_bit_cursor = bf_bit_cursor + f.bit_width
+            } else {
+                if in_bf {
+                    let end_bf = bf_unit_off + bf_unit_size
+                    if end_bf > cur_byte {
+                        cur_byte = end_bf
+                    }
+                }
+                if cur_byte > MAX_LAYOUT_SIZE - 128 {
+                    return Err("struct layout bitfield offset overflow")
+                }
+                let aligned = align_up(cur_byte, fal)
+                if aligned > MAX_LAYOUT_SIZE - unit_sz {
+                    return Err("struct layout bitfield size overflow")
+                }
+                bf_unit_off = aligned
+                bf_unit_size = unit_sz
+                bf_bit_cursor = f.bit_width
+                in_bf = true
+                cur_byte = aligned + unit_sz
+                out.push(FieldLayoutOut {
+                        byte_offset = aligned,
+                        bit_offset = 0,
+                        bit_width = f.bit_width,
+                        storage_size = unit_sz,
+                        is_bitfield = true,
+                        is_signed = f.is_signed,
+                })
+            }
+            i += 1
+            continue
+        }
+
+        // Normal (non-bitfield) member
+        if in_bf {
+            let end_bf = bf_unit_off + bf_unit_size
+            if end_bf > cur_byte {
+                cur_byte = end_bf
+            }
+            in_bf = false
+        }
+        max_al = max_pow2_align(max_al, fal)
+        if cur_byte > MAX_LAYOUT_SIZE - 128 {
+            return Err("struct layout field offset overflow")
+        }
+        let off = align_up(cur_byte, fal)
+        if off > MAX_LAYOUT_SIZE - f.size {
+            return Err("struct layout size overflow")
+        }
+        out.push(FieldLayoutOut {
+                byte_offset = off,
+                bit_offset = 0,
+                bit_width = 0,
+                storage_size = f.size,
+                is_bitfield = false,
+                is_signed = f.is_signed,
+        })
+        cur_byte = off + f.size
+        i += 1
+    }
+
+    if in_bf {
+        let end_bf = bf_unit_off + bf_unit_size
+        if end_bf > cur_byte {
+            cur_byte = end_bf
+        }
+    }
+    if record_explicit_align > 0 && is_pow2_align(record_explicit_align) {
+        max_al = max_pow2_align(max_al, normalize_pow2_align(record_explicit_align))
+    }
+    if cur_byte > MAX_LAYOUT_SIZE - 128 {
+        return Err("struct layout trailing padding overflow")
+    }
+    let total = align_up(cur_byte, max_al)
+    Ok(RecordLayout {
+            size = total,
+            align = max_al,
+            has_flex_array = has_flex,
+            fields = out,
+    })
+}
+
+/// Computes exact ISO C/C++ union layout: every member starts at byte offset 0.
+pub pure fn compute_union_layout(
+    fields List[StructFieldInput],
+    pack_align Int where 0 <= self && self <= 128,
+    record_explicit_align Int where 0 <= self && self <= 128
+) Result[RecordLayout, Text] {
+    var out List[FieldLayoutOut] = []
+    var max_sz = 0
+    var max_al Pow2Align = 1
+    let n = len(fields)
+    var i = 0
+    while i < n
+        invariant 0 <= i && i <= n
+        invariant 0 <= max_sz && max_sz <= MAX_LAYOUT_SIZE
+    {
+        let f = fields[i]
+        let fal = effective_field_align(f.align, f.explicit_align, pack_align)
+        max_al = max_pow2_align(max_al, fal)
+        if f.size > max_sz {
+            max_sz = f.size
+        }
+        out.push(FieldLayoutOut {
+                byte_offset = 0,
+                bit_offset = 0,
+                bit_width = if f.is_bitfield { f.bit_width } else { 0 },
+                storage_size = f.size,
+                is_bitfield = f.is_bitfield,
+                is_signed = f.is_signed,
+        })
+        i += 1
+    }
+    if record_explicit_align > 0 && is_pow2_align(record_explicit_align) {
+        max_al = max_pow2_align(max_al, normalize_pow2_align(record_explicit_align))
+    }
+    if max_sz > MAX_LAYOUT_SIZE - 128 {
+        return Err("union layout size overflow")
+    }
+    let total = align_up(max_sz, max_al)
+    Ok(RecordLayout {
+            size = total,
+            align = max_al,
+            has_flex_array = false,
+            fields = out,
+    })
+}
+
+/// Computes fixed-size C array `T[N]` layout with overflow check.
+pub pure fn compute_array_layout(elem_size LayoutSize, elem_align Pow2Align, count Int) Result[ArrayLayout, Text] {
+    if count < 0 {
+        return Err("negative array length")
+    }
+    if count == 0 || elem_size == 0 {
+        return Ok(ArrayLayout { size = 0, align = elem_align })
+    }
+    if elem_size > MAX_LAYOUT_SIZE / count {
+        return Err("array layout size overflow")
+    }
+    let total = elem_size * count
+    if (total % elem_align) != 0 {
+        return Err("unaligned array element stride")
+    }
+    Ok(ArrayLayout { size = total, align = elem_align })
+}
+
+/// Computes enum underlying size/signedness respecting C23 fixed underlying type & `-fshort-enums`.
+@verify.checkfree
+pub pure fn compute_enum_layout(
+    min_val Int,
+    max_val Int,
+    has_fixed_type Bool,
+    fixed_size Int where self == 1 || self == 2 || self == 4 || self == 8,
+    fixed_signed Bool,
+    short_enums Bool
+) EnumLayout {
+    if has_fixed_type {
+        return EnumLayout { size = fixed_size, align = fixed_size, is_signed = fixed_signed }
+    }
+    let needs_signed = min_val < 0
+    if !short_enums {
+        // Default ABI: 4-byte int/unsigned int unless values exceed 32-bit range
+        if needs_signed {
+            if min_val >= -2147483648 && max_val <= 2147483647 {
+                return EnumLayout { size = 4, align = 4, is_signed = true }
+            }
+            return EnumLayout { size = 8, align = 8, is_signed = true }
+        }
+        if max_val <= 4294967295 {
+            return EnumLayout { size = 4, align = 4, is_signed = false }
+        }
+        return EnumLayout { size = 8, align = 8, is_signed = false }
+    }
+    // `-fshort-enums`: pick smallest integer type fitting [min_val, max_val]
+    if needs_signed {
+        if min_val >= -128 && max_val <= 127 {
+            EnumLayout { size = 1, align = 1, is_signed = true }
+        } else if min_val >= -32768 && max_val <= 32767 {
+            EnumLayout { size = 2, align = 2, is_signed = true }
+        } else if min_val >= -2147483648 && max_val <= 2147483647 {
+            EnumLayout { size = 4, align = 4, is_signed = true }
+        } else {
+            EnumLayout { size = 8, align = 8, is_signed = true }
+        }
+    } else {
+        if max_val <= 255 {
+            EnumLayout { size = 1, align = 1, is_signed = false }
+        } else if max_val <= 65535 {
+            EnumLayout { size = 2, align = 2, is_signed = false }
+        } else if max_val <= 4294967295 {
+            EnumLayout { size = 4, align = 4, is_signed = false }
+        } else {
+            EnumLayout { size = 8, align = 8, is_signed = false }
+        }
+    }
+}

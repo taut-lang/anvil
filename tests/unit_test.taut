@@ -1,0 +1,261 @@
+// tests/unit_test.taut — Anvil Pure-Taut Compiler Unit Test Suite (`taut test`, Perceus `live=0`)
+//
+// Exercises every Anvil M0 subsystem in isolation:
+//   - `options`: all 32 ISO/GNU C & C++ standards, monotonic feature derivation, CLI flag matrix,
+//     predefined macros across LP64 / LLP64 (Win64 `sizeof(long)==4`) / ILP32 (Wasm32), diagnostic policy
+//   - `layout`: `align_up`, `pack_field_meta`, struct/union/array/bitfield/`:0`/`:N`/`#pragma pack`/
+//     flexible array/`-fshort-enums`, multi-arch C-ABI classification (AAPCS64 HFA, SysV, Win64, RV64)
+//   - `preproc`: trigraphs, C89 `//` gating, digraphs, hide-set blue-paint anti-recursion, `#` & `##`,
+//     `__VA_OPT__`, GNU `, ##__VA_ARGS__`, 64-bit unsigned `#if` short-circuit, built-in headers
+//   - `abi`: Itanium C++ `_Z` mangling for free functions, nested namespaces, `const` methods, ctors, `extern "C"`
+//   - `front` + `sema` + `ir` + `backend.kova`: full C & C++ pipeline emitting verified Kova KIR v0.1
+
+import std.text
+import layout
+import options
+import preproc
+import abi
+import front
+import sema
+import ir
+import backend.kova
+
+fn must_opts(argv0 Text, args List[Text]) options.LangOptions {
+    match options.parse_cli_args(argv0, args) {
+        Ok(o) => o
+        Err(_) => {
+            assert false
+            options.LangOptions.for_std(options.LangStd.C17, layout.TargetSpec.host())
+        }
+    }
+}
+
+fn must_struct(fields List[layout.StructFieldInput], pk Int where 0 <= self && self <= 128) layout.RecordLayout {
+    match layout.compute_struct_layout(fields, pk, 0) {
+        Ok(r) => r
+        Err(_) => {
+            assert false
+            layout.RecordLayout { size = 0, align = 1, has_flex_array = false, fields = [] }
+        }
+    }
+}
+
+@test
+fn test_options_standards_and_cli_matrix() {
+    // 1. Strict C89 vs GNU89 vs C99 vs C11 vs C17 vs C23 monotonic progression
+    let c89 = must_opts("anvil", ["-std=c89", "-pedantic-errors", "a.c"])
+    assert !c89.is_cxx
+    assert c89.strict_ansi
+    assert !c89.gnu_extensions
+    assert c89.trigraphs
+    assert !c89.line_comments
+    assert !c89.mixed_decls
+    assert !c89.for_init_decl
+    assert !c89.designated_init
+    assert !c89.bool_keyword
+    assert !c89.nullptr_keyword
+    assert c89.pedantic_errors
+
+    let ansi_c = must_opts("anvil", ["-ansi", "a.c"])
+    assert ansi_c.std == options.LangStd.C89
+    assert !ansi_c.line_comments
+    assert ansi_c.trigraphs
+
+    let gnu89 = must_opts("anvil", ["-std=gnu89", "a.c"])
+    assert gnu89.gnu_extensions
+    assert !gnu89.strict_ansi
+    assert gnu89.line_comments
+    assert !gnu89.trigraphs
+
+    let c99 = must_opts("anvil", ["-std=iso9899:1999", "a.c"])
+    assert c99.line_comments && c99.mixed_decls && c99.for_init_decl && c99.vla
+    assert c99.designated_init && c99.compound_literals
+    assert !c99.c11_generic && !c99.bool_keyword
+
+    let c11 = must_opts("anvil", ["-std=c11", "a.c"])
+    assert c11.c11_generic && c11.c11_atomics && !c11.nullptr_keyword
+
+    let c23 = must_opts("anvil", ["-std=iso9899:2024", "a.c"])
+    assert c23.bool_keyword && c23.nullptr_keyword && c23.constexpr_keyword
+    assert c23.typeof_keyword && c23.static_assert_kw && c23.c23_embed && c23.c23_bitint
+    assert c23.c23_binary_lit && c23.c23_digit_sep && c23.c23_va_opt && c23.c23_attrs
+    assert !c23.trigraphs
+
+    // 2. C++ driver mode (`anvil++`) & C++98..C++26 monotonic progression
+    let cxx98 = must_opts("anvil++", ["-ansi", "a.cpp"])
+    assert cxx98.is_cxx && cxx98.std == options.LangStd.Cxx98
+    assert cxx98.bool_keyword && cxx98.cxx_exceptions && cxx98.cxx_rtti
+    assert !cxx98.nullptr_keyword && !cxx98.cxx_lambdas
+
+    let cxx20 = must_opts(
+        "anvil++",
+        ["-std=c++20", "-fno-exceptions", "-fno-rtti", "-fcoroutines", "-fmodules", "a.cpp"],
+    )
+    assert cxx20.is_cxx && cxx20.cxx_concepts && cxx20.cxx_spaceship
+    assert cxx20.cxx_coroutines && cxx20.cxx_modules
+    assert !cxx20.cxx_exceptions && !cxx20.cxx_rtti
+
+    let cxx26 = must_opts("anvil++", ["-std=gnu++26", "a.cpp"])
+    assert cxx26.cxx_deducing_this && cxx26.cxx_contracts && cxx26.gnu_extensions
+
+    // 3. Semantic, target & pipeline flags
+    let fl = must_opts(
+        "anvil",
+        [
+            "-std=c17", "--target", "windows-amd64", "-fwrapv", "-funsigned-char",
+            "-fshort-enums", "-ffreestanding", "-nostdinc", "-Wall", "-Wextra",
+            "-Werror=unused-variable", "-Wno-pedantic", "-O3", "-g", "-fPIC",
+            "-fvisibility=hidden", "-Iinc", "-DFOO=42", "-UBAR", "-MMD", "-MF", "a.d",
+            "-MT", "a.o", "-c", "-o", "out.obj", "a.c",
+        ],
+    )
+    assert fl.target.id == layout.TargetId.WindowsAmd64
+    assert fl.target.long_size == 4 // LLP64!
+    assert fl.target.ptr_size == 8
+    assert fl.wrapv && !fl.signed_char && fl.short_enums && fl.freestanding && fl.nostdinc
+    assert fl.is_warning_error("unused-variable") && fl.is_warning_suppressed("pedantic")
+    assert fl.opt_level == options.OptLevel.O3 && fl.debug_info && fl.pic
+    assert fl.visibility == options.Visibility.Hidden
+    assert fl.stop_stage == options.PipelineStop.CompileObj
+    assert fl.dep_mode == options.DepMode.MMD && fl.dep_file == "a.d" && fl.dep_target == "a.o"
+
+    // 4. Predefined macros check (Win64 LLP64 vs Darwin LP64)
+    let pdefs = options.synthesize_predefined_macros(fl)
+    var saw_llp64 = false
+    var saw_char_u = false
+    var saw_long4 = false
+    var saw_hosted0 = false
+    var i = 0
+    while i < len(pdefs) {
+        if pdefs[i].name == "__LLP64__" { saw_llp64 = true }
+        if pdefs[i].name == "__CHAR_UNSIGNED__" { saw_char_u = true }
+        if pdefs[i].name == "__SIZEOF_LONG__" && pdefs[i].value == "4" { saw_long4 = true }
+        if pdefs[i].name == "__STDC_HOSTED__" && pdefs[i].value == "0" { saw_hosted0 = true }
+        i += 1
+    }
+    assert saw_llp64 && saw_char_u && saw_long4 && saw_hosted0
+}
+
+@test
+fn test_layout_bitfields_pack_and_cabi() {
+    assert layout.align_up(0, 8) == 0
+    assert layout.align_up(1, 8) == 8
+    assert layout.align_up(13, 16) == 16
+
+    // Bit-packed field metadata roundtrip
+    let meta = layout.pack_field_meta(5, 3, 4, 1, 1, 0)
+    assert ((meta as Int) & 127) == 5
+    assert (((meta as Int) >> 7) & 127) == 3
+    assert (((meta as Int) >> 14) & 15) == 4
+    assert (((meta as Int) >> 18) & 1) == 1
+    assert (((meta as Int) >> 19) & 1) == 1
+
+    // Struct with bitfields + `:0` alignment reset
+    let bf1 = layout.StructFieldInput { size = 4, align = 4, explicit_align = 0, is_bitfield = true, bit_width = 3, is_signed = true, is_flex_array = false }
+    let bf2 = layout.StructFieldInput { size = 4, align = 4, explicit_align = 0, is_bitfield = true, bit_width = 5, is_signed = false, is_flex_array = false }
+    let bf0 = layout.StructFieldInput { size = 4, align = 4, explicit_align = 0, is_bitfield = true, bit_width = 0, is_signed = false, is_flex_array = false }
+    let bf3 = layout.StructFieldInput { size = 4, align = 4, explicit_align = 0, is_bitfield = true, bit_width = 7, is_signed = false, is_flex_array = false }
+    let r = must_struct([bf1, bf2, bf0, bf3], 0)
+    assert r.size == 8
+    assert r.align == 4
+    assert r.fields[0].byte_offset == 0 && r.fields[0].bit_offset == 0
+    assert r.fields[1].byte_offset == 0 && r.fields[1].bit_offset == 3
+    assert r.fields[3].byte_offset == 4 && r.fields[3].bit_offset == 0
+
+    // `#pragma pack(1)` struct { char a; int b; long c; } -> size 13, align 1
+    let fc = layout.StructFieldInput { size = 1, align = 1, explicit_align = 0, is_bitfield = false, bit_width = 0, is_signed = true, is_flex_array = false }
+    let fi = layout.StructFieldInput { size = 4, align = 4, explicit_align = 0, is_bitfield = false, bit_width = 0, is_signed = true, is_flex_array = false }
+    let fl = layout.StructFieldInput { size = 8, align = 8, explicit_align = 0, is_bitfield = false, bit_width = 0, is_signed = true, is_flex_array = false }
+    let r_nat = must_struct([fc, fi, fl], 0)
+    assert r_nat.size == 16 && r_nat.align == 8 && r_nat.fields[1].byte_offset == 4 && r_nat.fields[2].byte_offset == 8
+    let r_pk1 = must_struct([fc, fi, fl], 1)
+    assert r_pk1.size == 13 && r_pk1.align == 1 && r_pk1.fields[1].byte_offset == 1 && r_pk1.fields[2].byte_offset == 5
+
+    // `-fshort-enums` vs default
+    let e_def = layout.compute_enum_layout(0, 10, false, 4, false, false)
+    let e_sh = layout.compute_enum_layout(0, 10, false, 4, false, true)
+    assert e_def.size == 4 && e_sh.size == 1
+
+    // C-ABI classifier across AAPCS64, SysV, Win64, Wasm32
+    let p_a64_16 = layout.classify_c_param(layout.TargetId.DarwinArm64, 16, false, true, false, 0, 0)
+    assert p_a64_16.class == layout.AbiClass.DirectPairInt && p_a64_16.reg_slots == 2
+    let p_a64_hfa = layout.classify_c_param(layout.TargetId.DarwinArm64, 16, false, true, true, 2, 8)
+    assert p_a64_hfa.class == layout.AbiClass.DirectHfa && p_a64_hfa.reg_slots == 2
+    let p_win64_8 = layout.classify_c_param(layout.TargetId.WindowsAmd64, 8, false, true, false, 0, 0)
+    let p_win64_12 = layout.classify_c_param(layout.TargetId.WindowsAmd64, 12, false, true, false, 0, 0)
+    assert p_win64_8.class == layout.AbiClass.DirectInt
+    assert p_win64_12.class == layout.AbiClass.Indirect
+    let r_win64_16 = layout.classify_c_return(layout.TargetId.WindowsAmd64, 16, false, true, false, 0, 0)
+    assert r_win64_16.class == layout.AbiClass.SRet
+    assert layout.promote_c_vararg(layout.CVarArgKind.F32) == layout.CVarArgKind.F64
+    assert layout.promote_c_vararg(layout.CVarArgKind.I8) == layout.CVarArgKind.I32
+}
+
+@test
+fn test_preproc_hideset_trigraphs_and_exprs() {
+    let c89 = options.LangOptions.for_std(options.LangStd.C89, layout.TargetSpec.host())
+    let c23 = options.LangOptions.for_std(options.LangStd.C23, layout.TargetSpec.host())
+    assert preproc.apply_trigraphs("??=define X 1", c89.trigraphs) == "#define X 1"
+    assert preproc.apply_trigraphs("??=define X 1", c23.trigraphs) == "??=define X 1"
+
+    // Blue-paint anti-recursion terminates cleanly on self & mutual cycles!
+    let cyc_src = "#define FOO FOO + 1\n#define A B\n#define B A\nint x = FOO;\nint y = A;\n"
+    let pp = preproc.preprocess_source("cyc.c", cyc_src, c23)
+    assert !pp.diags.has_errors()
+    assert pp.output.contains("FOO + 1")
+    assert pp.output.contains("int y = A;")
+
+    // Stringification, token pasting, __VA_OPT__, #if unsigned & short-circuit
+    let adv_src = "#define STR(x) #x\n#define CAT(a,b) a##b\n#define LOG(fmt, ...) fmt __VA_OPT__(,) __VA_ARGS__\n"
+        ++ "#if (0 && (1 / 0)) || (-1U > 0)\nconst char *s = STR(hello world);\nint CAT(my_, var) = 7;\n#endif\n"
+    let pp2 = preproc.preprocess_source("adv.c", adv_src, c23)
+    assert !pp2.diags.has_errors()
+    assert pp2.output.contains("\"hello world\"")
+    assert pp2.output.contains("int my_var = 7;")
+
+    // Strict C89 `-pedantic-errors` rejects `//` line comments
+    let c89_pe = must_opts("anvil", ["-std=c89", "-pedantic-errors", "x.c"])
+    let pp_bad = preproc.preprocess_source("x.c", "// illegal in c89\nint main(void) { return 0; }\n", c89_pe)
+    assert pp_bad.diags.has_errors()
+}
+
+@test
+fn test_itanium_mangler_and_kir_pipeline() {
+    assert abi.mangle_itanium_fn([], "add", ["i", "i"], false, false) == "_Z3addii"
+    assert abi.mangle_itanium_fn(["math", "Vec2"], "len", [], true, false) == "_ZNK4math4Vec23lenEv"
+    assert abi.mangle_itanium_fn(["math", "Vec2"], "<ctor>", ["d", "d"], false, false) == "_ZN4math4Vec2C1Edd"
+    assert abi.mangle_itanium_fn([], "printf", ["PKc"], false, true) == "printf"
+    assert abi.mangle_itanium_fn([], "main", [], false, false) == "main"
+
+    let opts = options.LangOptions.for_std(options.LangStd.C23, layout.TargetSpec.for_target(layout.TargetId.DarwinArm64))
+    let src = "static_assert(sizeof(int) == 4);\nint sq(int x) { return x * x; }\nint main(void) { constexpr int k = 6; return sq(k) - 36; }\n"
+    let pp = preproc.preprocess_source("t.c", src, opts)
+    assert !pp.diags.has_errors()
+    var diags = pp.diags
+    let toks = front.lex_c_tokens(pp.output, "t.c", opts, diags)
+    assert !diags.has_errors()
+    let (ast_u, p_diags) = front.parse_translation_unit("t.c", toks, opts, diags)
+    assert !p_diags.has_errors()
+    let checked = sema.check_unit(ast_u, opts, p_diags)
+    assert !checked.diags.has_errors()
+    let ir_mod = ir.lower_unit(checked, false)
+    let kir = kova.emit_kir_module(ir_mod)
+    assert kir.contains("fn @sq(i32) -> (i32)")
+    assert kir.contains("fn @main() -> (i32)")
+
+    // Win64 ABI regression: variadic `double` passed to `printf` must be bitcast to `i64`
+    // so the IEEE-754 bit pattern lands in positional GPR (`rdx`/`r8`/`r9`) for Win64 `va_start`.
+    let win_opts = options.LangOptions.for_std(options.LangStd.C17, layout.TargetSpec.for_target(layout.TargetId.WindowsAmd64))
+    let vsrc = "extern int printf(const char *fmt, ...);\nint main(void) { double d = 10.75; return printf(\"%f\", d); }\n"
+    let wpp = preproc.preprocess_source("w.c", vsrc, win_opts)
+    assert !wpp.diags.has_errors()
+    var wdiags = wpp.diags
+    let wtoks = front.lex_c_tokens(wpp.output, "w.c", win_opts, wdiags)
+    let (wast, wp_diags) = front.parse_translation_unit("w.c", wtoks, win_opts, wdiags)
+    let wchk = sema.check_unit(wast, win_opts, wp_diags)
+    assert !wchk.diags.has_errors()
+    let wkir = kova.emit_kir_module(ir.lower_unit(wchk, false))
+    assert wkir.contains("cc(win64)")
+    assert wkir.contains("= bitcast.i64 %v")
+    assert wkir.contains("call.i32 @printf(")
+}

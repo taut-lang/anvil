@@ -1,0 +1,713 @@
+// preproc/pp_lex.taut — Phase 1-3 Trigraphs, Splicing, Comments, PP Tokenizer & Macro Substitution
+
+import std.text
+import options
+
+const PP_IDENT  Int = 1
+const PP_NUM    Int = 2
+const PP_STR    Int = 3
+const PP_CHAR   Int = 4
+const PP_PUNCT  Int = 5
+const PP_SPACE  Int = 6
+
+pub record PpTok {
+    kind     Int
+    text     Text
+    hide_set List[Text]
+}
+
+pub record PpMacro {
+    name         Text
+    is_func      Bool
+    params       List[Text]
+    is_variadic  Bool
+    va_param     Text       // "__VA_ARGS__" or named GNU variadic param
+    body         List[PpTok]
+}
+
+pure fn str_list_contains(xs List[Text], k Text) Bool {
+    var i = 0
+    while i < len(xs) {
+        if xs[i] == k { return true }
+        i += 1
+    }
+    false
+}
+
+pure fn hide_set_add(hs List[Text], name Text) List[Text] {
+    if str_list_contains(hs, name) { return hs }
+    var out List[Text] = []
+    var i = 0
+    while i < len(hs) {
+        out.push(hs[i])
+        i += 1
+    }
+    out.push(name)
+    out
+}
+
+pure fn hide_set_union(a List[Text], b List[Text]) List[Text] {
+    var out List[Text] = []
+    var i = 0
+    while i < len(a) {
+        out.push(a[i])
+        i += 1
+    }
+    i = 0
+    while i < len(b) {
+        if !str_list_contains(out, b[i]) {
+            out.push(b[i])
+        }
+        i += 1
+    }
+    out
+}
+
+pure fn hide_set_intersect(a List[Text], b List[Text]) List[Text] {
+    var out List[Text] = []
+    var i = 0
+    while i < len(a) {
+        if str_list_contains(b, a[i]) {
+            out.push(a[i])
+        }
+        i += 1
+    }
+    out
+}
+
+/// Phase 1: Trigraph replacement (strictly gated on `opts.trigraphs`) + CRLF normalization.
+pub pure fn apply_trigraphs(src Text, enabled Bool) Text {
+    let n = src.len()
+    let tb = text.TextBuilder.new()
+    var i = 0
+    while i < n {
+        let b = src.byte_at(i)
+        if b == 13 {
+            if i + 1 < n && src.byte_at(i + 1) == 10 {
+                i += 1
+                continue
+            }
+            tb.push_byte(10)
+            i += 1
+            continue
+        }
+        if enabled && b == 63 && i + 2 < n && src.byte_at(i + 1) == 63 {
+            let c2 = src.byte_at(i + 2)
+            let rep = match c2 {
+                61 => 35   // ??= -> #
+                47 => 92   // ??/ -> \
+                39 => 94   // ??' -> ^
+                40 => 91   // ??( -> [
+                41 => 93   // ??) -> ]
+                33 => 124  // ??! -> |
+                60 => 123  // ??< -> {
+                62 => 125  // ??> -> }
+                45 => 126  // ??- -> ~
+                _ => 0
+            }
+            if rep != 0 {
+                tb.push_byte(rep)
+                i += 3
+                continue
+            }
+        }
+        tb.push_byte(b)
+        i += 1
+    }
+    tb.finish()
+}
+
+/// Phase 2: Backslash-newline line splicing (preserving physical line indices via a line map).
+pure fn splice_physical_lines(src Text) List[(Text, Int)] {
+    var lines List[(Text, Int)] = []
+    let n = src.len()
+    var i = 0
+    var phys_line = 1
+    var cur = text.TextBuilder.new()
+    var cur_start_line = 1
+    var cur_has_any = false
+
+    while i < n {
+        let b = src.byte_at(i)
+        if b == 92 && i + 1 < n && src.byte_at(i + 1) == 10 {
+            // Splice `\\\n`: join physical lines while advancing `phys_line`
+            i += 2
+            phys_line += 1
+            continue
+        }
+        if b == 10 {
+            lines.push((cur.finish(), cur_start_line))
+            cur = text.TextBuilder.new()
+            phys_line += 1
+            cur_start_line = phys_line
+            cur_has_any = false
+            i += 1
+            continue
+        }
+        if !cur_has_any {
+            cur_start_line = phys_line
+            cur_has_any = true
+        }
+        cur.push_byte(b)
+        i += 1
+    }
+    let tail = cur.finish()
+    if !tail.is_empty() || len(lines) == 0 {
+        lines.push((tail, cur_start_line))
+    }
+    lines
+}
+
+/// Phase 3: Strips `/*...*/` & `//...` comments while respecting string/char/raw-string literals
+/// and strictly enforcing `opts.line_comments` for C89 `-pedantic-errors`.
+pure fn strip_comments(
+    src Text,
+    filename Text,
+    opts options.LangOptions,
+    inout diags options.DiagBag
+) Text {
+    let n = src.len()
+    let tb = text.TextBuilder.new()
+    var i = 0
+    var line = 1
+    var col = 1
+    let allow_raw_str = opts.is_cxx && opts.std_year >= 2011
+
+    while i < n {
+        let b = src.byte_at(i)
+
+        // C++11 raw string literal `R"delim(...)delim"`
+        if allow_raw_str && b == 82 && i + 1 < n && src.byte_at(i + 1) == 34 {
+            let st = i
+            var j = i + 2
+            while j < n && src.byte_at(j) != 40 && src.byte_at(j) != 10 && src.byte_at(j) != 32 {
+                j += 1
+            }
+            if j < n && src.byte_at(j) == 40 {
+                let delim = src[i + 2..j]
+                let end_seq = f"){delim}\""
+                let elen = end_seq.len()
+                j += 1
+                var found = false
+                while j + elen <= n {
+                    if src[j..j + elen] == end_seq {
+                        j += elen
+                        found = true
+                        break
+                    }
+                    if src.byte_at(j) == 10 { line += 1; col = 1 } else { col += 1 }
+                    j += 1
+                }
+                if found {
+                    tb.push(src[st..j])
+                    i = j
+                    continue
+                }
+            }
+        }
+
+        // Numeric literals (skip digit separators like `0b1111'0000U` so `'` is not read as a char literal!)
+        if pp_is_digit(b) && !(i > 0 && pp_is_alnum(src.byte_at(i - 1))) {
+            tb.push_byte(b)
+            i += 1
+            col += 1
+            while i < n {
+                let c = src.byte_at(i)
+                if pp_is_alnum(c) || c == 46 || c == 39 {
+                    tb.push_byte(c)
+                    i += 1
+                    col += 1
+                    if (c == 101 || c == 69 || c == 112 || c == 80) && i < n {
+                        let nx = src.byte_at(i)
+                        if nx == 43 || nx == 45 {
+                            tb.push_byte(nx)
+                            i += 1
+                            col += 1
+                        }
+                    }
+                } else {
+                    break
+                }
+            }
+            continue
+        }
+
+        // String or char literal
+        if b == 34 || b == 39 {
+            let quote = b
+            tb.push_byte(b)
+            i += 1
+            col += 1
+            while i < n {
+                let c = src.byte_at(i)
+                tb.push_byte(c)
+                if c == 92 && i + 1 < n {
+                    i += 1
+                    let c2 = src.byte_at(i)
+                    tb.push_byte(c2)
+                    if c2 == 10 { line += 1; col = 1 } else { col += 2 }
+                    i += 1
+                    continue
+                }
+                if c == 10 { line += 1; col = 1 } else { col += 1 }
+                i += 1
+                if c == quote { break }
+            }
+            continue
+        }
+
+        // Block comment `/* ... */`
+        if b == 47 && i + 1 < n && src.byte_at(i + 1) == 42 {
+            tb.push_byte(32)
+            i += 2
+            col += 2
+            while i < n {
+                if src.byte_at(i) == 42 && i + 1 < n && src.byte_at(i + 1) == 47 {
+                    i += 2
+                    col += 2
+                    break
+                }
+                if src.byte_at(i) == 10 {
+                    tb.push_byte(10)
+                    line += 1
+                    col = 1
+                } else {
+                    col += 1
+                }
+                i += 1
+            }
+            continue
+        }
+
+        // Line comment `// ...` (strictly gated on `opts.line_comments`!)
+        if b == 47 && i + 1 < n && src.byte_at(i + 1) == 47 {
+            if !opts.line_comments {
+                // Classic ISO C89 test: `a //*comment*/ b` is `/` followed by `/*comment*/` (valid even under `-pedantic-errors`!)
+                if i + 2 < n && src.byte_at(i + 2) == 42 {
+                    tb.push_byte(47)
+                    i += 1
+                    col += 1
+                    continue
+                }
+                diags.pedantic_ext(
+                    opts,
+                    "E_C89_LINE_COMMENT",
+                    filename,
+                    line,
+                    col,
+                    "C++ style `//` line comments are not allowed in ISO C89/C90",
+                )
+                if opts.pedantic_errors || opts.is_warning_error("pedantic") {
+                    // Consume to end of line to avoid cascading parser noise
+                    while i < n && src.byte_at(i) != 10 {
+                        i += 1
+                    }
+                    continue
+                }
+            }
+            tb.push_byte(32)
+            i += 2
+            while i < n && src.byte_at(i) != 10 {
+                i += 1
+            }
+            continue
+        }
+
+        tb.push_byte(b)
+        if b == 10 { line += 1; col = 1 } else { col += 1 }
+        i += 1
+    }
+    tb.finish()
+}
+
+/// Tokenizes a logical line into preprocessor tokens (`PpTok`), applying digraphs when `opts.digraphs`.
+pub pure fn lex_pp_tokens(line_src Text, opts options.LangOptions) List[PpTok] {
+    var out List[PpTok] = []
+    let n = line_src.len()
+    var i = 0
+    while i < n {
+        let b = line_src.byte_at(i)
+        if b == 32 || b == 9 {
+            while i < n && (line_src.byte_at(i) == 32 || line_src.byte_at(i) == 9) {
+                i += 1
+            }
+            out.push(PpTok { kind = PP_SPACE, text = " ", hide_set = [] })
+            continue
+        }
+        // C++11 raw string `R"d(...)d"`
+        if opts.is_cxx && opts.std_year >= 2011 && b == 82 && i + 1 < n && line_src.byte_at(i + 1) == 34 {
+            let st = i
+            var j = i + 2
+            while j < n && line_src.byte_at(j) != 40 && line_src.byte_at(j) != 32 {
+                j += 1
+            }
+            if j < n && line_src.byte_at(j) == 40 {
+                let delim = line_src[i + 2..j]
+                let end_seq = f"){delim}\""
+                let elen = end_seq.len()
+                j += 1
+                var found = false
+                while j + elen <= n {
+                    if line_src[j..j + elen] == end_seq {
+                        j += elen
+                        found = true
+                        break
+                    }
+                    j += 1
+                }
+                if found {
+                    out.push(PpTok { kind = PP_STR, text = line_src[st..j], hide_set = [] })
+                    i = j
+                    continue
+                }
+            }
+        }
+        // String / char literal
+        if b == 34 || b == 39 {
+            let st = i
+            let q = b
+            i += 1
+            while i < n {
+                let c = line_src.byte_at(i)
+                if c == 92 && i + 1 < n {
+                    i += 2
+                    continue
+                }
+                i += 1
+                if c == q { break }
+            }
+            let k = if q == 34 { PP_STR } else { PP_CHAR }
+            out.push(PpTok { kind = k, text = line_src[st..i], hide_set = [] })
+            continue
+        }
+        // Identifier
+        if pp_is_alpha(b) {
+            let st = i
+            i += 1
+            while i < n && pp_is_alnum(line_src.byte_at(i)) {
+                i += 1
+            }
+            out.push(PpTok { kind = PP_IDENT, text = line_src[st..i], hide_set = [] })
+            continue
+        }
+        // PP-number (digit or `.digit`)
+        if pp_is_digit(b) || (b == 46 && i + 1 < n && pp_is_digit(line_src.byte_at(i + 1))) {
+            let st = i
+            i += 1
+            while i < n {
+                let c = line_src.byte_at(i)
+                if pp_is_alnum(c) || c == 46 || c == 39 {
+                    if (c == 101 || c == 69 || c == 112 || c == 80) && i + 1 < n {
+                        let nx = line_src.byte_at(i + 1)
+                        if nx == 43 || nx == 45 {
+                            i += 2
+                            continue
+                        }
+                    }
+                    i += 1
+                } else {
+                    break
+                }
+            }
+            out.push(PpTok { kind = PP_NUM, text = line_src[st..i], hide_set = [] })
+            continue
+        }
+        // Digraphs (gated on `opts.digraphs`)
+        if opts.digraphs && i + 3 < n && line_src[i..i + 4] == "%:%:" {
+            out.push(PpTok { kind = PP_PUNCT, text = "##", hide_set = [] })
+            i += 4
+            continue
+        }
+        if opts.digraphs && i + 1 < n {
+            let dg = line_src[i..i + 2]
+            let mapped = match dg {
+                "<:" => "["
+                ":>" => "]"
+                "<%" => "{"
+                "%>" => "}"
+                "%:" => "#"
+                _ => ""
+            }
+            if !mapped.is_empty() {
+                out.push(PpTok { kind = PP_PUNCT, text = mapped, hide_set = [] })
+                i += 2
+                continue
+            }
+        }
+        // Multi-char punctuators (`...`, `##`, `<<=`, `>>=`, `<=>`, `->`, `::`, `==`, `!=`, `<=`, `>=`, `&&`, `||`, etc.)
+        if i + 2 < n {
+            let tri = line_src[i..i + 3]
+            if tri == "..." || tri == "<<=" || tri == ">>=" || (opts.cxx_spaceship && tri == "<=>") {
+                out.push(PpTok { kind = PP_PUNCT, text = tri, hide_set = [] })
+                i += 3
+                continue
+            }
+        }
+        if i + 1 < n {
+            let two = line_src[i..i + 2]
+            if two == "##" || two == "->" || two == "::" || two == "++" || two == "--"
+                || two == "<<" || two == ">>" || two == "<=" || two == ">="
+                || two == "==" || two == "!=" || two == "&&" || two == "||"
+                || two == "+=" || two == "-=" || two == "*=" || two == "/="
+                || two == "%=" || two == "&=" || two == "|=" || two == "^="
+            {
+                out.push(PpTok { kind = PP_PUNCT, text = two, hide_set = [] })
+                i += 2
+                continue
+            }
+        }
+        out.push(PpTok { kind = PP_PUNCT, text = line_src[i..i + 1], hide_set = [] })
+        i += 1
+    }
+    out
+}
+
+pure fn pp_tokens_to_text(toks List[PpTok]) Text {
+    let tb = text.TextBuilder.new()
+    var i = 0
+    while i < len(toks) {
+        tb.push(toks[i].text)
+        i += 1
+    }
+    tb.finish()
+}
+
+pure fn trim_pp_spaces(toks List[PpTok]) List[PpTok] {
+    var lo = 0
+    var hi = len(toks)
+    while lo < hi && toks[lo].kind == PP_SPACE { lo += 1 }
+    while hi > lo && toks[hi - 1].kind == PP_SPACE { hi -= 1 }
+    var out List[PpTok] = []
+    var i = lo
+    while i < hi {
+        out.push(toks[i])
+        i += 1
+    }
+    out
+}
+
+/// `#` stringification operator per ISO C 6.10.3.2.
+pure fn stringify_tokens(toks List[PpTok]) PpTok {
+    let trimmed = trim_pp_spaces(toks)
+    let tb = text.TextBuilder.new()
+    tb.push("\"")
+    var prev_space = false
+    var i = 0
+    while i < len(trimmed) {
+        let t = trimmed[i]
+        if t.kind == PP_SPACE {
+            if !prev_space {
+                tb.push(" ")
+                prev_space = true
+            }
+            i += 1
+            continue
+        }
+        prev_space = false
+        if t.kind == PP_STR || t.kind == PP_CHAR {
+            let s = t.text
+            var j = 0
+            while j < s.len() {
+                let c = s.byte_at(j)
+                if c == 34 || c == 92 {
+                    tb.push_byte(92)
+                }
+                tb.push_byte(c)
+                j += 1
+            }
+        } else {
+            tb.push(t.text)
+        }
+        i += 1
+    }
+    tb.push("\"")
+    PpTok { kind = PP_STR, text = tb.finish(), hide_set = [] }
+}
+
+pure fn find_param_idx(params List[Text], name Text) Int {
+    var i = 0
+    while i < len(params) {
+        if params[i] == name { return i }
+        i += 1
+    }
+    -1
+}
+
+/// Resolves `__VA_OPT__(...)` inside macro body before parameter substitution.
+pure fn apply_va_opt(body List[PpTok], va_nonempty Bool, opts options.LangOptions) List[PpTok] {
+    var out List[PpTok] = []
+    var i = 0
+    let n = len(body)
+    while i < n {
+        if body[i].kind == PP_IDENT && body[i].text == "__VA_OPT__" && opts.c23_va_opt {
+            var j = i + 1
+            while j < n && body[j].kind == PP_SPACE { j += 1 }
+            if j < n && body[j].kind == PP_PUNCT && body[j].text == "(" {
+                j += 1
+                var depth = 1
+                var inner List[PpTok] = []
+                while j < n && depth > 0 {
+                    let t = body[j]
+                    if t.kind == PP_PUNCT && t.text == "(" {
+                        depth += 1
+                        inner.push(t)
+                    } else if t.kind == PP_PUNCT && t.text == ")" {
+                        depth -= 1
+                        if depth > 0 { inner.push(t) }
+                    } else {
+                        inner.push(t)
+                    }
+                    j += 1
+                }
+                if va_nonempty {
+                    var k = 0
+                    while k < len(inner) {
+                        out.push(inner[k])
+                        k += 1
+                    }
+                }
+                i = j
+                continue
+            }
+        }
+        out.push(body[i])
+        i += 1
+    }
+    out
+}
+
+/// Substitutes parameters, `#` stringification, and `##` token pasting for a function-like macro.
+pure fn subst_macro_body(
+    m PpMacro,
+    raw_args List[List[PpTok]],
+    exp_args List[List[PpTok]],
+    va_raw List[PpTok],
+    va_exp List[PpTok],
+    opts options.LangOptions
+) List[PpTok] {
+    let va_nonempty = len(trim_pp_spaces(va_raw)) > 0
+    let body = apply_va_opt(m.body, va_nonempty, opts)
+    var out List[PpTok] = []
+    let n = len(body)
+    var i = 0
+
+    while i < n {
+        let t = body[i]
+
+        // GNU `, ## __VA_ARGS__` comma elision when variadic arg list is empty
+        if t.kind == PP_PUNCT && t.text == "," && m.is_variadic {
+            var j = i + 1
+            while j < n && body[j].kind == PP_SPACE { j += 1 }
+            if j < n && body[j].kind == PP_PUNCT && body[j].text == "##" {
+                var k = j + 1
+                while k < n && body[k].kind == PP_SPACE { k += 1 }
+                if k < n && body[k].kind == PP_IDENT && body[k].text == m.va_param {
+                    if va_nonempty {
+                        out.push(t)
+                        var vi = 0
+                        while vi < len(va_exp) {
+                            out.push(va_exp[vi])
+                            vi += 1
+                        }
+                    }
+                    i = k + 1
+                    continue
+                }
+            }
+        }
+
+        // Stringification `# param`
+        if t.kind == PP_PUNCT && t.text == "#" {
+            var j = i + 1
+            while j < n && body[j].kind == PP_SPACE { j += 1 }
+            if j < n && body[j].kind == PP_IDENT {
+                let pn = body[j].text
+                if m.is_variadic && pn == m.va_param {
+                    out.push(stringify_tokens(va_raw))
+                    i = j + 1
+                    continue
+                }
+                let pidx = find_param_idx(m.params, pn)
+                if pidx >= 0 && pidx < len(raw_args) {
+                    out.push(stringify_tokens(raw_args[pidx]))
+                    i = j + 1
+                    continue
+                }
+            }
+        }
+
+        // Token pasting `##`: mark rhs raw substitution, then paste in pass 2
+        if t.kind == PP_IDENT {
+            // Check whether adjacent to `##` (either before or after) -> use unexpanded arg per ISO C!
+            var adj_paste = false
+            var p = i - 1
+            while p >= 0 && body[p].kind == PP_SPACE { p -= 1 }
+            if p >= 0 && body[p].kind == PP_PUNCT && body[p].text == "##" { adj_paste = true }
+            var q = i + 1
+            while q < n && body[q].kind == PP_SPACE { q += 1 }
+            if q < n && body[q].kind == PP_PUNCT && body[q].text == "##" { adj_paste = true }
+
+            if m.is_variadic && t.text == m.va_param {
+                let chosen = if adj_paste { va_raw } else { va_exp }
+                var k = 0
+                while k < len(chosen) {
+                    out.push(chosen[k])
+                    k += 1
+                }
+                i += 1
+                continue
+            }
+            let pidx = find_param_idx(m.params, t.text)
+            if pidx >= 0 && pidx < len(exp_args) {
+                let chosen = if adj_paste { raw_args[pidx] } else { exp_args[pidx] }
+                var k = 0
+                while k < len(chosen) {
+                    out.push(chosen[k])
+                    k += 1
+                }
+                i += 1
+                continue
+            }
+        }
+        out.push(t)
+        i += 1
+    }
+
+    // Pass 2: Execute `##` token pasting cleanly
+    var pasted List[PpTok] = []
+    var pi = 0
+    let pn = len(out)
+    while pi < pn {
+        if out[pi].kind == PP_PUNCT && out[pi].text == "##" {
+            // Pop trailing spaces from `pasted`
+            while len(pasted) > 0 && pasted[len(pasted) - 1].kind == PP_SPACE {
+                discard pasted.pop()
+            }
+            pi += 1
+            while pi < pn && out[pi].kind == PP_SPACE {
+                pi += 1
+            }
+            if len(pasted) > 0 && pi < pn {
+                let lhs = pasted[len(pasted) - 1]
+                discard pasted.pop()
+                let rhs = out[pi]
+                let combined_text = f"{lhs.text}{rhs.text}"
+                let relexed = lex_pp_tokens(combined_text, opts)
+                let merged_hs = hide_set_intersect(lhs.hide_set, rhs.hide_set)
+                var ri = 0
+                while ri < len(relexed) {
+                    var nt = relexed[ri]
+                    nt.hide_set = merged_hs
+                    pasted.push(nt)
+                    ri += 1
+                }
+                pi += 1
+                continue
+            }
+            continue
+        }
+        pasted.push(out[pi])
+        pi += 1
+    }
+    pasted
+}
