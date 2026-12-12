@@ -1,0 +1,209 @@
+// sema/checker_stmt.taut — Statement, VLA, Switch Range & Local Declaration Checking
+
+import std.collections
+import layout
+import options
+import front
+
+pure fn deduce_array_or_auto_type(
+    inout cu CheckedUnit,
+    raw_ast_ty Int,
+    resolved_ty Int,
+    init_expr Int,
+    init_ty Int
+) Int {
+    if raw_ast_ty >= 0 && raw_ast_ty < len(cu.unit.types)
+        && cu.unit.types[raw_ast_ty].kind == front.AstTypeKind.Auto
+        && init_expr >= 0
+    {
+        return cu.decay_type(init_ty)
+    }
+    let rt = cu.type_of(resolved_ty)
+    if rt.kind == SemaTypeKind.Array && rt.array_len < 0 && init_expr >= 0 {
+        let ie = cu.unit.exprs[init_expr]
+        if ie.kind == front.ExprKind.StrLit {
+            return cu.make_array(rt.inner, ie.text_val.len() + 1)
+        }
+        if ie.kind == front.ExprKind.InitList {
+            // Compute highest designated or sequential index
+            var max_idx = 0
+            var cur_idx = 0
+            var ii = 0
+            while ii < len(ie.init_elems) {
+                let el = ie.init_elems[ii]
+                if len(el.desigs) > 0 && !el.desigs[0].is_field {
+                    match eval_const_int(cu, el.desigs[0].idx_expr, collections.Map[Text, Int].new()) {
+                        Some(idx_v) => { cur_idx = idx_v }
+                        None => {}
+                    }
+                    if el.desigs[0].idx_hi_expr >= 0 {
+                        match eval_const_int(cu, el.desigs[0].idx_hi_expr, collections.Map[Text, Int].new()) {
+                            Some(hi_v) => {
+                                if hi_v > cur_idx { cur_idx = hi_v }
+                            }
+                            None => {}
+                        }
+                    }
+                }
+                if cur_idx + 1 > max_idx { max_idx = cur_idx + 1 }
+                cur_idx += 1
+                ii += 1
+            }
+            return cu.make_array(rt.inner, max_idx)
+        }
+    }
+    resolved_ty
+}
+
+pure fn check_stmt(inout cu CheckedUnit, inout ctx CheckCtx, stmt_id Int) {
+    if stmt_id < 0 || stmt_id >= len(cu.unit.stmts) { return }
+    let s = cu.unit.stmts[stmt_id]
+    match s.kind {
+        front.StmtKind.Empty | front.StmtKind.Break | front.StmtKind.Continue | front.StmtKind.Goto => {}
+        front.StmtKind.IndirectGoto => {
+            discard check_expr(cu, ctx, s.expr_a)
+        }
+        front.StmtKind.Expr => {
+            discard check_expr(cu, ctx, s.expr_a)
+        }
+        front.StmtKind.Block => {
+            ctx_push(ctx)
+            var i = 0
+            while i < len(s.stmts) {
+                check_stmt(cu, ctx, s.stmts[i])
+                i += 1
+            }
+            ctx_pop(ctx, cu)
+        }
+        front.StmtKind.VarDecl => {
+            var di = 0
+            while di < len(s.decls) {
+                let d = s.decls[di]
+                var vty = resolve_ast_type(cu, d.type_id)
+                let vt_check = cu.type_of(vty)
+                if vt_check.vla_len_expr >= 0 {
+                    if !cu.opts.vla {
+                        cu.diags.pedantic_ext(
+                            cu.opts,
+                            "E_C99_VLA",
+                            s.file,
+                            s.line,
+                            s.col,
+                            "variable-length arrays (VLA) require C99",
+                        )
+                    }
+                    discard check_expr(cu, ctx, vt_check.vla_len_expr)
+                }
+                var init_ty = vty
+                if d.init_expr >= 0 {
+                    init_ty = check_expr(cu, ctx, d.init_expr)
+                }
+                vty = deduce_array_or_auto_type(cu, d.type_id, vty, d.init_expr, init_ty)
+                cu.local_var_types.set(f"{stmt_id}:{di}", vty)
+                var has_cv = false
+                var cv = 0
+                if (d.is_const || d.is_constexpr) && d.init_expr >= 0 {
+                    match eval_const_int(cu, d.init_expr, ctx_local_consts(ctx)) {
+                        Some(v) => {
+                            has_cv = true
+                            cv = v
+                        }
+                        None => {}
+                    }
+                }
+                ctx_define(
+                    ctx,
+                    d.name,
+                    LocalVarInfo {
+                        type_id = vty,
+                        is_const = d.is_const || d.is_constexpr,
+                        has_cval = has_cv,
+                        cval = cv,
+                        used = d.is_unused,
+                        name = d.name,
+                        file = s.file,
+                        line = s.line,
+                        col = s.col,
+                    },
+                )
+                di += 1
+            }
+        }
+        front.StmtKind.If => {
+            discard check_expr(cu, ctx, s.expr_a)
+            check_stmt(cu, ctx, s.stmt_a)
+            if s.stmt_b >= 0 { check_stmt(cu, ctx, s.stmt_b) }
+        }
+        front.StmtKind.While | front.StmtKind.DoWhile | front.StmtKind.Switch => {
+            discard check_expr(cu, ctx, s.expr_a)
+            check_stmt(cu, ctx, s.stmt_a)
+        }
+        front.StmtKind.For => {
+            ctx_push(ctx)
+            if s.stmt_a >= 0 { check_stmt(cu, ctx, s.stmt_a) }
+            if s.expr_a >= 0 { discard check_expr(cu, ctx, s.expr_a) }
+            if s.expr_b >= 0 { discard check_expr(cu, ctx, s.expr_b) }
+            if s.expr_c >= 0 { discard check_expr(cu, ctx, s.expr_c) }
+            check_stmt(cu, ctx, s.stmt_b)
+            ctx_pop(ctx, cu)
+        }
+        front.StmtKind.Case => {
+            discard check_expr(cu, ctx, s.expr_a)
+            if s.expr_b >= 0 { discard check_expr(cu, ctx, s.expr_b) }
+            check_stmt(cu, ctx, s.stmt_a)
+        }
+        front.StmtKind.Default | front.StmtKind.Label => {
+            check_stmt(cu, ctx, s.stmt_a)
+        }
+        front.StmtKind.Return => {
+            if s.expr_a >= 0 {
+                discard check_expr(cu, ctx, s.expr_a)
+            }
+        }
+        front.StmtKind.StaticAssert => {
+            match eval_const_int(cu, s.expr_a, ctx_local_consts(ctx)) {
+                Some(v) => {
+                    if v == 0 {
+                        let m = if s.label_name.is_empty() { "static assertion failed" } else { f"static assertion failed: {s.label_name}" }
+                        cu.diags.error("E_STATIC_ASSERT", s.file, s.line, s.col, m)
+                    }
+                }
+                None => {
+                    cu.diags.error(
+                        "E_STATIC_ASSERT",
+                        s.file,
+                        s.line,
+                        s.col,
+                        "`static_assert` condition is not an integer constant expression"
+                    )
+                }
+            }
+        }
+        front.StmtKind.TryCatch => {
+            check_stmt(cu, ctx, s.stmt_a)
+            if s.stmt_b >= 0 {
+                ctx_push(ctx)
+                if !s.label_name.is_empty() {
+                    let cty = if s.catch_type_id >= 0 { resolve_ast_type(cu, s.catch_type_id) } else { cu.ty_int }
+                    ctx_define(
+                        ctx,
+                        s.label_name,
+                        LocalVarInfo {
+                            type_id = cty,
+                            is_const = false,
+                            has_cval = false,
+                            cval = 0,
+                            used = true,
+                            name = s.label_name,
+                            file = s.file,
+                            line = s.line,
+                            col = s.col,
+                        },
+                    )
+                }
+                check_stmt(cu, ctx, s.stmt_b)
+                ctx_pop(ctx, cu)
+            }
+        }
+    }
+}

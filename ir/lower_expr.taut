@@ -220,14 +220,14 @@ pure fn lower_lval_addr(inout lc LowerCtx, expr_id Int) Int {
             match lc.cu.global_by_name.get(ql) {
                 Some(gid) => {
                     let sym = lc.cu.globals[gid].mangled_name
-                    return lc_sym_addr(lc, sym)
+                    return lc_global_addr(lc, sym)
                 }
                 None => {}
             }
             match lc.cu.global_by_name.get(e.text_val) {
                 Some(gid) => {
                     let sym = lc.cu.globals[gid].mangled_name
-                    return lc_sym_addr(lc, sym)
+                    return lc_global_addr(lc, sym)
                 }
                 None => {}
             }
@@ -252,7 +252,7 @@ pure fn lower_lval_addr(inout lc LowerCtx, expr_id Int) Int {
             match lc.cu.global_by_name.get(qn) {
                 Some(gid) => {
                     let sym = lc.cu.globals[gid].mangled_name
-                    return lc_sym_addr(lc, sym)
+                    return lc_global_addr(lc, sym)
                 }
                 None => {}
             }
@@ -329,112 +329,6 @@ pure fn join_scopes_ir(scopes List[Text], name Text) Text {
         i += 1
     }
     f"{out}{name}"
-}
-
-/// Zero-initializes a local slot and applies scalar, string, C++ constructor, or designated `{...}` initializers!
-pure fn lower_local_init(inout lc LowerCtx, slot Int, ty_id Int, init_expr Int) {
-    let t = lc.cu.type_of(ty_id)
-    let e = lc.cu.unit.exprs[init_expr]
-
-    // C++ direct constructor call `Point p(3, 4);`
-    if e.kind == front.ExprKind.InitList && e.op == "ctor" && t.rec_id >= 0 {
-        let rec = lc.cu.records[t.rec_id]
-        if rec.ctor_fn_id >= 0 {
-            var cargs List[Int] = []
-            var ci = 0
-            while ci < len(e.init_elems) {
-                cargs.push(e.init_elems[ci].value)
-                ci += 1
-            }
-            discard lower_direct_fn_call(lc, rec.ctor_fn_id, slot, cargs)
-            return
-        }
-    }
-
-    if e.kind == front.ExprKind.StrLit && t.kind == sema.SemaTypeKind.Array {
-        let zero = lc_const_i64(lc, 0)
-        var ms = make_ir_inst(0, IrOp.Memset, IrTy.Void)
-        ms.a0 = slot; ms.a1 = zero; ms.int_val = t.size
-        discard lc_emit(lc, ms)
-        let sym = lc_intern_str(lc, e.text_val)
-        let src_p = lc_sym_addr(lc, sym)
-        let copy_len = if e.text_val.len() + 1 <= t.size { e.text_val.len() + 1 } else { t.size }
-        var mc = make_ir_inst(0, IrOp.Memcpy, IrTy.Void)
-        mc.a0 = slot; mc.a1 = src_p; mc.int_val = copy_len
-        discard lc_emit(lc, mc)
-        return
-    }
-
-    if e.kind == front.ExprKind.InitList {
-        // Zero-fill entire aggregate / array first (ISO C 6.7.9p21!)
-        if t.size > 0 {
-            let zero = lc_const_i64(lc, 0)
-            var ms = make_ir_inst(0, IrOp.Memset, IrTy.Void)
-            ms.a0 = slot; ms.a1 = zero; ms.int_val = t.size
-            discard lc_emit(lc, ms)
-        }
-        if t.kind == sema.SemaTypeKind.Array {
-            let elem_ty = t.inner
-            let elem_sz = lc.cu.type_of(elem_ty).size
-            var cur_idx = 0
-            var i = 0
-            while i < len(e.init_elems) {
-                let ie = e.init_elems[i]
-                if len(ie.desigs) > 0 && !ie.desigs[0].is_field {
-                    match sema.eval_const_int(lc.cu, ie.desigs[0].idx_expr, collections.Map[Text, Int].new()) {
-                        Some(iv) => { cur_idx = iv }
-                        None => {}
-                    }
-                }
-                let dst = lc_ptr_add_imm(lc, slot, cur_idx * elem_sz)
-                lower_local_init(lc, dst, elem_ty, ie.value)
-                cur_idx += 1
-                i += 1
-            }
-            return
-        }
-        if (t.kind == sema.SemaTypeKind.Struct || t.kind == sema.SemaTypeKind.Union) && t.rec_id >= 0 {
-            let rec = lc.cu.records[t.rec_id]
-            var cur_fi = 0
-            var i = 0
-            while i < len(e.init_elems) {
-                let ie = e.init_elems[i]
-                if len(ie.desigs) > 0 && ie.desigs[0].is_field {
-                    var fk = 0
-                    while fk < len(rec.fields) {
-                        if rec.fields[fk].name == ie.desigs[0].field {
-                            cur_fi = fk
-                            break
-                        }
-                        fk += 1
-                    }
-                }
-                if cur_fi >= 0 && cur_fi < len(rec.fields) {
-                    let f = rec.fields[cur_fi]
-                    if f.is_bitfield && f.bit_width > 0 {
-                        let (vv, vt) = lower_expr(lc, ie.value)
-                        let cv = lower_coerce(lc, vv, vt, f.type_id)
-                        discard write_bitfield(lc, slot, f, cv)
-                    } else {
-                        let dst = lc_ptr_add_imm(lc, slot, f.byte_offset)
-                        lower_local_init(lc, dst, f.type_id, ie.value)
-                    }
-                }
-                cur_fi += 1
-                i += 1
-            }
-            return
-        }
-        // Scalar brace-init `int x = { 42 };`
-        if len(e.init_elems) > 0 {
-            let (vv, vt) = lower_expr(lc, e.init_elems[0].value)
-            lc_store_ty(lc, slot, vv, vt, ty_id)
-        }
-        return
-    }
-
-    let (v, vt) = lower_expr(lc, init_expr)
-    lc_store_ty(lc, slot, v, vt, ty_id)
 }
 
 /// Emits signed integer overflow check (`-fsanitize=undefined` / `-ftrapv` -> `trap 1`, vs `-fwrapv`).
@@ -602,10 +496,32 @@ pure fn lower_expr(inout lc LowerCtx, expr_id Int) (Int, Int) {
             }
             (lc_load_ty(lc, addr, ty_id), ty_id)
         }
-        front.ExprKind.SizeofType | front.ExprKind.SizeofExpr
+        front.ExprKind.SizeofExpr => {
+            // Runtime `sizeof(vla)` for C99 Variable-Length Arrays!
+            if e.a >= 0 && e.a < len(lc.cu.unit.exprs) {
+                let sub = lc.cu.unit.exprs[e.a]
+                if sub.kind == front.ExprKind.Ident {
+                    match lc_lookup_local(lc, sub.text_val) {
+                        Some(sl) if sl.is_vla && sl.vla_size_val >= 0 => {
+                            return (sl.vla_size_val, ty_id)
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let v = sema.eval_const_int(lc.cu, expr_id, collections.Map[Text, Int].new()).unwrap_or(0)
+            (lc_const_i64(lc, v), ty_id)
+        }
+        front.ExprKind.Offsetof | front.ExprKind.SizeofType
             | front.ExprKind.AlignofType | front.ExprKind.AlignofExpr => {
             let v = sema.eval_const_int(lc.cu, expr_id, collections.Map[Text, Int].new()).unwrap_or(0)
             (lc_const_i64(lc, v), ty_id)
+        }
+        front.ExprKind.AddrOfLabel => {
+            match lc.label_tag_syms.get(e.text_val) {
+                Some(tsym) => (lc_sym_addr(lc, tsym), lc.cu.ty_void_ptr)
+                None => (lc_const_i64(lc, 0), lc.cu.ty_void_ptr)
+            }
         }
         front.ExprKind.GenericSel => {
             let sel = lc.cu.generic_selected[expr_id]
@@ -691,8 +607,13 @@ pure fn lower_expr(inout lc LowerCtx, expr_id Int) (Int, Int) {
             lc_br(lc, cond, t_bb, f_bb)
 
             lc.cur_bb = t_bb
-            let (tv, tt) = lower_expr(lc, e.b)
-            if !is_void { lc_store_ty(lc, res_slot, tv, tt, ty_id) }
+            if e.b < 0 {
+                // GNU Elvis `a ?: c`: reuse already-evaluated `cv` (ZERO double side-effects!)
+                if !is_void { lc_store_ty(lc, res_slot, cv, ct, ty_id) }
+            } else {
+                let (tv, tt) = lower_expr(lc, e.b)
+                if !is_void { lc_store_ty(lc, res_slot, tv, tt, ty_id) }
+            }
             lc_jmp(lc, end_bb)
 
             lc.cur_bb = f_bb
@@ -1065,6 +986,16 @@ pure fn lower_compound_op(inout lc LowerCtx, op Text, old_v Int, l_ty Int, rv In
 
 /// Lowers direct calls, C++ member method calls, variadics, C-ABI struct args/returns, and indirect fn-ptr calls.
 pure fn lower_call_expr(inout lc LowerCtx, expr_id Int, e front.ExprNode, ty_id Int) (Int, Int) {
+    // Check C11 `_Atomic` & GNU/Clang `__builtin_*` compiler intrinsics first!
+    if e.a >= 0 && e.a < len(lc.cu.unit.exprs) {
+        let ce0 = lc.cu.unit.exprs[e.a]
+        if ce0.kind == front.ExprKind.Ident {
+            match try_lower_builtin_call(lc, ce0.text_val, e.args, ty_id) {
+                Some(res) => { return res }
+                None => {}
+            }
+        }
+    }
     let target_fid = lc.cu.call_target_fn[expr_id]
     if target_fid >= 0 {
         let sf = lc.cu.funcs[target_fid]
@@ -1119,6 +1050,7 @@ pure fn lower_call_expr(inout lc LowerCtx, expr_id Int, e front.ExprNode, ty_id 
         if r_kty == IrTy.Void { IrTy.Void } else if r_kty == IrTy.F32 || r_kty == IrTy.F64 { r_kty } else { IrTy.I64 }
     )
     ci.a0 = fp_val
+    ci.aux = if lc.cu.type_of(ty_id).is_signed { 1 } else { 0 }
     ci.args = kir_args
     ci.arg_tys = kir_arg_tys
     if r_kty != IrTy.Void { ci.ret_tys = [r_kty] }
@@ -1229,6 +1161,7 @@ pure fn lower_direct_fn_call(
     }
     var call = make_ir_inst(0, IrOp.Call, first_rty)
     call.sym_name = sf.mangled_name
+    call.aux = if lc.cu.type_of(sf.ret_type).is_signed { 1 } else { 0 }
     call.args = kir_args
     call.arg_tys = kir_arg_tys
     call.ret_tys = abi.ret_tys

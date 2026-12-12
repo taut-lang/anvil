@@ -249,3 +249,206 @@ impl StateMachine for PragmaPackStackState {
         }
     }
 }
+
+// =========================================================================
+// 3. Multi-TU Symbol Linkage, Tentative (`-fcommon`) & Weak Resolution (`MultiTuLinkState`)
+//    Models merging symbol contributions across translation units:
+//      winner_rank: 0=None, 1=ExternRef, 2=Common/Weak, 3=StrongDef
+//    Proves duplicate Strong definitions are always rejected and Weak/Common
+//    can never override a Strong definition; fault injection proves detection!
+// =========================================================================
+pub enum LinkEvent {
+    AddExtern
+    AddTentativeCommon
+    AddWeakDef
+    AddStrongDef
+    FaultAcceptDupStrong
+}
+
+pub record MultiTuLinkState {
+    winner_rank        Int  // 0=None, 1=Extern, 2=Weak/Common, 3=Strong
+    strong_count       Int  // number of strong definitions accepted (must stay <= 1)
+    weak_count         Int  // number of weak/common definitions seen (0..=4)
+    dup_strong_allowed Bool // fault flag: set true if duplicate strong accepted
+    where 0 <= self.winner_rank && self.winner_rank <= 3
+    where 0 <= self.strong_count && self.strong_count <= 2
+    where 0 <= self.weak_count && self.weak_count <= 4
+}
+
+pub pure fn init_multitu_link() MultiTuLinkState {
+    MultiTuLinkState { winner_rank = 0, strong_count = 0, weak_count = 0, dup_strong_allowed = false }
+}
+
+pub pure fn multitu_link_safe_events(s MultiTuLinkState) List[LinkEvent] {
+    [AddExtern, AddTentativeCommon, AddWeakDef, AddStrongDef]
+}
+
+pub pure fn multitu_link_fault_events(s MultiTuLinkState) List[LinkEvent] {
+    [AddExtern, AddTentativeCommon, AddWeakDef, AddStrongDef, FaultAcceptDupStrong]
+}
+
+pub pure fn inv_multitu_link_sound(s MultiTuLinkState) Bool {
+    !s.dup_strong_allowed
+        && s.strong_count <= 1
+        && (s.strong_count == 0 || s.winner_rank == 3)
+        && (s.weak_count == 0 || s.winner_rank >= 2)
+}
+
+@verify.model_check(
+    name = "multitu_linkage_safe",
+    init = init_multitu_link,
+    events = multitu_link_safe_events,
+    invariants = [inv_multitu_link_sound],
+    max_states = 256
+)
+@verify.model_check(
+    name = "multitu_linkage_fault_dup_strong",
+    baseline = multitu_linkage_safe,
+    fault_action = FaultAcceptDupStrong,
+    init = init_multitu_link,
+    events = multitu_link_fault_events,
+    invariants = [inv_multitu_link_sound],
+    expect_violation = "inv_multitu_link_sound",
+    max_states = 256
+)
+impl StateMachine for MultiTuLinkState {
+    type Event = LinkEvent
+    type Rejection = ProtoReject
+
+    pub pure fn step(self, ev LinkEvent) Result[MultiTuLinkState, ProtoReject] {
+        match ev {
+            AddExtern => {
+                let nr = if self.winner_rank < 1 { 1 } else { self.winner_rank }
+                Ok(MultiTuLinkState { ..self, winner_rank = nr })
+            }
+            AddTentativeCommon | AddWeakDef => {
+                if self.weak_count < 4 {
+                    let nr = if self.winner_rank < 2 { 2 } else { self.winner_rank }
+                    Ok(MultiTuLinkState { ..self, winner_rank = nr, weak_count = self.weak_count + 1 })
+                } else {
+                    Err(Disabled)
+                }
+            }
+            AddStrongDef => {
+                if self.strong_count == 0 {
+                    Ok(MultiTuLinkState { ..self, winner_rank = 3, strong_count = 1 })
+                } else {
+                    Err(Disabled)
+                }
+            }
+            FaultAcceptDupStrong => {
+                if self.strong_count == 1 {
+                    Ok(MultiTuLinkState { ..self, strong_count = 2, dup_strong_allowed = true })
+                } else {
+                    Err(Disabled)
+                }
+            }
+        }
+    }
+}
+
+// =========================================================================
+// 4. C11 `_Atomic` CAS Loop & Release-Acquire Protocol (`AtomicCasProtoState`)
+//    Models lock-free CAS RMW (`atomic_fetch_xor` / `atomic_compare_exchange_strong`):
+//    reader loads `observed`, concurrent writer may bump `mem_val`, and CAS commits
+//    ONLY when `observed == mem_val` (otherwise updates `observed` & retries).
+//    Fault injection (`FaultBlindStoreOverwrite`) proves lost-update detection!
+// =========================================================================
+pub enum AtomicEvent {
+    LoadObserved
+    ConcurrentBump
+    CasAttempt
+    FaultBlindStoreOverwrite
+}
+
+pub record AtomicCasProtoState {
+    mem_val     Int  // true atomic cell value (0..=4)
+    observed    Int  // thread-local expected snapshot (-1=unloaded, 0..=4)
+    updates     Int  // total committed updates (0..=4)
+    lost_update Bool // fault flag if stale write clobbered concurrent bump
+    where 0 <= self.mem_val && self.mem_val <= 4
+    where -1 <= self.observed && self.observed <= 4
+    where 0 <= self.updates && self.updates <= 4
+}
+
+pub pure fn init_atomic_cas() AtomicCasProtoState {
+    AtomicCasProtoState { mem_val = 0, observed = -1, updates = 0, lost_update = false }
+}
+
+pub pure fn atomic_cas_safe_events(s AtomicCasProtoState) List[AtomicEvent] {
+    [LoadObserved, ConcurrentBump, CasAttempt]
+}
+
+pub pure fn atomic_cas_fault_events(s AtomicCasProtoState) List[AtomicEvent] {
+    [LoadObserved, ConcurrentBump, CasAttempt, FaultBlindStoreOverwrite]
+}
+
+pub pure fn inv_atomic_cas_linearizable(s AtomicCasProtoState) Bool {
+    !s.lost_update && s.mem_val == s.updates && s.observed <= s.mem_val
+}
+
+@verify.model_check(
+    name = "c11_atomic_cas_safe",
+    init = init_atomic_cas,
+    events = atomic_cas_safe_events,
+    invariants = [inv_atomic_cas_linearizable],
+    max_states = 256
+)
+@verify.model_check(
+    name = "c11_atomic_cas_fault_lost_update",
+    baseline = c11_atomic_cas_safe,
+    fault_action = FaultBlindStoreOverwrite,
+    init = init_atomic_cas,
+    events = atomic_cas_fault_events,
+    invariants = [inv_atomic_cas_linearizable],
+    expect_violation = "inv_atomic_cas_linearizable",
+    max_states = 256
+)
+impl StateMachine for AtomicCasProtoState {
+    type Event = AtomicEvent
+    type Rejection = ProtoReject
+
+    pub pure fn step(self, ev AtomicEvent) Result[AtomicCasProtoState, ProtoReject] {
+        match ev {
+            LoadObserved => {
+                Ok(AtomicCasProtoState { ..self, observed = self.mem_val })
+            }
+            ConcurrentBump => {
+                if self.mem_val < 4 && self.updates < 4 {
+                    Ok(AtomicCasProtoState { ..self, mem_val = self.mem_val + 1, updates = self.updates + 1 })
+                } else {
+                    Err(Disabled)
+                }
+            }
+            CasAttempt => {
+                if self.observed >= 0 && self.mem_val < 4 && self.updates < 4 {
+                    if self.observed == self.mem_val {
+                        Ok(AtomicCasProtoState {
+                                mem_val = self.mem_val + 1,
+                                observed = -1,
+                                updates = self.updates + 1,
+                                lost_update = false,
+                        })
+                    } else {
+                        // CAS failed: reload `*expected = actual` cleanly for retry!
+                        Ok(AtomicCasProtoState { ..self, observed = self.mem_val })
+                    }
+                } else {
+                    Err(Disabled)
+                }
+            }
+            FaultBlindStoreOverwrite => {
+                if self.observed >= 0 && self.observed < self.mem_val && self.updates < 4 {
+                    Ok(AtomicCasProtoState {
+                            mem_val = self.observed + 1,
+                            observed = -1,
+                            updates = self.updates + 1,
+                            lost_update = true,
+                    })
+                } else {
+                    Err(Disabled)
+                }
+            }
+        }
+    }
+}

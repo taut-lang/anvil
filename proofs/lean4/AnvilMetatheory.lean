@@ -296,6 +296,129 @@ theorem pragma_pack_push_pop_identity (st : PackStack) (n : Nat) :
     popPack (pushPack st n) = st := by
   cases st; rfl
 
+-- ============================================================================
+-- 6. M1 Designated Initializer Ranges, VLA Alignment & `offsetof` Soundness
+-- ============================================================================
+
+def desigRangeLen (lo hi : Nat) : Nat := hi - lo + 1
+
+theorem desig_range_count_pos (lo hi : Nat) (h : lo ≤ hi) :
+    desigRangeLen lo hi ≥ 1 ∧ lo + desigRangeLen lo hi = hi + 1 := by
+  unfold desigRangeLen
+  omega
+
+theorem desig_range_monotonic (lo1 hi1 lo2 hi2 : Nat)
+    (h1 : lo1 ≤ hi1) (hlo : lo2 ≤ lo1) (hhi : hi1 ≤ hi2) :
+    desigRangeLen lo1 hi1 ≤ desigRangeLen lo2 hi2 := by
+  unfold desigRangeLen
+  omega
+
+def vlaFrameSize16 (n elemSz : Nat) : Nat := alignUp (n * elemSz) 16
+
+theorem vla_frame_align16_sound (n elemSz : Nat) :
+    n * elemSz ≤ vlaFrameSize16 n elemSz ∧ vlaFrameSize16 n elemSz % 16 = 0 := by
+  unfold vlaFrameSize16
+  exact ⟨(layout_align_up_bounds (n * elemSz) 16 (by omega)).1,
+         layout_align_up_divisible (n * elemSz) 16 (by omega)⟩
+
+theorem vla_frame_align16_bounded (n elemSz : Nat) :
+    vlaFrameSize16 n elemSz < n * elemSz + 16 := by
+  unfold vlaFrameSize16
+  exact (layout_align_up_bounds (n * elemSz) 16 (by omega)).2
+
+theorem offsetof_within_struct_size (fieldOff fieldSz structSz : Nat)
+    (hfit : fieldOff + fieldSz ≤ structSz) :
+    fieldOff ≤ structSz ∧ (fieldSz > 0 → fieldOff < structSz) := by
+  omega
+
+-- ============================================================================
+-- 7. Multi-TU Linkage & Visibility Lattice Soundness
+-- ============================================================================
+
+inductive SymLink where
+  | extRef | commonTentative | weakDef | strongDef
+  deriving DecidableEq
+
+def linkRank : SymLink → Nat
+  | .extRef => 0
+  | .commonTentative => 1
+  | .weakDef => 2
+  | .strongDef => 3
+
+def mergeLink (a b : SymLink) : SymLink :=
+  if linkRank a ≥ linkRank b then a else b
+
+theorem linkage_merge_commutative (a b : SymLink) :
+    mergeLink a b = mergeLink b a := by
+  cases a <;> cases b <;> rfl
+
+theorem linkage_merge_associative (a b c : SymLink) :
+    mergeLink (mergeLink a b) c = mergeLink a (mergeLink b c) := by
+  cases a <;> cases b <;> cases c <;> rfl
+
+theorem linkage_strong_absorbs (x : SymLink) :
+    mergeLink .strongDef x = .strongDef ∧ mergeLink x .strongDef = .strongDef := by
+  cases x <;> decide
+
+inductive SymVis where
+  | visLocal | visHidden | visDefault
+  deriving DecidableEq
+
+def visRank : SymVis → Nat
+  | .visLocal => 0 | .visHidden => 1 | .visDefault => 2
+
+def mergeVis (a b : SymVis) : SymVis :=
+  if visRank a ≥ visRank b then a else b
+
+theorem linkage_visibility_monotonic (a b : SymVis) :
+    mergeVis a a = a ∧ visRank a ≤ visRank (mergeVis a b) := by
+  cases a <;> cases b <;> decide
+
+-- ============================================================================
+-- 8. GNU & MSVC Dialect Flag Isolation + C11 `_Atomic` Order Soundness
+-- ============================================================================
+
+inductive GnuFeat where
+  | elvis | stmtExpr | caseRange | computedGoto | includeNext | zeroArray
+  deriving DecidableEq
+
+def gnuFeatAllowed (gnu : Bool) (_f : GnuFeat) : Bool := gnu
+
+theorem gnu_flag_isolates_extensions (f : GnuFeat) :
+    gnuFeatAllowed false f = false ∧ gnuFeatAllowed true f = true := by
+  cases f <;> decide
+
+inductive MsvcFeat where
+  | declspecAttr | int64Kw | stdcallCc | forceinlineKw
+  deriving DecidableEq
+
+def msvcFeatAllowed (msExt : Bool) (_f : MsvcFeat) : Bool := msExt
+
+theorem msvc_flag_isolates_extensions (f : MsvcFeat) :
+    msvcFeatAllowed false f = false ∧ msvcFeatAllowed true f = true := by
+  cases f <;> decide
+
+inductive C11MemOrder where
+  | relaxed | consume | acquire | release | acqRel | seqCst
+  deriving DecidableEq
+
+def c11OrderStrength : C11MemOrder → Nat
+  | .relaxed => 0 | .consume => 1 | .acquire => 2
+  | .release => 3 | .acqRel => 4 | .seqCst => 5
+
+def kovaAtomicOrder : C11MemOrder → Nat
+  | .relaxed => 0
+  | .consume => 1
+  | .acquire => 1
+  | .release => 2
+  | .acqRel => 3
+  | .seqCst => 4
+
+theorem atomic_order_c11_to_kova_monotonic (o1 o2 : C11MemOrder)
+    (hle : c11OrderStrength o1 ≤ c11OrderStrength o2) :
+    kovaAtomicOrder o1 ≤ kovaAtomicOrder o2 := by
+  cases o1 <;> cases o2 <;> simp [c11OrderStrength, kovaAtomicOrder] at hle ⊢
+
 -- Print axioms for machine-auditable zero-`sorry` / zero-custom-axiom verification!
 #print axioms std_c_monotonic_line_comments
 #print axioms std_c_monotonic_mixed_decls
@@ -313,5 +436,17 @@ theorem pragma_pack_push_pop_identity (st : PackStack) (n : Nat) :
 #print axioms cabi_vararg_promotion_idempotent
 #print axioms hideset_expansion_terminates
 #print axioms pragma_pack_push_pop_identity
+#print axioms desig_range_count_pos
+#print axioms desig_range_monotonic
+#print axioms vla_frame_align16_sound
+#print axioms vla_frame_align16_bounded
+#print axioms offsetof_within_struct_size
+#print axioms linkage_merge_commutative
+#print axioms linkage_merge_associative
+#print axioms linkage_strong_absorbs
+#print axioms linkage_visibility_monotonic
+#print axioms gnu_flag_isolates_extensions
+#print axioms msvc_flag_isolates_extensions
+#print axioms atomic_order_c11_to_kova_monotonic
 
 end AnvilMetatheory

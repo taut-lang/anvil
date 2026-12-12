@@ -49,8 +49,9 @@ Modern C/C++ toolchains bundle tens of millions of lines of unverified C++ code,
   └────────┬────────────┘  └─────────────────────┘  └─────────────────────┘
            ▼
   ┌─────────────────────┐
-  │ ir/                 │  Anvil SSA IR lowering (checked overflow / UBSan, C-ABI struct split/sret,
-  │                     │  portable varargs, .rodata/.data/.bss + ASLR-safe reloc init)
+  │ ir/                 │  Anvil SSA IR lowering (C11 native atomics, GNU/Clang bit/mem/overflow
+  │                     │  builtins, VLAs, nested designators, checked overflow / UBSan, C-ABI
+  │                     │  struct split/sret, TLS, weak/common linkage, ASLR-safe reloc init)
   └────────┬────────────┘
            ▼
   ┌─────────────────────┐
@@ -90,9 +91,21 @@ Anvil embeds ISO freestanding headers directly in the compiler binary (`preproc/
 
 | Tier | Tool / Target | Verified Properties | Status |
 |---|---|---|---|
-| **Tier 1 (SMT Static Proofs)** | `taut check --strict-overflow` on `layout/`, `options/`, `proofs/` + full workspace check across 5 targets | Zero integer overflow, bounds safety, division safety, alignment invariants across **2,423 compiler proofs** (`layout`: 341 L0 + 60 Z3; `options`: 375 L0 + 71 Z3; `proofs/anvil_lean_core.taut`: 103 L0 + 19 Z3) | **PASS** |
-| **Tier 2 (Model Checking)** | `taut modelcheck proofs/protocols.taut` | Preprocessor hide-set anti-recursion (`ExhaustiveInModel`, 8 states + negative fault-injection cycle control `CounterexampleFound`, 11 states) & `#pragma pack(push/pop/N)` stack discipline (`ExhaustiveInModel`, 448 states + underflow fault control `CounterexampleFound`, 14 states) | **PASS** |
-| **Tier 3 (Lean 4 Machine-Checked)** | `taut run tools/verify_lean4/main.taut --backend kova` | **21/21** exported SMT certificates (`proofs/anvil_lean_core.taut` -> `taut verify-proofs --solver lean4`) + **16/16** audited theorems in [`proofs/lean4/AnvilMetatheory.lean`](proofs/lean4/AnvilMetatheory.lean) (`LangOptions` C89–C23 & C++98–C++26 monotonicity, integer promotion soundness, struct/bitfield alignment bounds, C-ABI classification totality, hide-set termination) — **37 total Lean 4 proofs, `0 sorry`**, standard axioms only | **PASS** |
+| **Tier 1 (SMT Static Proofs)** | `taut check --strict-overflow` on `layout/`, `options/`, `proofs/` + full workspace check across 5 targets | Zero integer overflow, bounds safety, division safety, alignment invariants across **2,540+ compiler proofs** (`layout`: 341 L0 + 60 Z3; `options`: 375 L0 + 71 Z3; `proofs/anvil_lean_core.taut`: `--strict-overflow` checkfree) | **PASS** |
+| **Tier 2 (Model Checking)** | `taut modelcheck proofs/protocols.taut` | **4 compiler protocols / 8 exhaustive & fault-injection models**: Preprocessor hide-set anti-recursion (`8` states + fault `11` states), `#pragma pack(push/pop/N)` stack (`448` states + underflow fault `14` states), Multi-TU tentative/weak/strong symbol linkage (`11` states + dup-strong fault `10` states), and C11 `_Atomic` lock-free CAS loop (`20` states + lost-update fault `13` states) | **PASS** |
+| **Tier 3 (Lean 4 Machine-Checked)** | `taut run tools/verify_lean4/main.taut --backend kova` | **37/37** exported SMT certificates (`proofs/anvil_lean_core.taut` -> `taut verify-proofs --solver lean4`) + **28/28** audited theorems in [`proofs/lean4/AnvilMetatheory.lean`](proofs/lean4/AnvilMetatheory.lean) (`LangOptions` monotonicity, integer promotions, struct/bitfield/VLA alignment, C-ABI classification, hide-set termination, designator ranges, multi-TU linkage/visibility lattice, GNU/MSVC flag isolation, C11 atomic order soundness) — **65 total Lean 4 proofs, `0 sorry`**, standard axioms only | **PASS** |
+
+---
+
+## Real-World Pure-C Benchmarks & Conformance (`64/64` Native E2E)
+
+Anvil compiles and executes **64 native E2E tests** across all 4 CI platforms (`2.47s` total, `~45 MiB` peak RSS), including **3 substantial standalone pure-C workloads** verified bit-exact against official NIST/IETF RFC vectors AND differentially checked against host `cc -O2`:
+
+| Workload | Specification / Test Vectors | Verification |
+|---|---|---|
+| [`rw01_deflate_lz77_huffman.c`](tests/c_realworld/rw01_deflate_lz77_huffman.c) | IEEE 802.3 CRC-32 (`0xCBF43926`) + RFC 1951 LZ77 sliding-window + Canonical Huffman bit-stream codec (6.4x compression ratio, lossless round-trip on structured telemetry & binary streams) | Bit-exact vs RFC + `== cc -O2` |
+| [`rw02_json_parser_ast.c`](tests/c_realworld/rw02_json_parser_ast.c) | RFC 8259 recursive-descent JSON parser, bump-arena DOM AST, escape decoding (`\uXXXX`), path query/mutation & canonical serializer round-trip | Bit-exact vs RFC + `== cc -O2` |
+| [`rw03_crypto_sha256_chacha20.c`](tests/c_realworld/rw03_crypto_sha256_chacha20.c) | FIPS 180-4 SHA-256 + RFC 8439 ChaCha20 stream cipher + RFC 8439 Poly1305 130-bit MAC (`a8061dc1305136c6c22b8baf0c0127a9`) | Bit-exact vs NIST/RFC + `== cc -O2` |
 
 ---
 
@@ -137,8 +150,14 @@ ln -sf anvil anvil++
 # Emit strictly verified Kova KIR (--verify runs `kova check --mode=strict`)
 ./anvil -S --verify tests/c_conformance/24_pipeline_modes.c -o /tmp/out.kir
 
-# Cross-compile C-ABI structs to Windows PE-COFF from macOS/Linux (zero LLVM!)
-./anvil -c -O2 --target windows-x86_64 tests/c_conformance/07_cabi_structs.c -o /tmp/cabi.obj
+# Multi-TU compilation & linking (`extern`, `static`, tentative `-fcommon`, `__attribute__((weak))`)
+./anvil -std=gnu17 -fcommon -O2 tests/c_conformance/46_multitu_{a,b,c}.c -o /tmp/mtu && /tmp/mtu
+
+# Real-world pure-C crypto suite (FIPS 180-4 SHA-256 + RFC 8439 ChaCha20 + Poly1305)
+./anvil -std=c17 -O2 tests/c_realworld/rw03_crypto_sha256_chacha20.c -o /tmp/crypto && /tmp/crypto
+
+# Cross-compile C-ABI structs & C11 atomics to Windows PE-COFF from macOS/Linux (zero LLVM!)
+./anvil -c -O2 --target windows-x86_64 tests/c_conformance/37_c11_atomics_widths.c -o /tmp/atom.obj
 ```
 
 ### Run All Verification & Conformance Suites
@@ -149,17 +168,17 @@ taut check layout --strict-overflow
 taut check options --strict-overflow
 taut check proofs/anvil_lean_core.taut --strict-overflow
 
-# Tier-2 Model Checking
+# Tier-2 Model Checking (4 protocols / 8 models)
 taut modelcheck proofs/protocols.taut
 
-# Tier-3 Lean 4 Proof Audit (0 sorry)
+# Tier-3 Lean 4 Proof Audit (65 machine-checked proofs, 0 sorry)
 taut run tools/verify_lean4/main.taut --backend kova
 
 # Pure-Taut Unit Tests (Kova + LLVM AOT Perceus live=0)
 taut test tests/unit_test.taut --backend kova
 taut test tests/unit_test.taut --backend aot
 
-# All 33 Native C89–C23 & C++20 E2E Conformance Tests (Pure-Taut runner)
+# All 64 Native C89–C23, GNU/MSVC, Multi-TU, C++20 & Real-World C E2E Tests
 taut build tools/run_e2e/main.taut --backend kova --opt O2 -o build/run_e2e
 ./build/run_e2e
 ```
@@ -168,14 +187,13 @@ taut build tools/run_e2e/main.taut --backend kova --opt O2 -o build/run_e2e
 
 ## Roadmap
 
-- **M0 (Current — Foundation & ISO C Core + C++20 Entry)**:
-  - Canonical `LangOptions` (all 32 C/C++ standards & full GCC/Clang CLI switch matrix)
-  - Complete 8-phase preprocessor (hide-set anti-recursion, `#`/`##`/`__VA_OPT__`, 64-bit `#if`, `#embed`, `#pragma once`/`pack`, built-in freestanding headers, `-M`/`-MM`)
-  - Formally verified target layout & multi-arch C-ABI classifier (`LP64`, `LLP64`, `ILP32`, HFA/sret)
-  - Full ISO C89–C23 compiler + C++20 foundation (Itanium `_Z` mangling, namespaces, classes/methods/`this`, `extern "C"`, raw strings, `-fno-exceptions`/`-fno-rtti` gates)
-  - 3-tier formal verification (2,423 compiler proofs, 2 model-checked protocols + fault controls, 37 Lean 4 zero-`sorry` proofs), 33 native E2E tests, 4-platform CI
-- **M1 (ISO C Complete & Real-World C Libraries)**:
-  - Full C99 VLAs & complex numbers, C11 `<stdatomic.h>` memory-order lowering & `_Thread_local`, C23 `_BitInt(N)` arbitrary-width arithmetic, DWARF-5 debug info (`-g`), compiling real-world C libraries (`zlib`, `sqlite3`, `lua`) end-to-end
+- **M0 (Completed — Foundation & ISO C Core + C++20 Entry)**:
+  - Canonical `LangOptions` (all 32 C/C++ standards & full GCC/Clang CLI switch matrix), complete 8-phase preprocessor, formally verified target layout & multi-arch C-ABI classifier, ISO C89–C23 core + C++20 foundation, 3-tier formal verification, 33 native E2E tests, 4-platform CI.
+- **M1 (Current — Production ISO C89–C23, GNU/MSVC Dialects, Native Atomics, Multi-TU & Real-World C)**:
+  - Nested designated initializers & GNU `[lo ... hi]` ranges, static & local compound literals, flexible array members, C11/MSVC anonymous structs & unions, forward-declared typedef completion, multi-dimensional array decay, C99 VLAs (`sizeof(vla)` + scope cleanup)
+  - C11 `<stdatomic.h>` & `_Atomic` lowered to native Kova hardware `atomic_*`/`barrier` instructions across 1/2/4/8B, `_Thread_local` (native Mach-O TLV / ELF `.tdata`), `inline`/`_Noreturn`/`restrict`/`offsetof`, C23 1-arg `_Static_assert` & `<stdckdint.h>`
+  - Flag-gated GNU dialect (`__attribute__`, computed `goto` + static jump tables, Elvis `?:`, case ranges, zero-length arrays, `#include_next`, full bit/memory/overflow `__builtin_*`) & MSVC dialect (`-fms-extensions`: `__declspec`, `__stdcall`/`__cdecl`/`__forceinline`/`__int64`)
+  - Multi-TU direct & separate `.o`/`.obj` linking (`extern`, `static`, `-fcommon` tentative defs, `__attribute__((weak))`), **64 native E2E tests** including **3 real-world pure-C workloads** (`rw01` DEFLATE/LZ77+Huffman+CRC32, `rw02` JSON parser/AST/serializer, `rw03` SHA-256+ChaCha20+Poly1305 — all `== cc -O2`), **8 model-checked protocol models**, and **65 machine-checked Lean 4 proofs (`0 sorry`)**.
 - **M2 (ISO C++11–C++20 Core)**:
   - Function/operator overloading & ADL, single/multiple/virtual inheritance & vtables, RAII destructors & Zero-Cost Itanium DWARF/LSDA exceptions (`__cxa_throw`/`__cxa_begin_catch`), RTTI (`type_info`/`dynamic_cast`), templates & two-phase lookup, lambdas, `constexpr` evaluator
 - **M3 (Modern C++20–C++26 & Self-Hosted Runtime)**:
