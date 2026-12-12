@@ -1,0 +1,257 @@
+// ir/anvil_ir.taut — Typed SSA-Friendly Anvil Intermediate Representation (Anvil IR)
+//
+// Sits between `sema.CheckedUnit` and `backend/kova/kir_emit.taut`:
+//   - Typed scalar & float operations (`I8`/`I16`/`I32`/`I64`/`F32`/`F64`/`Ptr`/`Void`)
+//   - Multi-return C-ABI signatures (`ret_tys`, `RetVal`) for 16B struct pairs & AAPCS64 HFA
+//   - Static `.rodata` / `.data` / `.bss` globals with symbolic relocations
+//   - Explicit `Switch`, `Trap` (UBSan / `-ftrapv`), `CallIndirect` (function pointers & `qsort`),
+//     and `Memcpy`/`Memset` aggregate operations
+
+import std.ffi
+import layout
+
+@ffi.repr(UInt8)
+@derive(FromRepr, Name)
+pub enum IrTy {
+    Void = 0
+    I8 = 1
+    I16 = 2
+    I32 = 3
+    I64 = 4
+    F32 = 5
+    F64 = 6
+    Ptr = 7
+}
+
+@ffi.repr(UInt8)
+@derive(FromRepr, Name)
+pub enum IrOp {
+    Nop = 0
+    ConstInt = 1
+    ConstFloat = 2   // int_val = IEEE-754 bits, res_ty = F32 or F64
+    SymAddr = 3      // sym_name -> I64 address
+    Param = 4        // int_val = param index
+    Alloca = 5       // int_val = byte size, aux = align -> I64 address
+    PtrAdd = 6       // a0 + a1 (i64)
+    PtrAddImm = 7    // a0 + int_val (i64)
+    Load = 8         // addr=a0, aux=byte_width (1/2/4/8), int_val=is_signed, res_ty=I64/F32/F64
+    Store = 9        // addr=a0, val=a1, aux=byte_width (1/2/4/8)
+    Memcpy = 10      // dst=a0, src=a1, int_val=byte_len
+    Memset = 11      // dst=a0, byte_val=a1, int_val=byte_len
+
+    // Integer arithmetic & bitwise (all operate in I64)
+    Add = 12
+    Sub = 13
+    Mul = 14
+    SDiv = 15
+    UDiv = 16
+    SRem = 17
+    URem = 18
+    Neg = 19
+    BitAnd = 20
+    BitOr = 21
+    BitXor = 22
+    Shl = 23
+    AShr = 24
+    LShr = 25
+    BitNot = 26
+    LogicNot = 27
+
+    // Integer comparisons (result is I64 0/1)
+    CmpEq = 28
+    CmpNe = 29
+    CmpSlt = 30
+    CmpSle = 31
+    CmpSgt = 32
+    CmpSge = 33
+    CmpUlt = 34
+    CmpUle = 35
+    CmpUgt = 36
+    CmpUge = 37
+
+    // IEEE-754 floating-point ops (`F32` / `F64`)
+    FAdd = 38
+    FSub = 39
+    FMul = 40
+    FDiv = 41
+    FNeg = 42
+    FCmpEq = 43
+    FCmpNe = 44
+    FCmpLt = 45
+    FCmpLe = 46
+    FCmpGt = 47
+    FCmpGe = 48
+    Sitofp = 49      // i64 -> f64 (or f32)
+    Uitofp = 50      // u64 -> f64 (or f32)
+    Fptosi = 51      // f64/f32 -> i64
+    Fptoui = 52      // f64/f32 -> u64
+    Fext = 53        // f32 -> f64
+    Ftrunc = 54      // f64 -> f32
+
+    // Calls & multi-return extraction
+    Call = 55        // sym_name, args, arg_tys, ret_tys
+    CallIndirect = 56 // a0=fn_ptr, args, arg_tys, ret_tys
+    RetVal = 57      // a0=call_inst_id, int_val=ret_slot_index
+
+    // Terminators
+    Jump = 58        // a0=target_bb
+    Branch = 59      // a0=cond_i64, a1=true_bb, aux=false_bb
+    Switch = 60      // a0=val_i64, a1=default_bb, sw_vals, sw_bbs
+    Ret = 61         // args = 0..N return values
+    Trap = 62        // int_val = trap code
+    Unreachable = 63
+}
+
+pub pure fn ir_op_is_terminator(op IrOp) Bool {
+    match op {
+        IrOp.Jump | IrOp.Branch | IrOp.Switch | IrOp.Ret | IrOp.Trap | IrOp.Unreachable => true
+        _ => false
+    }
+}
+
+pub record IrInst {
+    id       Int
+    op       IrOp
+    res_ty   IrTy
+    a0       Int
+    a1       Int
+    aux      Int
+    int_val  Int
+    sym_name Text
+    args     List[Int]
+    arg_tys  List[IrTy]
+    ret_tys  List[IrTy]
+    sw_vals  List[Int]
+    sw_bbs   List[Int]
+}
+
+pub record IrBlock {
+    id    Int
+    insts List[Int]
+}
+
+pub record IrFunc {
+    name              Text
+    param_tys         List[IrTy]
+    ret_tys           List[IrTy]
+    fixed_param_count Int // -1 = non-variadic; >= 0 = C variadic extern
+    is_extern         Bool
+    is_local          Bool
+    is_hidden         Bool
+    is_ctor           Bool
+    blocks            List[IrBlock]
+    insts             List[IrInst]
+}
+
+pub record IrGlobalReloc {
+    byte_off Int
+    sym_name Text
+    addend   Int
+}
+
+pub const GLOBAL_RODATA Int = 0
+pub const GLOBAL_DATA   Int = 1
+pub const GLOBAL_BSS    Int = 2
+
+pub record IrGlobal {
+    name      Text
+    kind      Int
+    size      Int
+    align     Int
+    data      Bytes
+    is_local  Bool
+    is_hidden Bool
+    is_common Bool
+    relocs    List[IrGlobalReloc]
+}
+
+pub record IrModule {
+    name            Text
+    target          layout.TargetSpec
+    emit_data_reloc Bool
+    globals         List[IrGlobal]
+    funcs           List[IrFunc]
+    externs         List[IrFunc]
+}
+
+pub pure fn make_ir_inst(id Int, op IrOp, res_ty IrTy) IrInst {
+    IrInst {
+        id,
+        op,
+        res_ty,
+        a0 = -1,
+        a1 = -1,
+        aux = 0,
+        int_val = 0,
+        sym_name = "",
+        args = [],
+        arg_tys = [],
+        ret_tys = [],
+        sw_vals = [],
+        sw_bbs = [],
+    }
+}
+
+impl IrFunc {
+    pub pure fn new_def(name Text, param_tys List[IrTy], ret_tys List[IrTy]) IrFunc {
+        IrFunc {
+            name,
+            param_tys,
+            ret_tys,
+            fixed_param_count = -1,
+            is_extern = false,
+            is_local = false,
+            is_hidden = false,
+            is_ctor = false,
+            blocks = [IrBlock { id = 0, insts = [] }],
+            insts = [],
+        }
+    }
+
+    pub pure fn new_extern(
+        name Text,
+        param_tys List[IrTy],
+        ret_tys List[IrTy],
+        fixed_param_count Int
+    ) IrFunc {
+        IrFunc {
+            name,
+            param_tys,
+            ret_tys,
+            fixed_param_count,
+            is_extern = true,
+            is_local = false,
+            is_hidden = false,
+            is_ctor = false,
+            blocks = [],
+            insts = [],
+        }
+    }
+
+    pub pure fn add_block(inout self) Int {
+        let id = len(self.blocks)
+        self.blocks.push(IrBlock { id, insts = [] })
+        id
+    }
+
+    pub pure fn emit_in(inout self, bb Int, ins_in IrInst) Int {
+        let id = len(self.insts)
+        var ins = ins_in
+        ins.id = id
+        self.insts.push(ins)
+        if bb >= 0 && bb < len(self.blocks) {
+            var b = self.blocks[bb]
+            b.insts.push(id)
+            self.blocks[bb] = b
+        }
+        id
+    }
+
+    pub pure fn block_terminated(self, bb Int) Bool {
+        if bb < 0 || bb >= len(self.blocks) { return true }
+        let bi = self.blocks[bb].insts
+        if len(bi) == 0 { return false }
+        let last_id = bi[len(bi) - 1]
+        ir_op_is_terminator(self.insts[last_id].op)
+    }
+}

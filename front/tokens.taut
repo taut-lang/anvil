@@ -1,0 +1,927 @@
+// front/tokens.taut — LangOptions-Driven ISO C (C89–C23) & C++ (C++98–C++26) Lexer
+//
+// Strictly honors `options.LangOptions`:
+//   - Keyword tables gated by standard (`bool`/`nullptr`/`constexpr`/`typeof`/`static_assert`/C11/C23/C++)
+//   - Binary literals (`0b...`) & digit separators (`1'000`) gated by `opts.c23_binary_lit`/`opts.c23_digit_sep`
+//   - Phase 6 adjacent string literal concatenation (`"a" "b"` -> `"ab"`)
+//   - Preprocessor `# line "file"` linemarkers & `__anvil_pragma_pack(...)` tokens
+
+import std.ffi
+import std.text
+import options
+
+@ffi.repr(UInt8)
+@derive(FromRepr, Name)
+pub enum TokKind {
+    Eof = 0
+    Ident = 1
+    IntLit = 2
+    FloatLit = 3
+    CharLit = 4
+    StrLit = 5
+    PragmaPack = 6
+
+    // Punctuators & Operators
+    LParen = 10
+    RParen = 11
+    LBrace = 12
+    RBrace = 13
+    LBracket = 14
+    RBracket = 15
+    Semi = 16
+    Comma = 17
+    Dot = 18
+    Arrow = 19
+    Ellipsis = 20
+    Colon = 21
+    ColonColon = 22
+    QMark = 23
+
+    Plus = 24
+    Minus = 25
+    Star = 26
+    Slash = 27
+    Percent = 28
+    Amp = 29
+    Pipe = 30
+    Caret = 31
+    Tilde = 32
+    Bang = 33
+    Assign = 34
+    Lt = 35
+    Gt = 36
+
+    PlusPlus = 37
+    MinusMinus = 38
+    Shl = 39
+    Shr = 40
+    Le = 41
+    Ge = 42
+    Eq = 43
+    Ne = 44
+    AmpAmp = 45
+    PipePipe = 46
+    PlusEq = 47
+    MinusEq = 48
+    StarEq = 49
+    SlashEq = 50
+    PercentEq = 51
+    AmpEq = 52
+    PipeEq = 53
+    CaretEq = 54
+    ShlEq = 55
+    ShrEq = 56
+    Spaceship = 57
+
+    // C89 Core Keywords
+    KwAuto = 70
+    KwBreak = 71
+    KwCase = 72
+    KwChar = 73
+    KwConst = 74
+    KwContinue = 75
+    KwDefault = 76
+    KwDo = 77
+    KwDouble = 78
+    KwElse = 79
+    KwEnum = 80
+    KwExtern = 81
+    KwFloat = 82
+    KwFor = 83
+    KwGoto = 84
+    KwIf = 85
+    KwInt = 86
+    KwLong = 87
+    KwRegister = 88
+    KwReturn = 89
+    KwShort = 90
+    KwSigned = 91
+    KwSizeof = 92
+    KwStatic = 93
+    KwStruct = 94
+    KwSwitch = 95
+    KwTypedef = 96
+    KwUnion = 97
+    KwUnsigned = 98
+    KwVoid = 99
+    KwVolatile = 100
+    KwWhile = 101
+
+    // C99 / C11 / C23 Keywords
+    KwInline = 102
+    KwRestrict = 103
+    KwBool = 104
+    KwTrue = 105
+    KwFalse = 106
+    KwNullptr = 107
+    KwConstexpr = 108
+    KwAlignas = 109
+    KwAlignof = 110
+    KwAtomic = 111
+    KwGeneric = 112
+    KwNoreturn = 113
+    KwStaticAssert = 114
+    KwThreadLocal = 115
+    KwTypeof = 116
+    KwTypeofUnqual = 117
+    KwBitInt = 118
+
+    // C++ Keywords
+    KwNamespace = 130
+    KwClass = 131
+    KwPublic = 132
+    KwPrivate = 133
+    KwProtected = 134
+    KwThis = 135
+    KwNew = 136
+    KwDelete = 137
+    KwTry = 138
+    KwCatch = 139
+    KwThrow = 140
+    KwTypeid = 141
+    KwUsing = 142
+    KwTemplate = 143
+    KwTypename = 144
+    KwVirtual = 145
+    KwNoexcept = 146
+    KwOperator = 147
+    KwExplicit = 148
+    KwMutable = 149
+    KwDecltype = 150
+    KwStaticCast = 151
+    KwReinterpretCast = 152
+    KwConstCast = 153
+    KwDynamicCast = 154
+}
+
+pub const INT_SUF_NONE  Int = 0
+pub const INT_SUF_LONG  Int = 1
+pub const INT_SUF_LLONG Int = 2
+
+pub record Token {
+    kind        TokKind
+    text        Text
+    int_val     Int
+    is_unsigned Bool
+    int_suf     Int
+    float_bits  Int
+    is_f32      Bool
+    file        Text
+    line        Int
+    col         Int
+}
+
+pure fn lx_is_digit(b Int) Bool { b >= 48 && b <= 57 }
+pure fn lx_is_alpha(b Int) Bool { (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b == 36 }
+pure fn lx_is_alnum(b Int) Bool { lx_is_alpha(b) || lx_is_digit(b) }
+
+pure fn lx_hex_val(b Int) Int {
+    if b >= 48 && b <= 57 { b - 48 }
+    else if b >= 65 && b <= 70 { b - 55 }
+    else if b >= 97 && b <= 102 { b - 87 }
+    else { -1 }
+}
+
+pure fn classify_keyword(s Text, opts options.LangOptions) TokKind {
+    // C89 keywords (always active)
+    match s {
+        "auto" => { return TokKind.KwAuto }
+        "break" => { return TokKind.KwBreak }
+        "case" => { return TokKind.KwCase }
+        "char" => { return TokKind.KwChar }
+        "const" | "__const" | "__const__" => { return TokKind.KwConst }
+        "continue" => { return TokKind.KwContinue }
+        "default" => { return TokKind.KwDefault }
+        "do" => { return TokKind.KwDo }
+        "double" => { return TokKind.KwDouble }
+        "else" => { return TokKind.KwElse }
+        "enum" => { return TokKind.KwEnum }
+        "extern" => { return TokKind.KwExtern }
+        "float" => { return TokKind.KwFloat }
+        "for" => { return TokKind.KwFor }
+        "goto" => { return TokKind.KwGoto }
+        "if" => { return TokKind.KwIf }
+        "int" => { return TokKind.KwInt }
+        "long" => { return TokKind.KwLong }
+        "register" => { return TokKind.KwRegister }
+        "return" => { return TokKind.KwReturn }
+        "short" => { return TokKind.KwShort }
+        "signed" | "__signed" | "__signed__" => { return TokKind.KwSigned }
+        "sizeof" => { return TokKind.KwSizeof }
+        "static" => { return TokKind.KwStatic }
+        "struct" => { return TokKind.KwStruct }
+        "switch" => { return TokKind.KwSwitch }
+        "typedef" => { return TokKind.KwTypedef }
+        "union" => { return TokKind.KwUnion }
+        "unsigned" => { return TokKind.KwUnsigned }
+        "void" => { return TokKind.KwVoid }
+        "volatile" | "__volatile" | "__volatile__" => { return TokKind.KwVolatile }
+        "while" => { return TokKind.KwWhile }
+        "__inline" | "__inline__" => { return TokKind.KwInline }
+        "__restrict" | "__restrict__" => { return TokKind.KwRestrict }
+        "__typeof" | "__typeof__" => { return TokKind.KwTypeof }
+        "__alignof" | "__alignof__" => { return TokKind.KwAlignof }
+        _ => {}
+    }
+
+    // C99+ keywords
+    if opts.is_cxx || opts.std_year >= 1999 || opts.gnu_keywords {
+        if s == "inline" { return TokKind.KwInline }
+    }
+    if !opts.is_cxx && opts.std_year >= 1999 {
+        if s == "restrict" { return TokKind.KwRestrict }
+        if s == "_Bool" { return TokKind.KwBool }
+    }
+    // Always allow `_Bool` in C mode even in gnu89
+    if !opts.is_cxx && s == "_Bool" {
+        return TokKind.KwBool
+    }
+
+    // C11+ `_Keyword` spellings
+    if !opts.is_cxx && (opts.std_year >= 2011 || opts.gnu_extensions) {
+        match s {
+            "_Alignas" => { return TokKind.KwAlignas }
+            "_Alignof" => { return TokKind.KwAlignof }
+            "_Atomic" => { return TokKind.KwAtomic }
+            "_Generic" => { return TokKind.KwGeneric }
+            "_Noreturn" => { return TokKind.KwNoreturn }
+            "_Static_assert" => { return TokKind.KwStaticAssert }
+            "_Thread_local" => { return TokKind.KwThreadLocal }
+            _ => {}
+        }
+    }
+
+    // Standard-gated C23 / C++ keywords driven strictly by `LangOptions`!
+    if opts.bool_keyword {
+        if s == "bool" { return TokKind.KwBool }
+        if s == "true" { return TokKind.KwTrue }
+        if s == "false" { return TokKind.KwFalse }
+    }
+    if opts.nullptr_keyword && s == "nullptr" {
+        return TokKind.KwNullptr
+    }
+    if opts.constexpr_keyword && s == "constexpr" {
+        return TokKind.KwConstexpr
+    }
+    if opts.typeof_keyword {
+        if s == "typeof" { return TokKind.KwTypeof }
+        if s == "typeof_unqual" { return TokKind.KwTypeofUnqual }
+    }
+    if opts.static_assert_kw && s == "static_assert" {
+        return TokKind.KwStaticAssert
+    }
+    if opts.c23_bitint && s == "_BitInt" {
+        return TokKind.KwBitInt
+    }
+    if (opts.is_cxx && opts.std_year >= 2011) || (!opts.is_cxx && opts.std_year >= 2023) {
+        if s == "alignas" { return TokKind.KwAlignas }
+        if s == "alignof" { return TokKind.KwAlignof }
+        if s == "thread_local" { return TokKind.KwThreadLocal }
+    }
+
+    // C++ exclusive keywords
+    if opts.is_cxx {
+        match s {
+            "namespace" => { return TokKind.KwNamespace }
+            "class" => { return TokKind.KwClass }
+            "public" => { return TokKind.KwPublic }
+            "private" => { return TokKind.KwPrivate }
+            "protected" => { return TokKind.KwProtected }
+            "this" => { return TokKind.KwThis }
+            "new" => { return TokKind.KwNew }
+            "delete" => { return TokKind.KwDelete }
+            "try" => { return TokKind.KwTry }
+            "catch" => { return TokKind.KwCatch }
+            "throw" => { return TokKind.KwThrow }
+            "typeid" => { return TokKind.KwTypeid }
+            "using" => { return TokKind.KwUsing }
+            "template" => { return TokKind.KwTemplate }
+            "typename" => { return TokKind.KwTypename }
+            "virtual" => { return TokKind.KwVirtual }
+            "noexcept" => { return TokKind.KwNoexcept }
+            "operator" => { return TokKind.KwOperator }
+            "explicit" => { return TokKind.KwExplicit }
+            "mutable" => { return TokKind.KwMutable }
+            "decltype" => { return TokKind.KwDecltype }
+            "static_cast" => { return TokKind.KwStaticCast }
+            "reinterpret_cast" => { return TokKind.KwReinterpretCast }
+            "const_cast" => { return TokKind.KwConstCast }
+            "dynamic_cast" => { return TokKind.KwDynamicCast }
+            _ => {}
+        }
+    }
+
+    TokKind.Ident
+}
+
+pure fn decode_escape_byte(s Text, inout i Int) Int {
+    let n = s.len()
+    if i >= n { return 0 }
+    let ch = s.byte_at(i)
+    i += 1
+    match ch {
+        110 => 10 // \n
+        114 => 13 // \r
+        116 => 9  // \t
+        97 => 7   // \a
+        98 => 8   // \b
+        102 => 12 // \f
+        118 => 11 // \v
+        92 => 92  // \\
+        39 => 39  // \'
+        34 => 34  // \"
+        63 => 63  // \?
+        120 => {  // \xHH
+            var acc = 0
+            while i < n {
+                let d = lx_hex_val(s.byte_at(i))
+                if d >= 0 {
+                    acc = (acc * 16 + d) & 255
+                    i += 1
+                } else {
+                    break
+                }
+            }
+            acc
+        }
+        _ => {
+            if ch >= 48 && ch <= 55 {
+                var acc = ch - 48
+                var cnt = 0
+                while i < n && cnt < 2 {
+                    let d = s.byte_at(i)
+                    if d >= 48 && d <= 55 {
+                        acc = acc * 8 + (d - 48)
+                        i += 1
+                        cnt += 1
+                    } else {
+                        break
+                    }
+                }
+                acc & 255
+            } else {
+                ch
+            }
+        }
+    }
+}
+
+pure fn unescape_c_string(raw Text) Text {
+    let tb = text.TextBuilder.new()
+    let n = raw.len()
+    var i = 0
+    while i < n {
+        let c = raw.byte_at(i)
+        if c == 92 && i + 1 < n {
+            i += 1
+            let b = decode_escape_byte(raw, i)
+            tb.push_byte(b)
+        } else {
+            tb.push_byte(c)
+            i += 1
+        }
+    }
+    tb.finish()
+}
+
+pure fn parse_num_token(
+    raw Text,
+    file Text,
+    line Int,
+    col Int,
+    opts options.LangOptions,
+    inout diags options.DiagBag
+) Token {
+    let n = raw.len()
+    // Check digit separators
+    var has_sep = false
+    var is_float = false
+    var is_hex = n >= 2 && raw.byte_at(0) == 48 && (raw.byte_at(1) == 120 || raw.byte_at(1) == 88)
+    var is_bin = n >= 2 && raw.byte_at(0) == 48 && (raw.byte_at(1) == 98 || raw.byte_at(1) == 66)
+
+    var i = 0
+    while i < n {
+        let c = raw.byte_at(i)
+        if c == 39 { has_sep = true }
+        if c == 46 { is_float = true }
+        if !is_hex && (c == 101 || c == 69) { is_float = true }
+        if is_hex && (c == 112 || c == 80) { is_float = true }
+        i += 1
+    }
+    if is_bin && !opts.c23_binary_lit {
+        diags.pedantic_ext(
+            opts,
+            "E_BINARY_LIT",
+            file,
+            line,
+            col,
+            "binary integer literals (`0b...`) require C23 or C++14"
+        )
+    }
+    if has_sep && !opts.c23_digit_sep {
+        diags.pedantic_ext(opts, "E_DIGIT_SEP", file, line, col, "digit separators (`'`) require C23 or C++14")
+    }
+
+    if is_float {
+        // Strip digit separators & trailing f/F/l/L suffix
+        let tb = text.TextBuilder.new()
+        var is_f32 = false
+        var j = 0
+        while j < n {
+            let c = raw.byte_at(j)
+            if c == 39 {
+                j += 1
+                continue
+            }
+            if j == n - 1 && (c == 102 || c == 70) {
+                is_f32 = true
+                break
+            }
+            if j == n - 1 && (c == 108 || c == 76) {
+                break
+            }
+            tb.push_byte(c)
+            j += 1
+        }
+        let clean = tb.finish()
+        let bits = if is_f32 {
+            match Float32.parse(clean) {
+                Ok(v) => v.to_bits() as Int
+                Err(_) => 0
+            }
+        } else {
+            match Float.parse(clean) {
+                Ok(v) => v.to_bits()
+                Err(_) => 0
+            }
+        }
+        return Token {
+            kind = TokKind.FloatLit,
+            text = clean,
+            int_val = 0,
+            is_unsigned = false,
+            int_suf = INT_SUF_NONE,
+            float_bits = bits,
+            is_f32,
+            file,
+            line,
+            col,
+        }
+    }
+
+    // Integer literal
+    var base = 10
+    var pos = 0
+    if is_hex {
+        base = 16
+        pos = 2
+    } else if is_bin {
+        base = 2
+        pos = 2
+    } else if n >= 2 && raw.byte_at(0) == 48 && (lx_is_digit(raw.byte_at(1)) || raw.byte_at(1) == 39) {
+        base = 8
+        pos = 1
+    }
+    var acc = 0
+    var is_u = false
+    var l_cnt = 0
+    while pos < n {
+        let c = raw.byte_at(pos)
+        if c == 39 {
+            pos += 1
+            continue
+        }
+        if c == 117 || c == 85 {
+            is_u = true
+            pos += 1
+            continue
+        }
+        if c == 108 || c == 76 {
+            l_cnt += 1
+            pos += 1
+            continue
+        }
+        if c == 119 || c == 87 || (!is_hex && (c == 98 || c == 66)) {
+            pos += 1
+            continue
+        }
+        let d = lx_hex_val(c)
+        if d >= 0 && d < base {
+            acc = acc.wrapping_mul(base).wrapping_add(d)
+        }
+        pos += 1
+    }
+    let suf = if l_cnt >= 2 { INT_SUF_LLONG } else if l_cnt == 1 { INT_SUF_LONG } else { INT_SUF_NONE }
+    Token {
+        kind = TokKind.IntLit,
+        text = raw,
+        int_val = acc,
+        is_unsigned = is_u,
+        int_suf = suf,
+        float_bits = 0,
+        is_f32 = false,
+        file,
+        line,
+        col,
+    }
+}
+
+/// Lexes preprocessed C/C++ text into a token stream with adjacent string concatenation (Phase 6).
+pub pure fn lex_c_tokens(
+    src Text,
+    initial_file Text,
+    opts options.LangOptions,
+    inout diags options.DiagBag
+) List[Token] {
+    var out List[Token] = []
+    let n = src.len()
+    var i = 0
+    var file = initial_file
+    var line = 1
+    var col = 1
+
+    while i < n {
+        let b = src.byte_at(i)
+
+        // Whitespace
+        if b == 32 || b == 9 || b == 13 {
+            i += 1
+            col += 1
+            continue
+        }
+        if b == 10 {
+            i += 1
+            line += 1
+            col = 1
+            continue
+        }
+
+        // Preprocessor linemarker `# <line> "<file>"`
+        if b == 35 && col == 1 {
+            i += 1
+            while i < n && (src.byte_at(i) == 32 || src.byte_at(i) == 9) { i += 1 }
+            let nst = i
+            while i < n && lx_is_digit(src.byte_at(i)) { i += 1 }
+            if i > nst {
+                var ln = 0
+                var k = nst
+                while k < i {
+                    ln = ln * 10 + (src.byte_at(k) - 48)
+                    k += 1
+                }
+                line = ln
+            }
+            while i < n && src.byte_at(i) != 10 && src.byte_at(i) != 34 { i += 1 }
+            if i < n && src.byte_at(i) == 34 {
+                i += 1
+                let fst = i
+                while i < n && src.byte_at(i) != 34 && src.byte_at(i) != 10 { i += 1 }
+                file = src[fst..i]
+            }
+            while i < n && src.byte_at(i) != 10 { i += 1 }
+            if i < n && src.byte_at(i) == 10 { i += 1 }
+            col = 1
+            continue
+        }
+
+        // C++11 Raw String `R"delim(...)delim"`
+        if opts.is_cxx && opts.std_year >= 2011 && b == 82 && i + 1 < n && src.byte_at(i + 1) == 34 {
+            let start_col = col
+            var j = i + 2
+            while j < n && src.byte_at(j) != 40 && src.byte_at(j) != 10 { j += 1 }
+            if j < n && src.byte_at(j) == 40 {
+                let delim = src[i + 2..j]
+                let end_seq = f"){delim}\""
+                let elen = end_seq.len()
+                let content_st = j + 1
+                j = content_st
+                var found = false
+                while j + elen <= n {
+                    if src[j..j + elen] == end_seq {
+                        let content = src[content_st..j]
+                        out.push(Token {
+                                kind = TokKind.StrLit,
+                                text = content,
+                                int_val = 0,
+                                is_unsigned = false,
+                                int_suf = 0,
+                                float_bits = 0,
+                                is_f32 = false,
+                                file,
+                                line,
+                                col = start_col,
+                        })
+                        j += elen
+                        found = true
+                        break
+                    }
+                    if src.byte_at(j) == 10 { line += 1; col = 1 } else { col += 1 }
+                    j += 1
+                }
+                if found {
+                    i = j
+                    continue
+                }
+            }
+        }
+
+        // String literal (including L/u/U/u8 prefix)
+        if b == 34
+            || ((b == 76 || b == 117 || b == 85) && i + 1 < n && src.byte_at(i + 1) == 34)
+            || (b == 117 && i + 2 < n && src.byte_at(i + 1) == 56 && src.byte_at(i + 2) == 34)
+        {
+            let start_col = col
+            while i < n && src.byte_at(i) != 34 {
+                i += 1
+                col += 1
+            }
+            i += 1; col += 1
+            let st = i
+            while i < n {
+                let c = src.byte_at(i)
+                if c == 92 && i + 1 < n {
+                    i += 2; col += 2
+                    continue
+                }
+                if c == 34 { break }
+                if c == 10 { line += 1; col = 1 } else { col += 1 }
+                i += 1
+            }
+            let decoded = unescape_c_string(src[st..i])
+            if i < n && src.byte_at(i) == 34 {
+                i += 1
+                col += 1
+            }
+            // Phase 6: concatenate with immediately preceding StrLit
+            if len(out) > 0 && out[len(out) - 1].kind == TokKind.StrLit {
+                let last_idx = len(out) - 1
+                var prev = out[last_idx]
+                prev.text = f"{prev.text}{decoded}"
+                out[last_idx] = prev
+            } else {
+                out.push(Token {
+                        kind = TokKind.StrLit,
+                        text = decoded,
+                        int_val = 0,
+                        is_unsigned = false,
+                        int_suf = 0,
+                        float_bits = 0,
+                        is_f32 = false,
+                        file,
+                        line,
+                        col = start_col,
+                })
+            }
+            continue
+        }
+
+        // Char literal `'a'` (or `L'a'`)
+        if b == 39 || ((b == 76 || b == 117 || b == 85) && i + 1 < n && src.byte_at(i + 1) == 39) {
+            let start_col = col
+            if b != 39 {
+                i += 1
+                col += 1
+            }
+            i += 1; col += 1
+            var cv = 0
+            if i < n && src.byte_at(i) == 92 {
+                i += 1
+                cv = decode_escape_byte(src, i)
+            } else if i < n {
+                cv = src.byte_at(i)
+                i += 1
+            }
+            while i < n && src.byte_at(i) != 39 && src.byte_at(i) != 10 { i += 1 }
+            if i < n && src.byte_at(i) == 39 { i += 1 }
+            out.push(Token {
+                    kind = TokKind.CharLit,
+                    text = "",
+                    int_val = cv,
+                    is_unsigned = false,
+                    int_suf = 0,
+                    float_bits = 0,
+                    is_f32 = false,
+                    file,
+                    line,
+                    col = start_col,
+            })
+            continue
+        }
+
+        // Numbers (`0..9` or `.digit`)
+        if lx_is_digit(b) || (b == 46 && i + 1 < n && lx_is_digit(src.byte_at(i + 1))) {
+            let start_col = col
+            let st = i
+            i += 1; col += 1
+            while i < n {
+                let c = src.byte_at(i)
+                if lx_is_alnum(c) || c == 46 || c == 39 {
+                    if (c == 101 || c == 69 || c == 112 || c == 80) && i + 1 < n {
+                        let nx = src.byte_at(i + 1)
+                        if nx == 43 || nx == 45 {
+                            i += 2; col += 2
+                            continue
+                        }
+                    }
+                    i += 1; col += 1
+                } else {
+                    break
+                }
+            }
+            out.push(parse_num_token(src[st..i], file, line, start_col, opts, diags))
+            continue
+        }
+
+        // Identifiers & Keywords & `__anvil_pragma_pack(...)`
+        if lx_is_alpha(b) {
+            let start_col = col
+            let st = i
+            i += 1; col += 1
+            while i < n && lx_is_alnum(src.byte_at(i)) {
+                i += 1; col += 1
+            }
+            let word = src[st..i]
+            if word == "__anvil_pragma_pack" {
+                while i < n && src.byte_at(i) == 32 {
+                    i += 1
+                    col += 1
+                }
+                let pst = i
+                if i < n && src.byte_at(i) == 40 {
+                    var dep = 0
+                    while i < n {
+                        let c = src.byte_at(i)
+                        if c == 40 { dep += 1 }
+                        if c == 41 {
+                            dep -= 1
+                            i += 1; col += 1
+                            if dep == 0 { break }
+                            continue
+                        }
+                        i += 1; col += 1
+                    }
+                }
+                out.push(Token {
+                        kind = TokKind.PragmaPack,
+                        text = src[pst..i],
+                        int_val = 0,
+                        is_unsigned = false,
+                        int_suf = 0,
+                        float_bits = 0,
+                        is_f32 = false,
+                        file,
+                        line,
+                        col = start_col,
+                })
+                continue
+            }
+            let kw = classify_keyword(word, opts)
+            out.push(Token {
+                    kind = kw,
+                    text = word,
+                    int_val = 0,
+                    is_unsigned = false,
+                    int_suf = 0,
+                    float_bits = 0,
+                    is_f32 = false,
+                    file,
+                    line,
+                    col = start_col,
+            })
+            continue
+        }
+
+        // 3-char operators
+        let start_col = col
+        if i + 2 < n {
+            let tri = src[i..i + 3]
+            let tk3 = match tri {
+                "..." => TokKind.Ellipsis
+                "<<=" => TokKind.ShlEq
+                ">>=" => TokKind.ShrEq
+                "<=>" => if opts.cxx_spaceship { TokKind.Spaceship } else { TokKind.Eof }
+                _ => TokKind.Eof
+            }
+            if tk3 != TokKind.Eof {
+                out.push(Token {
+                        kind = tk3,
+                        text = tri,
+                        int_val = 0,
+                        is_unsigned = false,
+                        int_suf = 0,
+                        float_bits = 0,
+                        is_f32 = false,
+                        file,
+                        line,
+                        col = start_col,
+                })
+                i += 3; col += 3
+                continue
+            }
+        }
+
+        // 2-char operators
+        if i + 1 < n {
+            let two = src[i..i + 2]
+            let tk2 = match two {
+                "->" => TokKind.Arrow
+                "::" => TokKind.ColonColon
+                "++" => TokKind.PlusPlus
+                "--" => TokKind.MinusMinus
+                "<<" => TokKind.Shl
+                ">>" => TokKind.Shr
+                "<=" => TokKind.Le
+                ">=" => TokKind.Ge
+                "==" => TokKind.Eq
+                "!=" => TokKind.Ne
+                "&&" => TokKind.AmpAmp
+                "||" => TokKind.PipePipe
+                "+=" => TokKind.PlusEq
+                "-=" => TokKind.MinusEq
+                "*=" => TokKind.StarEq
+                "/=" => TokKind.SlashEq
+                "%=" => TokKind.PercentEq
+                "&=" => TokKind.AmpEq
+                "|=" => TokKind.PipeEq
+                "^=" => TokKind.CaretEq
+                _ => TokKind.Eof
+            }
+            if tk2 != TokKind.Eof {
+                out.push(Token {
+                        kind = tk2,
+                        text = two,
+                        int_val = 0,
+                        is_unsigned = false,
+                        int_suf = 0,
+                        float_bits = 0,
+                        is_f32 = false,
+                        file,
+                        line,
+                        col = start_col,
+                })
+                i += 2; col += 2
+                continue
+            }
+        }
+
+        // 1-char punctuators
+        let tk1 = match b {
+            40 => TokKind.LParen
+            41 => TokKind.RParen
+            123 => TokKind.LBrace
+            125 => TokKind.RBrace
+            91 => TokKind.LBracket
+            93 => TokKind.RBracket
+            59 => TokKind.Semi
+            44 => TokKind.Comma
+            46 => TokKind.Dot
+            58 => TokKind.Colon
+            63 => TokKind.QMark
+            43 => TokKind.Plus
+            45 => TokKind.Minus
+            42 => TokKind.Star
+            47 => TokKind.Slash
+            37 => TokKind.Percent
+            38 => TokKind.Amp
+            124 => TokKind.Pipe
+            94 => TokKind.Caret
+            126 => TokKind.Tilde
+            33 => TokKind.Bang
+            61 => TokKind.Assign
+            60 => TokKind.Lt
+            62 => TokKind.Gt
+            _ => TokKind.Eof
+        }
+        if tk1 != TokKind.Eof {
+            out.push(Token {
+                    kind = tk1,
+                    text = src[i..i + 1],
+                    int_val = 0,
+                    is_unsigned = false,
+                    int_suf = 0,
+                    float_bits = 0,
+                    is_f32 = false,
+                    file,
+                    line,
+                    col = start_col,
+            })
+        } else {
+            diags.error("E_LEX_CHAR", file, line, start_col, f"stray character `{src[i..i + 1]}`")
+        }
+        i += 1; col += 1
+    }
+
+    out.push(Token {
+            kind = TokKind.Eof,
+            text = "",
+            int_val = 0,
+            is_unsigned = false,
+            int_suf = 0,
+            float_bits = 0,
+            is_f32 = false,
+            file,
+            line,
+            col,
+    })
+    out
+}

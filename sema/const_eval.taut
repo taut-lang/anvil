@@ -1,0 +1,233 @@
+// sema/const_eval.taut — Compile-Time Constant Expression Evaluator (`static_assert`, `enum`, `sizeof`, `offsetof`, `case`)
+//
+// Evaluates ISO C/C++ integer constant expressions accurately according to `(LangOptions, TargetSpec)`,
+// including `sizeof`, `alignof`, `offsetof` (`&(((T *)0)->member)`), `_Generic`, enumerators,
+// `constexpr` variables, and exact integer cast truncation/sign-extension.
+
+import std.collections
+import front
+
+/// Truncates/sign-extends an integer constant according to target type `ty`.
+pub pure fn cast_const_int(val Int, ty SemaType) Int {
+    match ty.kind {
+        SemaTypeKind.Bool => if val != 0 { 1 } else { 0 }
+        SemaTypeKind.Char | SemaTypeKind.SChar | SemaTypeKind.UChar => {
+            let b = val & 255
+            if ty.is_signed && b >= 128 { b - 256 } else { b }
+        }
+        SemaTypeKind.Short | SemaTypeKind.UShort => {
+            let w = val & 65535
+            if ty.is_signed && w >= 32768 { w - 65536 } else { w }
+        }
+        SemaTypeKind.Int | SemaTypeKind.UInt => {
+            let d = val & 4294967295
+            if ty.is_signed && d >= 2147483648 { d - 4294967296 } else { d }
+        }
+        SemaTypeKind.Long | SemaTypeKind.ULong => {
+            if ty.size == 4 {
+                let d = val & 4294967295
+                if ty.is_signed && d >= 2147483648 { d - 4294967296 } else { d }
+            } else {
+                val
+            }
+        }
+        _ => val
+    }
+}
+
+/// Evaluates `offsetof(type, member)` patterns like `&(((type *)0)->member)` at compile time.
+pure fn try_eval_offsetof(inout cu CheckedUnit, expr_id Int) Option[Int] {
+    if expr_id < 0 || expr_id >= len(cu.unit.exprs) { return None }
+    let e = cu.unit.exprs[expr_id]
+    if e.kind == front.ExprKind.Cast {
+        return try_eval_offsetof(cu, e.a)
+    }
+    if e.kind != front.ExprKind.Unary || e.op != "&" {
+        return None
+    }
+    if e.a < 0 || e.a >= len(cu.unit.exprs) { return None }
+    let m = cu.unit.exprs[e.a]
+    if m.kind != front.ExprKind.Member { return None }
+    // Base is `((type *)0)` (possibly chained `.sub`)
+    var cur_off = 0
+    var cur_e = e.a
+    var chain List[Text] = []
+    while cur_e >= 0 && cur_e < len(cu.unit.exprs) && cu.unit.exprs[cur_e].kind == front.ExprKind.Member {
+        chain.push(cu.unit.exprs[cur_e].text_val)
+        cur_e = cu.unit.exprs[cur_e].a
+    }
+    if cur_e < 0 || cur_e >= len(cu.unit.exprs) { return None }
+    let base_e = cu.unit.exprs[cur_e]
+    if base_e.kind != front.ExprKind.Cast { return None }
+    let pty = resolve_ast_type(cu, base_e.type_id)
+    let pt = cu.type_of(pty)
+    if pt.kind != SemaTypeKind.Ptr { return None }
+    var rec_ty_id = pt.inner
+    // Walk field chain in reverse (outermost to innermost)
+    var ci = len(chain) - 1
+    while ci >= 0 {
+        let rt = cu.type_of(rec_ty_id)
+        if rt.rec_id < 0 { return None }
+        match cu.find_field(rt.rec_id, chain[ci]) {
+            Some(f) => {
+                cur_off += f.byte_offset
+                rec_ty_id = f.type_id
+            }
+            None => { return None }
+        }
+        ci -= 1
+    }
+    Some(cur_off)
+}
+
+/// Evaluates an integer constant expression in `CheckedUnit`.
+pub pure fn eval_const_int(
+    inout cu CheckedUnit,
+    expr_id Int,
+    local_consts collections.Map[Text, Int]
+) Option[Int] {
+    if expr_id < 0 || expr_id >= len(cu.unit.exprs) {
+        return None
+    }
+    let e = cu.unit.exprs[expr_id]
+    match e.kind {
+        front.ExprKind.IntLit | front.ExprKind.BoolLit => Some(e.int_val)
+        front.ExprKind.NullPtr => Some(0)
+        front.ExprKind.Ident => {
+            match local_consts.get(e.text_val) {
+                Some(v) => { return Some(v) }
+                None => {}
+            }
+            match cu.enumerator_vals.get(e.text_val) {
+                Some(v) => { return Some(v) }
+                None => {}
+            }
+            match cu.global_by_name.get(e.text_val) {
+                Some(gid) => {
+                    let g = cu.globals[gid]
+                    if g.has_const_val && (g.is_const || g.is_constexpr) {
+                        return Some(g.const_val)
+                    }
+                    None
+                }
+                None => None
+            }
+        }
+        front.ExprKind.ScopedIdent => {
+            let qname = join_scopes(e.scopes, e.text_val)
+            match cu.enumerator_vals.get(qname) {
+                Some(v) => { return Some(v) }
+                None => {}
+            }
+            match cu.global_by_name.get(qname) {
+                Some(gid) => {
+                    let g = cu.globals[gid]
+                    if g.has_const_val && (g.is_const || g.is_constexpr) {
+                        return Some(g.const_val)
+                    }
+                    None
+                }
+                None => None
+            }
+        }
+        front.ExprKind.SizeofType => {
+            let tid = resolve_ast_type(cu, e.type_id)
+            Some(cu.type_of(tid).size)
+        }
+        front.ExprKind.SizeofExpr => {
+            let tid = infer_expr_type_quick(cu, e.a)
+            Some(cu.type_of(tid).size)
+        }
+        front.ExprKind.AlignofType => {
+            let tid = resolve_ast_type(cu, e.type_id)
+            Some(cu.type_of(tid).align)
+        }
+        front.ExprKind.AlignofExpr => {
+            let tid = infer_expr_type_quick(cu, e.a)
+            Some(cu.type_of(tid).align)
+        }
+        front.ExprKind.Cast => {
+            match try_eval_offsetof(cu, expr_id) {
+                Some(off) => { return Some(off) }
+                None => {}
+            }
+            let inner = eval_const_int(cu, e.a, local_consts)?
+            let tid = resolve_ast_type(cu, e.type_id)
+            Some(cast_const_int(inner, cu.type_of(tid)))
+        }
+        front.ExprKind.Unary => {
+            if e.op == "&" {
+                return try_eval_offsetof(cu, expr_id)
+            }
+            let v = eval_const_int(cu, e.a, local_consts)?
+            match e.op {
+                "+" => Some(v)
+                "-" => Some(0.wrapping_sub(v))
+                "~" => Some(v ^ -1)
+                "!" => Some(if v == 0 { 1 } else { 0 })
+                _ => None
+            }
+        }
+        front.ExprKind.Binary => {
+            let lv = eval_const_int(cu, e.a, local_consts)?
+            if e.op == "&&" {
+                if lv == 0 { return Some(0) }
+                let rv = eval_const_int(cu, e.b, local_consts)?
+                return Some(if rv != 0 { 1 } else { 0 })
+            }
+            if e.op == "||" {
+                if lv != 0 { return Some(1) }
+                let rv = eval_const_int(cu, e.b, local_consts)?
+                return Some(if rv != 0 { 1 } else { 0 })
+            }
+            let rv = eval_const_int(cu, e.b, local_consts)?
+            match e.op {
+                "+" => Some(lv.wrapping_add(rv))
+                "-" => Some(lv.wrapping_sub(rv))
+                "*" => Some(lv.wrapping_mul(rv))
+                "/" => if rv == 0 { None } else { Some(lv / rv) }
+                "%" => if rv == 0 { None } else { Some(lv % rv) }
+                "&" => Some(lv & rv)
+                "|" => Some(lv | rv)
+                "^" => Some(lv ^ rv)
+                "<<" => Some(lv << (rv & 63))
+                ">>" => Some(lv >> (rv & 63))
+                "==" => Some(if lv == rv { 1 } else { 0 })
+                "!=" => Some(if lv != rv { 1 } else { 0 })
+                "<" => Some(if lv < rv { 1 } else { 0 })
+                "<=" => Some(if lv <= rv { 1 } else { 0 })
+                ">" => Some(if lv > rv { 1 } else { 0 })
+                ">=" => Some(if lv >= rv { 1 } else { 0 })
+                _ => None
+            }
+        }
+        front.ExprKind.Cond => {
+            let cv = eval_const_int(cu, e.a, local_consts)?
+            if cv != 0 {
+                eval_const_int(cu, e.b, local_consts)
+            } else {
+                eval_const_int(cu, e.c, local_consts)
+            }
+        }
+        front.ExprKind.GenericSel => {
+            let sel = resolve_generic_selection(cu, expr_id)
+            if sel >= 0 {
+                eval_const_int(cu, sel, local_consts)
+            } else {
+                None
+            }
+        }
+        _ => None
+    }
+}
+
+pure fn join_scopes(scopes List[Text], name Text) Text {
+    if len(scopes) == 0 { return name }
+    var out = ""
+    var i = 0
+    while i < len(scopes) {
+        out = f"{out}{scopes[i]}::"
+        i += 1
+    }
+    f"{out}{name}"
+}

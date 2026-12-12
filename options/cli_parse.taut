@@ -1,0 +1,524 @@
+// options/cli_parse.taut — Strict GCC/Clang-Compatible CLI Flag Parser (`anvil` & `anvil++`)
+//
+// Parses every M0 standard, dialect, diagnostic, preprocessor, target, sanitizer,
+// codegen, and linker flag into a single immutable `LangOptions`.
+
+import layout
+
+pure fn str_starts_with(s Text, pfx Text) Bool {
+    let sn = s.len()
+    let pn = pfx.len()
+    if pn > sn { return false }
+    var i = 0
+    while i < pn {
+        if s.byte_at(i) != pfx.byte_at(i) { return false }
+        i += 1
+    }
+    true
+}
+
+pure fn str_ends_with(s Text, sfx Text) Bool {
+    let sn = s.len()
+    let pn = sfx.len()
+    if pn > sn { return false }
+    let base = sn - pn
+    var i = 0
+    while i < pn {
+        if s.byte_at(base + i) != sfx.byte_at(i) { return false }
+        i += 1
+    }
+    true
+}
+
+pure fn str_contains(s Text, sub Text) Bool {
+    let sn = s.len()
+    let pn = sub.len()
+    if pn == 0 { return true }
+    if pn > sn { return false }
+    let limit = sn - pn
+    var i = 0
+    while i <= limit {
+        var j = 0
+        var matched = true
+        while j < pn {
+            if s.byte_at(i + j) != sub.byte_at(j) {
+                matched = false
+                break
+            }
+            j += 1
+        }
+        if matched { return true }
+        i += 1
+    }
+    false
+}
+
+pub pure fn detect_driver_mode(argv0 Text) DriverMode {
+    if str_ends_with(argv0, "anvil++") || str_ends_with(argv0, "anvil++.exe")
+        || str_ends_with(argv0, "++") || str_ends_with(argv0, "++.exe")
+    {
+        DriverMode.AnvilCxx
+    } else {
+        DriverMode.AnvilC
+    }
+}
+
+pub pure fn infer_lang_from_ext(path Text, mode DriverMode) InputLang {
+    if str_ends_with(path, ".cpp") || str_ends_with(path, ".cc") || str_ends_with(path, ".cxx")
+        || str_ends_with(path, ".C") || str_ends_with(path, ".ii")
+    {
+        return InputLang.Cxx
+    }
+    if str_ends_with(path, ".hpp") || str_ends_with(path, ".hh") || str_ends_with(path, ".hxx") {
+        return InputLang.CxxHeader
+    }
+    if str_ends_with(path, ".c") || str_ends_with(path, ".i") {
+        return InputLang.C
+    }
+    if str_ends_with(path, ".h") {
+        return if mode == DriverMode.AnvilCxx { InputLang.CxxHeader } else { InputLang.CHeader }
+    }
+    if mode == DriverMode.AnvilCxx { InputLang.Cxx } else { InputLang.C }
+}
+
+pure fn parse_macro_def_arg(raw Text) MacroDef {
+    let n = raw.len()
+    var eq_idx = -1
+    var i = 0
+    while i < n {
+        if raw.byte_at(i) == 61 { // '='
+            eq_idx = i
+            break
+        }
+        i += 1
+    }
+    if eq_idx < 0 || eq_idx >= n {
+        MacroDef { name = raw, value = "1", has_val = false }
+    } else {
+        MacroDef {
+            name = raw[..eq_idx],
+            value = raw[eq_idx + 1..n],
+            has_val = true,
+        }
+    }
+}
+
+pure fn parse_x_lang(s Text) Result[InputLang, Text] {
+    match s {
+        "c" => Ok(InputLang.C)
+        "c++" => Ok(InputLang.Cxx)
+        "c-header" => Ok(InputLang.CHeader)
+        "c++-header" => Ok(InputLang.CxxHeader)
+        "none" => Ok(InputLang.Auto)
+        _ => Err(f"unrecognized language `-x {s}`")
+    }
+}
+
+/// Parses complete `anvil` / `anvil++` command-line arguments into an immutable `LangOptions`.
+pub pure fn parse_cli_args(argv0 Text, args List[Text]) Result[LangOptions, Text] {
+    let driver_mode = detect_driver_mode(argv0)
+    var target = layout.TargetSpec.host()
+
+    var has_std = false
+    var explicit_std = LangStd.Gnu17
+    var has_ansi = false
+    var input_lang = InputLang.Auto
+    var input_files List[Text] = []
+
+    var ov_exceptions = -1
+    var ov_rtti = -1
+    var ov_signed_char = -1
+    var ov_short_enums = -1
+    var ov_gnu_keywords = -1
+    var ov_ms_ext = -1
+    var ov_ms_compat = -1
+    var ov_trigraphs = -1
+    var ov_coroutines = -1
+    var ov_modules = -1
+    var ov_freestanding = 0
+    var ov_wrapv = 0
+    var ov_trapv = 0
+    var ov_strict_aliasing = 1
+    var ov_common = 0
+    var ov_pic = 0
+    var ov_pie = 0
+    var ov_pthread = 0
+    var ov_ubsan = 0
+    var ov_debug = 0
+    var ov_dwarf_ver = 5
+    var ov_verify = 0
+    var visibility = Visibility.Default
+
+    var pedantic = false
+    var pedantic_errors = false
+    var warn_all = false
+    var warn_extra = false
+    var warn_pedantic = false
+    var werror_all = false
+    var werror_names List[Text] = []
+    var wno_names List[Text] = []
+
+    var opt_level = OptLevel.O0
+    var stop_stage = PipelineStop.LinkExe
+    var output_path = ""
+    var emit_kir_path = ""
+
+    var include_dirs List[Text] = []
+    var isystem_dirs List[Text] = []
+    var iquote_dirs List[Text] = []
+    var idirafter_dirs List[Text] = []
+    var defines List[MacroDef] = []
+    var undefines List[Text] = []
+    var force_includes List[Text] = []
+    var nostdinc = false
+    var nostdincxx = false
+    var dep_mode = DepMode.None
+    var dep_file = ""
+    var dep_target = ""
+
+    var lib_dirs List[Text] = []
+    var libs List[Text] = []
+    var linker_flags List[Text] = []
+    var shared_lib = false
+    var static_link = false
+    var show_version = false
+    var show_help = false
+
+    var i = 0
+    let n = len(args)
+    while i < n {
+        let a = args[i]
+
+        // 1. Exact single-token flags handled via flat `match` (zero nesting!)
+        var handled = true
+        match a {
+            "--version" | "-v" => { show_version = true }
+            "--help" | "-h" => { show_help = true }
+            "-E" => { stop_stage = PipelineStop.Preprocess }
+            "-fsyntax-only" => { stop_stage = PipelineStop.SyntaxOnly }
+            "-S" => { stop_stage = PipelineStop.EmitKir }
+            "-c" => { stop_stage = PipelineStop.CompileObj }
+            "--verify" => { ov_verify = 1 }
+            "-ansi" => {
+                has_ansi = true
+                has_std = false
+            }
+            "-O0" => { opt_level = OptLevel.O0 }
+            "-O" | "-O1" => { opt_level = OptLevel.O1 }
+            "-O2" => { opt_level = OptLevel.O2 }
+            "-O3" => { opt_level = OptLevel.O3 }
+            "-Os" => { opt_level = OptLevel.Os }
+            "-Oz" => { opt_level = OptLevel.Oz }
+            "-g" | "-gdwarf-5" | "-g2" => {
+                ov_debug = 1
+                ov_dwarf_ver = 5
+            }
+            "-gdwarf-4" => {
+                ov_debug = 1
+                ov_dwarf_ver = 4
+            }
+            "-g0" => { ov_debug = 0 }
+            "-pedantic" | "-Wpedantic" => {
+                pedantic = true
+                warn_pedantic = true
+            }
+            "-pedantic-errors" => {
+                pedantic = true
+                warn_pedantic = true
+                pedantic_errors = true
+            }
+            "-Wall" => { warn_all = true }
+            "-Wextra" => { warn_extra = true }
+            "-Werror" => { werror_all = true }
+            "-fexceptions" => { ov_exceptions = 1 }
+            "-fno-exceptions" => { ov_exceptions = 0 }
+            "-frtti" => { ov_rtti = 1 }
+            "-fno-rtti" => { ov_rtti = 0 }
+            "-ffreestanding" => { ov_freestanding = 1 }
+            "-fhosted" => { ov_freestanding = 0 }
+            "-fwrapv" => {
+                ov_wrapv = 1
+                ov_trapv = 0
+            }
+            "-fno-wrapv" => { ov_wrapv = 0 }
+            "-ftrapv" => {
+                ov_trapv = 1
+                ov_wrapv = 0
+            }
+            "-fno-strict-aliasing" => { ov_strict_aliasing = 0 }
+            "-fstrict-aliasing" => { ov_strict_aliasing = 1 }
+            "-fsigned-char" => { ov_signed_char = 1 }
+            "-funsigned-char" => { ov_signed_char = 0 }
+            "-fshort-enums" => { ov_short_enums = 1 }
+            "-fno-short-enums" => { ov_short_enums = 0 }
+            "-fgnu-keywords" => { ov_gnu_keywords = 1 }
+            "-fno-gnu-keywords" => { ov_gnu_keywords = 0 }
+            "-fms-extensions" => { ov_ms_ext = 1 }
+            "-fno-ms-extensions" => { ov_ms_ext = 0 }
+            "-fms-compatibility" => {
+                ov_ms_compat = 1
+                ov_ms_ext = 1
+            }
+            "-ftrigraphs" | "-trigraphs" => { ov_trigraphs = 1 }
+            "-fno-trigraphs" => { ov_trigraphs = 0 }
+            "-fcoroutines" => { ov_coroutines = 1 }
+            "-fmodules" => { ov_modules = 1 }
+            "-fPIC" | "-fpic" => { ov_pic = 1 }
+            "-fPIE" | "-fpie" => {
+                ov_pie = 1
+                ov_pic = 1
+            }
+            "-fvisibility=hidden" => { visibility = Visibility.Hidden }
+            "-fvisibility=default" => { visibility = Visibility.Default }
+            "-fcommon" => { ov_common = 1 }
+            "-fno-common" => { ov_common = 0 }
+            "-pthread" => { ov_pthread = 1 }
+            "-nostdinc" => { nostdinc = true }
+            "-nostdinc++" => { nostdincxx = true }
+            "-M" => {
+                dep_mode = DepMode.M
+                stop_stage = PipelineStop.Preprocess
+            }
+            "-MM" => {
+                dep_mode = DepMode.MM
+                stop_stage = PipelineStop.Preprocess
+            }
+            "-MD" => { dep_mode = DepMode.MD }
+            "-MMD" => { dep_mode = DepMode.MMD }
+            "-shared" => {
+                shared_lib = true
+                ov_pic = 1
+            }
+            "-static" => { static_link = true }
+            _ => { handled = false }
+        }
+        if handled {
+            i += 1
+            continue
+        }
+
+        // 2. Two-argument flags (`-o <arg>`, `-I <arg>`, etc.)
+        if a == "-o" || a == "--emit-kir" || a == "-target" || a == "--target"
+            || a == "-x" || a == "-I" || a == "-isystem" || a == "-iquote"
+            || a == "-idirafter" || a == "-D" || a == "-U" || a == "-include"
+            || a == "-MF" || a == "-MT" || a == "-L" || a == "-l"
+        {
+            if i + 1 >= n {
+                return Err(f"missing argument after `{a}`")
+            }
+            i += 1
+            let val = args[i]
+            match a {
+                "-o" => { output_path = val }
+                "--emit-kir" => { emit_kir_path = val }
+                "-target" | "--target" => { target = layout.TargetSpec.parse_name(val)? }
+                "-x" => { input_lang = parse_x_lang(val)? }
+                "-I" => { include_dirs.push(val) }
+                "-isystem" => { isystem_dirs.push(val) }
+                "-iquote" => { iquote_dirs.push(val) }
+                "-idirafter" => { idirafter_dirs.push(val) }
+                "-D" => { defines.push(parse_macro_def_arg(val)) }
+                "-U" => { undefines.push(val) }
+                "-include" => { force_includes.push(val) }
+                "-MF" => { dep_file = val }
+                "-MT" => { dep_target = val }
+                "-L" => { lib_dirs.push(val) }
+                "-l" => { libs.push(val) }
+                _ => {}
+            }
+            i += 1
+            continue
+        }
+
+        // 3. Prefix/joined flags (`-std=`, `-o...`, `-I...`, `-D...`, `-W...`, `-fsanitize=...`)
+        if str_starts_with(a, "-std=") {
+            explicit_std = parse_lang_std(a[5..a.len()])?
+            has_std = true
+            has_ansi = false
+            i += 1
+            continue
+        }
+        if str_starts_with(a, "--emit-kir=") {
+            emit_kir_path = a[11..a.len()]
+            i += 1
+            continue
+        }
+        if str_starts_with(a, "--target=") {
+            target = layout.TargetSpec.parse_name(a[9..a.len()])?
+            i += 1
+            continue
+        }
+        if str_starts_with(a, "-target=") {
+            target = layout.TargetSpec.parse_name(a[8..a.len()])?
+            i += 1
+            continue
+        }
+        if str_starts_with(a, "-o") && a.len() > 2 {
+            output_path = a[2..a.len()]
+            i += 1
+            continue
+        }
+        if str_starts_with(a, "-x") && a.len() > 2 {
+            input_lang = parse_x_lang(a[2..a.len()])?
+            i += 1
+            continue
+        }
+        if str_starts_with(a, "-I") && a.len() > 2 {
+            include_dirs.push(a[2..a.len()])
+            i += 1
+            continue
+        }
+        if str_starts_with(a, "-D") && a.len() > 2 {
+            defines.push(parse_macro_def_arg(a[2..a.len()]))
+            i += 1
+            continue
+        }
+        if str_starts_with(a, "-U") && a.len() > 2 {
+            undefines.push(a[2..a.len()])
+            i += 1
+            continue
+        }
+        if str_starts_with(a, "-L") && a.len() > 2 {
+            lib_dirs.push(a[2..a.len()])
+            i += 1
+            continue
+        }
+        if str_starts_with(a, "-l") && a.len() > 2 {
+            libs.push(a[2..a.len()])
+            i += 1
+            continue
+        }
+        if str_starts_with(a, "-Wl,") {
+            linker_flags.push(a[4..a.len()])
+            i += 1
+            continue
+        }
+        if str_starts_with(a, "-Werror=") {
+            let wn = a[8..a.len()]
+            if wn == "pedantic" {
+                pedantic = true
+                pedantic_errors = true
+            }
+            werror_names.push(wn)
+            i += 1
+            continue
+        }
+        if str_starts_with(a, "-Wno-") {
+            let wn = a[5..a.len()]
+            if wn == "pedantic" {
+                warn_pedantic = false
+            }
+            wno_names.push(wn)
+            i += 1
+            continue
+        }
+        if str_starts_with(a, "-W") {
+            i += 1
+            continue
+        }
+        if a == "-fsanitize=undefined" || str_starts_with(a, "-fsanitize=undefined,")
+            || str_contains(a, "signed-integer-overflow")
+        {
+            ov_ubsan = 1
+            i += 1
+            continue
+        }
+        if str_starts_with(a, "-") && a != "-" {
+            return Err(f"unrecognized command-line option `{a}`")
+        }
+        input_files.push(a)
+        i += 1
+    }
+
+    var effective_cxx = driver_mode == DriverMode.AnvilCxx
+    if input_lang == InputLang.C || input_lang == InputLang.CHeader {
+        effective_cxx = false
+    } else if input_lang == InputLang.Cxx || input_lang == InputLang.CxxHeader {
+        effective_cxx = true
+    } else if has_std {
+        effective_cxx = std_is_cxx(explicit_std)
+    } else if len(input_files) > 0 {
+        let inf = infer_lang_from_ext(input_files[0], driver_mode)
+        effective_cxx = inf == InputLang.Cxx || inf == InputLang.CxxHeader
+    }
+
+    let resolved_std = if has_std {
+        explicit_std
+    } else if has_ansi {
+        if effective_cxx { LangStd.Cxx98 } else { LangStd.C89 }
+    } else {
+        if effective_cxx { LangStd.GnuCxx17 } else { LangStd.Gnu17 }
+    }
+
+    var opts = LangOptions.for_std(resolved_std, target)
+    opts.driver_mode = driver_mode
+    opts.input_lang = input_lang
+    opts.input_files = input_files
+    opts.output_path = output_path
+    opts.emit_kir_path = emit_kir_path
+    opts.opt_level = opt_level
+    opts.stop_stage = stop_stage
+
+    if ov_exceptions == 0 { opts.cxx_exceptions = false }
+    if ov_exceptions == 1 { opts.cxx_exceptions = true }
+    if ov_rtti == 0 { opts.cxx_rtti = false }
+    if ov_rtti == 1 { opts.cxx_rtti = true }
+    if ov_signed_char == 0 { opts.signed_char = false }
+    if ov_signed_char == 1 { opts.signed_char = true }
+    if ov_short_enums == 0 { opts.short_enums = false }
+    if ov_short_enums == 1 { opts.short_enums = true }
+    if ov_gnu_keywords == 0 { opts.gnu_keywords = false }
+    if ov_gnu_keywords == 1 { opts.gnu_keywords = true }
+    if ov_ms_ext == 1 { opts.ms_extensions = true }
+    if ov_ms_compat == 1 { opts.ms_compat = true }
+    if ov_trigraphs == 0 { opts.trigraphs = false }
+    if ov_trigraphs == 1 { opts.trigraphs = true }
+    if ov_coroutines == 1 { opts.cxx_coroutines = true }
+    if ov_modules == 1 { opts.cxx_modules = true }
+
+    opts.freestanding = ov_freestanding == 1
+    opts.wrapv = ov_wrapv == 1
+    opts.trapv = ov_trapv == 1
+    opts.strict_aliasing = ov_strict_aliasing == 1
+    opts.pic = ov_pic == 1
+    opts.pie = ov_pie == 1
+    opts.visibility = visibility
+    opts.common_globals = ov_common == 1
+    opts.pthread = ov_pthread == 1
+    opts.ubsan = ov_ubsan == 1
+    opts.debug_info = ov_debug == 1
+    opts.dwarf_version = ov_dwarf_ver
+    opts.verify_mode = ov_verify == 1
+
+    opts.pedantic = pedantic
+    opts.pedantic_errors = pedantic_errors
+    opts.warn_all = warn_all
+    opts.warn_extra = warn_extra
+    opts.warn_pedantic = warn_pedantic
+    opts.werror_all = werror_all
+    opts.werror_names = werror_names
+    opts.wno_names = wno_names
+
+    opts.include_dirs = include_dirs
+    opts.isystem_dirs = isystem_dirs
+    opts.iquote_dirs = iquote_dirs
+    opts.idirafter_dirs = idirafter_dirs
+    opts.defines = defines
+    opts.undefines = undefines
+    opts.force_includes = force_includes
+    opts.nostdinc = nostdinc
+    opts.nostdincxx = nostdincxx
+    opts.dep_mode = dep_mode
+    opts.dep_file = dep_file
+    opts.dep_target = dep_target
+
+    opts.lib_dirs = lib_dirs
+    opts.libs = libs
+    opts.linker_flags = linker_flags
+    opts.shared_lib = shared_lib
+    opts.static_link = static_link
+    opts.show_version = show_version
+    opts.show_help = show_help
+
+    Ok(opts)
+}

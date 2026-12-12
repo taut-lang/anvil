@@ -1,0 +1,454 @@
+// tools/run_e2e/main.taut — Pure-Taut Cross-Platform Anvil C & C++ E2E Conformance Runner (Zero Python!)
+//
+// Runs all 28 C conformance tests + 4 C++20 smoke tests against `./anvil` & `./anvil++`,
+// verifying native execution output, exit codes, pipeline modes (-E, -fsyntax-only, -S, -c, --verify, -M),
+// flag behaviors (-fwrapv, -funsigned-char, -fsigned-char, -fshort-enums, -fsanitize=undefined, -ffreestanding),
+// and negative flag-enforcement controls (-std=c89 -pedantic-errors, -Werror, -fno-exceptions, -fno-rtti).
+
+import std.os.fs
+import std.os.io
+import std.os.process
+import std.text
+import std.time
+
+@target(os = "windows")
+fn exe_suffix() Text { ".exe" }
+
+@target(os = "macos")
+fn exe_suffix() Text { "" }
+
+@target(os = "linux")
+fn exe_suffix() Text { "" }
+
+@target(os = "windows")
+fn obj_suffix() Text { ".obj" }
+
+@target(os = "macos")
+fn obj_suffix() Text { ".o" }
+
+@target(os = "linux")
+fn obj_suffix() Text { ".o" }
+
+record Runner {
+    anvil_bin   Text
+    anvilxx_bin Text
+    out_dir     Text
+    passed      Int
+    failed      Int
+}
+
+impl Runner {
+    fn run_positive(
+        inout self,
+        name Text,
+        use_cxx Bool,
+        flags List[Text],
+        src_path Text,
+        expect_stdout_sub Text
+    ) {
+        let t0 = time.monotonic_ns()
+        let bin = if use_cxx { self.anvilxx_bin } else { self.anvil_bin }
+        let out_exe = f"{self.out_dir}/{name}{exe_suffix()}"
+        var argv List[Text] = []
+        var i = 0
+        while i < len(flags) {
+            argv.push(flags[i])
+            i += 1
+        }
+        argv.push(src_path)
+        argv.push("-o")
+        argv.push(out_exe)
+
+        let cres = process.Process.spawn_capture(bin, argv)
+        if !cres.is_ok() {
+            io.eprintln(f"FAIL [COMPILE] {name} (code={cres.exit_code}):\n{cres.stderr}\n{cres.stdout}")
+            self.failed += 1
+            return
+        }
+        let rres = process.Process.spawn_capture(out_exe, [])
+        let dt_ms = ((time.monotonic_ns() - t0) as Float) / 1000000.0
+        if !rres.is_ok() {
+            io.eprintln(f"FAIL [RUN] {name} (exit={rres.exit_code}, {dt_ms:.1f}ms):\nstdout={rres.stdout}\nstderr={rres.stderr}")
+            self.failed += 1
+            return
+        }
+        if !expect_stdout_sub.is_empty() && !rres.stdout.contains(expect_stdout_sub) {
+            io.eprintln(f"FAIL [STDOUT] {name}: expected `{expect_stdout_sub}`, got `{rres.stdout.trim()}`")
+            self.failed += 1
+            return
+        }
+        io.println(f"PASS {name} ({dt_ms:.1f}ms) {rres.stdout.trim()}")
+        self.passed += 1
+    }
+
+    fn run_expect_crash(
+        inout self,
+        name Text,
+        flags List[Text],
+        src_path Text
+    ) {
+        let t0 = time.monotonic_ns()
+        let out_exe = f"{self.out_dir}/{name}{exe_suffix()}"
+        var argv List[Text] = []
+        var i = 0
+        while i < len(flags) {
+            argv.push(flags[i])
+            i += 1
+        }
+        argv.push(src_path)
+        argv.push("-o")
+        argv.push(out_exe)
+
+        let cres = process.Process.spawn_capture(self.anvil_bin, argv)
+        if !cres.is_ok() {
+            io.eprintln(f"FAIL [COMPILE] {name} (code={cres.exit_code}):\n{cres.stderr}")
+            self.failed += 1
+            return
+        }
+        let rres = process.Process.spawn_capture(out_exe, [])
+        let dt_ms = ((time.monotonic_ns() - t0) as Float) / 1000000.0
+        if rres.is_ok() {
+            io.eprintln(f"FAIL [UBSAN] {name}: expected non-zero trap exit, got exit 0")
+            self.failed += 1
+            return
+        }
+        io.println(f"PASS {name} ({dt_ms:.1f}ms) [expected trap exit={rres.exit_code}]")
+        self.passed += 1
+    }
+
+    fn run_negative_compile(
+        inout self,
+        name Text,
+        use_cxx Bool,
+        flags List[Text],
+        src_path Text,
+        expect_err_sub Text
+    ) {
+        let t0 = time.monotonic_ns()
+        let bin = if use_cxx { self.anvilxx_bin } else { self.anvil_bin }
+        var argv List[Text] = []
+        var i = 0
+        while i < len(flags) {
+            argv.push(flags[i])
+            i += 1
+        }
+        argv.push("-fsyntax-only")
+        argv.push(src_path)
+        let cres = process.Process.spawn_capture(bin, argv)
+        let dt_ms = ((time.monotonic_ns() - t0) as Float) / 1000000.0
+        if cres.is_ok() {
+            io.eprintln(f"FAIL [NEG] {name}: compilation unexpectedly succeeded!")
+            self.failed += 1
+            return
+        }
+        if !expect_err_sub.is_empty() && !cres.stderr.contains(expect_err_sub) {
+            io.eprintln(f"FAIL [NEG-MSG] {name}: expected `{expect_err_sub}` in stderr, got:\n{cres.stderr}")
+            self.failed += 1
+            return
+        }
+        io.println(f"PASS {name} ({dt_ms:.1f}ms) [rejected as expected]")
+        self.passed += 1
+    }
+
+    fn run_pipeline_modes(inout self) {
+        let src = "tests/c_conformance/24_pipeline_modes.c"
+        let t0 = time.monotonic_ns()
+
+        // 1. -E preprocess
+        let r_e = process.Process.spawn_capture(self.anvil_bin, ["-E", src])
+        if !r_e.is_ok() || !r_e.stdout.contains("return x + 42;") {
+            io.eprintln(f"FAIL [PIPE -E]: {r_e.stderr}\n{r_e.stdout}")
+            self.failed += 1
+            return
+        }
+
+        // 2. -fsyntax-only
+        let r_syn = process.Process.spawn_capture(self.anvil_bin, ["-fsyntax-only", src])
+        if !r_syn.is_ok() {
+            io.eprintln(f"FAIL [PIPE -fsyntax-only]: {r_syn.stderr}")
+            self.failed += 1
+            return
+        }
+
+        // 3. -S --verify (emits verified .kir)
+        let kir_out = f"{self.out_dir}/24_pipeline.kir"
+        let r_s = process.Process.spawn_capture(self.anvil_bin, ["-S", "--verify", src, "-o", kir_out])
+        if !r_s.is_ok() || !fs.is_file(kir_out) {
+            io.eprintln(f"FAIL [PIPE -S --verify]: {r_s.stderr}")
+            self.failed += 1
+            return
+        }
+
+        // 4. -c (emits native .o / .obj)
+        let obj_out = f"{self.out_dir}/24_pipeline{obj_suffix()}"
+        let r_c = process.Process.spawn_capture(self.anvil_bin, ["-c", "-O2", src, "-o", obj_out])
+        if !r_c.is_ok() || !fs.is_file(obj_out) {
+            io.eprintln(f"FAIL [PIPE -c]: {r_c.stderr}")
+            self.failed += 1
+            return
+        }
+
+        // 5. -MM -MF depfile check on 22_pragma_once_include.c
+        let dep_out = f"{self.out_dir}/22_deps.d"
+        let r_mm = process.Process.spawn_capture(
+            self.anvil_bin,
+            ["-MM", "-MF", dep_out, "-MT", "custom.o", "-I", "tests/c_conformance/inc", "tests/c_conformance/22_pragma_once_include.c"],
+        )
+        if !r_mm.is_ok() || !fs.is_file(dep_out) {
+            io.eprintln(f"FAIL [PIPE -MM -MF]: {r_mm.stderr}")
+            self.failed += 1
+            return
+        }
+        let dep_txt = fs.read(dep_out).unwrap_or("")
+        if !dep_txt.contains("custom.o:") || !dep_txt.contains("helper.h") {
+            io.eprintln(f"FAIL [PIPE depfile contents]: `{dep_txt}`")
+            self.failed += 1
+            return
+        }
+
+        let dt_ms = ((time.monotonic_ns() - t0) as Float) / 1000000.0
+        io.println(f"PASS 24_pipeline_modes (-E, -fsyntax-only, -S --verify, -c, -MM -MF) ({dt_ms:.1f}ms)")
+        self.passed += 1
+    }
+}
+
+pub fn main() Int {
+    let suf = exe_suffix()
+    let anvil_bin = f"./anvil{suf}"
+    let anvilxx_bin = if fs.exists(f"./anvil++{suf}") { f"./anvil++{suf}" } else { anvil_bin }
+    if !fs.exists(anvil_bin) {
+        io.eprintln(f"ERROR: `{anvil_bin}` not found — build it first with `taut build cmd/anvil/main.taut --backend kova --opt O2 -o anvil{suf}`")
+        return 1
+    }
+    let out_dir = "build/e2e_out"
+    discard fs.mkdir_all(out_dir)
+
+    var r = Runner { anvil_bin, anvilxx_bin, out_dir, passed = 0, failed = 0 }
+    let t_start = time.monotonic_ns()
+
+    // === 28 ISO C (C89-C23) Conformance & Flag E2E Tests ===
+    r.run_positive(
+        "01_c89_core",
+        false,
+        ["-std=c89", "-pedantic-errors", "-O2"],
+        "tests/c_conformance/01_c89_core.c",
+        "c89:12,120,5"
+    )
+    r.run_positive(
+        "02_c99_features",
+        false,
+        ["-std=c99", "-O2"],
+        "tests/c_conformance/02_c99_features.c",
+        "c99:1,65,40,12"
+    )
+    r.run_positive(
+        "03_c11_generic_align",
+        false,
+        ["-std=c11", "-O2"],
+        "tests/c_conformance/03_c11_generic_align.c",
+        "c11:1,2,3,9,11234"
+    )
+    r.run_positive(
+        "04_c17_preproc",
+        false,
+        ["-std=c17", "-O2"],
+        "tests/c_conformance/04_c17_preproc.c",
+        "c17:15,77,42,hello anvil,1"
+    )
+    r.run_positive(
+        "05_c23_features",
+        false,
+        ["-std=c23", "-O2"],
+        "tests/c_conformance/05_c23_features.c",
+        "c23:1,1,42,20,84,52,200"
+    )
+    r.run_positive(
+        "06_structs_bitfields_pack",
+        false,
+        ["-std=c17", "-O2"],
+        "tests/c_conformance/06_structs_bitfields_pack.c",
+        "bf:-3,25,45,pk=7,900"
+    )
+    r.run_positive(
+        "07_cabi_structs",
+        false,
+        ["-std=c17", "-O2"],
+        "tests/c_conformance/07_cabi_structs.c",
+        "cabi:8,21;123,42;11,22,33;4.0,6.0"
+    )
+    r.run_positive(
+        "08_qsort_fnptr",
+        false,
+        ["-std=c17", "-O2"],
+        "tests/c_conformance/08_qsort_fnptr.c",
+        "qsort:-5,0,3,17,42,99;ops=15,5,50"
+    )
+    r.run_positive(
+        "09_variadic_va_arg",
+        false,
+        ["-std=c17", "-O2"],
+        "tests/c_conformance/09_variadic_va_arg.c",
+        "va:110,7.0"
+    )
+    r.run_positive(
+        "10_duffs_device_switch",
+        false,
+        ["-std=c17", "-O2"],
+        "tests/c_conformance/10_duffs_device_switch.c",
+        "duff:91"
+    )
+    r.run_positive(
+        "11_globals_rodata_data_bss",
+        false,
+        ["-std=c17", "-O2"],
+        "tests/c_conformance/11_globals_rodata_data_bss.c",
+        "glob:anvil_rodata,hello_reloc,0,100,55,110,35"
+    )
+    r.run_positive(
+        "12_float_ieee754",
+        false,
+        ["-std=c17", "-O2"],
+        "tests/c_conformance/12_float_ieee754.c",
+        "fp:10.75,10,1"
+    )
+    r.run_positive(
+        "13_integer_promotions",
+        false,
+        ["-std=c17", "-O2"],
+        "tests/c_conformance/13_integer_promotions.c",
+        "promo:300,44,1,-4,40000000"
+    )
+    r.run_positive(
+        "14_pointer_arith_arrays",
+        false,
+        ["-std=c17", "-O2"],
+        "tests/c_conformance/14_pointer_arith_arrays.c",
+        "ptr:7,6,1,42"
+    )
+    r.run_positive(
+        "15_gnu_stmt_expr",
+        false,
+        ["-std=gnu17", "-O2"],
+        "tests/c_conformance/15_gnu_stmt_expr.c",
+        "gnu:22,42,99"
+    )
+    r.run_positive(
+        "16_flag_fwrapv",
+        false,
+        ["-std=c17", "-fwrapv", "-O2"],
+        "tests/c_conformance/16_flag_fwrapv.c",
+        "wrapv:-2147483648"
+    )
+    r.run_positive(
+        "17_flag_unsigned_char",
+        false,
+        ["-std=c17", "-funsigned-char", "-O2"],
+        "tests/c_conformance/17_flag_unsigned_char.c",
+        "uchar:255,0,255"
+    )
+    r.run_positive(
+        "18_flag_signed_char",
+        false,
+        ["-std=c17", "-fsigned-char", "-O2"],
+        "tests/c_conformance/18_flag_signed_char.c",
+        "schar:-1,-128,127"
+    )
+    r.run_positive(
+        "19_flag_short_enums",
+        false,
+        ["-std=c17", "-fshort-enums", "-O2"],
+        "tests/c_conformance/19_flag_short_enums.c",
+        "enums:1,2,4"
+    )
+    r.run_expect_crash(
+        "20_flag_ubsan_trap",
+        ["-std=c17", "-fsanitize=undefined"],
+        "tests/c_conformance/20_flag_ubsan_trap.c"
+    )
+    r.run_positive(
+        "21_freestanding_nostdinc",
+        false,
+        ["-std=c17", "-ffreestanding", "-nostdinc", "-O2"],
+        "tests/c_conformance/21_freestanding_nostdinc.c",
+        ""
+    )
+    r.run_positive(
+        "22_pragma_once_include",
+        false,
+        ["-std=c17", "-I", "tests/c_conformance/inc", "-DCLI_BONUS=7", "-DREMOVED_MACRO=1", "-UREMOVED_MACRO", "-O2"],
+        "tests/c_conformance/22_pragma_once_include.c",
+        "inc:160"
+    )
+    r.run_positive("23_c23_embed", false, ["-std=c23", "-O2"], "tests/c_conformance/23_c23_embed.c", "embed:6,ANVIL!")
+    r.run_pipeline_modes()
+    r.run_negative_compile(
+        "25_neg_c89_line_comment",
+        false,
+        ["-std=c89", "-pedantic-errors"],
+        "tests/c_conformance/25_neg_c89_line_comment.c",
+        "E_C89_LINE_COMMENT"
+    )
+    r.run_negative_compile(
+        "26_neg_c89_for_decl",
+        false,
+        ["-std=c89", "-pedantic-errors"],
+        "tests/c_conformance/26_neg_c89_for_decl.c",
+        "E_C99_FOR_DECL"
+    )
+    r.run_negative_compile(
+        "27_neg_c89_mixed_decl",
+        false,
+        ["-std=c89", "-pedantic-errors"],
+        "tests/c_conformance/27_neg_c89_mixed_decl.c",
+        "E_C99_MIXED_DECL"
+    )
+    r.run_negative_compile(
+        "28a_neg_werror_unused",
+        false,
+        ["-std=c17", "-Wall", "-Werror"],
+        "tests/c_conformance/28_neg_werror_unused.c",
+        "unused-variable"
+    )
+    r.run_positive(
+        "28b_wno_unused_override",
+        false,
+        ["-std=c17", "-Wall", "-Werror", "-Wno-unused-variable"],
+        "tests/c_conformance/28_neg_werror_unused.c",
+        ""
+    )
+
+    // === 4 ISO C++20 Smoke & Negative Control E2E Tests (`anvil++`) ===
+    r.run_positive(
+        "cxx01_classes_ns",
+        true,
+        ["-std=c++20", "-O2"],
+        "tests/cxx_smoke/01_cxx20_classes_ns.cpp",
+        "cxx20:40,1,52"
+    )
+    r.run_positive(
+        "cxx02_raw_str_casts",
+        true,
+        ["-std=c++20", "-O2"],
+        "tests/cxx_smoke/02_cxx20_raw_str_casts.cpp",
+        "cxx_raw:a\\nb\"c,3,240,0"
+    )
+    r.run_negative_compile(
+        "cxx03_neg_no_exceptions",
+        true,
+        ["-std=c++20", "-fno-exceptions"],
+        "tests/cxx_smoke/03_neg_no_exceptions.cpp",
+        "E_CXX_NO_EXCEPTIONS"
+    )
+    r.run_negative_compile(
+        "cxx04_neg_no_rtti",
+        true,
+        ["-std=c++20", "-fno-rtti"],
+        "tests/cxx_smoke/04_neg_no_rtti.cpp",
+        "E_CXX_NO_RTTI"
+    )
+
+    let total_ms = ((time.monotonic_ns() - t_start) as Float) / 1000000.0
+    io.println("")
+    io.println(f"ANVIL E2E SUMMARY: {r.passed} passed, {r.failed} failed ({total_ms:.1f}ms total)")
+    if r.failed == 0 { 0 } else { 1 }
+}
