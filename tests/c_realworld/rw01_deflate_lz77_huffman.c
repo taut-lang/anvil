@@ -51,7 +51,7 @@ typedef struct {
     uint8_t *buf;
     size_t   cap;
     size_t   byte_pos;
-    uint32_t bit_buf;
+    uint64_t bit_buf;
     int      bit_cnt;
 } BitWriter;
 
@@ -64,7 +64,8 @@ static void bw_init(BitWriter *bw, uint8_t *buf, size_t cap) {
 }
 
 static void bw_put(BitWriter *bw, uint32_t val, int nbits) {
-    bw->bit_buf |= (val & ((1u << nbits) - 1u)) << bw->bit_cnt;
+    uint64_t mask = (1ULL << nbits) - 1ULL;
+    bw->bit_buf |= ((uint64_t)val & mask) << bw->bit_cnt;
     bw->bit_cnt += nbits;
     while (bw->bit_cnt >= 8) {
         if (bw->byte_pos < bw->cap) {
@@ -90,7 +91,7 @@ typedef struct {
     const uint8_t *buf;
     size_t         len;
     size_t         byte_pos;
-    uint32_t       bit_buf;
+    uint64_t       bit_buf;
     int            bit_cnt;
 } BitReader;
 
@@ -104,11 +105,12 @@ static void br_init(BitReader *br, const uint8_t *buf, size_t len) {
 
 static uint32_t br_get(BitReader *br, int nbits) {
     while (br->bit_cnt < nbits) {
-        uint32_t b = (br->byte_pos < br->len) ? br->buf[br->byte_pos++] : 0u;
+        uint64_t b = (br->byte_pos < br->len) ? (uint64_t)br->buf[br->byte_pos++] : 0ULL;
         br->bit_buf |= b << br->bit_cnt;
         br->bit_cnt += 8;
     }
-    uint32_t out = br->bit_buf & ((1u << nbits) - 1u);
+    uint64_t mask = (1ULL << nbits) - 1ULL;
+    uint32_t out = (uint32_t)(br->bit_buf & mask);
     br->bit_buf >>= nbits;
     br->bit_cnt -= nbits;
     return out;
@@ -136,40 +138,38 @@ typedef struct {
 } HNode;
 
 typedef struct {
-    uint8_t  lengths[NUM_SYMS];
-    uint16_t codes[NUM_SYMS];
+    int lengths[NUM_SYMS];
+    int codes[NUM_SYMS];
+    int count[MAX_CODEBIT + 1];
+    int sorted_syms[NUM_SYMS];
 } HuffTable;
 
-static uint16_t reverse_bits(uint16_t v, int n) {
-    uint16_t r = 0;
-    for (int i = 0; i < n; i++) {
-        r = (uint16_t)((r << 1) | (v & 1u));
-        v >>= 1;
-    }
-    return r;
-}
-
 static void huff_build_canonical(HuffTable *ht) {
-    uint16_t bl_count[MAX_CODEBIT + 1];
-    uint16_t next_code[MAX_CODEBIT + 1];
-    memset(bl_count, 0, sizeof(bl_count));
+    int next_code[MAX_CODEBIT + 1];
+    int offs[MAX_CODEBIT + 1];
+    memset(ht->count, 0, sizeof(ht->count));
     memset(next_code, 0, sizeof(next_code));
+    memset(offs, 0, sizeof(offs));
 
     for (int s = 0; s < NUM_SYMS; s++) {
-        if (ht->lengths[s] > 0 && ht->lengths[s] <= MAX_CODEBIT) {
-            bl_count[ht->lengths[s]]++;
+        int l = ht->lengths[s];
+        if (l > 0 && l <= MAX_CODEBIT) {
+            ht->count[l]++;
         }
     }
-    uint16_t code = 0;
+    int code = 0;
+    int total = 0;
     for (int bits = 1; bits <= MAX_CODEBIT; bits++) {
-        code = (uint16_t)((code + bl_count[bits - 1]) << 1);
+        code = (code + ht->count[bits - 1]) << 1;
         next_code[bits] = code;
+        offs[bits] = total;
+        total += ht->count[bits];
     }
     for (int s = 0; s < NUM_SYMS; s++) {
         int len = ht->lengths[s];
-        if (len > 0) {
-            ht->codes[s] = reverse_bits(next_code[len], len);
-            next_code[len]++;
+        if (len > 0 && len <= MAX_CODEBIT) {
+            ht->codes[s] = next_code[len]++;
+            ht->sorted_syms[offs[len]++] = s;
         } else {
             ht->codes[s] = 0;
         }
@@ -242,22 +242,27 @@ static void huff_from_freqs(const uint32_t freqs[NUM_SYMS], HuffTable *ht) {
         }
         if (d > MAX_CODEBIT) d = MAX_CODEBIT;
         if (d > max_depth) max_depth = d;
-        ht->lengths[s] = (uint8_t)d;
+        ht->lengths[s] = d;
     }
     (void)max_depth;
     huff_build_canonical(ht);
 }
 
+/* Authentic RFC 1951 canonical Huffman prefix-range decoder (O(code_len), zero linear scan!) */
 static int huff_decode_sym(BitReader *br, const HuffTable *ht) {
-    uint16_t acc = 0;
+    int code = 0;
+    int first = 0;
+    int index = 0;
     for (int len = 1; len <= MAX_CODEBIT; len++) {
-        uint16_t bit = (uint16_t)br_get(br, 1);
-        acc |= (uint16_t)(bit << (len - 1));
-        for (int s = 0; s < NUM_SYMS; s++) {
-            if (ht->lengths[s] == len && ht->codes[s] == acc) {
-                return s;
-            }
+        code |= (int)br_get(br, 1);
+        int count = ht->count[len];
+        if (code - count < first) {
+            return ht->sorted_syms[index + (code - first)];
         }
+        index += count;
+        first += count;
+        first <<= 1;
+        code <<= 1;
     }
     return -1;
 }
@@ -331,12 +336,16 @@ static size_t lz_huff_compress(const uint8_t *in, size_t in_len, uint8_t *out, s
 
     /* Header: 4-bit code lengths for all 288 symbols */
     for (int s = 0; s < NUM_SYMS; s++) {
-        bw_put(&bw, ht.lengths[s], 4);
+        bw_put(&bw, (uint32_t)ht.lengths[s], 4);
     }
-    /* Encoded LZ77 + Huffman payload */
+    /* Encoded LZ77 + Canonical Huffman payload (MSB-first prefix code bits) */
     for (size_t i = 0; i < ntok; i++) {
         uint16_t sym = toks[i].sym;
-        bw_put(&bw, ht.codes[sym], ht.lengths[sym]);
+        int code = ht.codes[sym];
+        int clen = ht.lengths[sym];
+        for (int b = clen - 1; b >= 0; b--) {
+            bw_put(&bw, (uint32_t)((code >> b) & 1), 1);
+        }
         if (sym >= MATCH_BASE) {
             bw_put(&bw, (uint32_t)(toks[i].dist - 1u), 12);
         }
@@ -353,7 +362,7 @@ static size_t lz_huff_decompress(const uint8_t *in, size_t in_len, uint8_t *out,
     HuffTable ht;
     memset(&ht, 0, sizeof(ht));
     for (int s = 0; s < NUM_SYMS; s++) {
-        ht.lengths[s] = (uint8_t)br_get(&br, 4);
+        ht.lengths[s] = (int)br_get(&br, 4);
     }
     huff_build_canonical(&ht);
 
