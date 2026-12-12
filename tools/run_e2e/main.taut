@@ -210,6 +210,155 @@ impl Runner {
         io.println(f"PASS 24_pipeline_modes (-E, -fsyntax-only, -S --verify, -c, -MM -MF) ({dt_ms:.1f}ms)")
         self.passed += 1
     }
+
+    fn run_multitu_direct(
+        inout self,
+        name Text,
+        flags List[Text],
+        srcs List[Text],
+        expect_stdout_sub Text
+    ) {
+        let t0 = time.monotonic_ns()
+        let out_exe = f"{self.out_dir}/{name}{exe_suffix()}"
+        var argv List[Text] = []
+        var i = 0
+        while i < len(flags) {
+            argv.push(flags[i])
+            i += 1
+        }
+        i = 0
+        while i < len(srcs) {
+            argv.push(srcs[i])
+            i += 1
+        }
+        argv.push("-o")
+        argv.push(out_exe)
+
+        let cres = process.Process.spawn_capture(self.anvil_bin, argv)
+        if !cres.is_ok() {
+            io.eprintln(f"FAIL [MULTITU-COMPILE] {name} (code={cres.exit_code}):\n{cres.stderr}\n{cres.stdout}")
+            self.failed += 1
+            return
+        }
+        let rres = process.Process.spawn_capture(out_exe, [])
+        let dt_ms = ((time.monotonic_ns() - t0) as Float) / 1000000.0
+        if !rres.is_ok() {
+            io.eprintln(f"FAIL [MULTITU-RUN] {name} (exit={rres.exit_code}, {dt_ms:.1f}ms):\n{rres.stdout}\n{rres.stderr}")
+            self.failed += 1
+            return
+        }
+        if !expect_stdout_sub.is_empty() && !rres.stdout.contains(expect_stdout_sub) {
+            io.eprintln(f"FAIL [MULTITU-STDOUT] {name}: expected `{expect_stdout_sub}`, got `{rres.stdout.trim()}`")
+            self.failed += 1
+            return
+        }
+        io.println(f"PASS {name} ({dt_ms:.1f}ms) {rres.stdout.trim()}")
+        self.passed += 1
+    }
+
+    fn run_multitu_separate(
+        inout self,
+        name Text,
+        flags List[Text],
+        src_a Text,
+        src_b Text,
+        expect_stdout_sub Text
+    ) {
+        let t0 = time.monotonic_ns()
+        let obj_a = f"{self.out_dir}/{name}_a{obj_suffix()}"
+        let obj_b = f"{self.out_dir}/{name}_b{obj_suffix()}"
+        let out_exe = f"{self.out_dir}/{name}{exe_suffix()}"
+
+        var argv_a List[Text] = ["-c"]
+        var argv_b List[Text] = ["-c"]
+        var i = 0
+        while i < len(flags) {
+            argv_a.push(flags[i])
+            argv_b.push(flags[i])
+            i += 1
+        }
+        argv_a.push(src_a); argv_a.push("-o"); argv_a.push(obj_a)
+        argv_b.push(src_b); argv_b.push("-o"); argv_b.push(obj_b)
+
+        let ca = process.Process.spawn_capture(self.anvil_bin, argv_a)
+        if !ca.is_ok() {
+            io.eprintln(f"FAIL [SEP-OBJ-A] {name}:\n{ca.stderr}")
+            self.failed += 1
+            return
+        }
+        let cb = process.Process.spawn_capture(self.anvil_bin, argv_b)
+        if !cb.is_ok() {
+            io.eprintln(f"FAIL [SEP-OBJ-B] {name}:\n{cb.stderr}")
+            self.failed += 1
+            return
+        }
+        let lk = process.Process.spawn_capture(self.anvil_bin, [obj_a, obj_b, "-o", out_exe])
+        if !lk.is_ok() {
+            io.eprintln(f"FAIL [SEP-LINK] {name}:\n{lk.stderr}\n{lk.stdout}")
+            self.failed += 1
+            return
+        }
+        let rres = process.Process.spawn_capture(out_exe, [])
+        let dt_ms = ((time.monotonic_ns() - t0) as Float) / 1000000.0
+        if !rres.is_ok() {
+            io.eprintln(f"FAIL [SEP-RUN] {name} (exit={rres.exit_code}):\n{rres.stdout}\n{rres.stderr}")
+            self.failed += 1
+            return
+        }
+        if !expect_stdout_sub.is_empty() && !rres.stdout.contains(expect_stdout_sub) {
+            io.eprintln(f"FAIL [SEP-STDOUT] {name}: expected `{expect_stdout_sub}`, got `{rres.stdout.trim()}`")
+            self.failed += 1
+            return
+        }
+        io.println(f"PASS {name} ({dt_ms:.1f}ms) {rres.stdout.trim()}")
+        self.passed += 1
+    }
+
+    fn run_realworld_diff(
+        inout self,
+        name Text,
+        src_path Text,
+        expect_stdout_sub Text
+    ) {
+        let t0 = time.monotonic_ns()
+        let out_exe = f"{self.out_dir}/{name}{exe_suffix()}"
+        let cres = process.Process.spawn_capture(self.anvil_bin, ["-std=c17", "-O2", src_path, "-o", out_exe])
+        if !cres.is_ok() {
+            io.eprintln(f"FAIL [RW-COMPILE] {name} (code={cres.exit_code}):\n{cres.stderr}\n{cres.stdout}")
+            self.failed += 1
+            return
+        }
+        let rres = process.Process.spawn_capture(out_exe, [])
+        if !rres.is_ok() {
+            io.eprintln(f"FAIL [RW-RUN] {name} (exit={rres.exit_code}):\n{rres.stdout}\n{rres.stderr}")
+            self.failed += 1
+            return
+        }
+        let anvil_out = rres.stdout.trim()
+        if !anvil_out.contains(expect_stdout_sub) {
+            io.eprintln(f"FAIL [RW-STDOUT] {name}: expected `{expect_stdout_sub}`, got `{anvil_out}`")
+            self.failed += 1
+            return
+        }
+        // Differential check against host `cc -O2` when available (macOS/Linux)
+        var diff_tag = ""
+        if exe_suffix().is_empty() {
+            let ref_exe = f"{self.out_dir}/{name}_cc_ref"
+            let cc_res = process.Process.spawn_capture("cc", ["-std=c17", "-O2", src_path, "-o", ref_exe])
+            if cc_res.is_ok() {
+                let ref_run = process.Process.spawn_capture(ref_exe, [])
+                if !ref_run.is_ok() || ref_run.stdout.trim() != anvil_out {
+                    io.eprintln(f"FAIL [RW-CC-DIFF] {name}: anvil=`{anvil_out}` vs cc=`{ref_run.stdout.trim()}`")
+                    self.failed += 1
+                    return
+                }
+                diff_tag = " [== cc -O2]"
+            }
+        }
+        let dt_ms = ((time.monotonic_ns() - t0) as Float) / 1000000.0
+        io.println(f"PASS {name} ({dt_ms:.1f}ms){diff_tag} {anvil_out}")
+        self.passed += 1
+    }
 }
 
 pub fn main() Int {
@@ -445,6 +594,222 @@ pub fn main() Int {
         ["-std=c++20", "-fno-rtti"],
         "tests/cxx_smoke/04_neg_no_rtti.cpp",
         "E_CXX_NO_RTTI"
+    )
+
+    // === 28 M1 ISO C89–C23, Atomics, GNU/MSVC Dialect, Multi-TU & Strict Flag Tests ===
+    r.run_positive(
+        "29_nested_designated_init",
+        false,
+        ["-std=c17", "-O2"],
+        "tests/c_conformance/29_nested_designated_init.c",
+        "desig:11,5,77,99,0;22,9,33,88,0;19,7,42,42"
+    )
+    r.run_positive(
+        "30_gnu_desig_range_init",
+        false,
+        ["-std=gnu17", "-O2"],
+        "tests/c_conformance/30_gnu_desig_range_init.c",
+        "rng:8,0,145,0,61"
+    )
+    r.run_positive(
+        "31_compound_literals_static",
+        false,
+        ["-std=c17", "-O2"],
+        "tests/c_conformance/31_compound_literals_static.c",
+        "clit:100,79,54,56,15"
+    )
+    r.run_positive(
+        "32_flex_array_anon_records",
+        false,
+        ["-std=c11", "-O2"],
+        "tests/c_conformance/32_flex_array_anon_records.c",
+        "fam:3,12,34,150,4"
+    )
+    r.run_positive(
+        "33_multidim_array_decay",
+        false,
+        ["-std=c17", "-O2"],
+        "tests/c_conformance/33_multidim_array_decay.c",
+        "mdim:48,16,78,12,18"
+    )
+    r.run_positive(
+        "34_c99_vla_dynamic",
+        false,
+        ["-std=c99", "-O2"],
+        "tests/c_conformance/34_c99_vla_dynamic.c",
+        "vla:31,87,45"
+    )
+    r.run_positive(
+        "35_inline_noreturn_tls_restrict",
+        false,
+        ["-std=c11", "-O2"],
+        "tests/c_conformance/35_inline_noreturn_tls_restrict.c",
+        "c11kw:135,15,4,8"
+    )
+    r.run_positive(
+        "36_c23_static_assert_ckdint",
+        false,
+        ["-std=c23", "-O2"],
+        "tests/c_conformance/36_c23_static_assert_ckdint.c",
+        "c23ckd:1,0,123,1,1,0,1234500"
+    )
+    r.run_positive(
+        "37_c11_atomics_widths",
+        false,
+        ["-std=c11", "-O2"],
+        "tests/c_conformance/37_c11_atomics_widths.c",
+        "atom:10,15,1000,750;100,120,115,119,119,0,1,777;1000000,3000000,1;0,1,0"
+    )
+    r.run_positive(
+        "38_gnu_attributes_dialect",
+        false,
+        ["-std=gnu17", "-Wall", "-Werror", "-O2"],
+        "tests/c_conformance/38_gnu_attributes_dialect.c",
+        "attr:7,32,231,12"
+    )
+    r.run_positive(
+        "39_gnu_computed_goto_jmptbl",
+        false,
+        ["-std=gnu17", "-O2"],
+        "tests/c_conformance/39_gnu_computed_goto_jmptbl.c",
+        "cgoto:42,1"
+    )
+    r.run_positive(
+        "40_gnu_elvis_case_range_zla",
+        false,
+        ["-std=gnu17", "-O2"],
+        "tests/c_conformance/40_gnu_elvis_case_range_zla.c",
+        "elvis:42,77,2;1,2,3,0;4,60"
+    )
+    r.run_positive(
+        "41_gnu_include_next",
+        false,
+        ["-std=gnu17", "-I", "tests/c_conformance/inc_next1", "-I", "tests/c_conformance/inc_next2", "-O2"],
+        "tests/c_conformance/41_gnu_include_next.c",
+        "incnext:100,23,123"
+    )
+    r.run_positive(
+        "42_gnu_builtins_bits_mem",
+        false,
+        ["-std=gnu17", "-O2"],
+        "tests/c_conformance/42_gnu_builtins_bits_mem.c",
+        "blt:11,20,16;15,48,32;3412,78563412,efcdab8967452301;HEHELLOAAA,0,1,7"
+    )
+    r.run_positive(
+        "43_gnu_builtins_overflow",
+        false,
+        ["-std=gnu17", "-O2"],
+        "tests/c_conformance/43_gnu_builtins_overflow.c",
+        "ovf:1,-2147483648;1,2147483647;1;1,1;1;1;0,-2100000000"
+    )
+    r.run_expect_crash(
+        "44_builtin_trap_crash",
+        ["-std=gnu17", "-O2"],
+        "tests/c_conformance/44_builtin_trap_crash.c"
+    )
+    r.run_positive(
+        "45_msvc_extensions",
+        false,
+        ["-std=c17", "-fms-extensions", "-O2"],
+        "tests/c_conformance/45_msvc_extensions.c",
+        "msvc:16,8,10000000000,33,43"
+    )
+    r.run_multitu_direct(
+        "46_multitu_direct",
+        ["-std=gnu17", "-fcommon", "-O2"],
+        [
+            "tests/c_conformance/46_multitu_a.c",
+            "tests/c_conformance/46_multitu_b.c",
+            "tests/c_conformance/46_multitu_c.c",
+        ],
+        "mtu:25,523,11,77,888,999"
+    )
+    r.run_multitu_separate(
+        "47_multitu_separate_objs",
+        ["-std=c17", "-O2"],
+        "tests/c_conformance/47_sep_a.c",
+        "tests/c_conformance/47_sep_b.c",
+        "sepobj:48,357,34"
+    )
+    r.run_negative_compile(
+        "48_neg_c89_vla",
+        false,
+        ["-std=c89", "-pedantic-errors"],
+        "tests/c_conformance/48_neg_c89_vla.c",
+        "E_C99_VLA"
+    )
+    r.run_negative_compile(
+        "49_neg_c89_desig_init",
+        false,
+        ["-std=c89", "-pedantic-errors"],
+        "tests/c_conformance/49_neg_c89_desig_init.c",
+        "E_C99_DESIG_INIT"
+    )
+    r.run_negative_compile(
+        "50_neg_c89_compound_lit",
+        false,
+        ["-std=c89", "-pedantic-errors"],
+        "tests/c_conformance/50_neg_c89_compound_lit.c",
+        "E_C99_COMPOUND_LIT"
+    )
+    r.run_negative_compile(
+        "51_neg_c89_case_range",
+        false,
+        ["-std=c89", "-pedantic-errors"],
+        "tests/c_conformance/51_neg_c89_case_range.c",
+        "E_GNU_CASE_RANGE"
+    )
+    r.run_negative_compile(
+        "52_neg_c89_computed_goto",
+        false,
+        ["-std=c89", "-pedantic-errors"],
+        "tests/c_conformance/52_neg_c89_computed_goto.c",
+        "E_GNU_COMPUTED_GOTO"
+    )
+    r.run_negative_compile(
+        "53_neg_c11_gnu_elvis",
+        false,
+        ["-std=c11", "-pedantic-errors"],
+        "tests/c_conformance/53_neg_c11_gnu_elvis.c",
+        "E_GNU_ELVIS"
+    )
+    r.run_negative_compile(
+        "54_neg_c11_gnu_stmt_expr",
+        false,
+        ["-std=c11", "-pedantic-errors"],
+        "tests/c_conformance/54_neg_c11_gnu_stmt_expr.c",
+        "E_GNU_STMT_EXPR"
+    )
+    r.run_negative_compile(
+        "55_neg_c11_static_assert_1arg",
+        false,
+        ["-std=c11", "-pedantic-errors"],
+        "tests/c_conformance/55_neg_c11_static_assert_1arg.c",
+        "E_C23_STATIC_ASSERT"
+    )
+    r.run_negative_compile(
+        "56_neg_no_ms_extensions",
+        false,
+        ["-std=c17"],
+        "tests/c_conformance/56_neg_no_ms_extensions.c",
+        ""
+    )
+
+    // === 3 Substantial Real-World Pure-C Workloads (Bit-Exact RFC/NIST + `cc -O2` Diff!) ===
+    r.run_realworld_diff(
+        "rw01_deflate_lz77_huffman",
+        "tests/c_realworld/rw01_deflate_lz77_huffman.c",
+        "rw01_deflate:vec=cbf43926,raw=3464,comp=542,ratio_ok=1,eq1=1,crc1=00000000,eq2=1,crc2=00000000"
+    )
+    r.run_realworld_diff(
+        "rw02_json_parser_ast",
+        "tests/c_realworld/rw02_json_parser_ast.c",
+        "rw02_json:name=Anvil!,ver=10,ntargets=4,qlen=5,sum=210,rt=1,slen=219"
+    )
+    r.run_realworld_diff(
+        "rw03_crypto_sha256_chacha20",
+        "tests/c_realworld/rw03_crypto_sha256_chacha20.c",
+        "rw03_crypto:sha1=1,sha2=1,cc_vec=1,cc_rt=1,poly=1,tag=a8061dc1305136c6c22b8baf0c0127a9"
     )
 
     let total_ms = ((time.monotonic_ns() - t_start) as Float) / 1000000.0

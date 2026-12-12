@@ -33,11 +33,25 @@ pure fn parse_init_list(inout p Parser) Int {
             }
             if p_match(p, TokKind.Dot) {
                 let fnm = if p_check(p, TokKind.Ident) { p_advance(p).text } else { "" }
-                desigs.push(Designator { is_field = true, field = fnm, idx_expr = -1 })
+                desigs.push(Designator { is_field = true, field = fnm, idx_expr = -1, idx_hi_expr = -1 })
             } else if p_match(p, TokKind.LBracket) {
                 let idx_e = parse_cond_expr(p)
+                var hi_e = -1
+                if p_match(p, TokKind.Ellipsis) {
+                    if !p.opts.gnu_extensions {
+                        p.diags.pedantic_ext(
+                            p.opts,
+                            "E_GNU_DESIG_RANGE",
+                            dt.file,
+                            dt.line,
+                            dt.col,
+                            "GNU array designator ranges `[lo ... hi]` are disabled in strict ISO mode",
+                        )
+                    }
+                    hi_e = parse_cond_expr(p)
+                }
                 discard p_expect(p, TokKind.RBracket, "`]` in array designator")
-                desigs.push(Designator { is_field = false, field = "", idx_expr = idx_e })
+                desigs.push(Designator { is_field = false, field = "", idx_expr = idx_e, idx_hi_expr = hi_e })
             }
         }
         if len(desigs) > 0 {
@@ -113,7 +127,22 @@ pub pure fn parse_cond_expr(inout p Parser) Int {
     let cond = parse_bin_expr(p, 1)
     if p_check(p, TokKind.QMark) {
         let qt = p_advance(p)
-        let th = parse_expr(p)
+        // GNU Elvis operator `a ?: b` (omitted middle operand!)
+        var th = -1
+        if p_check(p, TokKind.Colon) {
+            if !p.opts.gnu_extensions {
+                p.diags.pedantic_ext(
+                    p.opts,
+                    "E_GNU_ELVIS",
+                    qt.file,
+                    qt.line,
+                    qt.col,
+                    "GNU omitted middle operand in `?:` is disabled in strict ISO mode",
+                )
+            }
+        } else {
+            th = parse_expr(p)
+        }
         discard p_expect(p, TokKind.Colon, "`:` in ternary expression")
         let el = parse_cond_expr(p)
         var e = make_empty_expr(ExprKind.Cond, qt.file, qt.line, qt.col)
@@ -165,8 +194,8 @@ pure fn looks_like_cast_or_compound(p Parser) Bool {
             | TokKind.KwLong | TokKind.KwSigned | TokKind.KwUnsigned | TokKind.KwFloat
             | TokKind.KwDouble | TokKind.KwStruct | TokKind.KwUnion | TokKind.KwClass
             | TokKind.KwEnum | TokKind.KwConst | TokKind.KwVolatile | TokKind.KwRestrict
-            | TokKind.KwTypeof | TokKind.KwTypeofUnqual | TokKind.KwBitInt => true
-        TokKind.Ident => p_is_typedef_name(p, nx.text)
+            | TokKind.KwAtomic | TokKind.KwTypeof | TokKind.KwTypeofUnqual | TokKind.KwBitInt => true
+        TokKind.Ident => (p.opts.ms_extensions && nx.text == "__int64") || p_is_typedef_name(p, nx.text)
         _ => false
     }
 }
@@ -207,6 +236,23 @@ pure fn parse_cast_expr(inout p Parser) Int {
 pure fn parse_unary_expr(inout p Parser) Int {
     let t = p_peek(p)
     match t.kind {
+        TokKind.AmpAmp => {
+            discard p_advance(p)
+            if !p.opts.gnu_extensions {
+                p.diags.pedantic_ext(
+                    p.opts,
+                    "E_GNU_COMPUTED_GOTO",
+                    t.file,
+                    t.line,
+                    t.col,
+                    "GNU address-of-label `&&label` is disabled in strict ISO mode",
+                )
+            }
+            let lbl = if p_check(p, TokKind.Ident) { p_advance(p).text } else { "" }
+            var e = make_empty_expr(ExprKind.AddrOfLabel, t.file, t.line, t.col)
+            e.text_val = lbl
+            p.unit.add_expr(e)
+        }
         TokKind.Plus | TokKind.Minus | TokKind.Tilde | TokKind.Bang
             | TokKind.Star | TokKind.Amp => {
             discard p_advance(p)
@@ -463,6 +509,33 @@ pure fn parse_primary_expr(inout p Parser) Int {
         }
         TokKind.Ident => {
             discard p_advance(p)
+            if t.text == "__builtin_offsetof" {
+                discard p_expect(p, TokKind.LParen, "`(` after __builtin_offsetof")
+                let target_ty = parse_type_name(p)
+                discard p_expect(p, TokKind.Comma, "`,` in __builtin_offsetof")
+                var path List[Designator] = []
+                if p_check(p, TokKind.Ident) {
+                    let f0 = p_advance(p).text
+                    path.push(Designator { is_field = true, field = f0, idx_expr = -1, idx_hi_expr = -1 })
+                }
+                while true {
+                    if p_match(p, TokKind.Dot) {
+                        let fnm = if p_check(p, TokKind.Ident) { p_advance(p).text } else { "" }
+                        path.push(Designator { is_field = true, field = fnm, idx_expr = -1, idx_hi_expr = -1 })
+                    } else if p_match(p, TokKind.LBracket) {
+                        let idx_e = parse_cond_expr(p)
+                        discard p_expect(p, TokKind.RBracket, "`]` in __builtin_offsetof")
+                        path.push(Designator { is_field = false, field = "", idx_expr = idx_e, idx_hi_expr = -1 })
+                    } else {
+                        break
+                    }
+                }
+                discard p_expect(p, TokKind.RParen, "`)` after __builtin_offsetof")
+                var oe = make_empty_expr(ExprKind.Offsetof, t.file, t.line, t.col)
+                oe.type_id = target_ty
+                oe.desigs = path
+                return p.unit.add_expr(oe)
+            }
             // Built-in vararg intrinsics
             if t.text == "__builtin_va_start" {
                 discard p_expect(p, TokKind.LParen, "`(`")

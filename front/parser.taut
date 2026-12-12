@@ -21,16 +21,49 @@ record DeclStep {
     is_variadic Bool
 }
 
+record AttrInfo {
+    pack                 Int
+    align                Int
+    is_unused            Bool
+    is_noreturn          Bool
+    is_weak              Bool
+    is_hidden            Bool
+    is_default_vis       Bool
+    is_transparent_union Bool
+    is_dllexport         Bool
+    is_dllimport         Bool
+    section_name         Text
+}
+
+pure fn make_attr_info() AttrInfo {
+    AttrInfo {
+        pack = 0,
+        align = 0,
+        is_unused = false,
+        is_noreturn = false,
+        is_weak = false,
+        is_hidden = false,
+        is_default_vis = false,
+        is_transparent_union = false,
+        is_dllexport = false,
+        is_dllimport = false,
+        section_name = "",
+    }
+}
+
 record DeclSpec {
-    base_type    Int
-    is_typedef   Bool
-    is_extern    Bool
-    is_static    Bool
-    is_inline    Bool
-    is_const     Bool
-    is_constexpr Bool
-    align_expr   Int
-    attr_pack    Int
+    base_type            Int
+    is_typedef           Bool
+    is_extern            Bool
+    is_static            Bool
+    is_inline            Bool
+    is_thread_local      Bool
+    is_noreturn          Bool
+    is_const             Bool
+    is_constexpr         Bool
+    is_stdcall           Bool
+    align_expr           Int
+    attrs                AttrInfo
 }
 
 record Parser {
@@ -192,7 +225,9 @@ pure fn consume_pragma_packs(inout p Parser) {
 }
 
 /// Skips `[[...]]` C23/C++11 attributes and parses `__attribute__((...))` / `__extension__`.
-pure fn parse_attributes(inout p Parser, inout attr_pack Int, inout attr_align Int) {
+/// Parses `[[...]]` C23/C++11 attributes, GNU `__attribute__((...))`, `__extension__`,
+/// and MSVC `__declspec(...)` (strictly gated on `-fms-extensions`).
+pure fn parse_attributes(inout p Parser, inout attrs AttrInfo) {
     while true {
         // C23 / C++11 `[[ ... ]]`
         if p_check(p, TokKind.LBracket) && p_peek_at(p, 1).kind == TokKind.LBracket {
@@ -204,15 +239,22 @@ pure fn parse_attributes(inout p Parser, inout attr_pack Int, inout attr_align I
                     t.file,
                     t.line,
                     t.col,
-                    "`[[...]]` attributes require C23 or C++11"
+                    "`[[...]]` attributes require C23 or C++11",
                 )
             }
             discard p_advance(p)
             discard p_advance(p)
             var dep = 2
             while !p_check(p, TokKind.Eof) && dep > 0 {
-                if p_check(p, TokKind.LBracket) { dep += 1 }
-                else if p_check(p, TokKind.RBracket) { dep -= 1 }
+                let cur = p_peek(p)
+                if cur.kind == TokKind.Ident {
+                    if cur.text == "maybe_unused" || cur.text == "unused" { attrs.is_unused = true }
+                    else if cur.text == "noreturn" || cur.text == "_Noreturn" { attrs.is_noreturn = true }
+                } else if cur.kind == TokKind.KwNoreturn {
+                    attrs.is_noreturn = true
+                }
+                if cur.kind == TokKind.LBracket { dep += 1 }
+                else if cur.kind == TokKind.RBracket { dep -= 1 }
                 discard p_advance(p)
             }
             continue
@@ -220,6 +262,44 @@ pure fn parse_attributes(inout p Parser, inout attr_pack Int, inout attr_align I
         // GNU `__extension__`
         if p_check(p, TokKind.Ident) && p_peek(p).text == "__extension__" {
             discard p_advance(p)
+            continue
+        }
+        // MSVC `__declspec(align(N) | noreturn | dllexport | dllimport)` (gated on `-fms-extensions`)
+        if p.opts.ms_extensions && p_check(p, TokKind.Ident) && p_peek(p).text == "__declspec" {
+            discard p_advance(p)
+            if p_match(p, TokKind.LParen) {
+                var dep = 1
+                while !p_check(p, TokKind.Eof) && dep > 0 {
+                    let cur = p_peek(p)
+                    if cur.kind == TokKind.Ident && cur.text == "align" {
+                        discard p_advance(p)
+                        if p_match(p, TokKind.LParen) {
+                            if p_check(p, TokKind.IntLit) { attrs.align = p_advance(p).int_val }
+                            while !p_check(p, TokKind.RParen) && !p_check(p, TokKind.Eof) { discard p_advance(p) }
+                            discard p_match(p, TokKind.RParen)
+                        }
+                        continue
+                    }
+                    if cur.kind == TokKind.Ident && cur.text == "noreturn" {
+                        attrs.is_noreturn = true
+                        discard p_advance(p)
+                        continue
+                    }
+                    if cur.kind == TokKind.Ident && cur.text == "dllexport" {
+                        attrs.is_dllexport = true
+                        discard p_advance(p)
+                        continue
+                    }
+                    if cur.kind == TokKind.Ident && cur.text == "dllimport" {
+                        attrs.is_dllimport = true
+                        discard p_advance(p)
+                        continue
+                    }
+                    if cur.kind == TokKind.LParen { dep += 1 }
+                    else if cur.kind == TokKind.RParen { dep -= 1 }
+                    discard p_advance(p)
+                }
+            }
             continue
         }
         // GNU `__attribute__((...))`
@@ -232,7 +312,29 @@ pure fn parse_attributes(inout p Parser, inout attr_pack Int, inout attr_align I
                 while !p_check(p, TokKind.Eof) && dep > 0 {
                     let cur = p_peek(p)
                     if cur.kind == TokKind.Ident && (cur.text == "packed" || cur.text == "__packed__") {
-                        attr_pack = 1
+                        attrs.pack = 1
+                        discard p_advance(p)
+                        continue
+                    }
+                    if cur.kind == TokKind.Ident && (cur.text == "unused" || cur.text == "__unused__") {
+                        attrs.is_unused = true
+                        discard p_advance(p)
+                        continue
+                    }
+                    if cur.kind == TokKind.Ident && (cur.text == "noreturn" || cur.text == "__noreturn__") {
+                        attrs.is_noreturn = true
+                        discard p_advance(p)
+                        continue
+                    }
+                    if cur.kind == TokKind.Ident && (cur.text == "weak" || cur.text == "__weak__") {
+                        attrs.is_weak = true
+                        discard p_advance(p)
+                        continue
+                    }
+                    if cur.kind == TokKind.Ident
+                        && (cur.text == "transparent_union" || cur.text == "__transparent_union__")
+                    {
+                        attrs.is_transparent_union = true
                         discard p_advance(p)
                         continue
                     }
@@ -240,7 +342,35 @@ pure fn parse_attributes(inout p Parser, inout attr_pack Int, inout attr_align I
                         discard p_advance(p)
                         if p_match(p, TokKind.LParen) {
                             if p_check(p, TokKind.IntLit) {
-                                attr_align = p_advance(p).int_val
+                                attrs.align = p_advance(p).int_val
+                            }
+                            while !p_check(p, TokKind.RParen) && !p_check(p, TokKind.Eof) {
+                                discard p_advance(p)
+                            }
+                            discard p_match(p, TokKind.RParen)
+                        }
+                        continue
+                    }
+                    if cur.kind == TokKind.Ident && (cur.text == "visibility" || cur.text == "__visibility__") {
+                        discard p_advance(p)
+                        if p_match(p, TokKind.LParen) {
+                            if p_check(p, TokKind.StrLit) {
+                                let vstr = p_advance(p).text
+                                if vstr == "hidden" { attrs.is_hidden = true }
+                                else if vstr == "default" { attrs.is_default_vis = true }
+                            }
+                            while !p_check(p, TokKind.RParen) && !p_check(p, TokKind.Eof) {
+                                discard p_advance(p)
+                            }
+                            discard p_match(p, TokKind.RParen)
+                        }
+                        continue
+                    }
+                    if cur.kind == TokKind.Ident && (cur.text == "section" || cur.text == "__section__") {
+                        discard p_advance(p)
+                        if p_match(p, TokKind.LParen) {
+                            if p_check(p, TokKind.StrLit) {
+                                attrs.section_name = p_advance(p).text
                             }
                             while !p_check(p, TokKind.RParen) && !p_check(p, TokKind.Eof) {
                                 discard p_advance(p)
@@ -274,7 +404,12 @@ pure fn is_type_starter(p Parser) Bool {
             | TokKind.KwMutable | TokKind.KwVirtual | TokKind.KwExplicit => true
         TokKind.LBracket => p_peek_at(p, 1).kind == TokKind.LBracket
         TokKind.Ident => {
-            if t.text == "__extension__" || t.text == "__attribute__" { return true }
+            if t.text == "__extension__" || t.text == "__attribute__" || t.text == "__attribute" { return true }
+            if p.opts.ms_extensions
+                && (t.text == "__declspec" || t.text == "__int64" || t.text == "__stdcall" || t.text == "__cdecl")
+            {
+                return true
+            }
             // Check scoped type `ns1::ns2::Type` or typedef name
             if p.opts.is_cxx && p_peek_at(p, 1).kind == TokKind.ColonColon {
                 var off = 0
@@ -298,12 +433,15 @@ pure fn parse_decl_spec(inout p Parser) DeclSpec {
     var is_extern = false
     var is_static = false
     var is_inline = false
+    var is_thread_local = false
+    var is_noreturn = false
     var is_const = false
     var is_volatile = false
+    var is_atomic = false
     var is_constexpr = false
+    var is_stdcall = false
     var align_expr = -1
-    var attr_pack = 0
-    var attr_align = 0
+    var attrs = make_attr_info()
 
     var has_void = false
     var has_bool = false
@@ -319,7 +457,7 @@ pure fn parse_decl_spec(inout p Parser) DeclSpec {
     var custom_ty = -1
 
     while true {
-        parse_attributes(p, attr_pack, attr_align)
+        parse_attributes(p, attrs)
         let t = p_peek(p)
         match t.kind {
             TokKind.KwTypedef => {
@@ -338,8 +476,15 @@ pure fn parse_decl_spec(inout p Parser) DeclSpec {
                 is_inline = true
                 discard p_advance(p)
             }
-            TokKind.KwRegister | TokKind.KwNoreturn | TokKind.KwThreadLocal
-                | TokKind.KwMutable | TokKind.KwVirtual | TokKind.KwExplicit => {
+            TokKind.KwNoreturn => {
+                is_noreturn = true
+                discard p_advance(p)
+            }
+            TokKind.KwThreadLocal => {
+                is_thread_local = true
+                discard p_advance(p)
+            }
+            TokKind.KwRegister | TokKind.KwMutable | TokKind.KwVirtual | TokKind.KwExplicit => {
                 discard p_advance(p)
             }
             TokKind.KwConst => {
@@ -352,6 +497,7 @@ pure fn parse_decl_spec(inout p Parser) DeclSpec {
             }
             TokKind.KwRestrict => { discard p_advance(p) }
             TokKind.KwAtomic => {
+                is_atomic = true
                 discard p_advance(p)
                 if p_match(p, TokKind.LParen) {
                     custom_ty = parse_type_name(p)
@@ -457,6 +603,22 @@ pure fn parse_decl_spec(inout p Parser) DeclSpec {
                 custom_ty = parse_enum_spec(p)
             }
             TokKind.Ident => {
+                if p.opts.ms_extensions {
+                    if t.text == "__stdcall" {
+                        is_stdcall = true
+                        discard p_advance(p)
+                        continue
+                    }
+                    if t.text == "__cdecl" {
+                        discard p_advance(p)
+                        continue
+                    }
+                    if t.text == "__int64" {
+                        long_cnt = 2
+                        discard p_advance(p)
+                        continue
+                    }
+                }
                 let already_has_base = custom_ty >= 0 || has_void || has_bool || has_char
                     || has_short || has_int || long_cnt > 0 || has_signed || has_unsigned
                     || has_float || has_double
@@ -523,14 +685,15 @@ pure fn parse_decl_spec(inout p Parser) DeclSpec {
     var bt = p.unit.types[base_id]
     if is_const { bt.is_const = true }
     if is_volatile { bt.is_volatile = true }
+    if is_atomic { bt.is_atomic = true }
     if bt.kind == AstTypeKind.BitInt && has_unsigned { bt.is_unsigned = true }
-    if attr_align > 0 { bt.align_override = attr_align }
+    if attrs.align > 0 { bt.align_override = attrs.align }
     p.unit.types[base_id] = bt
 
-    if align_expr < 0 && attr_align > 0 {
+    if align_expr < 0 && attrs.align > 0 {
         let t = p_peek(p)
         var ae = make_empty_expr(ExprKind.IntLit, t.file, t.line, t.col)
-        ae.int_val = attr_align
+        ae.int_val = attrs.align
         align_expr = p.unit.add_expr(ae)
     }
 
@@ -540,10 +703,13 @@ pure fn parse_decl_spec(inout p Parser) DeclSpec {
         is_extern,
         is_static,
         is_inline,
+        is_thread_local,
+        is_noreturn = is_noreturn || attrs.is_noreturn,
         is_const,
         is_constexpr,
+        is_stdcall,
         align_expr,
-        attr_pack,
+        attrs,
     }
 }
 
@@ -552,9 +718,8 @@ pure fn parse_record_spec(inout p Parser) Int {
     let kw = p_advance(p)
     let is_union = kw.kind == TokKind.KwUnion
     let is_class = kw.kind == TokKind.KwClass
-    var attr_pack = 0
-    var attr_align = 0
-    parse_attributes(p, attr_pack, attr_align)
+    var rec_attrs = make_attr_info()
+    parse_attributes(p, rec_attrs)
 
     var tag = ""
     if p_check(p, TokKind.Ident) {
@@ -575,7 +740,13 @@ pure fn parse_record_spec(inout p Parser) Int {
         rdecl.scopes = p.scopes
         rdecl.is_union = is_union
         rdecl.is_class = is_class
-        rdecl.pack_align = if attr_pack > 0 { attr_pack } else { p.cur_pack }
+        rdecl.pack_align = if rec_attrs.pack > 0 { rec_attrs.pack } else { p.cur_pack }
+        rdecl.is_transparent_union = rec_attrs.is_transparent_union
+        if rec_attrs.align > 0 {
+            var ae0 = make_empty_expr(ExprKind.IntLit, kw.file, kw.line, kw.col)
+            ae0.int_val = rec_attrs.align
+            rdecl.align_expr = p.unit.add_expr(ae0)
+        }
 
         // Push record scope for C++ methods
         var method_decls List[DeclNode] = []
@@ -749,14 +920,14 @@ pure fn parse_record_spec(inout p Parser) Int {
             }
         }
         discard p_expect(p, TokKind.RBrace, "`}` closing record")
-        // Trailing `__attribute__((packed, aligned(N)))` after `}`
-        var trail_pack = 0
-        var trail_align = 0
-        parse_attributes(p, trail_pack, trail_align)
-        if trail_pack > 0 { rdecl.pack_align = trail_pack }
-        if trail_align > 0 {
+        // Trailing `__attribute__((packed, aligned(N), transparent_union))` after `}`
+        var trail_attrs = make_attr_info()
+        parse_attributes(p, trail_attrs)
+        if trail_attrs.pack > 0 { rdecl.pack_align = trail_attrs.pack }
+        if trail_attrs.is_transparent_union { rdecl.is_transparent_union = true }
+        if trail_attrs.align > 0 {
             var ae = make_empty_expr(ExprKind.IntLit, kw.file, kw.line, kw.col)
-            ae.int_val = trail_align
+            ae.int_val = trail_attrs.align
             rdecl.align_expr = p.unit.add_expr(ae)
         }
         decl_id = p.unit.add_decl(rdecl)
@@ -1072,10 +1243,22 @@ pure fn parse_static_assert_decl(inout p Parser) Int {
     discard p_expect(p, TokKind.LParen, "`(` after static_assert")
     let cond_e = parse_assign_expr(p)
     var msg = ""
+    var has_msg = false
     if p_match(p, TokKind.Comma) {
+        has_msg = true
         if p_check(p, TokKind.StrLit) {
             msg = p_advance(p).text
         }
+    }
+    if !has_msg && ((!p.opts.is_cxx && p.opts.std_year < 2023) || (p.opts.is_cxx && p.opts.std_year < 2017)) {
+        p.diags.pedantic_ext(
+            p.opts,
+            "E_C23_STATIC_ASSERT_1ARG",
+            kw.file,
+            kw.line,
+            kw.col,
+            "1-argument `_Static_assert` without message requires C23 or C++17",
+        )
     }
     discard p_expect(p, TokKind.RParen, "`)` after static_assert")
     discard p_expect(p, TokKind.Semi, "`;` after static_assert")

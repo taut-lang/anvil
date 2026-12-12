@@ -259,3 +259,94 @@ fn test_itanium_mangler_and_kir_pipeline() {
     assert wkir.contains("= bitcast.i64 %v")
     assert wkir.contains("call.i32 @printf(")
 }
+
+@test
+fn test_m1_atomics_builtins_and_tls_kir() {
+    // 1. C11 `<stdatomic.h>` emits native Kova `atomic_load`/`atomic_store`/`atomic_add`/`atomic_cas`/`barrier`
+    let c11_mac = options.LangOptions.for_std(options.LangStd.C11, layout.TargetSpec.for_target(layout.TargetId.DarwinArm64))
+    let asrc = "#include <stdatomic.h>\n_Thread_local int tls_x = 7;\n"
+        ++ "int main(void) {\n"
+        ++ "  atomic_int a; atomic_store(&a, 10);\n"
+        ++ "  atomic_fetch_add(&a, 5);\n"
+        ++ "  int e = 15; atomic_compare_exchange_strong(&a, &e, 42);\n"
+        ++ "  atomic_thread_fence(memory_order_seq_cst);\n"
+        ++ "  return atomic_load(&a) + tls_x;\n"
+        ++ "}\n"
+    let pp = preproc.preprocess_source("atom.c", asrc, c11_mac)
+    assert !pp.diags.has_errors()
+    var dg = pp.diags
+    let toks = front.lex_c_tokens(pp.output, "atom.c", c11_mac, dg)
+    let (ast_u, pd) = front.parse_translation_unit("atom.c", toks, c11_mac, dg)
+    let chk = sema.check_unit(ast_u, c11_mac, pd)
+    assert !chk.diags.has_errors()
+    let kir = kova.emit_kir_module(ir.lower_unit(chk, false))
+    assert kir.contains("tls @tls_x =")
+    assert kir.contains("atomic_store.seq_cst.i32")
+    assert kir.contains("atomic_add.seq_cst.i32")
+    assert kir.contains("atomic_cas.seq_cst.i32")
+    assert kir.contains("atomic_load.seq_cst.i32")
+    assert kir.contains("barrier")
+
+    // 2. GNU bit & memory builtins emit native Kova `intrin.*` instructions
+    let gnu17 = options.LangOptions.for_std(options.LangStd.Gnu17, layout.TargetSpec.for_target(layout.TargetId.LinuxAmd64))
+    let bsrc = "unsigned int f(unsigned int x) { return (unsigned int)(__builtin_clz(x) + __builtin_ctz(x) + __builtin_popcount(x)) + __builtin_bswap32(x); }\n"
+    let bpp = preproc.preprocess_source("blt.c", bsrc, gnu17)
+    var bdg = bpp.diags
+    let btoks = front.lex_c_tokens(bpp.output, "blt.c", gnu17, bdg)
+    let (bast, bpd) = front.parse_translation_unit("blt.c", btoks, gnu17, bdg)
+    let bchk = sema.check_unit(bast, gnu17, bpd)
+    assert !bchk.diags.has_errors()
+    let bkir = kova.emit_kir_module(ir.lower_unit(bchk, false))
+    assert bkir.contains("intrin.clz.i32")
+    assert bkir.contains("intrin.ctz.i32")
+    assert bkir.contains("intrin.popcnt.i32")
+    assert bkir.contains("intrin.bswap.i32")
+    // Unsigned narrow call return uses `zext.i64`, NOT `sext.i64`!
+    let csrc = "unsigned int ret_u32(void) { return 0x80000001U; }\nunsigned long long call_it(void) { return (unsigned long long)ret_u32(); }\n"
+    let cpp = preproc.preprocess_source("u32.c", csrc, gnu17)
+    var cdg = cpp.diags
+    let ctoks = front.lex_c_tokens(cpp.output, "u32.c", gnu17, cdg)
+    let (cast_u, cpd) = front.parse_translation_unit("u32.c", ctoks, gnu17, cdg)
+    let cchk = sema.check_unit(cast_u, gnu17, cpd)
+    assert !cchk.diags.has_errors()
+    let ckir = kova.emit_kir_module(ir.lower_unit(cchk, false))
+    assert ckir.contains("call.i32 @ret_u32()")
+    assert ckir.contains("= zext.i64 %t")
+}
+
+@test
+fn test_m1_gnu_msvc_flags_and_forward_typedef() {
+    // 1. Forward-declared typedef struct updates `sizeof(Node)` when completed later
+    let c17 = options.LangOptions.for_std(options.LangStd.C17, layout.TargetSpec.for_target(layout.TargetId.DarwinArm64))
+    let fsrc = "typedef struct Node Node;\nstruct Node { Node *next; long long val; };\n"
+        ++ "_Static_assert(sizeof(Node) == 16, \"forward typedef size synced\");\n"
+        ++ "int main(void) { return (int)sizeof(Node) - 16; }\n"
+    let fpp = preproc.preprocess_source("fwd.c", fsrc, c17)
+    var fdg = fpp.diags
+    let ftoks = front.lex_c_tokens(fpp.output, "fwd.c", c17, fdg)
+    let (fast_u, fpd) = front.parse_translation_unit("fwd.c", ftoks, c17, fdg)
+    let fchk = sema.check_unit(fast_u, c17, fpd)
+    assert !fchk.diags.has_errors()
+
+    // 2. Strict `-std=c89 -pedantic-errors` rejects VLAs & GNU extensions
+    let c89_pe = must_opts("anvil", ["-std=c89", "-pedantic-errors", "v.c"])
+    let vpp = preproc.preprocess_source("v.c", "int f(int n) { int a[n]; return a[0]; }\n", c89_pe)
+    var vdg = vpp.diags
+    let vtoks = front.lex_c_tokens(vpp.output, "v.c", c89_pe, vdg)
+    let (vast_u, vpd) = front.parse_translation_unit("v.c", vtoks, c89_pe, vdg)
+    let vchk = sema.check_unit(vast_u, c89_pe, vpd)
+    assert vchk.diags.has_errors()
+
+    // 3. `-fms-extensions` accepts `__declspec(align(16))`, `__int64`, `__stdcall`, `__forceinline`
+    let ms_opts = must_opts("anvil", ["-std=c17", "-fms-extensions", "--target", "windows-amd64", "m.c"])
+    let msrc = "struct __declspec(align(16)) M { __int64 x; };\n"
+        ++ "__forceinline int __stdcall f(int a) { return a + (int)sizeof(__int64); }\n"
+    let mpp = preproc.preprocess_source("m.c", msrc, ms_opts)
+    var mdg = mpp.diags
+    let mtoks = front.lex_c_tokens(mpp.output, "m.c", ms_opts, mdg)
+    let (mast_u, mpd) = front.parse_translation_unit("m.c", mtoks, ms_opts, mdg)
+    let mchk = sema.check_unit(mast_u, ms_opts, mpd)
+    assert !mchk.diags.has_errors()
+    let mkir = kova.emit_kir_module(ir.lower_unit(mchk, false))
+    assert mkir.contains("cc(stdcall)")
+}

@@ -1,0 +1,528 @@
+// ir/lower_builtins.taut — C11 `_Atomic` / `<stdatomic.h>` & GNU/Clang `__builtin_*` IR Lowering
+//
+// Lowers:
+//   - C11 atomics (`__anvil_atomic_load/store/xchg/fetch_add/sub/and/or/xor/cas/fence`)
+//     directly to native Kova `atomic_load`/`atomic_store`/`atomic_add`/`atomic_xchg`/
+//     `atomic_and`/`atomic_or`/`atomic_cas` instructions across 1/2/4/8B!
+//   - Bitwise intrinsics (`__builtin_clz/ctz/popcount/bswap`) directly to Kova `intrin.*`
+//   - Memory intrinsics (`__builtin_memcpy/memmove/memset/memcmp`) directly to Kova `intrin.*`
+//   - Checked overflow builtins (`__builtin_add_overflow/sub_overflow/mul_overflow`, C23 `<stdckdint.h>`)
+//   - Control & dynamic stack builtins (`__builtin_expect`, `__builtin_unreachable`, `__builtin_trap`, `__builtin_alloca`)
+
+import std.collections
+import layout
+import options
+import front
+import sema
+
+/// Maps ISO C11 `memory_order` (0=relaxed, 1=consume, 2=acquire, 3=release, 4=acq_rel, 5=seq_cst)
+/// to Kova KIR memory order (0=relaxed, 1=acquire, 2=release, 3=acq_rel, 4=seq_cst).
+pub pure fn map_c11_mem_order(c_ord Int) Int {
+    match c_ord {
+        0 => 0
+        1 | 2 => 1
+        3 => 2
+        4 => 3
+        _ => 4
+    }
+}
+
+pure fn eval_mem_order_arg(inout lc LowerCtx, args List[Int], idx Int) Int {
+    if idx < 0 || idx >= len(args) { return 4 }
+    let empty_c = collections.Map[Text, Int].new()
+    match sema.eval_const_int(lc.cu, args[idx], empty_c) {
+        Some(v) => map_c11_mem_order(v)
+        None => 4
+    }
+}
+
+pure fn pointee_width_signed(lc LowerCtx, ptr_ty_id Int) (Int, Bool, Int) {
+    let pt = lc.cu.type_of(ptr_ty_id)
+    let elem_ty = if pt.kind == sema.SemaTypeKind.Ptr && pt.inner >= 0 { pt.inner } else { lc.cu.ty_int }
+    let et = lc.cu.type_of(elem_ty)
+    let w = if et.size == 1 || et.size == 2 || et.size == 4 || et.size == 8 { et.size } else { 4 }
+    (w, et.is_signed, elem_ty)
+}
+
+pure fn ensure_malloc_free_externs(inout lc LowerCtx) {
+    if !lc.extern_set.contains("malloc") {
+        lc.extern_set.insert("malloc")
+        lc.mod.externs.push(IrFunc.new_extern("malloc", [IrTy.I64], [IrTy.Ptr], -1))
+    }
+    if !lc.extern_set.contains("free") {
+        lc.extern_set.insert("free")
+        lc.mod.externs.push(IrFunc.new_extern("free", [IrTy.Ptr], [], -1))
+    }
+}
+
+/// Allocates dynamic storage (`size_bytes` runtime i64, 16-byte aligned) for VLAs & `__builtin_alloca`.
+/// On hosted targets uses `malloc` with automatic scope-exit `free`; on freestanding uses a static BSS bump pool.
+pure fn lower_dynamic_alloc(inout lc LowerCtx, raw_bytes Int, scope_level Bool) Int {
+    // Round up to 16-byte alignment: `(raw_bytes + 15) & ~15` (min 16 bytes)
+    let c15 = lc_const_i64(lc, 15)
+    let cmask = lc_const_i64(lc, -16)
+    var add15 = make_ir_inst(0, IrOp.Add, IrTy.I64)
+    add15.a0 = raw_bytes; add15.a1 = c15
+    let plus15 = lc_emit(lc, add15)
+    var aln = make_ir_inst(0, IrOp.BitAnd, IrTy.I64)
+    aln.a0 = plus15; aln.a1 = cmask
+    let aligned_raw = lc_emit(lc, aln)
+    // Ensure >= 16 bytes
+    let c16 = lc_const_i64(lc, 16)
+    var lt16 = make_ir_inst(0, IrOp.CmpSlt, IrTy.I64)
+    lt16.a0 = aligned_raw; lt16.a1 = c16
+    let sz_slot = lc_alloca(lc, 8, 8)
+    var st_sz = make_ir_inst(0, IrOp.Store, IrTy.Void)
+    st_sz.a0 = sz_slot; st_sz.a1 = aligned_raw; st_sz.aux = 8
+    discard lc_emit(lc, st_sz)
+    let fix_bb = lc.cur_f.add_block()
+    let ok_bb = lc.cur_f.add_block()
+    lc_br(lc, lc_emit(lc, lt16), fix_bb, ok_bb)
+    lc.cur_bb = fix_bb
+    var st16 = make_ir_inst(0, IrOp.Store, IrTy.Void)
+    st16.a0 = sz_slot; st16.a1 = c16; st16.aux = 8
+    discard lc_emit(lc, st16)
+    lc_jmp(lc, ok_bb)
+    lc.cur_bb = ok_bb
+    var ld_sz = make_ir_inst(0, IrOp.Load, IrTy.I64)
+    ld_sz.a0 = sz_slot; ld_sz.aux = 8
+    let req_bytes = lc_emit(lc, ld_sz)
+
+    if lc.cu.opts.freestanding {
+        // Freestanding zero-libc 64 KiB BSS bump allocator
+        if !lc.has_fs_arena {
+            lc.has_fs_arena = true
+            lc.mod.globals.push(IrGlobal {
+                    name = "__anvil_fs_vla_pool",
+                    kind = GLOBAL_BSS,
+                    size = 65536,
+                    align = 16,
+                    data = Bytes.new(0),
+                    is_local = true,
+                    is_weak = false,
+                    is_hidden = false,
+                    is_common = false,
+                    section_name = "",
+                    relocs = [],
+            })
+            lc.mod.globals.push(IrGlobal {
+                    name = "__anvil_fs_vla_off",
+                    kind = GLOBAL_BSS,
+                    size = 8,
+                    align = 8,
+                    data = Bytes.new(0),
+                    is_local = true,
+                    is_weak = false,
+                    is_hidden = false,
+                    is_common = false,
+                    section_name = "",
+                    relocs = [],
+            })
+        }
+        let off_addr = lc_sym_addr(lc, "__anvil_fs_vla_off")
+        var ld_o = make_ir_inst(0, IrOp.Load, IrTy.I64)
+        ld_o.a0 = off_addr; ld_o.aux = 8
+        let cur_o = lc_emit(lc, ld_o)
+        var nxt_o = make_ir_inst(0, IrOp.Add, IrTy.I64)
+        nxt_o.a0 = cur_o; nxt_o.a1 = req_bytes
+        let next_off = lc_emit(lc, nxt_o)
+        var st_o = make_ir_inst(0, IrOp.Store, IrTy.Void)
+        st_o.a0 = off_addr; st_o.a1 = next_off; st_o.aux = 8
+        discard lc_emit(lc, st_o)
+        let pool_base = lc_sym_addr(lc, "__anvil_fs_vla_pool")
+        var pa = make_ir_inst(0, IrOp.PtrAdd, IrTy.I64)
+        pa.a0 = pool_base; pa.a1 = cur_o
+        return lc_emit(lc, pa)
+    }
+
+    ensure_malloc_free_externs(lc)
+    var call = make_ir_inst(0, IrOp.Call, IrTy.I64)
+    call.sym_name = "malloc"
+    call.args = [req_bytes]
+    call.arg_tys = [IrTy.I64]
+    call.ret_tys = [IrTy.Ptr]
+    let ptr_v = lc_emit(lc, call)
+    // Store in an alloca slot so cleanup across branches/returns always dominates!
+    let p_slot = lc_alloca(lc, 8, 8)
+    var st_p = make_ir_inst(0, IrOp.Store, IrTy.Void)
+    st_p.a0 = p_slot; st_p.a1 = ptr_v; st_p.aux = 8
+    discard lc_emit(lc, st_p)
+    if scope_level && len(lc.vla_scopes) > 0 {
+        let sidx = len(lc.vla_scopes) - 1
+        var sc = lc.vla_scopes[sidx]
+        sc.push(p_slot)
+        lc.vla_scopes[sidx] = sc
+    } else {
+        lc.fn_alloca_slots.push(p_slot)
+    }
+    ptr_v
+}
+
+pure fn emit_free_slot_list(inout lc LowerCtx, slots List[Int]) {
+    if lc.cu.opts.freestanding || len(slots) == 0 { return }
+    ensure_malloc_free_externs(lc)
+    var i = len(slots) - 1
+    while i >= 0 {
+        var ld = make_ir_inst(0, IrOp.Load, IrTy.I64)
+        ld.a0 = slots[i]; ld.aux = 8
+        let pv = lc_emit(lc, ld)
+        var fc = make_ir_inst(0, IrOp.Call, IrTy.Void)
+        fc.sym_name = "free"
+        fc.args = [pv]
+        fc.arg_tys = [IrTy.Ptr]
+        discard lc_emit(lc, fc)
+        i -= 1
+    }
+}
+
+pure fn emit_free_all_fn_vlas(inout lc LowerCtx) {
+    if lc.cu.opts.freestanding { return }
+    var si = len(lc.vla_scopes) - 1
+    while si >= 0 {
+        let sc_slots = lc.vla_scopes[si]
+        emit_free_slot_list(lc, sc_slots)
+        si -= 1
+    }
+    let fn_slots = lc.fn_alloca_slots
+    emit_free_slot_list(lc, fn_slots)
+}
+
+/// Attempts to lower a C11 `_Atomic` or GNU/Clang `__builtin_*` call.
+pure fn try_lower_builtin_call(
+    inout lc LowerCtx,
+    name Text,
+    args List[Int],
+    ret_ty Int
+) Option[(Int, Int)] {
+    // 1. C11 `<stdatomic.h>` native Kova atomics
+    if name == "__anvil_atomic_load" && len(args) >= 1 {
+        let (ptr_v, ptr_t) = lower_expr(lc, args[0])
+        let ord = eval_mem_order_arg(lc, args, 1)
+        let (w, is_sgn, elem_ty) = pointee_width_signed(lc, ptr_t)
+        var ins = make_ir_inst(0, IrOp.AtomicLoad, IrTy.I64)
+        ins.a0 = ptr_v; ins.aux = w; ins.int_val = ord
+        ins.sw_vals = [if is_sgn { 1 } else { 0 }]
+        return Some((lc_emit(lc, ins), elem_ty))
+    }
+    if name == "__anvil_atomic_store" && len(args) >= 2 {
+        let (ptr_v, ptr_t) = lower_expr(lc, args[0])
+        let (val_v, val_t) = lower_expr(lc, args[1])
+        let ord = eval_mem_order_arg(lc, args, 2)
+        let (w, _, elem_ty) = pointee_width_signed(lc, ptr_t)
+        let cv = lower_coerce(lc, val_v, val_t, elem_ty)
+        var ins = make_ir_inst(0, IrOp.AtomicStore, IrTy.Void)
+        ins.a0 = ptr_v; ins.a1 = cv; ins.aux = w; ins.int_val = ord
+        return Some((lc_emit(lc, ins), lc.cu.ty_void))
+    }
+    if (name == "__anvil_atomic_xchg" || name == "__anvil_atomic_fetch_add"
+        || name == "__anvil_atomic_fetch_sub" || name == "__anvil_atomic_fetch_and"
+        || name == "__anvil_atomic_fetch_or") && len(args) >= 2
+    {
+        let (ptr_v, ptr_t) = lower_expr(lc, args[0])
+        let (val_v, val_t) = lower_expr(lc, args[1])
+        let ord = eval_mem_order_arg(lc, args, 2)
+        let (w, is_sgn, elem_ty) = pointee_width_signed(lc, ptr_t)
+        var cv = lower_coerce(lc, val_v, val_t, elem_ty)
+        if name == "__anvil_atomic_fetch_sub" {
+            var ng = make_ir_inst(0, IrOp.Neg, IrTy.I64)
+            ng.a0 = cv
+            cv = lc_emit(lc, ng)
+        }
+        let op = match name {
+            "__anvil_atomic_xchg" => IrOp.AtomicXchg
+            "__anvil_atomic_fetch_and" => IrOp.AtomicAnd
+            "__anvil_atomic_fetch_or" => IrOp.AtomicOr
+            _ => IrOp.AtomicAdd
+        }
+        var ins = make_ir_inst(0, op, IrTy.I64)
+        ins.a0 = ptr_v; ins.a1 = cv; ins.aux = w; ins.int_val = ord
+        ins.sw_vals = [if is_sgn { 1 } else { 0 }]
+        return Some((lc_emit(lc, ins), elem_ty))
+    }
+    if name == "__anvil_atomic_fetch_xor" && len(args) >= 2 {
+        // Lower `atomic_fetch_xor` via lock-free CAS retry loop!
+        let (ptr_v, ptr_t) = lower_expr(lc, args[0])
+        let (val_v, val_t) = lower_expr(lc, args[1])
+        let ord = eval_mem_order_arg(lc, args, 2)
+        let (w, is_sgn, elem_ty) = pointee_width_signed(lc, ptr_t)
+        let cv = lower_coerce(lc, val_v, val_t, elem_ty)
+        let old_slot = lc_alloca(lc, 8, 8)
+        let loop_bb = lc.cur_f.add_block()
+        let done_bb = lc.cur_f.add_block()
+        lc_jmp(lc, loop_bb)
+        lc.cur_bb = loop_bb
+        var ld = make_ir_inst(0, IrOp.AtomicLoad, IrTy.I64)
+        ld.a0 = ptr_v; ld.aux = w; ld.int_val = ord
+        ld.sw_vals = [if is_sgn { 1 } else { 0 }]
+        let cur = lc_emit(lc, ld)
+        var xr = make_ir_inst(0, IrOp.BitXor, IrTy.I64)
+        xr.a0 = cur; xr.a1 = cv
+        let des = lc_emit(lc, xr)
+        var cas = make_ir_inst(0, IrOp.AtomicCas, IrTy.I64)
+        cas.a0 = ptr_v; cas.a1 = cur; cas.args = [des]; cas.aux = w; cas.int_val = ord
+        cas.sw_vals = [if is_sgn { 1 } else { 0 }]
+        let got = lc_emit(lc, cas)
+        var st_o = make_ir_inst(0, IrOp.Store, IrTy.Void)
+        st_o.a0 = old_slot; st_o.a1 = got; st_o.aux = 8
+        discard lc_emit(lc, st_o)
+        let c_cur = trunc_extend_i64(lc, cur, w * 8, is_sgn)
+        let c_got = trunc_extend_i64(lc, got, w * 8, is_sgn)
+        var eq = make_ir_inst(0, IrOp.CmpEq, IrTy.I64)
+        eq.a0 = c_got; eq.a1 = c_cur
+        lc_br(lc, lc_emit(lc, eq), done_bb, loop_bb)
+        lc.cur_bb = done_bb
+        var fin = make_ir_inst(0, IrOp.Load, IrTy.I64)
+        fin.a0 = old_slot; fin.aux = 8
+        return Some((lc_emit(lc, fin), elem_ty))
+    }
+    if name == "__anvil_atomic_cas" && len(args) >= 3 {
+        let (obj_v, obj_t) = lower_expr(lc, args[0])
+        let (exp_ptr, _) = lower_expr(lc, args[1])
+        let (des_v, des_t) = lower_expr(lc, args[2])
+        let ord = eval_mem_order_arg(lc, args, 3)
+        let (w, is_sgn, elem_ty) = pointee_width_signed(lc, obj_t)
+        let exp_val = lc_load_ty(lc, exp_ptr, elem_ty)
+        let des_c = lower_coerce(lc, des_v, des_t, elem_ty)
+        var cas = make_ir_inst(0, IrOp.AtomicCas, IrTy.I64)
+        cas.a0 = obj_v; cas.a1 = exp_val; cas.args = [des_c]; cas.aux = w; cas.int_val = ord
+        cas.sw_vals = [if is_sgn { 1 } else { 0 }]
+        let got = lc_emit(lc, cas)
+        let c_exp = trunc_extend_i64(lc, exp_val, w * 8, is_sgn)
+        let c_got = trunc_extend_i64(lc, got, w * 8, is_sgn)
+        var eq = make_ir_inst(0, IrOp.CmpEq, IrTy.I64)
+        eq.a0 = c_got; eq.a1 = c_exp
+        let eq_v = lc_emit(lc, eq)
+        let res_slot = lc_alloca(lc, 8, 8)
+        var st_r = make_ir_inst(0, IrOp.Store, IrTy.Void)
+        st_r.a0 = res_slot; st_r.a1 = eq_v; st_r.aux = 8
+        discard lc_emit(lc, st_r)
+        let ok_bb = lc.cur_f.add_block()
+        let fail_bb = lc.cur_f.add_block()
+        lc_br(lc, eq_v, ok_bb, fail_bb)
+        lc.cur_bb = fail_bb
+        lc_store_ty(lc, exp_ptr, got, elem_ty, elem_ty)
+        lc_jmp(lc, ok_bb)
+        lc.cur_bb = ok_bb
+        var ld_r = make_ir_inst(0, IrOp.Load, IrTy.I64)
+        ld_r.a0 = res_slot; ld_r.aux = 8
+        return Some((lc_emit(lc, ld_r), lc.cu.ty_bool))
+    }
+    if name == "__anvil_atomic_fence" {
+        let ord = eval_mem_order_arg(lc, args, 0)
+        var fn_i = make_ir_inst(0, IrOp.AtomicFence, IrTy.Void)
+        fn_i.int_val = ord
+        return Some((lc_emit(lc, fn_i), lc.cu.ty_void))
+    }
+
+    // 2. GNU/Clang control & bit-manipulation builtins
+    if name == "__builtin_expect" && len(args) >= 1 {
+        let (v, vt) = lower_expr(lc, args[0])
+        if len(args) >= 2 { discard lower_expr(lc, args[1]) }
+        return Some((v, vt))
+    }
+    if name == "__builtin_unreachable" {
+        return Some((lc_emit(lc, make_ir_inst(0, IrOp.Unreachable, IrTy.Void)), lc.cu.ty_void))
+    }
+    if name == "__builtin_trap" {
+        var tr = make_ir_inst(0, IrOp.Trap, IrTy.Void)
+        tr.int_val = 1
+        return Some((lc_emit(lc, tr), lc.cu.ty_void))
+    }
+    if name == "__builtin_alloca" && len(args) >= 1 {
+        let (sz_v, _) = lower_expr(lc, args[0])
+        let p = lower_dynamic_alloc(lc, sz_v, false)
+        return Some((p, lc.cu.ty_void_ptr))
+    }
+    if (name == "__builtin_clz" || name == "__builtin_clzl" || name == "__builtin_clzll"
+        || name == "__builtin_ctz" || name == "__builtin_ctzl" || name == "__builtin_ctzll"
+        || name == "__builtin_popcount" || name == "__builtin_popcountl" || name == "__builtin_popcountll")
+        && len(args) >= 1
+    {
+        let (xv, _) = lower_expr(lc, args[0])
+        let bits = if name.ends_with("ll") {
+            64
+        } else if name.ends_with("l") {
+            lc.cu.opts.target.long_size * 8
+        } else {
+            32
+        }
+        let op = if name.starts_with("__builtin_clz") {
+            IrOp.IntrinClz
+        } else if name.starts_with("__builtin_ctz") {
+            IrOp.IntrinCtz
+        } else {
+            IrOp.IntrinPopcnt
+        }
+        var ins = make_ir_inst(0, op, IrTy.I64)
+        ins.a0 = xv; ins.aux = bits
+        return Some((lc_emit(lc, ins), lc.cu.ty_int))
+    }
+    if (name == "__builtin_bswap16" || name == "__builtin_bswap32" || name == "__builtin_bswap64") && len(args) >= 1 {
+        let (xv, _) = lower_expr(lc, args[0])
+        let bits = if name == "__builtin_bswap16" { 16 } else if name == "__builtin_bswap32" { 32 } else { 64 }
+        var ins = make_ir_inst(0, IrOp.IntrinBswap, IrTy.I64)
+        ins.a0 = xv; ins.aux = bits
+        return Some((lc_emit(lc, ins), ret_ty))
+    }
+
+    // 3. Memory intrinsics (`__builtin_memcpy/memmove/memset/memcmp`)
+    if (name == "__builtin_memcpy" || name == "__builtin_memmove" || name == "__builtin_memset") && len(args) >= 3 {
+        let (d_v, _) = lower_expr(lc, args[0])
+        let (s_v, _) = lower_expr(lc, args[1])
+        let (n_v, _) = lower_expr(lc, args[2])
+        let op = if name == "__builtin_memcpy" {
+            IrOp.IntrinMemcpyDyn
+        } else if name == "__builtin_memmove" {
+            IrOp.IntrinMemmoveDyn
+        } else {
+            IrOp.IntrinMemsetDyn
+        }
+        var ins = make_ir_inst(0, op, IrTy.Void)
+        ins.a0 = d_v; ins.a1 = s_v; ins.args = [n_v]
+        discard lc_emit(lc, ins)
+        return Some((d_v, lc.cu.ty_void_ptr))
+    }
+    if name == "__builtin_memcmp" && len(args) >= 3 {
+        let (a_v, _) = lower_expr(lc, args[0])
+        let (b_v, _) = lower_expr(lc, args[1])
+        let (n_v, _) = lower_expr(lc, args[2])
+        var ins = make_ir_inst(0, IrOp.IntrinMemcmpDyn, IrTy.I64)
+        ins.a0 = a_v; ins.a1 = b_v; ins.args = [n_v]
+        return Some((lc_emit(lc, ins), lc.cu.ty_int))
+    }
+
+    // 4. Checked integer overflow builtins (`__builtin_add/sub/mul_overflow`)
+    if (name == "__builtin_add_overflow" || name == "__builtin_sub_overflow" || name == "__builtin_mul_overflow")
+        && len(args) >= 3
+    {
+        return Some((lower_overflow_builtin(lc, name, args[0], args[1], args[2]), lc.cu.ty_bool))
+    }
+
+    None
+}
+
+pure fn lower_overflow_builtin(
+    inout lc LowerCtx,
+    name Text,
+    a_expr Int,
+    b_expr Int,
+    res_expr Int
+) Int {
+    let (av_raw, at) = lower_expr(lc, a_expr)
+    let (bv_raw, bt) = lower_expr(lc, b_expr)
+    let (rptr, rptr_ty) = lower_expr(lc, res_expr)
+    let (w, is_sgn, dst_ty) = pointee_width_signed(lc, rptr_ty)
+    let av = lower_coerce(lc, av_raw, at, if is_sgn { lc.cu.ty_llong } else { lc.cu.ty_ullong })
+    let bv = lower_coerce(lc, bv_raw, bt, if is_sgn { lc.cu.ty_llong } else { lc.cu.ty_ullong })
+
+    let bin_op = if name == "__builtin_add_overflow" {
+        IrOp.Add
+    } else if name == "__builtin_sub_overflow" {
+        IrOp.Sub
+    } else {
+        IrOp.Mul
+    }
+    var bin = make_ir_inst(0, bin_op, IrTy.I64)
+    bin.a0 = av; bin.a1 = bv
+    let raw_r = lc_emit(lc, bin)
+    // Store wrapped result into `*res`
+    let trunc_r = trunc_extend_i64(lc, raw_r, w * 8, is_sgn)
+    lc_store_ty(lc, rptr, trunc_r, dst_ty, dst_ty)
+
+    if w < 8 {
+        // Exact range check in 64-bit arithmetic for 8/16/32-bit destinations!
+        let bits = w * 8
+        let (lo_lim, hi_lim) = if is_sgn {
+            let half = 1 << (bits - 1)
+            (0 - half, half - 1)
+        } else {
+            (0, (1 << bits) - 1)
+        }
+        let lo_c = lc_const_i64(lc, lo_lim)
+        let hi_c = lc_const_i64(lc, hi_lim)
+        var c_lo = make_ir_inst(0, if is_sgn { IrOp.CmpSlt } else { IrOp.CmpUlt }, IrTy.I64)
+        c_lo.a0 = raw_r; c_lo.a1 = lo_c
+        let lo_v = lc_emit(lc, c_lo)
+        var c_hi = make_ir_inst(0, if is_sgn { IrOp.CmpSgt } else { IrOp.CmpUgt }, IrTy.I64)
+        c_hi.a0 = raw_r; c_hi.a1 = hi_c
+        let hi_v = lc_emit(lc, c_hi)
+        var bad = make_ir_inst(0, IrOp.BitOr, IrTy.I64)
+        bad.a0 = lo_v; bad.a1 = hi_v
+        return lc_emit(lc, bad)
+    }
+
+    // 64-bit signed & unsigned overflow checks
+    let zero = lc_const_i64(lc, 0)
+    if is_sgn {
+        if name == "__builtin_add_overflow" {
+            var x1 = make_ir_inst(0, IrOp.BitXor, IrTy.I64); x1.a0 = av; x1.a1 = raw_r
+            var x2 = make_ir_inst(0, IrOp.BitXor, IrTy.I64); x2.a0 = bv; x2.a1 = raw_r
+            var an = make_ir_inst(0, IrOp.BitAnd, IrTy.I64); an.a0 = lc_emit(lc, x1); an.a1 = lc_emit(lc, x2)
+            var lt = make_ir_inst(0, IrOp.CmpSlt, IrTy.I64); lt.a0 = lc_emit(lc, an); lt.a1 = zero
+            return lc_emit(lc, lt)
+        }
+        if name == "__builtin_sub_overflow" {
+            var x1 = make_ir_inst(0, IrOp.BitXor, IrTy.I64); x1.a0 = av; x1.a1 = bv
+            var x2 = make_ir_inst(0, IrOp.BitXor, IrTy.I64); x2.a0 = av; x2.a1 = raw_r
+            var an = make_ir_inst(0, IrOp.BitAnd, IrTy.I64); an.a0 = lc_emit(lc, x1); an.a1 = lc_emit(lc, x2)
+            var lt = make_ir_inst(0, IrOp.CmpSlt, IrTy.I64); lt.a0 = lc_emit(lc, an); lt.a1 = zero
+            return lc_emit(lc, lt)
+        }
+        // Signed 64-bit multiply overflow: check `b != 0` then `(a == INT64_MIN && b == -1) || (r / b != a)`
+        let ovf_slot = lc_alloca(lc, 8, 8)
+        var st0 = make_ir_inst(0, IrOp.Store, IrTy.Void); st0.a0 = ovf_slot; st0.a1 = zero; st0.aux = 8
+        discard lc_emit(lc, st0)
+        var b_nz = make_ir_inst(0, IrOp.CmpNe, IrTy.I64); b_nz.a0 = bv; b_nz.a1 = zero
+        let chk_bb = lc.cur_f.add_block()
+        let end_bb = lc.cur_f.add_block()
+        lc_br(lc, lc_emit(lc, b_nz), chk_bb, end_bb)
+        lc.cur_bb = chk_bb
+        let m1 = lc_const_i64(lc, -1)
+        let imin = lc_const_i64(lc, -9223372036854775807 - 1)
+        var is_m1 = make_ir_inst(0, IrOp.CmpEq, IrTy.I64); is_m1.a0 = bv; is_m1.a1 = m1
+        var is_min = make_ir_inst(0, IrOp.CmpEq, IrTy.I64); is_min.a0 = av; is_min.a1 = imin
+        var special = make_ir_inst(0, IrOp.BitAnd, IrTy.I64); special.a0 = lc_emit(lc, is_m1); special.a1 = lc_emit(lc, is_min)
+        let sp_bb = lc.cur_f.add_block()
+        let div_bb = lc.cur_f.add_block()
+        lc_br(lc, lc_emit(lc, special), sp_bb, div_bb)
+        lc.cur_bb = sp_bb
+        var st1 = make_ir_inst(0, IrOp.Store, IrTy.Void); st1.a0 = ovf_slot; st1.a1 = lc_const_i64(lc, 1); st1.aux = 8
+        discard lc_emit(lc, st1)
+        lc_jmp(lc, end_bb)
+        lc.cur_bb = div_bb
+        var q = make_ir_inst(0, IrOp.SDiv, IrTy.I64); q.a0 = raw_r; q.a1 = bv
+        var neq = make_ir_inst(0, IrOp.CmpNe, IrTy.I64); neq.a0 = lc_emit(lc, q); neq.a1 = av
+        var st2 = make_ir_inst(0, IrOp.Store, IrTy.Void); st2.a0 = ovf_slot; st2.a1 = lc_emit(lc, neq); st2.aux = 8
+        discard lc_emit(lc, st2)
+        lc_jmp(lc, end_bb)
+        lc.cur_bb = end_bb
+        var ld = make_ir_inst(0, IrOp.Load, IrTy.I64); ld.a0 = ovf_slot; ld.aux = 8
+        return lc_emit(lc, ld)
+    }
+
+    // Unsigned 64-bit overflow
+    if name == "__builtin_add_overflow" {
+        var lt = make_ir_inst(0, IrOp.CmpUlt, IrTy.I64); lt.a0 = raw_r; lt.a1 = av
+        return lc_emit(lc, lt)
+    }
+    if name == "__builtin_sub_overflow" {
+        var lt = make_ir_inst(0, IrOp.CmpUlt, IrTy.I64); lt.a0 = av; lt.a1 = bv
+        return lc_emit(lc, lt)
+    }
+    let u_slot = lc_alloca(lc, 8, 8)
+    var ust0 = make_ir_inst(0, IrOp.Store, IrTy.Void); ust0.a0 = u_slot; ust0.a1 = zero; ust0.aux = 8
+    discard lc_emit(lc, ust0)
+    var ub_nz = make_ir_inst(0, IrOp.CmpNe, IrTy.I64); ub_nz.a0 = bv; ub_nz.a1 = zero
+    let uchk = lc.cur_f.add_block()
+    let uend = lc.cur_f.add_block()
+    lc_br(lc, lc_emit(lc, ub_nz), uchk, uend)
+    lc.cur_bb = uchk
+    var uq = make_ir_inst(0, IrOp.UDiv, IrTy.I64); uq.a0 = raw_r; uq.a1 = bv
+    var uneq = make_ir_inst(0, IrOp.CmpNe, IrTy.I64); uneq.a0 = lc_emit(lc, uq); uneq.a1 = av
+    var ust1 = make_ir_inst(0, IrOp.Store, IrTy.Void); ust1.a0 = u_slot; ust1.a1 = lc_emit(lc, uneq); ust1.aux = 8
+    discard lc_emit(lc, ust1)
+    lc_jmp(lc, uend)
+    lc.cur_bb = uend
+    var uld = make_ir_inst(0, IrOp.Load, IrTy.I64); uld.a0 = u_slot; uld.aux = 8
+    lc_emit(lc, uld)
+}

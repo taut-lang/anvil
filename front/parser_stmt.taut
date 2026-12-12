@@ -20,8 +20,22 @@ pure fn parse_compound_stmt(inout p Parser) Int {
             discard p_expect(p, TokKind.LParen, "`(`")
             let ce = parse_assign_expr(p)
             var msg = ""
-            if p_match(p, TokKind.Comma) && p_check(p, TokKind.StrLit) {
-                msg = p_advance(p).text
+            var has_msg = false
+            if p_match(p, TokKind.Comma) {
+                has_msg = true
+                if p_check(p, TokKind.StrLit) {
+                    msg = p_advance(p).text
+                }
+            }
+            if !has_msg && ((!p.opts.is_cxx && p.opts.std_year < 2023) || (p.opts.is_cxx && p.opts.std_year < 2017)) {
+                p.diags.pedantic_ext(
+                    p.opts,
+                    "E_C23_STATIC_ASSERT_1ARG",
+                    kw.file,
+                    kw.line,
+                    kw.col,
+                    "1-argument `_Static_assert` without message requires C23 or C++17",
+                )
             }
             discard p_expect(p, TokKind.RParen, "`)`")
             discard p_expect(p, TokKind.Semi, "`;`")
@@ -71,9 +85,8 @@ pure fn parse_local_decl_stmt(inout p Parser) Int {
     var items List[LocalVarItem] = []
     while true {
         let (vname, vty, _, _, _) = parse_declarator(p, dspec.base_type)
-        var ap = 0
-        var aa = 0
-        parse_attributes(p, ap, aa)
+        var d_attrs = dspec.attrs
+        parse_attributes(p, d_attrs)
         if dspec.is_typedef {
             p_add_typedef(p, vname)
             var td = make_empty_decl(DeclKind.Typedef, st_tok.file, st_tok.line, st_tok.col)
@@ -99,14 +112,22 @@ pure fn parse_local_decl_stmt(inout p Parser) Int {
                 il.init_elems = elems
                 init_e = p.unit.add_expr(il)
             }
+            var al_e = dspec.align_expr
+            if al_e < 0 && d_attrs.align > 0 {
+                var ae = make_empty_expr(ExprKind.IntLit, st_tok.file, st_tok.line, st_tok.col)
+                ae.int_val = d_attrs.align
+                al_e = p.unit.add_expr(ae)
+            }
             items.push(LocalVarItem {
                     name = vname,
                     type_id = vty,
                     init_expr = init_e,
                     is_static = dspec.is_static,
+                    is_thread_local = dspec.is_thread_local,
                     is_const = dspec.is_const,
                     is_constexpr = dspec.is_constexpr,
-                    align_expr = dspec.align_expr,
+                    is_unused = d_attrs.is_unused,
+                    align_expr = al_e,
             })
         }
         if !p_match(p, TokKind.Comma) { break }
@@ -229,6 +250,16 @@ pure fn parse_stmt(inout p Parser) Int {
             let lo = parse_cond_expr(p)
             var hi = -1
             if p_match(p, TokKind.Ellipsis) {
+                if !p.opts.gnu_extensions {
+                    p.diags.pedantic_ext(
+                        p.opts,
+                        "E_GNU_CASE_RANGE",
+                        t.file,
+                        t.line,
+                        t.col,
+                        "GNU case range expressions (`case lo ... hi:`) are disabled in strict ISO mode",
+                    )
+                }
                 hi = parse_cond_expr(p)
             }
             discard p_expect(p, TokKind.Colon, "`:` after `case`")
@@ -278,11 +309,29 @@ pure fn parse_stmt(inout p Parser) Int {
         }
         TokKind.KwGoto => {
             discard p_advance(p)
-            let lbl = if p_check(p, TokKind.Ident) { p_advance(p).text } else { "" }
-            discard p_expect(p, TokKind.Semi, "`;` after `goto`")
-            var s = make_empty_stmt(StmtKind.Goto, t.file, t.line, t.col)
-            s.label_name = lbl
-            p.unit.add_stmt(s)
+            if p_match(p, TokKind.Star) {
+                if !p.opts.gnu_extensions {
+                    p.diags.pedantic_ext(
+                        p.opts,
+                        "E_GNU_COMPUTED_GOTO",
+                        t.file,
+                        t.line,
+                        t.col,
+                        "GNU computed `goto *expr` is disabled in strict ISO mode",
+                    )
+                }
+                let tgt_e = parse_expr(p)
+                discard p_expect(p, TokKind.Semi, "`;` after computed `goto`")
+                var s = make_empty_stmt(StmtKind.IndirectGoto, t.file, t.line, t.col)
+                s.expr_a = tgt_e
+                p.unit.add_stmt(s)
+            } else {
+                let lbl = if p_check(p, TokKind.Ident) { p_advance(p).text } else { "" }
+                discard p_expect(p, TokKind.Semi, "`;` after `goto`")
+                var s = make_empty_stmt(StmtKind.Goto, t.file, t.line, t.col)
+                s.label_name = lbl
+                p.unit.add_stmt(s)
+            }
         }
         TokKind.KwTry => {
             if !p.opts.cxx_exceptions {
@@ -434,9 +483,10 @@ pure fn parse_top_level_item(inout p Parser) {
     // Parse 1 or more declarators (or a single function definition!)
     while true {
         let (dname, dty, fn_params, fn_var, is_direct_fn) = parse_declarator(p, dspec.base_type)
-        var ap = 0
-        var aa = 0
-        parse_attributes(p, ap, aa)
+        var d_attrs = dspec.attrs
+        parse_attributes(p, d_attrs)
+        let eff_hidden = d_attrs.is_hidden
+            || (p.opts.visibility == options.Visibility.Hidden && !d_attrs.is_default_vis)
 
         if dspec.is_typedef {
             p_add_typedef(p, dname)
@@ -465,6 +515,14 @@ pure fn parse_top_level_item(inout p Parser) {
             fd.is_extern = dspec.is_extern
             fd.is_extern_c = p.in_extern_c || !p.opts.is_cxx
             fd.is_inline = dspec.is_inline
+            fd.is_noreturn = dspec.is_noreturn || d_attrs.is_noreturn
+            fd.is_weak = d_attrs.is_weak
+            fd.is_unused = d_attrs.is_unused
+            fd.is_hidden = eff_hidden
+            fd.is_dllexport = d_attrs.is_dllexport
+            fd.is_dllimport = d_attrs.is_dllimport
+            fd.is_stdcall = dspec.is_stdcall
+            fd.section_name = d_attrs.section_name
             if p_check(p, TokKind.LBrace) {
                 fd.has_body = true
                 fd.body_stmt = parse_compound_stmt(p)
@@ -484,6 +542,12 @@ pure fn parse_top_level_item(inout p Parser) {
         if p_match(p, TokKind.Assign) {
             init_e = parse_initializer(p)
         }
+        var al_e = dspec.align_expr
+        if al_e < 0 && d_attrs.align > 0 {
+            var ae = make_empty_expr(ExprKind.IntLit, start_tok.file, start_tok.line, start_tok.col)
+            ae.int_val = d_attrs.align
+            al_e = p.unit.add_expr(ae)
+        }
         var gv = make_empty_decl(DeclKind.GlobalVar, start_tok.file, start_tok.line, start_tok.col)
         gv.name = dname
         gv.scopes = p.scopes
@@ -491,10 +555,17 @@ pure fn parse_top_level_item(inout p Parser) {
         gv.is_static = dspec.is_static
         gv.is_extern = dspec.is_extern
         gv.is_extern_c = p.in_extern_c || !p.opts.is_cxx
+        gv.is_thread_local = dspec.is_thread_local
+        gv.is_weak = d_attrs.is_weak
+        gv.is_unused = d_attrs.is_unused
+        gv.is_hidden = eff_hidden
+        gv.is_dllexport = d_attrs.is_dllexport
+        gv.is_dllimport = d_attrs.is_dllimport
+        gv.section_name = d_attrs.section_name
         gv.is_const = dspec.is_const
         gv.is_constexpr = dspec.is_constexpr
         gv.init_expr = init_e
-        gv.align_expr = dspec.align_expr
+        gv.align_expr = al_e
         discard p.unit.add_decl(gv)
 
         if !p_match(p, TokKind.Comma) {

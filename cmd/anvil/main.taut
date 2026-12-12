@@ -3,6 +3,7 @@
 // Unified entrypoint for BOTH `anvil` (C mode) and `anvil++` (C++ mode, detected via `argv[0]`).
 // 100% Pure Taut + Kova — ZERO `.c`/`.cpp`/`.py` compiler source files, ZERO LLVM dependencies!
 
+import std.collections
 import std.os.fs
 import std.os.io
 import std.text
@@ -98,11 +99,30 @@ fn emit_depfile_if_requested(in_path Text, out_path Text, deps List[Text], opts 
     }
 }
 
+record CompiledUnit {
+    kir_text       Text
+    ir_mod         ir.IrModule
+    has_externs    Bool
+    needs_obj_link Bool
+    deps           List[Text]
+}
+
 fn compile_single_unit(
     in_path Text,
     opts options.LangOptions,
     emit_data_reloc Bool
-) Result[(Text, Bool, List[Text]), Text] {
+) Result[CompiledUnit, Text] {
+    let empty_mod = ir.IrModule {
+        name = in_path,
+        target = opts.target,
+        emit_data_reloc = false,
+        has_tls = false,
+        has_weak = false,
+        has_custom_section = false,
+        globals = [],
+        funcs = [],
+        externs = [],
+    }
     let src = match fs.read(in_path) {
         Ok(s) => s
         Err(e) => { return Err(f"cannot open `{in_path}`: {e.message()}") }
@@ -114,7 +134,13 @@ fn compile_single_unit(
         return Err(pp.diags.format_all())
     }
     if opts.stop_stage == options.PipelineStop.Preprocess {
-        return Ok((pp.output, false, pp.deps))
+        return Ok(CompiledUnit {
+                kir_text = pp.output,
+                ir_mod = empty_mod,
+                has_externs = false,
+                needs_obj_link = false,
+                deps = pp.deps,
+        })
     }
 
     // 2. Lex & Parse
@@ -137,14 +163,128 @@ fn compile_single_unit(
         io.eprint(checked.diags.format_all())
     }
     if opts.stop_stage == options.PipelineStop.SyntaxOnly {
-        return Ok(("", false, pp.deps))
+        return Ok(CompiledUnit {
+                kir_text = "",
+                ir_mod = empty_mod,
+                has_externs = false,
+                needs_obj_link = false,
+                deps = pp.deps,
+        })
     }
 
     // 4. Lower to Anvil IR & Emit Kova KIR v0.1
     let ir_mod = ir.lower_unit(checked, emit_data_reloc)
     let has_externs = len(ir_mod.externs) > 0
+    let needs_obj_link = ir_mod.has_tls || ir_mod.has_weak || ir_mod.has_custom_section
     let kir_text = kova.emit_kir_module(ir_mod)
-    Ok((kir_text, has_externs, pp.deps))
+    Ok(CompiledUnit { kir_text, ir_mod, has_externs, needs_obj_link, deps = pp.deps })
+}
+
+/// On Windows PE-COFF (where COFF weak externals require aux records), resolves multi-TU weak
+/// function overrides & common tentative global definitions cleanly across all `.c` inputs before `.obj` emission!
+pure fn resolve_windows_multitu_weak(inout mods List[ir.IrModule]) {
+    var strong_fns = collections.Set[Text].new()
+    var strong_globs = collections.Set[Text].new()
+    var mi = 0
+    while mi < len(mods) {
+        let m = mods[mi]
+        var fi = 0
+        while fi < len(m.funcs) {
+            if !m.funcs[fi].is_local && !m.funcs[fi].is_weak {
+                strong_fns.insert(m.funcs[fi].name)
+            }
+            fi += 1
+        }
+        var gi = 0
+        while gi < len(m.globals) {
+            if !m.globals[gi].is_local && !m.globals[gi].is_weak && !m.globals[gi].is_common {
+                strong_globs.insert(m.globals[gi].name)
+            }
+            gi += 1
+        }
+        mi += 1
+    }
+
+    // Also keep only the FIRST common/weak definition if no strong definition exists
+    var emitted_weak_fns = collections.Set[Text].new()
+    var emitted_weak_globs = collections.Set[Text].new()
+    mi = 0
+    while mi < len(mods) {
+        var m = mods[mi]
+        var kept_fns List[ir.IrFunc] = []
+        var fi = 0
+        while fi < len(m.funcs) {
+            let f = m.funcs[fi]
+            if f.is_weak && !f.is_local {
+                if strong_fns.contains(f.name) || emitted_weak_fns.contains(f.name) {
+                    // Demote superseded weak fn into an extern declaration!
+                    m.externs.push(ir.IrFunc.new_extern(f.name, f.param_tys, f.ret_tys, f.fixed_param_count))
+                } else {
+                    emitted_weak_fns.insert(f.name)
+                    kept_fns.push(f)
+                }
+            } else {
+                kept_fns.push(f)
+            }
+            fi += 1
+        }
+        m.funcs = kept_fns
+
+        var kept_globs List[ir.IrGlobal] = []
+        var redirect_globs = collections.Set[Text].new()
+        var gi = 0
+        while gi < len(m.globals) {
+            let g = m.globals[gi]
+            if (g.is_weak || g.is_common) && !g.is_local {
+                if strong_globs.contains(g.name) || emitted_weak_globs.contains(g.name) {
+                    // Superseded common/weak global: redirect all uses in this TU to `@__anvil_addr_<g>()`!
+                    redirect_globs.insert(g.name)
+                    m.externs.push(ir.IrFunc.new_extern(f"__anvil_addr_{g.name}", [], [ir.IrTy.Ptr], -1))
+                } else {
+                    emitted_weak_globs.insert(g.name)
+                    kept_globs.push(g)
+                    // Emit `@__anvil_addr_<g>()` accessor on the winning weak/common TU so other TUs can link!
+                    var gf = ir.IrFunc.new_def(f"__anvil_addr_{g.name}", [], [ir.IrTy.Ptr])
+                    var sa = ir.make_ir_inst(0, ir.IrOp.SymAddr, ir.IrTy.I64)
+                    sa.sym_name = g.name
+                    let sv = gf.emit_in(0, sa)
+                    var ret = ir.make_ir_inst(0, ir.IrOp.Ret, ir.IrTy.Void)
+                    ret.args = [sv]
+                    discard gf.emit_in(0, ret)
+                    m.funcs.push(gf)
+                }
+            } else {
+                kept_globs.push(g)
+            }
+            gi += 1
+        }
+        m.globals = kept_globs
+        // Rewrite `SymAddr @g` for any redirected weak/common global into `Call @__anvil_addr_<g>()`!
+        if !redirect_globs.is_empty() {
+            var rfi = 0
+            while rfi < len(m.funcs) {
+                var rf = m.funcs[rfi]
+                var ii = 0
+                while ii < len(rf.insts) {
+                    let ins = rf.insts[ii]
+                    if ins.op == ir.IrOp.SymAddr && redirect_globs.contains(ins.sym_name) {
+                        var nc = ins
+                        nc.op = ir.IrOp.Call
+                        nc.sym_name = f"__anvil_addr_{ins.sym_name}"
+                        nc.args = []
+                        nc.arg_tys = []
+                        nc.ret_tys = [ir.IrTy.Ptr]
+                        rf.insts[ii] = nc
+                    }
+                    ii += 1
+                }
+                m.funcs[rfi] = rf
+                rfi += 1
+            }
+        }
+        mods[mi] = m
+        mi += 1
+    }
 }
 
 pub fn main() Int {
@@ -191,9 +331,33 @@ pub fn main() Int {
         }
         i += 1
     }
+    // Pure object-file linking (`anvil a.o b.o -o prog`)!
     if len(src_files) == 0 {
-        io.eprintln("anvil: error: no C/C++ source files specified")
-        return 1
+        if len(obj_files) == 0 {
+            io.eprintln("anvil: error: no input files specified")
+            return 1
+        }
+        let drv_l = match kova.KovaDriver.discover() {
+            Ok(d) => d
+            Err(msg) => {
+                io.eprintln(f"anvil: kova driver error: {msg}")
+                return 1
+            }
+        }
+        let out_l = if !opts.output_path.is_empty() {
+            opts.output_path
+        } else if opts.target.is_windows {
+            "a.exe"
+        } else {
+            "a.out"
+        }
+        return match drv_l.link_objects(obj_files, out_l, opts) {
+            Ok(_) => 0
+            Err(msg) => {
+                io.eprintln(f"anvil: link failed:\n{msg}")
+                1
+            }
+        }
     }
 
     let primary = src_files[0]
@@ -205,19 +369,19 @@ pub fn main() Int {
 
     // Handle `-E` / `-M` / `-MM`
     if opts.stop_stage == options.PipelineStop.Preprocess {
-        let (pp_out, _, deps) = match compile_single_unit(primary, opts, false) {
+        let cu0 = match compile_single_unit(primary, opts, false) {
             Ok(v) => v
             Err(msg) => {
                 io.eprint(msg)
                 return 1
             }
         }
-        emit_depfile_if_requested(primary, out_path, deps, opts)
+        emit_depfile_if_requested(primary, out_path, cu0.deps, opts)
         if opts.dep_mode == options.DepMode.M || opts.dep_mode == options.DepMode.MM {
             return 0
         }
         if !opts.output_path.is_empty() && opts.output_path != "-" {
-            match fs.write(opts.output_path, pp_out) {
+            match fs.write(opts.output_path, cu0.kir_text) {
                 Ok(_) => {}
                 Err(e) => {
                     io.eprintln(f"anvil: error writing `{opts.output_path}`: {e.message()}")
@@ -225,7 +389,7 @@ pub fn main() Int {
                 }
             }
         } else {
-            io.print(pp_out)
+            io.print(cu0.kir_text)
         }
         return 0
     }
@@ -235,8 +399,8 @@ pub fn main() Int {
         var si = 0
         while si < len(src_files) {
             match compile_single_unit(src_files[si], opts, false) {
-                Ok((_, _, deps)) => {
-                    emit_depfile_if_requested(src_files[si], out_path, deps, opts)
+                Ok(cu_s) => {
+                    emit_depfile_if_requested(src_files[si], out_path, cu_s.deps, opts)
                 }
                 Err(msg) => {
                     io.eprint(msg)
@@ -256,16 +420,77 @@ pub fn main() Int {
         }
     }
 
-    // Compile primary source (and any extra source files into temporary `.o` when multi-TU)
     let is_obj = opts.stop_stage == options.PipelineStop.CompileObj
-    let (kir_text, has_externs, deps) = match compile_single_unit(primary, opts, is_obj) {
-        Ok(v) => v
-        Err(msg) => {
-            io.eprint(msg)
-            return 1
+    let is_multi_tu = len(src_files) > 1 || len(obj_files) > 0
+
+    // Handle multi-file `-c` (`anvil -c a.c b.c`) cleanly
+    if is_obj && len(src_files) > 1 {
+        var si = 0
+        while si < len(src_files) {
+            let sf = src_files[si]
+            let cu_i = match compile_single_unit(sf, opts, true) {
+                Ok(v) => v
+                Err(msg) => {
+                    io.eprint(msg)
+                    return 1
+                }
+            }
+            let o_p = default_output_name(sf, opts)
+            let k_p = f"{o_p}.anvil.kir"
+            discard fs.write(k_p, cu_i.kir_text)
+            let c_res = drv.compile_object(cu_i.kir_text, k_p, o_p, opts)
+            discard fs.remove_file(k_p)
+            match c_res {
+                Ok(_) => {}
+                Err(msg) => {
+                    io.eprintln(f"anvil: object compile failed for `{sf}`:\n{msg}")
+                    return 1
+                }
+            }
+            si += 1
+        }
+        return 0
+    }
+
+    // Compile all `.c`/`.cpp` translation units
+    var compiled List[CompiledUnit] = []
+    var si = 0
+    while si < len(src_files) {
+        let cu_i = match compile_single_unit(src_files[si], opts, is_obj || is_multi_tu) {
+            Ok(v) => v
+            Err(msg) => {
+                io.eprint(msg)
+                return 1
+            }
+        }
+        compiled.push(cu_i)
+        si += 1
+    }
+
+    // Windows PE-COFF multi-TU weak/common resolution
+    if opts.target.is_windows && len(compiled) > 1 {
+        var mods List[ir.IrModule] = []
+        var mi = 0
+        while mi < len(compiled) {
+            mods.push(compiled[mi].ir_mod)
+            mi += 1
+        }
+        resolve_windows_multitu_weak(mods)
+        mi = 0
+        while mi < len(compiled) {
+            var c = compiled[mi]
+            c.ir_mod = mods[mi]
+            c.kir_text = kova.emit_kir_module(mods[mi])
+            compiled[mi] = c
+            mi += 1
         }
     }
-    emit_depfile_if_requested(primary, out_path, deps, opts)
+
+    let primary_cu = compiled[0]
+    let kir_text = primary_cu.kir_text
+    let has_externs = primary_cu.has_externs
+    let needs_obj_link = primary_cu.needs_obj_link
+    emit_depfile_if_requested(primary, out_path, primary_cu.deps, opts)
 
     if !opts.emit_kir_path.is_empty() {
         discard fs.write(opts.emit_kir_path, kir_text)
@@ -307,7 +532,7 @@ pub fn main() Int {
         }
     }
 
-    // Handle `-c` (native object emission)
+    // Handle `-c` (single native object emission)
     if is_obj {
         let rc = match drv.compile_object(kir_text, tmp_kir, out_path, opts) {
             Ok(_) => 0
@@ -323,16 +548,8 @@ pub fn main() Int {
     // Compile additional `.c`/`.cpp` inputs into temporary objects when multi-TU linking
     var temp_objs List[Text] = []
     var extra_si = 1
-    while extra_si < len(src_files) {
-        let sf = src_files[extra_si]
-        let (ekir, _, _) = match compile_single_unit(sf, opts, true) {
-            Ok(v) => v
-            Err(msg) => {
-                if opts.emit_kir_path.is_empty() { discard fs.remove_file(tmp_kir) }
-                io.eprint(msg)
-                return 1
-            }
-        }
+    while extra_si < len(compiled) {
+        let ekir = compiled[extra_si].kir_text
         let ekir_p = f"{out_path}.tu{extra_si}.kir"
         let eobj_ext = if opts.target.is_windows { "obj" } else { "o" }
         let eobj_p = f"{out_path}.tu{extra_si}.{eobj_ext}"
@@ -354,7 +571,15 @@ pub fn main() Int {
     }
 
     // Link final native executable!
-    let link_rc = match drv.build_executable(kir_text, tmp_kir, out_path, has_externs, obj_files, opts) {
+    let link_rc = match drv.build_executable(
+        kir_text,
+        tmp_kir,
+        out_path,
+        has_externs,
+        needs_obj_link,
+        obj_files,
+        opts
+    ) {
         Ok(_) => 0
         Err(msg) => {
             io.eprintln(f"anvil: link failed:\n{msg}")
