@@ -28,11 +28,13 @@ pub pure fn make_empty_sema_record(name Text, is_union Bool, is_class Bool) Sema
         is_final = false,
         is_abstract = false,
         size = 0,
+        non_vbase_size = 0,
         align = 1,
         has_flex_array = false,
         is_transparent_union = false,
         fields = [],
         bases = [],
+        vbases = [],
         is_polymorphic = false,
         vptr_offset = -1,
         vtable_plan = abi.ClassVtablePlan {
@@ -41,6 +43,7 @@ pub pure fn make_empty_sema_record(name Text, is_union Bool, is_class Bool) Sema
             rtti_sym = "",
             rtti_name_sym = "",
             rtti_name_str = name,
+            vbase_offsets = [],
             primary_slots = [],
             secondary_tables = [],
             total_words = 0,
@@ -133,6 +136,18 @@ pub pure fn is_derived_from(cu CheckedUnit, derived_rid Int, base_rid Int) (Bool
         }
         i += 1
     }
+    var vi = 0
+    while vi < len(rec.vbases) {
+        let vb = rec.vbases[vi]
+        if vb.base_rec_id == base_rid {
+            return (true, vb.byte_offset)
+        }
+        let (ok, sub_off) = is_derived_from(cu, vb.base_rec_id, base_rid)
+        if ok {
+            return (true, vb.byte_offset + sub_off)
+        }
+        vi += 1
+    }
     (false, 0)
 }
 
@@ -205,6 +220,8 @@ pub pure fn ensure_type_info_record(inout cu CheckedUnit) Int {
             is_mutable = false,
             init_expr = -1,
             owner_rec_id = rid,
+            vbase_idx = -1,
+            vbase_field_off = 0,
         },
         SemaField {
             name = "__name",
@@ -219,6 +236,8 @@ pub pure fn ensure_type_info_record(inout cu CheckedUnit) Int {
             is_mutable = false,
             init_expr = -1,
             owner_rec_id = rid,
+            vbase_idx = -1,
+            vbase_field_off = 0,
         },
     ]
     cu.records[rid] = rec
@@ -281,7 +300,7 @@ pub pure fn collect_method_candidates(cu CheckedUnit, rec_id Int, mname Text) Li
         None => {}
     }
     if len(out) > 0 { return out }
-    // Search direct/indirect bases
+    // Search direct/indirect non-virtual & virtual bases
     let rec = cu.records[rec_id]
     var bi = 0
     while bi < len(rec.bases) {
@@ -294,6 +313,18 @@ pub pure fn collect_method_candidates(cu CheckedUnit, rec_id Int, mname Text) Li
             si += 1
         }
         bi += 1
+    }
+    var vi = 0
+    while vi < len(rec.vbases) {
+        let vb = rec.vbases[vi]
+        let sub = collect_method_candidates(cu, vb.base_rec_id, mname)
+        var si = 0
+        while si < len(sub) {
+            let (sfid, soff) = sub[si]
+            out.push((sfid, vb.byte_offset + soff))
+            si += 1
+        }
+        vi += 1
     }
     out
 }
@@ -502,24 +533,29 @@ pub pure fn resolve_operator_overload(
             }
         }
     }
-    // Free operator function `operator+(lhs, rhs)`
+    // Free operator function `operator+(lhs, rhs)` (global + ADL associated namespaces!)
+    var fcands List[(Int, Int)] = []
+    var fseen = collections.Set[Int].new()
     match cu.fn_overloads.get(op_name) {
         Some(flst) => {
-            var fcands List[(Int, Int)] = []
             var i = 0
             while i < len(flst) {
+                fseen.insert(flst[i])
                 fcands.push((flst[i], 0))
                 i += 1
             }
-            let atys = if is_unary { [lhs_ty] } else { [lhs_ty, rhs_ty] }
-            let alvs = if is_unary { [lhs_lval] } else { [lhs_lval, rhs_lval] }
-            let axvs = if is_unary { [false] } else { [false, rhs_xval] }
-            let (ffid, _) = resolve_overload(cu, fcands, atys, alvs, axvs, false)
-            if ffid >= 0 {
-                return (ffid, false)
-            }
         }
         None => {}
+    }
+    let atys = if is_unary { [lhs_ty] } else { [lhs_ty, rhs_ty] }
+    let alvs = if is_unary { [lhs_lval] } else { [lhs_lval, rhs_lval] }
+    let axvs = if is_unary { [false] } else { [false, rhs_xval] }
+    append_adl_fn_cands(cu, op_name, atys, fseen, fcands)
+    if len(fcands) > 0 {
+        let (ffid, _) = resolve_overload(cu, fcands, atys, alvs, axvs, false)
+        if ffid >= 0 {
+            return (ffid, false)
+        }
     }
     (-1, false)
 }
@@ -597,16 +633,22 @@ pub pure fn build_class_vtable_and_specials(inout cu CheckedUnit, rid Int) {
         fi += 1
     }
 
-    // Inherit primary base's vtable slots + build secondary vtables for non-primary polymorphic bases
+    // Inherit primary base's vtable slots + build secondary vtables using flat parallel arrays
     var primary_slots List[abi.VtableSlot] = []
     var primary_fids List[Int] = []
-    var sec_vtables List[abi.SecondaryVtable] = []
+    var sec_base_rids List[Int] = []
+    var sec_base_offs List[Int] = []
+    var sec_vbase_offs List[List[Int]] = []
+    var sec_slot_lists List[List[abi.VtableSlot]] = []
     var sec_slot_fids List[List[Int]] = []
+    var upd_bases List[BaseSubobj] = []
+    var upd_vbases List[BaseSubobj] = []
     var any_base_poly = false
 
     var bi = 0
     while bi < len(rec.bases) {
         let b = rec.bases[bi]
+        var b_sv_idx = b.secondary_vt_idx
         if b.base_rec_id >= 0 && b.base_rec_id < len(cu.records) {
             let brec = cu.records[b.base_rec_id]
             if brec.is_polymorphic {
@@ -628,24 +670,101 @@ pub pure fn build_class_vtable_and_specials(inout cu CheckedUnit, rid Int) {
                         s_fids.push(bslots[si].fn_id)
                         si += 1
                     }
-                    let sv_idx = len(sec_vtables)
-                    sec_vtables.push(abi.SecondaryVtable {
-                            base_rec_id = b.base_rec_id,
-                            base_offset = b.byte_offset,
-                            vtable_word_off = 0,
-                            slots = s_slots,
-                    })
+                    b_sv_idx = len(sec_base_rids)
+                    var sv_vboffs List[Int] = []
+                    var bvbi = 0
+                    while bvbi < len(brec.vbases) {
+                        let target_vbrid = brec.vbases[bvbi].base_rec_id
+                        let vidx = find_vbase_index(rec, target_vbrid)
+                        let rel_off = if vidx >= 0 { rec.vbases[vidx].byte_offset - b.byte_offset } else { 0 }
+                        sv_vboffs.push(rel_off)
+                        bvbi += 1
+                    }
+                    sec_base_rids.push(b.base_rec_id)
+                    sec_base_offs.push(b.byte_offset)
+                    sec_vbase_offs.push(sv_vboffs)
+                    sec_slot_lists.push(s_slots)
                     sec_slot_fids.push(s_fids)
-                    // Record secondary_vt_idx on the base subobject
-                    var r2 = cu.records[rid]
-                    var b2 = r2.bases[bi]
-                    b2.secondary_vt_idx = sv_idx
-                    r2.bases[bi] = b2
-                    cu.records[rid] = r2
                 }
             }
         }
+        upd_bases.push(BaseSubobj {
+                base_rec_id = b.base_rec_id,
+                byte_offset = b.byte_offset,
+                access = b.access,
+                is_primary = b.is_primary,
+                is_virtual = b.is_virtual,
+                secondary_vt_idx = b_sv_idx,
+        })
         bi += 1
+    }
+    // Emit secondary vtables for polymorphic virtual bases (so `VBase*` dispatches overrides via `-vbase_off` thunks!)
+    var vbi = 0
+    while vbi < len(rec.vbases) {
+        let vb = rec.vbases[vbi]
+        var vb_sv_idx = vb.secondary_vt_idx
+        if vb.base_rec_id >= 0 && vb.base_rec_id < len(cu.records) {
+            let vbrec = cu.records[vb.base_rec_id]
+            if vbrec.is_polymorphic {
+                any_base_poly = true
+                let bslots = vbrec.vtable_plan.primary_slots
+                var s_slots List[abi.VtableSlot] = []
+                var s_fids List[Int] = []
+                var si = 0
+                while si < len(bslots) {
+                    s_slots.push(bslots[si])
+                    s_fids.push(bslots[si].fn_id)
+                    si += 1
+                }
+                vb_sv_idx = len(sec_base_rids)
+                var pi_v = 0
+                while pi_v < len(s_fids) {
+                    var pk = 0
+                    while pk < len(primary_fids) {
+                        if s_fids[pi_v] >= 0 && primary_fids[pk] >= 0 && primary_fids[pk] != s_fids[pi_v]
+                            && same_virtual_sig(cu, primary_fids[pk], s_fids[pi_v])
+                        {
+                            let ov_fid = primary_fids[pk]
+                            let ovf = cu.funcs[ov_fid]
+                            let th_sym = if vb.byte_offset != 0 {
+                                create_this_adj_thunk(cu, ov_fid, vb.byte_offset)
+                            } else {
+                                ovf.mangled_name
+                            }
+                            s_slots[pi_v] = abi.VtableSlot {
+                                method_name = ovf.name,
+                                sig_key = ovf.name,
+                                fn_id = ov_fid,
+                                mangled_name = if ovf.is_pure_virtual { "__cxa_pure_virtual" } else { th_sym },
+                                is_pure = ovf.is_pure_virtual,
+                                is_final = ovf.is_final,
+                                is_dtor = ovf.is_dtor,
+                                this_adj = 0 - vb.byte_offset,
+                            }
+                            s_fids[pi_v] = ov_fid
+                            break
+                        }
+                        pk += 1
+                    }
+                    pi_v += 1
+                }
+                let empty_vboffs List[Int] = []
+                sec_base_rids.push(vb.base_rec_id)
+                sec_base_offs.push(vb.byte_offset)
+                sec_vbase_offs.push(empty_vboffs)
+                sec_slot_lists.push(s_slots)
+                sec_slot_fids.push(s_fids)
+            }
+        }
+        upd_vbases.push(BaseSubobj {
+                base_rec_id = vb.base_rec_id,
+                byte_offset = vb.byte_offset,
+                access = vb.access,
+                is_primary = vb.is_primary,
+                is_virtual = vb.is_virtual,
+                secondary_vt_idx = vb_sv_idx,
+        })
+        vbi += 1
     }
 
     // Check every own method for overrides & new virtual slots
@@ -670,23 +789,23 @@ pub pure fn build_class_vtable_and_specials(inout cu CheckedUnit, rid Int) {
             pi += 1
         }
 
-        // Also check secondary vtables (multiple inheritance!)
+        // Also check secondary vtables (multiple & virtual inheritance!)
         var svi = 0
-        while svi < len(sec_vtables) {
+        while svi < len(sec_base_rids) {
             var ssi = 0
             while ssi < len(sec_slot_fids[svi]) {
                 let bfid = sec_slot_fids[svi][ssi]
                 if bfid >= 0 && same_virtual_sig(cu, mfid, bfid) {
                     matched_any = true
                     if cu.funcs[bfid].is_final { violated_final = true }
-                    let boff = sec_vtables[svi].base_offset
+                    let boff = sec_base_offs[svi]
                     let thunk_sym = if boff != 0 {
                         create_this_adj_thunk(cu, mfid, boff)
                     } else {
                         mf.mangled_name
                     }
-                    var sv = sec_vtables[svi]
-                    sv.slots[ssi] = abi.VtableSlot {
+                    var ssl = sec_slot_lists[svi]
+                    ssl[ssi] = abi.VtableSlot {
                         method_name = mf.name,
                         sig_key = mf.name,
                         fn_id = mfid,
@@ -696,7 +815,7 @@ pub pure fn build_class_vtable_and_specials(inout cu CheckedUnit, rid Int) {
                         is_dtor = mf.is_dtor,
                         this_adj = 0 - boff,
                     }
-                    sec_vtables[svi] = sv
+                    sec_slot_lists[svi] = ssl
                     var sfids = sec_slot_fids[svi]
                     sfids[ssi] = mfid
                     sec_slot_fids[svi] = sfids
@@ -775,10 +894,10 @@ pub pure fn build_class_vtable_and_specials(inout cu CheckedUnit, rid Int) {
         si += 1
     }
     var svi2 = 0
-    while svi2 < len(sec_vtables) {
+    while svi2 < len(sec_slot_lists) {
         var ssi2 = 0
-        while ssi2 < len(sec_vtables[svi2].slots) {
-            if sec_vtables[svi2].slots[ssi2].is_pure { is_abs = true }
+        while ssi2 < len(sec_slot_lists[svi2]) {
+            if sec_slot_lists[svi2][ssi2].is_pure { is_abs = true }
             ssi2 += 1
         }
         svi2 += 1
@@ -786,17 +905,32 @@ pub pure fn build_class_vtable_and_specials(inout cu CheckedUnit, rid Int) {
 
     let is_poly = any_base_poly || any_own_virt || rec.is_polymorphic
     var r_fin = cu.records[rid]
+    r_fin.bases = upd_bases
+    r_fin.vbases = upd_vbases
     r_fin.is_polymorphic = is_poly
     r_fin.is_abstract = is_abs
     if is_poly {
-        // Compute exact `vtable_word_off` for each secondary table & total_words
-        var cur_w = 2 + len(primary_slots)
+        var prim_vboffs List[Int] = []
+        var pvi = 0
+        while pvi < len(r_fin.vbases) {
+            prim_vboffs.push(r_fin.vbases[pvi].byte_offset)
+            pvi += 1
+        }
+        var cur_w = len(prim_vboffs) + 2 + len(primary_slots)
+        var sec_vtables List[abi.SecondaryVtable] = []
         var swi = 0
-        while swi < len(sec_vtables) {
-            var sv = sec_vtables[swi]
-            sv.vtable_word_off = cur_w
-            cur_w += 2 + len(sv.slots)
-            sec_vtables[swi] = sv
+        while swi < len(sec_base_rids) {
+            let vbo = sec_vbase_offs[swi]
+            let ssl = sec_slot_lists[swi]
+            let w_off = cur_w
+            cur_w += len(vbo) + 2 + len(ssl)
+            sec_vtables.push(abi.SecondaryVtable {
+                    base_rec_id = sec_base_rids[swi],
+                    base_offset = sec_base_offs[swi],
+                    vtable_word_off = w_off,
+                    vbase_offsets = vbo,
+                    slots = ssl,
+            })
             swi += 1
         }
         r_fin.vptr_offset = 0
@@ -806,6 +940,7 @@ pub pure fn build_class_vtable_and_specials(inout cu CheckedUnit, rid Int) {
             rtti_sym = r_fin.rtti_sym,
             rtti_name_sym = r_fin.rtti_name_sym,
             rtti_name_str = abi.mangle_record_type(qparts),
+            vbase_offsets = prim_vboffs,
             primary_slots,
             secondary_tables = sec_vtables,
             total_words = cur_w,
@@ -861,67 +996,6 @@ pub pure fn build_class_vtable_and_specials(inout cu CheckedUnit, rid Int) {
         r4.ctor_ids.push(cfid)
         cu.records[rid] = r4
     }
-}
-
-pure fn find_method_by_mangled(cu CheckedUnit, sym Text) Int {
-    var i = 0
-    while i < len(cu.funcs) {
-        if cu.funcs[i].mangled_name == sym {
-            return i
-        }
-        i += 1
-    }
-    -1
-}
-
-pure fn class_needs_implicit_dtor(cu CheckedUnit, rid Int) Bool {
-    let r = cu.records[rid]
-    var bi = 0
-    while bi < len(r.bases) {
-        let brid = r.bases[bi].base_rec_id
-        if brid >= 0 && brid < len(cu.records) && cu.records[brid].dtor_fn_id >= 0 {
-            return true
-        }
-        bi += 1
-    }
-    var fi = 0
-    while fi < len(r.fields) {
-        let f = r.fields[fi]
-        if f.owner_rec_id == rid {
-            let ft = cu.type_of(f.type_id)
-            if ft.rec_id >= 0 && ft.rec_id < len(cu.records) && cu.records[ft.rec_id].dtor_fn_id >= 0 {
-                return true
-            }
-        }
-        fi += 1
-    }
-    false
-}
-
-pure fn class_needs_implicit_ctor(cu CheckedUnit, rid Int) Bool {
-    let r = cu.records[rid]
-    if r.is_polymorphic { return true }
-    var bi = 0
-    while bi < len(r.bases) {
-        let brid = r.bases[bi].base_rec_id
-        if brid >= 0 && brid < len(cu.records) && len(cu.records[brid].ctor_ids) > 0 {
-            return true
-        }
-        bi += 1
-    }
-    var fi = 0
-    while fi < len(r.fields) {
-        let f = r.fields[fi]
-        if f.owner_rec_id == rid {
-            if f.init_expr >= 0 { return true }
-            let ft = cu.type_of(f.type_id)
-            if ft.rec_id >= 0 && ft.rec_id < len(cu.records) && len(cu.records[ft.rec_id].ctor_ids) > 0 {
-                return true
-            }
-        }
-        fi += 1
-    }
-    false
 }
 
 pure fn append_text(xs List[Text], extra Text) List[Text] {
@@ -1089,6 +1163,8 @@ pub pure fn check_cxx_lambda(inout cu CheckedUnit, inout ctx CheckCtx, expr_id I
                             is_mutable = e.is_unsigned,
                             init_expr = -1,
                             owner_rec_id = rid,
+                            vbase_idx = -1,
+                            vbase_field_off = 0,
                     })
                     j += 1
                 }

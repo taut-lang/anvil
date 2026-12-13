@@ -29,6 +29,15 @@ fn obj_suffix() Text { ".o" }
 @target(os = "linux")
 fn obj_suffix() Text { ".o" }
 
+@target(os = "windows")
+fn needs_libm() Bool { false }
+
+@target(os = "macos")
+fn needs_libm() Bool { false }
+
+@target(os = "linux")
+fn needs_libm() Bool { true }
+
 record Runner {
     anvil_bin   Text
     anvilxx_bin Text
@@ -472,6 +481,112 @@ impl Runner {
         }
         let dt_ms = ((time.monotonic_ns() - t0) as Float) / 1000000.0
         io.println(f"PASS {name} ({dt_ms:.1f}ms){diff_tag} {anvil_out}")
+        self.passed += 1
+    }
+
+    fn run_multitu_realworld_diff(
+        inout self,
+        name Text,
+        srcs List[Text],
+        expect_stdout_sub Text
+    ) {
+        let t0 = time.monotonic_ns()
+        let out_exe = f"{self.out_dir}/{name}{exe_suffix()}"
+        var argv List[Text] = ["-std=c17", "-O2"]
+        if !exe_suffix().is_empty() {
+            argv.push("-fms-extensions")
+        }
+        var i = 0
+        while i < len(srcs) {
+            argv.push(srcs[i])
+            i += 1
+        }
+        if needs_libm() {
+            argv.push("-lm")
+        }
+        argv.push("-o")
+        argv.push(out_exe)
+        let cres = process.Process.spawn_capture(self.anvil_bin, argv)
+        if !cres.is_ok() {
+            io.eprintln(f"FAIL [RW-MTU-COMPILE] {name} (code={cres.exit_code}):\n{cres.stderr}\n{cres.stdout}")
+            self.failed += 1
+            return
+        }
+        let rres = process.Process.spawn_capture(out_exe, [])
+        if !rres.is_ok() {
+            io.eprintln(f"FAIL [RW-MTU-RUN] {name} (exit={rres.exit_code}):\n{rres.stdout}\n{rres.stderr}")
+            self.failed += 1
+            return
+        }
+        let anvil_out = rres.stdout.trim()
+        if !anvil_out.contains(expect_stdout_sub) {
+            io.eprintln(f"FAIL [RW-MTU-STDOUT] {name}: expected `{expect_stdout_sub}`, got `{anvil_out}`")
+            self.failed += 1
+            return
+        }
+        var diff_tag = ""
+        if exe_suffix().is_empty() {
+            let ref_exe = f"{self.out_dir}/{name}_cc_ref"
+            var cc_argv List[Text] = ["-std=c17", "-O2"]
+            var j = 0
+            while j < len(srcs) {
+                cc_argv.push(srcs[j])
+                j += 1
+            }
+            if needs_libm() {
+                cc_argv.push("-lm")
+            }
+            cc_argv.push("-o")
+            cc_argv.push(ref_exe)
+            let cc_res = process.Process.spawn_capture("cc", cc_argv)
+            if cc_res.is_ok() {
+                let ref_run = process.Process.spawn_capture(ref_exe, [])
+                if !ref_run.is_ok() || ref_run.stdout.trim() != anvil_out {
+                    io.eprintln(f"FAIL [RW-MTU-DIFF] {name}: anvil=`{anvil_out}` vs cc=`{ref_run.stdout.trim()}`")
+                    self.failed += 1
+                    return
+                }
+                diff_tag = " [== cc -O2]"
+            }
+        }
+        let dt_ms = ((time.monotonic_ns() - t0) as Float) / 1000000.0
+        io.println(f"PASS {name} ({dt_ms:.1f}ms){diff_tag} {anvil_out}")
+        self.passed += 1
+    }
+
+    fn run_verify_c_case(
+        inout self,
+        name Text,
+        args List[Text],
+        expect_exit_zero Bool,
+        expect_sub1 Text,
+        expect_sub2 Text
+    ) {
+        let t0 = time.monotonic_ns()
+        let res = process.Process.spawn_capture(self.anvil_bin, args)
+        let dt_ms = ((time.monotonic_ns() - t0) as Float) / 1000000.0
+        let combined = f"{res.stdout}\n{res.stderr}"
+        if expect_exit_zero && !res.is_ok() {
+            io.eprintln(f"FAIL [VERIFY-C] {name}: expected exit 0, got {res.exit_code}\n{combined}")
+            self.failed += 1
+            return
+        }
+        if !expect_exit_zero && res.is_ok() {
+            io.eprintln(f"FAIL [VERIFY-C] {name}: expected non-zero exit, got 0\n{combined}")
+            self.failed += 1
+            return
+        }
+        if !expect_sub1.is_empty() && !combined.contains(expect_sub1) {
+            io.eprintln(f"FAIL [VERIFY-C] {name}: missing `{expect_sub1}` in:\n{combined}")
+            self.failed += 1
+            return
+        }
+        if !expect_sub2.is_empty() && !combined.contains(expect_sub2) {
+            io.eprintln(f"FAIL [VERIFY-C] {name}: missing `{expect_sub2}` in:\n{combined}")
+            self.failed += 1
+            return
+        }
+        io.println(f"PASS {name} ({dt_ms:.1f}ms) [verify-c exit={res.exit_code}]")
         self.passed += 1
     }
 }
@@ -1136,6 +1251,87 @@ pub fn main() Int {
         "tests/cxx_realworld/rw04_cxx17_ecs_expr_eval.cpp",
         "rw04:v=98,99;w=16,24;d=4,6;rtti=13,168;ecs=859;mix=7821,1106;eh=4043,0,0;dtor=38"
     )
+
+    // === M3 Real C++ Core Completeness Upgrades (Bit-Exact vs Host `c++ -std=c++17 -O2`!) ===
+    r.run_cxx_realworld_diff(
+        "cxx34_virtual_inherit_diamond",
+        "tests/cxx_conformance/34_cxx_virtual_inherit_diamond.cpp",
+        "vi:10208,1,1,159622,54,2,2"
+    )
+    r.run_cxx_realworld_diff(
+        "cxx35_static_local_guards",
+        "tests/cxx_conformance/35_cxx_static_local_guards.cpp",
+        "sguard:41,52,63,33,33,101"
+    )
+    r.run_cxx_realworld_diff(
+        "cxx36_member_pointers",
+        "tests/cxx_conformance/36_cxx_member_pointers.cpp",
+        "mptr:7,15,24,36,6,40,20"
+    )
+    r.run_cxx_realworld_diff(
+        "cxx37_sfinae_partial_spec_adl_forward",
+        "tests/cxx_conformance/37_cxx_sfinae_partial_spec_adl_forward.cpp",
+        "cxxm3:1,2,3,4,9;105,207;64;10,6,25"
+    )
+
+    // === M3 Upstream Unmodified MIT cJSON (3,512 LOC) Multi-TU + Compute GEMM Benchmark ===
+    r.run_multitu_realworld_diff(
+        "ext01_upstream_cjson",
+        ["tests/external/cjson/cJSON.c", "tests/external/cjson/test_cjson_driver.c"],
+        "cjson:comp=Anvil,ver=3,ntgt=4,sum=150,eq=1,elen=10,plen=248"
+    )
+    r.run_realworld_diff(
+        "bench01_core_gemm",
+        "tests/bench/bench_core_gemm.c",
+        "bench_gemm:i64=00000000000efd7f,fp=152620,sm=698c59393eb11cdd,crc=0af42c63,iters=30"
+    )
+
+    // === M3 Pre-Optimization C Verification (`anvil --verify-c`, Study §05 UB-Erasure & D-53) ===
+    let has_z3 = process.Process.spawn_capture("z3", ["--version"]).is_ok()
+    if exe_suffix().is_empty() || has_z3 {
+        r.run_verify_c_case(
+            "vc01_pick_iso_ub_refuted",
+            ["--verify-c", "-std=c17", "--fn", "pick", "tests/verify_c/pick.c"],
+            false,
+            "pick (ub_signed_overflow)",
+            "a=2147483647"
+        )
+        r.run_verify_c_case(
+            "vc02_pick_fwrapv_contract_refuted",
+            ["--verify-c", "-std=c17", "-fwrapv", "--fn", "pick", "--contract", "result <= a && result <= b", "tests/verify_c/pick.c"],
+            false,
+            "pick (contract_violation)",
+            "result=2147483647"
+        )
+        r.run_verify_c_case(
+            "vc03_pick_json_d53_receipt",
+            ["--verify-c", "--json", "-std=c17", "--fn", "pick", "tests/verify_c/pick.c"],
+            false,
+            "\"trust_boundaries\"",
+            "\"ub_signed_overflow\""
+        )
+        r.run_verify_c_case(
+            "vc04_clean_int_suite_16_proved",
+            ["--verify-c", "-std=c17", "tests/verify_c/clean_int_suite.c"],
+            true,
+            "Summary: proved=16, refuted=0, unknown=0, unsupported=0",
+            "c_midpoint_safe (ok)"
+        )
+        r.run_verify_c_case(
+            "vc05_clean_int_contract_proved",
+            ["--verify-c", "-std=c17", "--fn", "c_clamp", "--contract", "lo > hi || (result >= lo && result <= hi)", "tests/verify_c/clean_int_suite.c"],
+            true,
+            "c_clamp (ok)",
+            "Summary: proved=1, refuted=0, unknown=0, unsupported=0"
+        )
+        r.run_verify_c_case(
+            "vc06_unsupported_ptr_fail_closed",
+            ["--verify-c", "-std=c17", "tests/verify_c/unsupported_ptr.c"],
+            false,
+            "UNSUPPORTED read_ptr",
+            "Summary: proved=0, refuted=0, unknown=0, unsupported=1"
+        )
+    }
 
     let total_ms = ((time.monotonic_ns() - t_start) as Float) / 1000000.0
     io.println("")

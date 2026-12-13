@@ -1,0 +1,801 @@
+// ir/lower_cxx_m3.taut — M3 C++98–17 Lowering:
+//   1. Virtual Inheritance (dynamic vbase offset lookup, C1/C2 ctors, D1/D2 dtors)
+//   2. Thread-Safe Function-Local `static` Initialization (`__cxa_guard_acquire`/`release` on Unix, Kova native atomic CAS on Win64)
+//   3. Pointers to Data Members (`T C::*`) & Member Functions (`R (C::*)(Args...)`, Itanium §2.3 `{ ptr_or_voff_plus1, adj }`)
+
+import std.collections
+import abi
+import layout
+import front
+import sema
+
+// =========================================================================
+// 1. Virtual Base Dynamic Offset Lookup & Pointer Conversions
+// =========================================================================
+/// Computes the address of field `f` inside object at `base_addr`, dynamically loading
+/// `vptr[-(3 + f.vbase_idx)]` whenever `f` lives inside a virtual base subobject!
+pub pure fn lower_field_addr(inout lc LowerCtx, base_addr Int, f sema.SemaField) Int {
+    if f.vbase_idx >= 0 {
+        let psz = lc.cu.opts.target.ptr_size
+        let psz_v = if psz == 4 { 4 } else { 8 }
+        var ldv = make_ir_inst(0, IrOp.Load, IrTy.I64)
+        ldv.a0 = base_addr; ldv.aux = psz_v
+        let vptr = lc_emit(lc, ldv)
+
+        let vb_idx_c = if f.vbase_idx <= 64 { f.vbase_idx } else { 0 }
+        let slot_off = abi.vbase_offset_from_vptr_bytes(vb_idx_c, psz_v)
+        var ldo = make_ir_inst(0, IrOp.Load, IrTy.I64)
+        ldo.a0 = lc_ptr_add_imm(lc, vptr, slot_off)
+        ldo.aux = psz_v; ldo.int_val = 1 // signed offset!
+        let vb_off = lc_emit(lc, ldo)
+
+        var pa = make_ir_inst(0, IrOp.PtrAdd, IrTy.I64)
+        pa.a0 = base_addr; pa.a1 = vb_off
+        let vb_addr = lc_emit(lc, pa)
+        return lc_ptr_add_imm(lc, vb_addr, f.vbase_field_off)
+    }
+    lc_ptr_add_imm(lc, base_addr, f.byte_offset)
+}
+
+/// Adjusts `ptr` from `src_rid` to `dst_rid` (supporting BOTH static non-virtual multiple-inheritance offsets
+/// AND dynamic virtual-base offset lookup via `vptr[-(3 + vb_idx)]`!).
+pub pure fn lower_adjust_derived_to_base_ptr(
+    inout lc LowerCtx,
+    ptr Int,
+    src_rid Int,
+    dst_rid Int,
+    nullable Bool
+) Int {
+    if src_rid < 0 || dst_rid < 0 || src_rid == dst_rid { return ptr }
+    let (is_vb, vb_idx, sub_off) = sema.find_vbase_conversion(lc.cu, src_rid, dst_rid)
+    if is_vb && vb_idx >= 0 {
+        let psz = lc.cu.opts.target.ptr_size
+        let psz_v = if psz == 4 { 4 } else { 8 }
+        let vb_idx_c = if vb_idx <= 64 { vb_idx } else { 0 }
+        let slot_off = abi.vbase_offset_from_vptr_bytes(vb_idx_c, psz_v)
+        if !nullable {
+            var ldv = make_ir_inst(0, IrOp.Load, IrTy.I64); ldv.a0 = ptr; ldv.aux = psz_v
+            let vptr = lc_emit(lc, ldv)
+            var ldo = make_ir_inst(0, IrOp.Load, IrTy.I64)
+            ldo.a0 = lc_ptr_add_imm(lc, vptr, slot_off); ldo.aux = psz_v; ldo.int_val = 1
+            let vb_off = lc_emit(lc, ldo)
+            var pa = make_ir_inst(0, IrOp.PtrAdd, IrTy.I64); pa.a0 = ptr; pa.a1 = vb_off
+            return lc_ptr_add_imm(lc, lc_emit(lc, pa), sub_off)
+        }
+        let res_slot = lc_alloca(lc, 8, 8)
+        let z = lc_const_i64(lc, 0)
+        var st0 = make_ir_inst(0, IrOp.Store, IrTy.Void); st0.a0 = res_slot; st0.a1 = z; st0.aux = 8
+        discard lc_emit(lc, st0)
+        var ne = make_ir_inst(0, IrOp.CmpNe, IrTy.I64); ne.a0 = ptr; ne.a1 = z
+        let adj_bb = lc.cur_f.add_block()
+        let done_bb = lc.cur_f.add_block()
+        lc_br(lc, lc_emit(lc, ne), adj_bb, done_bb)
+
+        lc.cur_bb = adj_bb
+        var ldv = make_ir_inst(0, IrOp.Load, IrTy.I64); ldv.a0 = ptr; ldv.aux = psz_v
+        let vptr = lc_emit(lc, ldv)
+        var ldo = make_ir_inst(0, IrOp.Load, IrTy.I64)
+        ldo.a0 = lc_ptr_add_imm(lc, vptr, slot_off); ldo.aux = psz_v; ldo.int_val = 1
+        let vb_off = lc_emit(lc, ldo)
+        var pa = make_ir_inst(0, IrOp.PtrAdd, IrTy.I64); pa.a0 = ptr; pa.a1 = vb_off
+        let adj = lc_ptr_add_imm(lc, lc_emit(lc, pa), sub_off)
+        var st1 = make_ir_inst(0, IrOp.Store, IrTy.Void); st1.a0 = res_slot; st1.a1 = adj; st1.aux = 8
+        discard lc_emit(lc, st1)
+        lc_jmp(lc, done_bb)
+
+        lc.cur_bb = done_bb
+        var ldr = make_ir_inst(0, IrOp.Load, IrTy.I64); ldr.a0 = res_slot; ldr.aux = 8
+        return lc_emit(lc, ldr)
+    }
+    let (ok, boff) = sema.is_derived_from(lc.cu, src_rid, dst_rid)
+    if ok && boff != 0 {
+        return if nullable { adjust_nullable_ptr(lc, ptr, boff) } else { lc_ptr_add_imm(lc, ptr, boff) }
+    }
+    ptr
+}
+
+/// Implicit C++ pointer upcast helper (`Derived* -> Base*`, incl. virtual & multiple bases!).
+pub pure fn lower_cxx_ptr_conv(inout lc LowerCtx, val Int, src_ty Int, dst_ty Int) Int {
+    if !lc.cu.opts.is_cxx { return val }
+    let st = lc.cu.type_of(lc.cu.strip_ref(src_ty))
+    let dt = lc.cu.type_of(lc.cu.strip_ref(dst_ty))
+    if st.kind == sema.SemaTypeKind.Ptr && dt.kind == sema.SemaTypeKind.Ptr {
+        let s_in = lc.cu.type_of(st.inner)
+        let d_in = lc.cu.type_of(dt.inner)
+        if s_in.rec_id >= 0 && d_in.rec_id >= 0 && s_in.rec_id != d_in.rec_id {
+            return lower_adjust_derived_to_base_ptr(lc, val, s_in.rec_id, d_in.rec_id, true)
+        }
+    }
+    val
+}
+
+// =========================================================================
+// 2. Virtual Inheritance C1/C2 Constructor & D1/D2 Destructor Lowering
+// =========================================================================
+/// Calls a base-subobject constructor `ctor_fid__C2(obj_addr, vtt_vptr, args...)` for a base with `vbases`.
+pub pure fn lower_call_ctor_c2(
+    inout lc LowerCtx,
+    obj_addr Int,
+    vtt_vptr Int,
+    ctor_fid Int,
+    arg_exprs List[Int]
+) {
+    if ctor_fid < 0 || ctor_fid >= len(lc.cu.funcs) { return }
+    let cf = lc.cu.funcs[ctor_fid]
+    let cabi = lc.fn_abis[ctor_fid]
+    var cargs List[Int] = [obj_addr, vtt_vptr]
+    var catys List[IrTy] = [IrTy.Ptr, IrTy.Ptr]
+
+    let n_user_params = len(cf.param_types) - 1
+    var ai = 0
+    while ai < n_user_params {
+        let pty = cf.param_types[ai + 1]
+        let pa = cabi.param_abis[ai + 1]
+        let expr_id = if ai < len(arg_exprs) {
+            arg_exprs[ai]
+        } else if ai < len(cf.param_defaults) {
+            cf.param_defaults[ai]
+        } else {
+            -1
+        }
+        if expr_id >= 0 {
+            lower_pass_single_arg(lc, expr_id, pty, pa, cargs, catys)
+        } else {
+            cargs.push(lc_const_i64(lc, 0))
+            catys.push(IrTy.I64)
+        }
+        ai += 1
+    }
+    let c2_sym = f"{cf.mangled_name}__C2"
+    discard emit_call_or_invoke(lc, c2_sym, cargs, catys, [], false, cf.is_noexcept)
+}
+
+/// Emits C1/C2 constructor prologue for classes with virtual bases (and standard C1 for all classes!).
+pub pure fn lower_cxx_ctor_prologue_vbase(
+    inout lc LowerCtx,
+    sf sema.SemaFunc,
+    is_c2 Bool,
+    vtt_vptr Int
+) {
+    let rid = sf.owner_rec_id
+    if rid < 0 || rid >= len(lc.cu.records) { return }
+    let rec = lc.cu.records[rid]
+    let this_ptr = match lc_lookup_local(lc, "this") {
+        Some(ts) => lc_load_ty(lc, ts.addr_val, ts.type_id)
+        None => { return }
+    }
+    let psz = lc.cu.opts.target.ptr_size
+
+    // 1. Complete-object constructor (`C1`) constructs ALL virtual bases ONCE before non-virtual bases!
+    if !is_c2 {
+        var vbi = 0
+        while vbi < len(rec.vbases) {
+            let vb = rec.vbases[vbi]
+            if vb.base_rec_id >= 0 && vb.base_rec_id < len(lc.cu.records) {
+                let vbrec = lc.cu.records[vb.base_rec_id]
+                let vb_addr = lc_ptr_add_imm(lc, this_ptr, vb.byte_offset)
+                var vb_args List[Int] = []
+                var mi = 0
+                while mi < len(sf.member_inits) {
+                    if sf.member_inits[mi].name == vbrec.name {
+                        vb_args = sf.member_inits[mi].args
+                        break
+                    }
+                    mi += 1
+                }
+                if len(vbrec.ctor_ids) > 0 {
+                    var catys List[Int] = []
+                    var calvs List[Bool] = []
+                    var caxvs List[Bool] = []
+                    var k = 0
+                    while k < len(vb_args) {
+                        catys.push(lc.cu.expr_types[vb_args[k]])
+                        calvs.push(sema.is_lvalue_expr(lc.cu, vb_args[k]))
+                        caxvs.push(sema.is_xvalue_expr(lc.cu, vb_args[k]))
+                        k += 1
+                    }
+                    var ccands List[(Int, Int)] = []
+                    k = 0
+                    while k < len(vbrec.ctor_ids) {
+                        ccands.push((vbrec.ctor_ids[k], 0))
+                        k += 1
+                    }
+                    let (vbfid, _) = sema.resolve_overload(lc.cu, ccands, catys, calvs, caxvs, false)
+                    if vbfid >= 0 {
+                        lower_call_ctor(lc, vb_addr, vbfid, vb_args)
+                    }
+                }
+            }
+            vbi += 1
+        }
+    }
+
+    // 2. Construct direct non-virtual bases (calling `C2` with exact derived vptr when base has vbases!)
+    let vt_base = if rec.is_polymorphic && !rec.vtable_sym.is_empty() {
+        lc_sym_addr(lc, rec.vtable_sym)
+    } else {
+        -1
+    }
+    var bi = 0
+    while bi < len(rec.bases) {
+        let b = rec.bases[bi]
+        if b.base_rec_id >= 0 && b.base_rec_id < len(lc.cu.records) {
+            let brec = lc.cu.records[b.base_rec_id]
+            let b_addr = lc_ptr_add_imm(lc, this_ptr, b.byte_offset)
+            var b_args List[Int] = []
+            var mi = 0
+            while mi < len(sf.member_inits) {
+                if sf.member_inits[mi].name == brec.name {
+                    b_args = sf.member_inits[mi].args
+                    break
+                }
+                mi += 1
+            }
+            if len(brec.ctor_ids) > 0 {
+                var catys List[Int] = []
+                var calvs List[Bool] = []
+                var caxvs List[Bool] = []
+                var k = 0
+                while k < len(b_args) {
+                    catys.push(lc.cu.expr_types[b_args[k]])
+                    calvs.push(sema.is_lvalue_expr(lc.cu, b_args[k]))
+                    caxvs.push(sema.is_xvalue_expr(lc.cu, b_args[k]))
+                    k += 1
+                }
+                var ccands List[(Int, Int)] = []
+                k = 0
+                while k < len(brec.ctor_ids) {
+                    ccands.push((brec.ctor_ids[k], 0))
+                    k += 1
+                }
+                let (bfid, _) = sema.resolve_overload(lc.cu, ccands, catys, calvs, caxvs, false)
+                if bfid >= 0 {
+                    if len(brec.vbases) > 0 && vt_base >= 0 {
+                        let base_vptr = if b.is_primary {
+                            if is_c2 && vtt_vptr >= 0 {
+                                vtt_vptr
+                            } else {
+                                let hdr_w = len(rec.vtable_plan.vbase_offsets) + 2
+                                lc_ptr_add_imm(lc, vt_base, hdr_w * psz)
+                            }
+                        } else if b.secondary_vt_idx >= 0
+                            && b.secondary_vt_idx < len(rec.vtable_plan.secondary_tables) {
+                            let sv = rec.vtable_plan.secondary_tables[b.secondary_vt_idx]
+                            let hdr_w = len(sv.vbase_offsets) + 2
+                            lc_ptr_add_imm(lc, vt_base, (sv.vtable_word_off + hdr_w) * psz)
+                        } else {
+                            lc_const_i64(lc, 0)
+                        }
+                        lower_call_ctor_c2(lc, b_addr, base_vptr, bfid, b_args)
+                    } else {
+                        lower_call_ctor(lc, b_addr, bfid, b_args)
+                    }
+                }
+            }
+        }
+        bi += 1
+    }
+
+    // 3. Install primary & secondary Itanium vptrs (`C2` installs `vtt_vptr` so virtual base lookup matches derived!)
+    if is_c2 && vtt_vptr >= 0 {
+        var st0 = make_ir_inst(0, IrOp.Store, IrTy.Void)
+        st0.a0 = this_ptr; st0.a1 = vtt_vptr; st0.aux = psz
+        discard lc_emit(lc, st0)
+    } else if rec.is_polymorphic && vt_base >= 0 {
+        let prim_hdr = len(rec.vtable_plan.vbase_offsets) + 2
+        let prim_vptr = lc_ptr_add_imm(lc, vt_base, prim_hdr * psz)
+        var st0 = make_ir_inst(0, IrOp.Store, IrTy.Void)
+        st0.a0 = this_ptr; st0.a1 = prim_vptr; st0.aux = psz
+        discard lc_emit(lc, st0)
+
+        var svi = 0
+        while svi < len(rec.vtable_plan.secondary_tables) {
+            let sv = rec.vtable_plan.secondary_tables[svi]
+            let shdr = len(sv.vbase_offsets) + 2
+            let sec_vptr = lc_ptr_add_imm(lc, vt_base, (sv.vtable_word_off + shdr) * psz)
+            let sec_slot = lc_ptr_add_imm(lc, this_ptr, sv.base_offset)
+            var sts = make_ir_inst(0, IrOp.Store, IrTy.Void)
+            sts.a0 = sec_slot; sts.a1 = sec_vptr; sts.aux = psz
+            discard lc_emit(lc, sts)
+            svi += 1
+        }
+    }
+
+    // 4. Initialize own fields (reuse standard field-init logic)
+    lower_cxx_own_fields_init(lc, sf, rec, this_ptr)
+}
+
+/// Emits D1/D2 destructor epilogue: own fields -> non-virtual bases (`D2` if base has vbases) -> virtual bases (ONLY in `D1`!).
+pub pure fn lower_cxx_dtor_epilogue_vbase(inout lc LowerCtx, sf sema.SemaFunc, is_d2 Bool) {
+    let rid = sf.owner_rec_id
+    if rid < 0 || rid >= len(lc.cu.records) { return }
+    let rec = lc.cu.records[rid]
+    let this_ptr = match lc_lookup_local(lc, "this") {
+        Some(ts) => lc_load_ty(lc, ts.addr_val, ts.type_id)
+        None => { return }
+    }
+
+    // 1. Destroy own class fields in reverse order
+    var fi = len(rec.fields) - 1
+    while fi >= 0 {
+        let fl = rec.fields[fi]
+        if fl.owner_rec_id == rid && fl.name != "__vptr" {
+            let ft = lc.cu.type_of(fl.type_id)
+            if ft.rec_id >= 0 && ft.rec_id < len(lc.cu.records) && lc.cu.records[ft.rec_id].dtor_fn_id >= 0 {
+                let df = lc.cu.funcs[lc.cu.records[ft.rec_id].dtor_fn_id]
+                let f_addr = lc_ptr_add_imm(lc, this_ptr, fl.byte_offset)
+                var dc = make_ir_inst(0, IrOp.Call, IrTy.Void)
+                dc.sym_name = df.mangled_name
+                dc.args = [f_addr]; dc.arg_tys = [IrTy.Ptr]
+                discard lc_emit(lc, dc)
+            }
+        }
+        fi -= 1
+    }
+
+    // 2. Destroy direct non-virtual bases in reverse order (calling `__D2` when base has vbases!)
+    var bi = len(rec.bases) - 1
+    while bi >= 0 {
+        let b = rec.bases[bi]
+        if b.base_rec_id >= 0 && b.base_rec_id < len(lc.cu.records) {
+            let brec = lc.cu.records[b.base_rec_id]
+            if brec.dtor_fn_id >= 0 {
+                let df = lc.cu.funcs[brec.dtor_fn_id]
+                let dsym = if len(brec.vbases) > 0 { f"{df.mangled_name}__D2" } else { df.mangled_name }
+                let b_addr = lc_ptr_add_imm(lc, this_ptr, b.byte_offset)
+                var dc = make_ir_inst(0, IrOp.Call, IrTy.Void)
+                dc.sym_name = dsym
+                dc.args = [b_addr]; dc.arg_tys = [IrTy.Ptr]
+                discard lc_emit(lc, dc)
+            }
+        }
+        bi -= 1
+    }
+
+    // 3. Complete-object destructor (`D1`) destroys unique virtual bases ONCE in reverse order!
+    if !is_d2 {
+        var vbi = len(rec.vbases) - 1
+        while vbi >= 0 {
+            let vb = rec.vbases[vbi]
+            if vb.base_rec_id >= 0 && vb.base_rec_id < len(lc.cu.records)
+                && lc.cu.records[vb.base_rec_id].dtor_fn_id >= 0
+            {
+                let df = lc.cu.funcs[lc.cu.records[vb.base_rec_id].dtor_fn_id]
+                let vb_addr = lc_ptr_add_imm(lc, this_ptr, vb.byte_offset)
+                var dc = make_ir_inst(0, IrOp.Call, IrTy.Void)
+                dc.sym_name = df.mangled_name
+                dc.args = [vb_addr]; dc.arg_tys = [IrTy.Ptr]
+                discard lc_emit(lc, dc)
+            }
+            vbi -= 1
+        }
+    }
+}
+
+/// Emits the `C2` base-subobject ctor (`__C2`) or `D2` base-subobject dtor (`__D2`) for a record with `vbases`.
+pub pure fn emit_cxx_vbase_subobj_variant(inout lc LowerCtx, sf sema.SemaFunc, fabi FnSigAbi, fi_idx Int) {
+    if sf.owner_rec_id < 0 || sf.owner_rec_id >= len(lc.cu.records) { return }
+    if len(lc.cu.records[sf.owner_rec_id].vbases) == 0 { return }
+    if !sf.is_ctor && !sf.is_dtor { return }
+
+    let variant_name = if sf.is_ctor { f"{sf.mangled_name}__C2" } else { f"{sf.mangled_name}__D2" }
+    var v_ptys List[IrTy] = []
+    if sf.is_ctor {
+        // `(this_ptr, vtt_vptr, user_params...)`
+        v_ptys.push(IrTy.Ptr)
+        v_ptys.push(IrTy.Ptr)
+        var k = 1
+        while k < len(fabi.param_tys) {
+            v_ptys.push(fabi.param_tys[k])
+            k += 1
+        }
+    } else {
+        v_ptys = fabi.param_tys
+    }
+
+    lc.cur_fn_idx = fi_idx
+    lc.cur_f = IrFunc.new_def(variant_name, v_ptys, [])
+    lc.cur_f.is_local = true
+    lc.cur_bb = 0
+    lc.cur_sret_val = -1
+    lc.cur_va_ptr = -1
+    lc.cur_ret_ty = sf.ret_type
+    lc.cur_rec_id = sf.owner_rec_id
+    lc.cur_fn_scopes = sf.scopes
+    lc.local_scopes = []
+    lc.vla_scopes = []
+    lc.fn_alloca_slots = []
+    lc.labels = collections.Map[Text, Int].new()
+    lc.label_tag_syms = collections.Map[Text, Text].new()
+    lc.label_tag_vals = []
+    lc.label_tag_bbs = []
+    lc.break_stack = []
+    lc.break_scope_depths = []
+    lc.cont_stack = []
+    lc.cont_scope_depths = []
+    lc.switch_stack = []
+    lc.stmt_case_bbs = collections.Map[Int, Int].new()
+    lc.raii_scopes = []
+    lc.eh_frames = []
+    lc.in_catch_depth = 0
+    lc_push_scope(lc)
+
+    // Bind `this` (param 0), optional `vtt_vptr` (param 1 for C2), and remaining params
+    var vtt_vptr = -1
+    if sf.is_ctor {
+        var p_vtt = make_ir_inst(0, IrOp.Param, IrTy.I64)
+        p_vtt.int_val = 1
+        vtt_vptr = lc_emit(lc, p_vtt)
+    }
+    var pi = 0
+    while pi < len(sf.param_types) {
+        let pty = sf.param_types[pi]
+        let pname = sf.param_names[pi]
+        let pt = lc.cu.type_of(pty)
+        let sz = if pt.size > 0 { pt.size } else { 8 }
+        let al = if pt.align > 0 { pt.align } else { 8 }
+        let slot = lc_alloca(lc, sz, al)
+        let raw_idx = if sf.is_ctor && pi > 0 { fabi.param_slot_starts[pi] + 1 } else { fabi.param_slot_starts[pi] }
+        let pa = fabi.param_abis[pi]
+        var pp = make_ir_inst(0, IrOp.Param, if pa.class == layout.AbiClass.DirectFp { IrTy.F64 } else { IrTy.I64 })
+        pp.int_val = raw_idx
+        let vp = lc_emit(lc, pp)
+        let sw = if sz == 1 || sz == 2 || sz == 4 || sz == 8 { sz } else { 8 }
+        var stp = make_ir_inst(0, IrOp.Store, IrTy.Void)
+        stp.a0 = slot; stp.a1 = vp; stp.aux = sw
+        discard lc_emit(lc, stp)
+        if !pname.is_empty() {
+            lc_define_local(
+                lc,
+                pname,
+                LocalSlot {
+                    addr_val = slot,
+                    type_id = pty,
+                    is_static = false,
+                    is_vla = false,
+                    vla_size_val = -1,
+                    sym_name = "",
+                },
+            )
+        }
+        pi += 1
+    }
+
+    if sf.is_ctor {
+        lower_cxx_ctor_prologue_vbase(lc, sf, true, vtt_vptr)
+        if sf.body_stmt >= 0 {
+            prescan_labels(lc, sf.body_stmt)
+            lower_stmt(lc, sf.body_stmt)
+        }
+        if !lc.cur_f.block_terminated(lc.cur_bb) {
+            var r0 = make_ir_inst(0, IrOp.Ret, IrTy.Void)
+            discard lc_emit(lc, r0)
+        }
+    } else {
+        if sf.body_stmt >= 0 {
+            prescan_labels(lc, sf.body_stmt)
+            lower_stmt(lc, sf.body_stmt)
+        }
+        lower_cxx_dtor_epilogue_vbase(lc, sf, true)
+        if !lc.cur_f.block_terminated(lc.cur_bb) {
+            var r0 = make_ir_inst(0, IrOp.Ret, IrTy.Void)
+            discard lc_emit(lc, r0)
+        }
+    }
+    lc_pop_scope(lc)
+    lc.mod.funcs.push(lc.cur_f)
+}
+
+// =========================================================================
+// 3. Thread-Safe Function-Local `static` Initialization Guards
+// =========================================================================
+pure fn is_static_const_init(inout lc LowerCtx, expr_id Int) Bool {
+    if expr_id < 0 || expr_id >= len(lc.cu.unit.exprs) { return true }
+    let e = lc.cu.unit.exprs[expr_id]
+    match e.kind {
+        front.ExprKind.IntLit | front.ExprKind.FloatLit | front.ExprKind.BoolLit
+            | front.ExprKind.NullPtr | front.ExprKind.StrLit => true
+        front.ExprKind.Unary => (e.op == "-" || e.op == "+" || e.op == "~" || e.op == "!")
+            && is_static_const_init(lc, e.a)
+        front.ExprKind.InitList => {
+            if e.op == "ctor" { return false }
+            var i = 0
+            while i < len(e.init_elems) {
+                if !is_static_const_init(lc, e.init_elems[i].value) { return false }
+                i += 1
+            }
+            true
+        }
+        _ => sema.eval_const_int(lc.cu, expr_id, collections.Map[Text, Int].new()).is_some()
+    }
+}
+
+/// Lowers a C++ function-local `static` variable with dynamic runtime init or constructor using
+/// thread-safe Itanium `__cxa_guard_acquire`/`__cxa_guard_release` on Unix and lock-free Kova `atomic_cas` on Windows!
+/// Returns `true` if handled as a guarded dynamic static, `false` to fall back to plain constant static `.data`/`.bss`.
+pub pure fn try_lower_cxx_guarded_static_local(
+    inout lc LowerCtx,
+    stmt_id Int,
+    di Int,
+    d front.LocalVarItem,
+    vty Int
+) Bool {
+    if !lc.cu.opts.is_cxx || !d.is_static || d.is_thread_local { return false }
+    let var_ctor = lc.cu.stmt_var_ctor.get(f"{stmt_id}:{di}").unwrap_or(-1)
+    let needs_guard = var_ctor >= 0 || (d.init_expr >= 0 && !is_static_const_init(lc, d.init_expr))
+    if !needs_guard { return false }
+
+    let vt = lc.cu.type_of(vty)
+    let sz = if vt.size > 0 { vt.size } else { 8 }
+    let al = if vt.align > 0 { vt.align } else { 8 }
+    let idx_n = lc.static_counter
+    lc.static_counter += 1
+    let sym = f"__anvil_static_{lc.cur_f.name}_{d.name}_{idx_n}"
+    let guard_sym = f"__anvil_guard_{lc.cur_f.name}_{d.name}_{idx_n}"
+
+    lc.mod.globals.push(IrGlobal {
+            name = sym,
+            kind = GLOBAL_BSS,
+            size = sz,
+            align = al,
+            data = make_zero_bytes(sz),
+            is_local = true,
+            is_weak = false,
+            is_hidden = false,
+            is_common = false,
+            section_name = "",
+            relocs = [],
+    })
+    lc.mod.globals.push(IrGlobal {
+            name = guard_sym,
+            kind = GLOBAL_BSS,
+            size = 8,
+            align = 8,
+            data = make_zero_bytes(8),
+            is_local = true,
+            is_weak = false,
+            is_hidden = false,
+            is_common = false,
+            section_name = "",
+            relocs = [],
+    })
+    lc_define_local(
+        lc,
+        d.name,
+        LocalSlot {
+            addr_val = -1,
+            type_id = vty,
+            is_static = true,
+            is_vla = false,
+            vla_size_val = -1,
+            sym_name = sym,
+        },
+    )
+
+    let guard_addr = lc_sym_addr(lc, guard_sym)
+    let storage_addr = lc_sym_addr(lc, sym)
+
+    // Fast-path acquire atomic load of guard byte 0 (`(g & 1) == 0` -> enter slow init path!)
+    var aload = make_ir_inst(0, IrOp.AtomicLoad, IrTy.I64)
+    aload.a0 = guard_addr; aload.aux = 1; aload.int_val = 1; aload.sw_vals = [0]
+    let g_byte = lc_emit(lc, aload)
+    var cmp0 = make_ir_inst(0, IrOp.CmpEq, IrTy.I64)
+    cmp0.a0 = g_byte; cmp0.a1 = lc_const_i64(lc, 0)
+    let slow_bb = lc.cur_f.add_block()
+    let init_bb = lc.cur_f.add_block()
+    let done_bb = lc.cur_f.add_block()
+    lc_br(lc, lc_emit(lc, cmp0), slow_bb, done_bb)
+
+    lc.cur_bb = slow_bb
+    if !lc.cu.opts.target.is_windows {
+        // Unix Itanium C++ ABI §3.3.2: `__cxa_guard_acquire(&guard)` / `__cxa_guard_release(&guard)`!
+        lc.mod.uses_rtti_abi = true
+        ensure_eh_extern(lc, "__cxa_guard_acquire", [IrTy.Ptr], [IrTy.I32])
+        ensure_eh_extern(lc, "__cxa_guard_release", [IrTy.Ptr], [])
+        var acq = make_ir_inst(0, IrOp.Call, IrTy.I64)
+        acq.sym_name = "__cxa_guard_acquire"
+        acq.args = [guard_addr]; acq.arg_tys = [IrTy.Ptr]; acq.ret_tys = [IrTy.I32]; acq.aux = 1
+        let got_lock = lc_emit(lc, acq)
+        var ne0 = make_ir_inst(0, IrOp.CmpNe, IrTy.I64)
+        ne0.a0 = got_lock; ne0.a1 = lc_const_i64(lc, 0)
+        lc_br(lc, lc_emit(lc, ne0), init_bb, done_bb)
+    } else {
+        // Windows Win64: portable lock-free atomic CAS guard (0 -> 2 initializing -> 1 initialized)!
+        var cas = make_ir_inst(0, IrOp.AtomicCas, IrTy.I64)
+        cas.a0 = guard_addr; cas.a1 = lc_const_i64(lc, 0)
+        cas.args = [lc_const_i64(lc, 2)]; cas.aux = 8; cas.int_val = 3
+        let prev = lc_emit(lc, cas)
+        var got = make_ir_inst(0, IrOp.CmpEq, IrTy.I64)
+        got.a0 = prev; got.a1 = lc_const_i64(lc, 0)
+        let wait_bb = lc.cur_f.add_block()
+        lc_br(lc, lc_emit(lc, got), init_bb, wait_bb)
+
+        lc.cur_bb = wait_bb
+        var spin_ld = make_ir_inst(0, IrOp.AtomicLoad, IrTy.I64)
+        spin_ld.a0 = guard_addr; spin_ld.aux = 8; spin_ld.int_val = 1; spin_ld.sw_vals = [0]
+        var is_done = make_ir_inst(0, IrOp.CmpEq, IrTy.I64)
+        is_done.a0 = lc_emit(lc, spin_ld); is_done.a1 = lc_const_i64(lc, 1)
+        lc_br(lc, lc_emit(lc, is_done), done_bb, wait_bb)
+    }
+
+    lc.cur_bb = init_bb
+    if var_ctor >= 0 {
+        var cargs List[Int] = []
+        if d.init_expr >= 0 {
+            let ie = lc.cu.unit.exprs[d.init_expr]
+            if ie.kind == front.ExprKind.InitList {
+                var k = 0
+                while k < len(ie.init_elems) {
+                    cargs.push(ie.init_elems[k].value)
+                    k += 1
+                }
+            } else {
+                cargs.push(d.init_expr)
+            }
+        }
+        lower_call_ctor(lc, storage_addr, var_ctor, cargs)
+    } else if d.init_expr >= 0 {
+        lower_local_init(lc, storage_addr, vty, d.init_expr)
+    }
+    if !lc.cu.opts.target.is_windows {
+        var rel = make_ir_inst(0, IrOp.Call, IrTy.Void)
+        rel.sym_name = "__cxa_guard_release"
+        rel.args = [guard_addr]; rel.arg_tys = [IrTy.Ptr]
+        discard lc_emit(lc, rel)
+    } else {
+        var astore = make_ir_inst(0, IrOp.AtomicStore, IrTy.Void)
+        astore.a0 = guard_addr; astore.a1 = lc_const_i64(lc, 1)
+        astore.aux = 8; astore.int_val = 2
+        discard lc_emit(lc, astore)
+    }
+    lc_jmp(lc, done_bb)
+
+    lc.cur_bb = done_bb
+    true
+}
+
+// =========================================================================
+// 4. Pointers to Data Members (`T C::*`) & Member Functions (`R (C::*)(Args...)`)
+// =========================================================================
+/// Lowers `&Class::field` (byte offset) or `&Class::method` (Itanium §2.3 2-word `{ ptr_or_voff_plus1, adj }`).
+pub pure fn lower_cxx_mptr_init(inout lc LowerCtx, expr_id Int, ty_id Int) Option[(Int, Int)] {
+    let info = match lc.cu.expr_mptr_init.get(expr_id) {
+        Some(m) => m
+        None => { return None }
+    }
+    let psz = lc.cu.opts.target.ptr_size
+    let psz_v = if psz == 4 { 4 } else { 8 }
+    if !info.is_func {
+        return Some((lc_const_i64(lc, info.offset_or_vslot), ty_id))
+    }
+    let slot = lc_alloca(lc, psz_v * 2, psz_v)
+    let w0 = if info.is_virtual {
+        let vsl = if info.offset_or_vslot >= 0 && info.offset_or_vslot <= abi.MAX_VTABLE_SLOTS {
+            info.offset_or_vslot
+        } else {
+            0
+        }
+        lc_const_i64(lc, abi.memptr_vfunc_tag(vsl, psz_v))
+    } else {
+        let fn_sym = lc.cu.funcs[info.fn_id].mangled_name
+        lc_sym_addr(lc, fn_sym)
+    }
+    let w1 = lc_const_i64(lc, info.this_adj)
+    var st0 = make_ir_inst(0, IrOp.Store, IrTy.Void); st0.a0 = slot; st0.a1 = w0; st0.aux = psz_v
+    discard lc_emit(lc, st0)
+    var st1 = make_ir_inst(0, IrOp.Store, IrTy.Void)
+    st1.a0 = lc_ptr_add_imm(lc, slot, psz_v); st1.a1 = w1; st1.aux = psz_v
+    discard lc_emit(lc, st1)
+    Some((slot, ty_id))
+}
+
+/// Lowers `obj.*pm` or `ptr->*pm` to the target data-member lvalue address!
+pub pure fn lower_cxx_mptr_lval_addr(inout lc LowerCtx, e front.ExprNode) Int {
+    let lhs_ty = lc.cu.strip_ref(lc.cu.expr_types[e.a])
+    let lt = lc.cu.type_of(lhs_ty)
+    let (raw_obj, obj_rid) = if e.op == "->*" && lt.kind == sema.SemaTypeKind.Ptr {
+        let (pv, _) = lower_expr(lc, e.a)
+        (pv, lc.cu.type_of(lt.inner).rec_id)
+    } else {
+        (lower_lval_addr(lc, e.a), lt.rec_id)
+    }
+    let (pm_off, pm_ty) = lower_expr(lc, e.b)
+    let pm_t = lc.cu.type_of(lc.cu.strip_ref(pm_ty))
+    let adj_obj = lower_adjust_derived_to_base_ptr(lc, raw_obj, obj_rid, pm_t.rec_id, false)
+    var pa = make_ir_inst(0, IrOp.PtrAdd, IrTy.I64)
+    pa.a0 = adj_obj; pa.a1 = pm_off
+    lc_emit(lc, pa)
+}
+
+/// Lowers `obj.*pm` or `ptr->*pm` as an rvalue/lvalue expression returning `(val_or_addr, ty_id)`.
+pub pure fn lower_cxx_mptr_deref_expr(inout lc LowerCtx, e front.ExprNode, ty_id Int) (Int, Int) {
+    let addr = lower_cxx_mptr_lval_addr(lc, e)
+    if lc.cu.is_aggregate(ty_id) {
+        (addr, ty_id)
+    } else {
+        (lc_load_ty(lc, addr, ty_id), ty_id)
+    }
+}
+
+/// Lowers `(obj.*mfp)(args...)` or `(ptr->*mfp)(args...)` via Itanium §2.3 LSB virtual/non-virtual dispatch!
+pub pure fn lower_cxx_mptr_call(
+    inout lc LowerCtx,
+    ce front.ExprNode,
+    arg_exprs List[Int],
+    ret_ty_id Int
+) (Int, Int) {
+    let psz = lc.cu.opts.target.ptr_size
+    let psz_v = if psz == 4 { 4 } else { 8 }
+    let lhs_ty = lc.cu.strip_ref(lc.cu.expr_types[ce.a])
+    let lt = lc.cu.type_of(lhs_ty)
+    let (raw_obj, obj_rid) = if ce.op == "->*" && lt.kind == sema.SemaTypeKind.Ptr {
+        let (pv, _) = lower_expr(lc, ce.a)
+        (pv, lc.cu.type_of(lt.inner).rec_id)
+    } else {
+        (lower_lval_addr(lc, ce.a), lt.rec_id)
+    }
+    let (mfp_addr, mfp_ty_id) = lower_expr(lc, ce.b)
+    let mfp_t = lc.cu.type_of(lc.cu.strip_ref(mfp_ty_id))
+    let fn_t = lc.cu.type_of(mfp_t.inner)
+    let base_obj = lower_adjust_derived_to_base_ptr(lc, raw_obj, obj_rid, mfp_t.rec_id, false)
+
+    // Load Itanium §2.3 `{ ptr_word, adj_word }`
+    var ld0 = make_ir_inst(0, IrOp.Load, IrTy.I64); ld0.a0 = mfp_addr; ld0.aux = psz_v
+    let ptr_word = lc_emit(lc, ld0)
+    var ld1 = make_ir_inst(0, IrOp.Load, IrTy.I64)
+    ld1.a0 = lc_ptr_add_imm(lc, mfp_addr, psz_v); ld1.aux = psz_v; ld1.int_val = 1
+    let adj_word = lc_emit(lc, ld1)
+    var adj_p = make_ir_inst(0, IrOp.PtrAdd, IrTy.I64); adj_p.a0 = base_obj; adj_p.a1 = adj_word
+    let adj_this = lc_emit(lc, adj_p)
+
+    // Runtime dispatch on LSB of `ptr_word`: 1 = virtual (`vptr[ptr_word - 1]`), 0 = non-virtual direct fn ptr!
+    let fn_slot = lc_alloca(lc, 8, 8)
+    var st_d = make_ir_inst(0, IrOp.Store, IrTy.Void); st_d.a0 = fn_slot; st_d.a1 = ptr_word; st_d.aux = 8
+    discard lc_emit(lc, st_d)
+    var bit0 = make_ir_inst(0, IrOp.BitAnd, IrTy.I64); bit0.a0 = ptr_word; bit0.a1 = lc_const_i64(lc, 1)
+    let virt_bb = lc.cur_f.add_block()
+    let call_bb = lc.cur_f.add_block()
+    lc_br(lc, lc_emit(lc, bit0), virt_bb, call_bb)
+
+    lc.cur_bb = virt_bb
+    var ldv = make_ir_inst(0, IrOp.Load, IrTy.I64); ldv.a0 = adj_this; ldv.aux = psz_v
+    let vptr = lc_emit(lc, ldv)
+    var sub1 = make_ir_inst(0, IrOp.Sub, IrTy.I64); sub1.a0 = ptr_word; sub1.a1 = lc_const_i64(lc, 1)
+    var vslot_p = make_ir_inst(0, IrOp.PtrAdd, IrTy.I64); vslot_p.a0 = vptr; vslot_p.a1 = lc_emit(lc, sub1)
+    var ldfn = make_ir_inst(0, IrOp.Load, IrTy.I64); ldfn.a0 = lc_emit(lc, vslot_p); ldfn.aux = psz_v
+    var st_v = make_ir_inst(0, IrOp.Store, IrTy.Void); st_v.a0 = fn_slot; st_v.a1 = lc_emit(lc, ldfn); st_v.aux = 8
+    discard lc_emit(lc, st_v)
+    lc_jmp(lc, call_bb)
+
+    lc.cur_bb = call_bb
+    var ldfp = make_ir_inst(0, IrOp.Load, IrTy.I64); ldfp.a0 = fn_slot; ldfp.aux = 8
+    let fn_ptr = lc_emit(lc, ldfp)
+
+    var kir_args List[Int] = [adj_this]
+    var kir_arg_tys List[IrTy] = [IrTy.Ptr]
+    var ai = 0
+    while ai < len(arg_exprs) {
+        let pty = if ai < len(fn_t.param_tys) { fn_t.param_tys[ai] } else { lc.cu.expr_types[arg_exprs[ai]] }
+        let pa = lc.cu.classify_param_abi(pty)
+        lower_pass_single_arg(lc, arg_exprs[ai], pty, pa, kir_args, kir_arg_tys)
+        ai += 1
+    }
+    var ret_tys List[IrTy] = []
+    if lc.cu.type_of(ret_ty_id).kind != sema.SemaTypeKind.Void {
+        ret_tys.push(scalar_ir_ty(lc.cu, ret_ty_id))
+    }
+    let r0 = emit_indirect_call_or_invoke(
+        lc,
+        fn_ptr,
+        kir_args,
+        kir_arg_tys,
+        ret_tys,
+        lc.cu.type_of(ret_ty_id).is_signed,
+        false,
+    )
+    if len(ret_tys) > 0 && ret_tys[0] == IrTy.F32 {
+        var ext = make_ir_inst(0, IrOp.Fext, IrTy.F64); ext.a0 = r0
+        return (lc_emit(lc, ext), ret_ty_id)
+    }
+    (r0, ret_ty_id)
+}

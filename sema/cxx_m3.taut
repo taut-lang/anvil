@@ -1,0 +1,711 @@
+// sema/cxx_m3.taut — M3 C++98–17 Core Completeness:
+//   1. Virtual Inheritance (unique transitive vbases, dynamic vptr lookup metadata)
+//   2. Pointers to Data Members (`T C::*`) & Member Functions (`R (C::*)(Args...)`)
+//   3. Class Template Partial Specialization Pattern Matching & Specificity Ordering
+//   4. SFINAE Function Template Probing, Forwarding-Ref Deduction & ADL
+
+import std.collections
+import abi
+import front
+
+// =========================================================================
+// 1. Virtual Inheritance Helpers
+// =========================================================================
+/// Collects all unique transitive virtual bases of a class in left-to-right DFS order.
+/// Returns `List[(vbase_rec_id, access)]`.
+pub pure fn collect_unique_vbases(
+    cu CheckedUnit,
+    direct_bases List[(Int, Int, Bool)]
+) List[(Int, Int)] {
+    var out List[(Int, Int)] = []
+    var seen = collections.Set[Int].new()
+    var i = 0
+    while i < len(direct_bases) {
+        let (brid, acc, is_virt) = direct_bases[i]
+        if brid >= 0 && brid < len(cu.records) {
+            let brec = cu.records[brid]
+            // First inherit any virtual bases already required by `brec`
+            var vi = 0
+            while vi < len(brec.vbases) {
+                let vb = brec.vbases[vi]
+                if !seen.contains(vb.base_rec_id) {
+                    seen.insert(vb.base_rec_id)
+                    out.push((vb.base_rec_id, vb.access))
+                }
+                vi += 1
+            }
+            // Then add `brid` itself if inherited virtually
+            if is_virt && !seen.contains(brid) {
+                seen.insert(brid)
+                out.push((brid, acc))
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+/// Returns the index `0..len(rec.vbases)-1` of `base_rid` in `rec.vbases`, or `-1`.
+pub pure fn find_vbase_index(rec SemaRecord, base_rid Int) Int {
+    var i = 0
+    while i < len(rec.vbases) {
+        if rec.vbases[i].base_rec_id == base_rid {
+            return i
+        }
+        i += 1
+    }
+    -1
+}
+
+/// Checks if converting `src_rid` -> `dst_rid` traverses a virtual base of `src_rid`.
+/// Returns `(is_via_vbase, vb_idx_in_src, sub_offset_inside_vbase)`.
+pub pure fn find_vbase_conversion(cu CheckedUnit, src_rid Int, dst_rid Int) (Bool, Int, Int) {
+    if src_rid < 0 || src_rid >= len(cu.records) || dst_rid < 0 || src_rid == dst_rid {
+        return (false, -1, 0)
+    }
+    let rec = cu.records[src_rid]
+    var vi = 0
+    while vi < len(rec.vbases) {
+        let vb = rec.vbases[vi]
+        if vb.base_rec_id == dst_rid {
+            return (true, vi, 0)
+        }
+        let (ok, sub_off) = is_derived_from(cu, vb.base_rec_id, dst_rid)
+        if ok {
+            return (true, vi, sub_off)
+        }
+        vi += 1
+    }
+    (false, -1, 0)
+}
+
+// =========================================================================
+// 2. Member Pointers (`&Class::member`, `obj.*pm`, `ptr->*pm`)
+// =========================================================================
+/// Resolves `&Class::member` when `sub` is a `ScopedIdent` naming a class data field or member function.
+/// Returns resolved `MemberPtr` `SemaType` ID, or `-1` if `sub` is NOT a class member reference.
+pub pure fn try_resolve_member_ptr_addr(
+    inout cu CheckedUnit,
+    expr_id Int,
+    sub front.ExprNode
+) Int {
+    if !cu.opts.is_cxx || sub.kind != front.ExprKind.ScopedIdent || len(sub.scopes) == 0 {
+        return -1
+    }
+    let cls_name = sub.scopes[len(sub.scopes) - 1]
+    let rid = match cu.rec_by_name.get(cls_name) {
+        Some(r) => r
+        None => { return -1 }
+    }
+    // 1. Check non-static data field on `rid`
+    match cu.find_field(rid, sub.text_val) {
+        Some(fl) if fl.name != "__vptr" => {
+            let mty = cu.make_member_ptr(rid, cu.strip_ref(fl.type_id))
+            cu.expr_mptr_init.set(
+                expr_id,
+                MemberPtrInit {
+                    is_func = false,
+                    is_virtual = false,
+                    rec_id = rid,
+                    offset_or_vslot = fl.byte_offset,
+                    fn_id = -1,
+                    this_adj = 0,
+                },
+            )
+            return mty
+        }
+        _ => {}
+    }
+    // 2. Check non-static member function on `rid`
+    let mcands = collect_method_candidates(cu, rid, sub.text_val)
+    if len(mcands) > 0 {
+        let (fid, adj) = mcands[0]
+        let mf = cu.funcs[fid]
+        if mf.is_method && !mf.is_static {
+            var ptys List[Int] = []
+            var pi = 1 // skip implicit `this`
+            while pi < len(mf.param_types) {
+                ptys.push(mf.param_types[pi])
+                pi += 1
+            }
+            var ft = make_sema_type(SemaTypeKind.Func, cu.opts.target.ptr_size, cu.opts.target.ptr_size, false)
+            ft.inner = mf.ret_type
+            ft.param_tys = ptys
+            ft.is_variadic = mf.is_variadic
+            ft.is_const = mf.is_const_method
+            let fty_id = cu.add_type(ft)
+            let mty = cu.make_member_ptr(rid, fty_id)
+            cu.expr_mptr_init.set(
+                expr_id,
+                MemberPtrInit {
+                    is_func = true,
+                    is_virtual = mf.is_virtual && mf.vtable_slot >= 0,
+                    rec_id = rid,
+                    offset_or_vslot = if mf.is_virtual && mf.vtable_slot >= 0 { mf.vtable_slot } else { 0 },
+                    fn_id = fid,
+                    this_adj = adj,
+                },
+            )
+            return mty
+        }
+    }
+    -1
+}
+
+/// Type-checks `lhs .* rhs` or `lhs ->* rhs`, returning the pointed-to member type.
+pub pure fn check_mptr_deref(
+    inout cu CheckedUnit,
+    rhs_ty Int,
+    file Text,
+    line Int,
+    col Int
+) Int {
+    let rt = cu.type_of(cu.strip_ref(rhs_ty))
+    if rt.kind == SemaTypeKind.MemberPtr && rt.inner >= 0 {
+        return rt.inner
+    }
+    cu.diags.error("E_CXX_MEMPTR", file, line, col, "right operand of `.*`/`->*` must be a pointer to member")
+    cu.ty_int
+}
+
+// =========================================================================
+// 3. Class Template Partial Specialization Pattern Matching & Ordering
+// =========================================================================
+/// Matches an AST type pattern `pat_ast_id` against concrete `SemaType` `arg_sema_id`.
+/// Updates `deduced_tys` and returns `(matched, specificity_points)`.
+pure fn match_type_pattern(
+    inout cu CheckedUnit,
+    pat_ast_id Int,
+    arg_sema_id Int,
+    tp_names collections.Set[Text],
+    inout deduced collections.Map[Text, Int]
+) (Bool, Int) {
+    if pat_ast_id < 0 || pat_ast_id >= len(cu.unit.types) { return (false, 0) }
+    let pat = cu.unit.types[pat_ast_id]
+    let arg_t = cu.type_of(arg_sema_id)
+
+    // `const P` pattern requires arg to be `const`
+    if pat.is_const && !arg_t.is_const {
+        return (false, 0)
+    }
+
+    // Template type parameter `T`
+    if (pat.kind == front.AstTypeKind.TemplateParamRef || pat.kind == front.AstTypeKind.TypedefRef)
+        && tp_names.contains(pat.tag_name)
+    {
+        var bind_ty = arg_sema_id
+        if pat.is_const && arg_t.is_const {
+            var unq = arg_t
+            unq.is_const = false
+            bind_ty = cu.add_type(unq)
+        }
+        match deduced.get(pat.tag_name) {
+            Some(prev) => {
+                // Repeated parameter e.g. `is_same<T, T>`!
+                if cu.types_equal_unqual(prev, bind_ty) && cu.type_of(prev).is_const == cu.type_of(bind_ty).is_const {
+                    return (true, if pat.is_const { 15 } else { 12 })
+                }
+                return (false, 0)
+            }
+            None => {
+                deduced.set(pat.tag_name, bind_ty)
+                return (true, if pat.is_const { 8 } else { 1 })
+            }
+        }
+    }
+
+    if pat.kind == front.AstTypeKind.Ptr {
+        if arg_t.kind != SemaTypeKind.Ptr || arg_t.inner < 0 { return (false, 0) }
+        let (ok, sub_sc) = match_type_pattern(cu, pat.inner, arg_t.inner, tp_names, deduced)
+        return (ok, if ok { 10 + sub_sc } else { 0 })
+    }
+    if pat.kind == front.AstTypeKind.Ref {
+        if arg_t.kind != SemaTypeKind.Ref || arg_t.inner < 0 { return (false, 0) }
+        let (ok, sub_sc) = match_type_pattern(cu, pat.inner, arg_t.inner, tp_names, deduced)
+        return (ok, if ok { 10 + sub_sc } else { 0 })
+    }
+    if pat.kind == front.AstTypeKind.RValueRef {
+        if arg_t.kind != SemaTypeKind.RValueRef || arg_t.inner < 0 { return (false, 0) }
+        let (ok, sub_sc) = match_type_pattern(cu, pat.inner, arg_t.inner, tp_names, deduced)
+        return (ok, if ok { 10 + sub_sc } else { 0 })
+    }
+    if pat.kind == front.AstTypeKind.Array {
+        if arg_t.kind != SemaTypeKind.Array || arg_t.inner < 0 { return (false, 0) }
+        let (ok, sub_sc) = match_type_pattern(cu, pat.inner, arg_t.inner, tp_names, deduced)
+        return (ok, if ok { 10 + sub_sc } else { 0 })
+    }
+
+    // Concrete type pattern (e.g. `int`, `void`, `MyStruct`)
+    let conc_pat_ty = resolve_ast_type(cu, pat_ast_id)
+    if cu.types_equal_unqual(conc_pat_ty, arg_sema_id) {
+        return (true, 20)
+    }
+    (false, 0)
+}
+
+/// Attempts to match a class template partial specialization `cand` against concrete arguments.
+/// Returns `(matched, specificity_score, subst_map)`.
+pub pure fn match_class_partial_spec(
+    inout cu CheckedUnit,
+    cand front.DeclNode,
+    arg_is_ty List[Bool],
+    arg_sema_tys List[Int],
+    arg_vals List[Int]
+) (Bool, Int, SubstMap) {
+    var sm = make_empty_subst()
+    if len(cand.spec_targs) != len(arg_is_ty) || len(cand.template_params) == 0 {
+        return (false, 0, sm)
+    }
+    var tp_names = collections.Set[Text].new()
+    var val_tp_names = collections.Set[Text].new()
+    var ti = 0
+    while ti < len(cand.template_params) {
+        let tp = cand.template_params[ti]
+        if tp.is_type { tp_names.insert(tp.name) } else { val_tp_names.insert(tp.name) }
+        ti += 1
+    }
+
+    var deduced = collections.Map[Text, Int].new()
+    let empty_c = collections.Map[Text, Int].new()
+    var total_score = 0
+    var k = 0
+    while k < len(cand.spec_targs) {
+        let st = cand.spec_targs[k]
+        if arg_is_ty[k] {
+            if !st.is_type { return (false, 0, sm) }
+            let (ok, sc) = match_type_pattern(cu, st.type_id, arg_sema_tys[k], tp_names, deduced)
+            if !ok { return (false, 0, sm) }
+            total_score += sc
+        } else {
+            if st.is_type { return (false, 0, sm) }
+            let pe = cu.unit.exprs[st.expr_id]
+            if pe.kind == front.ExprKind.Ident && val_tp_names.contains(pe.text_val) {
+                match sm.val_map.get(pe.text_val) {
+                    Some(prev_v) => {
+                        if prev_v != arg_vals[k] { return (false, 0, sm) }
+                        total_score += 12
+                    }
+                    None => {
+                        sm.val_map.set(pe.text_val, arg_vals[k])
+                        total_score += 1
+                    }
+                }
+            } else {
+                match eval_const_int(cu, st.expr_id, empty_c) {
+                    Some(cv) if cv == arg_vals[k] => { total_score += 20 }
+                    _ => { return (false, 0, sm) }
+                }
+            }
+        }
+        k += 1
+    }
+
+    // Populate `sm.type_map` from deduced bindings (ensure every template type param was bound!)
+    ti = 0
+    while ti < len(cand.template_params) {
+        let tp = cand.template_params[ti]
+        if tp.is_type && !tp.is_pack {
+            match deduced.get(tp.name) {
+                Some(st_id) => {
+                    sm.type_map.set(tp.name, sema_type_to_ast_type(cu, st_id))
+                }
+                None => {
+                    if tp.default_ty >= 0 {
+                        let dst = resolve_ast_type(cu, tp.default_ty)
+                        sm.type_map.set(tp.name, sema_type_to_ast_type(cu, dst))
+                    } else {
+                        return (false, 0, sm)
+                    }
+                }
+            }
+        }
+        ti += 1
+    }
+    (true, total_score, sm)
+}
+
+// =========================================================================
+// 4. ADL (Argument-Dependent Lookup)
+// =========================================================================
+/// Collects all unique associated namespaces from call argument types (unwrapping refs/ptrs/arrays).
+pub pure fn collect_adl_namespaces(cu CheckedUnit, arg_tys List[Int]) List[List[Text]] {
+    var out List[List[Text]] = []
+    var seen = collections.Set[Text].new()
+    var i = 0
+    while i < len(arg_tys) {
+        var cur = arg_tys[i]
+        var guard = 0
+        while guard < 8 {
+            let t = cu.type_of(cur)
+            if (t.kind == SemaTypeKind.Ref || t.kind == SemaTypeKind.RValueRef
+                || t.kind == SemaTypeKind.Ptr || t.kind == SemaTypeKind.Array) && t.inner >= 0
+            {
+                cur = t.inner
+                guard += 1
+            } else {
+                break
+            }
+        }
+        let ct = cu.type_of(cur)
+        var scs List[Text] = []
+        if ct.rec_id >= 0 && ct.rec_id < len(cu.records) {
+            scs = cu.records[ct.rec_id].scopes
+        } else if ct.enum_id >= 0 && ct.enum_id < len(cu.enums) {
+            scs = cu.enums[ct.enum_id].scopes
+        }
+        if len(scs) > 0 {
+            let key = join_scopes(scs, "")
+            if !seen.contains(key) {
+                seen.insert(key)
+                out.push(scs)
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+pub pure fn append_adl_fn_cands(
+    cu CheckedUnit,
+    name Text,
+    arg_tys List[Int],
+    inout seen collections.Set[Int],
+    inout out List[(Int, Int)]
+) {
+    let nss = collect_adl_namespaces(cu, arg_tys)
+    var ni = 0
+    while ni < len(nss) {
+        let qn = join_scopes(nss[ni], name)
+        match cu.fn_overloads.get(qn) {
+            Some(lst) => {
+                var i = 0
+                while i < len(lst) {
+                    if !seen.contains(lst[i]) {
+                        seen.insert(lst[i])
+                        out.push((lst[i], 0))
+                    }
+                    i += 1
+                }
+            }
+            None => {}
+        }
+        ni += 1
+    }
+}
+
+pub pure fn append_adl_tpl_fns(
+    cu CheckedUnit,
+    name Text,
+    arg_tys List[Int],
+    inout out List[Int]
+) {
+    let nss = collect_adl_namespaces(cu, arg_tys)
+    var ni = 0
+    while ni < len(nss) {
+        let qn = join_scopes(nss[ni], name)
+        match cu.template_funcs.get(qn) {
+            Some(lst) => {
+                var i = 0
+                while i < len(lst) {
+                    out.push(lst[i])
+                    i += 1
+                }
+            }
+            None => {}
+        }
+        ni += 1
+    }
+}
+
+// =========================================================================
+// 5. Forwarding-Reference Deduction & SFINAE Candidate Probing
+// =========================================================================
+/// Deduces template type params from a call argument, including exact C++11 forwarding references (`T&&`):
+///   - Passing an lvalue of type `U` to `T&&` deduces `T = U&` (so `T&&` collapses to `U&`!).
+///   - Passing an rvalue/xvalue of type `U` to `T&&` deduces `T = U` (so `T&&` is `U&&`!).
+pub pure fn deduce_type_param_fwd(
+    inout cu CheckedUnit,
+    param_ast_id Int,
+    arg_sema_id Int,
+    arg_is_lval Bool,
+    arg_is_xval Bool,
+    tp_names collections.Set[Text],
+    inout deduced collections.Map[Text, Int]
+) {
+    if param_ast_id < 0 || param_ast_id >= len(cu.unit.types) { return }
+    let pat = cu.unit.types[param_ast_id]
+    let raw_arg = cu.strip_ref(arg_sema_id)
+    let arg_t = cu.type_of(raw_arg)
+
+    // Forwarding reference `T&&` (unqualified template type parameter directly under `&&`)
+    if pat.kind == front.AstTypeKind.RValueRef && pat.inner >= 0 && pat.inner < len(cu.unit.types) {
+        let inner_pat = cu.unit.types[pat.inner]
+        if (inner_pat.kind == front.AstTypeKind.TemplateParamRef || inner_pat.kind == front.AstTypeKind.TypedefRef)
+            && !inner_pat.is_const && tp_names.contains(inner_pat.tag_name)
+        {
+            if !deduced.contains_key(inner_pat.tag_name) {
+                let bound = if arg_is_lval && !arg_is_xval {
+                    cu.make_ref(raw_arg, false)
+                } else {
+                    raw_arg
+                }
+                deduced.set(inner_pat.tag_name, bound)
+            }
+            return
+        }
+    }
+
+    if (pat.kind == front.AstTypeKind.TemplateParamRef || pat.kind == front.AstTypeKind.TypedefRef)
+        && tp_names.contains(pat.tag_name)
+    {
+        if !deduced.contains_key(pat.tag_name) {
+            deduced.set(pat.tag_name, raw_arg)
+        }
+        return
+    }
+    if (pat.kind == front.AstTypeKind.Ref || pat.kind == front.AstTypeKind.RValueRef) && pat.inner >= 0 {
+        deduce_type_param_fwd(cu, pat.inner, raw_arg, arg_is_lval, arg_is_xval, tp_names, deduced)
+        return
+    }
+    if pat.kind == front.AstTypeKind.Ptr && pat.inner >= 0 && arg_t.kind == SemaTypeKind.Ptr && arg_t.inner >= 0 {
+        deduce_type_param_fwd(cu, pat.inner, arg_t.inner, arg_is_lval, arg_is_xval, tp_names, deduced)
+        return
+    }
+    if pat.kind == front.AstTypeKind.Ptr && pat.inner >= 0 && arg_t.kind == SemaTypeKind.Array && arg_t.inner >= 0 {
+        deduce_type_param_fwd(cu, pat.inner, arg_t.inner, arg_is_lval, arg_is_xval, tp_names, deduced)
+        return
+    }
+}
+
+/// Probes a single function template candidate under SFINAE (`in_sfinae_probe = true`):
+///   - Binds explicit + deduced template arguments (with forwarding-ref deduction)
+///   - Evaluates default template params (e.g. `typename = typename std::enable_if<...>::type`)
+///   - Substitutes return type & parameter types; silently fails if any substitution triggers SFINAE!
+/// Returns `(viable, score, sm, key_codes)`.
+pub pure fn probe_func_template_sfinae(
+    inout cu CheckedUnit,
+    prim front.DeclNode,
+    explicit_targs List[front.TemplateArg],
+    arg_tys List[Int],
+    arg_lvals List[Bool],
+    arg_xvals List[Bool]
+) (Bool, Int, SubstMap, List[Text]) {
+    var sm = make_empty_subst()
+    var key_codes List[Text] = []
+    var has_pack = false
+    var fixed_params = 0
+    var min_req_params = 0
+    var pi = 0
+    while pi < len(prim.params) {
+        if prim.params[pi].is_pack {
+            has_pack = true
+        } else {
+            fixed_params += 1
+            if prim.params[pi].default_expr < 0 { min_req_params = fixed_params }
+        }
+        pi += 1
+    }
+    let n_args = len(arg_tys)
+    if (!has_pack && (n_args < min_req_params || n_args > fixed_params)) || (has_pack && n_args < min_req_params) {
+        return (false, 999999, sm, key_codes)
+    }
+
+    var tp_names = collections.Set[Text].new()
+    var tpi = 0
+    while tpi < len(prim.template_params) {
+        let tp = prim.template_params[tpi]
+        if tp.is_type && !tp.is_pack && !tp.name.is_empty() {
+            tp_names.insert(tp.name)
+        }
+        tpi += 1
+    }
+
+    let prev_probe = cu.in_sfinae_probe
+    let prev_fail = cu.sfinae_failed
+    cu.in_sfinae_probe = true
+    cu.sfinae_failed = false
+
+    // 1. Bind explicit template arguments first
+    var deduced_tys = collections.Map[Text, Int].new()
+    let empty_c = collections.Map[Text, Int].new()
+    var ei = 0
+    while ei < len(explicit_targs) && ei < len(prim.template_params) {
+        let tp = prim.template_params[ei]
+        if tp.is_pack { break }
+        if tp.is_type && explicit_targs[ei].is_type {
+            let st = resolve_ast_type(cu, explicit_targs[ei].type_id)
+            if !tp.name.is_empty() { deduced_tys.set(tp.name, st) }
+        } else if !tp.is_type && !explicit_targs[ei].is_type {
+            let cv = eval_const_int(cu, explicit_targs[ei].expr_id, empty_c).unwrap_or(0)
+            if !tp.name.is_empty() { sm.val_map.set(tp.name, cv) }
+        }
+        ei += 1
+    }
+
+    // 2. Deduce remaining template params from concrete call args (with forwarding refs!)
+    var pack_sema_tys List[Int] = []
+    pi = 0
+    while pi < len(prim.params) {
+        let pr = prim.params[pi]
+        if pr.is_pack {
+            var ai = pi
+            while ai < len(arg_tys) {
+                pack_sema_tys.push(cu.strip_ref(arg_tys[ai]))
+                ai += 1
+            }
+            break
+        }
+        if pi < len(arg_tys) {
+            let lv = if pi < len(arg_lvals) { arg_lvals[pi] } else { false }
+            let xv = if pi < len(arg_xvals) { arg_xvals[pi] } else { false }
+            deduce_type_param_fwd(cu, pr.type_id, arg_tys[pi], lv, xv, tp_names, deduced_tys)
+        }
+        pi += 1
+    }
+
+    // 3. Populate SubstMap & evaluate default template parameters (SFINAE `enable_if` live here!)
+    tpi = 0
+    while tpi < len(prim.template_params) {
+        let tp = prim.template_params[tpi]
+        if tp.is_pack {
+            sm.pack_ty_name = tp.name
+            var pk_asts List[Int] = []
+            var k = 0
+            while k < len(pack_sema_tys) {
+                pk_asts.push(sema_type_to_ast_type(cu, pack_sema_tys[k]))
+                key_codes.push(cu.mangle_type(pack_sema_tys[k]))
+                k += 1
+            }
+            sm.pack_ast_tys = pk_asts
+        } else if tp.is_type {
+            let st = if !tp.name.is_empty() && deduced_tys.contains_key(tp.name) {
+                deduced_tys.get(tp.name).unwrap_or(cu.ty_int)
+            } else if tp.default_ty >= 0 {
+                let sub_def = subst_ast_type(cu, tp.default_ty, sm)
+                resolve_ast_type(cu, sub_def)
+            } else {
+                cu.ty_int
+            }
+            if cu.sfinae_failed { break }
+            if !tp.name.is_empty() {
+                sm.type_map.set(tp.name, sema_type_to_ast_type(cu, st))
+                key_codes.push(cu.mangle_type(st))
+            }
+        } else {
+            let cv = if !tp.name.is_empty() && sm.val_map.contains_key(tp.name) {
+                sm.val_map.get(tp.name).unwrap_or(0)
+            } else if tp.default_expr >= 0 {
+                let sub_e = subst_ast_expr(cu, tp.default_expr, sm)
+                eval_const_int(cu, sub_e, empty_c).unwrap_or(0)
+            } else {
+                0
+            }
+            if !tp.name.is_empty() {
+                sm.val_map.set(tp.name, cv)
+                key_codes.push(abi.mangle_nontype_int_arg(cv))
+            }
+        }
+        tpi += 1
+    }
+
+    // 4. Probe return type (SFINAE `typename std::enable_if<...>::type fn(...)`) & parameter types!
+    var score = if has_pack { 100 + (n_args - fixed_params) * 5 } else { 0 }
+    if !cu.sfinae_failed {
+        let sub_ret = subst_ast_type(cu, prim.type_id, sm)
+        if sub_ret >= 0 && sub_ret < len(cu.unit.types) && cu.unit.types[sub_ret].kind != front.AstTypeKind.Auto {
+            discard resolve_ast_type(cu, sub_ret)
+        }
+    }
+    if !cu.sfinae_failed {
+        pi = 0
+        while pi < len(prim.params) && pi < len(arg_tys) {
+            if prim.params[pi].is_pack { break }
+            let sub_pt = subst_ast_type(cu, prim.params[pi].type_id, sm)
+            let conc_pt = resolve_ast_type(cu, sub_pt)
+            if cu.sfinae_failed { break }
+            let lv = if pi < len(arg_lvals) { arg_lvals[pi] } else { false }
+            let xv = if pi < len(arg_xvals) { arg_xvals[pi] } else { false }
+            let r = rank_arg_conversion(cu, conc_pt, arg_tys[pi], lv, xv)
+            if r < 0 {
+                cu.sfinae_failed = true
+                break
+            }
+            score += r * 10
+            pi += 1
+        }
+    }
+
+    let ok = !cu.sfinae_failed
+    cu.in_sfinae_probe = prev_probe
+    cu.sfinae_failed = prev_fail
+    (ok, score, sm, key_codes)
+}
+
+pure fn find_method_by_mangled(cu CheckedUnit, sym Text) Int {
+    var i = 0
+    while i < len(cu.funcs) {
+        if cu.funcs[i].mangled_name == sym {
+            return i
+        }
+        i += 1
+    }
+    -1
+}
+
+pure fn class_needs_implicit_dtor(cu CheckedUnit, rid Int) Bool {
+    let r = cu.records[rid]
+    var bi = 0
+    while bi < len(r.bases) {
+        let brid = r.bases[bi].base_rec_id
+        if brid >= 0 && brid < len(cu.records) && cu.records[brid].dtor_fn_id >= 0 {
+            return true
+        }
+        bi += 1
+    }
+    var vi = 0
+    while vi < len(r.vbases) {
+        let vbrid = r.vbases[vi].base_rec_id
+        if vbrid >= 0 && vbrid < len(cu.records) && cu.records[vbrid].dtor_fn_id >= 0 {
+            return true
+        }
+        vi += 1
+    }
+    var fi = 0
+    while fi < len(r.fields) {
+        let f = r.fields[fi]
+        if f.owner_rec_id == rid {
+            let ft = cu.type_of(f.type_id)
+            if ft.rec_id >= 0 && ft.rec_id < len(cu.records) && cu.records[ft.rec_id].dtor_fn_id >= 0 {
+                return true
+            }
+        }
+        fi += 1
+    }
+    false
+}
+
+pure fn class_needs_implicit_ctor(cu CheckedUnit, rid Int) Bool {
+    let r = cu.records[rid]
+    if r.is_polymorphic { return true }
+    var bi = 0
+    while bi < len(r.bases) {
+        let brid = r.bases[bi].base_rec_id
+        if brid >= 0 && brid < len(cu.records) && len(cu.records[brid].ctor_ids) > 0 {
+            return true
+        }
+        bi += 1
+    }
+    var fi = 0
+    while fi < len(r.fields) {
+        let f = r.fields[fi]
+        if f.owner_rec_id == rid {
+            if f.init_expr >= 0 { return true }
+            let ft = cu.type_of(f.type_id)
+            if ft.rec_id >= 0 && ft.rec_id < len(cu.records) && len(cu.records[ft.rec_id].ctor_ids) > 0 {
+                return true
+            }
+        }
+        fi += 1
+    }
+    false
+}

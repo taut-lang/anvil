@@ -558,6 +558,92 @@ theorem raii_lifo_full_unwind_exact (st : List Nat) :
   | cons top rest ih =>
     simp [raiiUnwindStep, ih]
 
+-- ============================================================================
+-- 10. M3 Virtual Inheritance, Member Pointers, Ref Collapsing, Guards & Verify-C
+-- ============================================================================
+
+def vbaseOffsetFromVptr (vbaseIdx ptrSize : Nat) : Int :=
+  -(((3 + vbaseIdx) * ptrSize : Nat) : Int)
+
+theorem vbase_offset_strictly_negative (vbaseIdx ptrSize : Nat) (hp : ptrSize > 0) :
+    vbaseOffsetFromVptr vbaseIdx ptrSize ≤ -(3 * (ptrSize : Int)) ∧
+    vbaseOffsetFromVptr vbaseIdx ptrSize < 0 := by
+  unfold vbaseOffsetFromVptr
+  have hmul : (3 + vbaseIdx) * ptrSize ≥ 3 * ptrSize := Nat.mul_le_mul_right ptrSize (by omega)
+  omega
+
+theorem vbase_offset_strictly_decreasing (vbaseIdx ptrSize : Nat) (hp : ptrSize > 0) :
+    vbaseOffsetFromVptr (vbaseIdx + 1) ptrSize < vbaseOffsetFromVptr vbaseIdx ptrSize := by
+  unfold vbaseOffsetFromVptr
+  have hstep : (3 + (vbaseIdx + 1)) * ptrSize = (3 + vbaseIdx) * ptrSize + ptrSize := by
+    rw [show 3 + (vbaseIdx + 1) = (3 + vbaseIdx) + 1 by omega, Nat.add_mul, Nat.one_mul]
+  omega
+
+def memptrVfuncTag (vslotIdx ptrSize : Nat) : Nat := vslotIdx * ptrSize + 1
+
+theorem memptr_vfunc_tag_odd_and_invertible (vslotIdx ptrSize : Nat)
+    (heven : ptrSize % 2 = 0) (hp : ptrSize > 0) :
+    memptrVfuncTag vslotIdx ptrSize % 2 = 1 ∧
+    (memptrVfuncTag vslotIdx ptrSize - 1) / ptrSize = vslotIdx := by
+  unfold memptrVfuncTag
+  constructor
+  · have hmul : (vslotIdx * ptrSize) % 2 = 0 := by
+      rw [Nat.mul_mod, heven]
+      simp
+    omega
+  · simp [Nat.mul_div_cancel vslotIdx hp]
+
+inductive CxxRefKind where
+  | none | lval | rval
+  deriving DecidableEq
+
+def collapseRef (outer inner : CxxRefKind) : CxxRefKind :=
+  match outer, inner with
+  | .none, x => x
+  | x, .none => x
+  | .lval, _ => .lval
+  | _, .lval => .lval
+  | .rval, .rval => .rval
+
+theorem cxx_ref_collapse_comm_assoc (a b c : CxxRefKind) :
+    collapseRef a b = collapseRef b a ∧
+    collapseRef (collapseRef a b) c = collapseRef a (collapseRef b c) := by
+  cases a <;> cases b <;> cases c <;> decide
+
+theorem cxx_ref_collapse_lval_absorbs (x : CxxRefKind) :
+    collapseRef .lval x = .lval ∧ collapseRef x .lval = .lval := by
+  cases x <;> decide
+
+inductive CxaGuardState where
+  | uninit | inProgress | initialized
+  deriving DecidableEq
+
+def cxaGuardStep (st : CxaGuardState) (release : Bool) : CxaGuardState :=
+  match st, release with
+  | .uninit, false => .inProgress
+  | .inProgress, true => .initialized
+  | s, _ => s
+
+theorem cxa_guard_initialized_absorbing (rel : Bool) :
+    cxaGuardStep .initialized rel = .initialized := by
+  cases rel <;> rfl
+
+def fitsSigned32 (x : Int) : Bool :=
+  decide (-2147483648 ≤ x ∧ x ≤ 2147483647)
+
+def wrapSigned32 (x : Int) : Int :=
+  let m := x % 4294967296
+  if m ≥ 2147483648 then m - 4294967296 else m
+
+theorem verify_c_iso_flags_intmax_add_one_ub :
+    fitsSigned32 (2147483647 + 1) = false := by
+  decide
+
+theorem verify_c_fwrapv_intmax_add_one_refutes_min :
+    wrapSigned32 (2147483647 + 1) = -2147483648 ∧
+    ¬ (wrapSigned32 (2147483647 + 1) > 2147483647) := by
+  decide
+
 -- Print axioms for machine-auditable zero-`sorry` / zero-custom-axiom verification!
 #print axioms std_c_monotonic_line_comments
 #print axioms std_c_monotonic_mixed_decls
@@ -599,5 +685,13 @@ theorem raii_lifo_full_unwind_exact (st : List Nat) :
 #print axioms template_inst_depth_terminates
 #print axioms raii_lifo_unwind_reaches_mark
 #print axioms raii_lifo_full_unwind_exact
+#print axioms vbase_offset_strictly_negative
+#print axioms vbase_offset_strictly_decreasing
+#print axioms memptr_vfunc_tag_odd_and_invertible
+#print axioms cxx_ref_collapse_comm_assoc
+#print axioms cxx_ref_collapse_lval_absorbs
+#print axioms cxa_guard_initialized_absorbing
+#print axioms verify_c_iso_flags_intmax_add_one_ub
+#print axioms verify_c_fwrapv_intmax_add_one_refutes_min
 
 end AnvilMetatheory
