@@ -1,4 +1,4 @@
-// anvil-dg: exec std=c++20 diff=1 expect=dg21:20,40
+// carve-dg: exec std=c++20 diff=1 expect=dg21:20,40
 #include <stdio.h>
 int main(void) {
     int arr[4] = {2, 4, 6, 8};

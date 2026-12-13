@@ -324,7 +324,7 @@ int main(void) {
     int cc_vec_ok = (strcmp(hex_cc, "10f1e7e4d13b5915") == 0);
 
     /* ChaCha20 encrypt + decrypt round-trip */
-    const char *pt = "Anvil pure-Taut formally verified ISO C/C++ compiler on Kova!";
+    const char *pt = "Carve pure-Taut formally verified ISO C/C++ compiler on Kova!";
     size_t plen = strlen(pt);
     uint8_t ct[128], rt[128];
     chacha20_xor(key, 1u, nonce, (const uint8_t *)pt, ct, plen);

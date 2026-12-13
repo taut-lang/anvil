@@ -1,4 +1,4 @@
-// anvil-dg: exec std=c++20 diff=1 expect=dg34:1,2,3,5,8;19
+// carve-dg: exec std=c++20 diff=1 expect=dg34:1,2,3,5,8;19
 #include <stdio.h>
 #include <vector>
 #include <algorithm>

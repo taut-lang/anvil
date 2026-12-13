@@ -1,4 +1,4 @@
-// anvil-dg: exec std=c++20 diff=1 expect=dg101:12,21
+// carve-dg: exec std=c++20 diff=1 expect=dg101:12,21
 #include <stdio.h>
 constexpr int cgcd(int a, int b) { return b == 0 ? a : cgcd(b, a % b); }
 static_assert(cgcd(48, 36) == 12);

@@ -1,4 +1,4 @@
-// ir/opt_kir.taut — Anvil IR Optimization & Kova Wave 15B Synergy Pass
+// ir/opt_kir.taut — Carve IR Optimization & Kova Wave 15B Synergy Pass
 //
 // Runs directly on `IrModule` before Kova KIR emission:
 //   1. Call/reloc/symaddr reachability pruning:
@@ -9,7 +9,7 @@
 //        - Constant-folds pure `ConstInt op ConstInt` expressions (e.g. `96 * 96` in loop bounds)
 //        - Simplifies redundant `CmpNe(cmp_op, 0)` directly feeding `Branch` (eliminates 4 wasted ops/loop!)
 //        - Eliminates redundant `ashr(shl(x, 32), 32)` / `and(x, 0xFFFFFFFF)` directly feeding narrow `Store`
-//   3. Verified `.nsw` & C++ devirtualization helpers backed by `spec/anvil_spec.taut` (`@verify.checkfree`).
+//   3. Verified `.nsw` & C++ devirtualization helpers backed by `spec/carve_spec.taut` (`@verify.checkfree`).
 
 import std.collections
 import spec
@@ -96,24 +96,24 @@ pure fn is_pure_dce_op(op IrOp) Bool {
     }
 }
 
-pure fn rewrite_inst_uses(inout f IrFunc, repl collections.Map[Int, Int]) {
+pure fn rewrite_inst_uses(inout f IrFunc, repl collections.Map[IrInstId, IrInstId]) {
     var i = 0
     while i < len(f.insts) {
         var ins = f.insts[i]
         var ch = false
         if ins.a0 >= 0 && ins.op != IrOp.Jump && ins.op != IrOp.Invoke {
-            match repl.get(ins.a0) {
+            match repl.get(IrInstId.from(ins.a0)) {
                 Some(nv) => {
-                    ins.a0 = nv
+                    ins.a0 = nv.raw()
                     ch = true
                 }
                 None => {}
             }
         }
         if ins.a1 >= 0 && ins.op != IrOp.Branch && ins.op != IrOp.Switch && ins.op != IrOp.Invoke {
-            match repl.get(ins.a1) {
+            match repl.get(IrInstId.from(ins.a1)) {
                 Some(nv) => {
-                    ins.a1 = nv
+                    ins.a1 = nv.raw()
                     ch = true
                 }
                 None => {}
@@ -121,9 +121,9 @@ pure fn rewrite_inst_uses(inout f IrFunc, repl collections.Map[Int, Int]) {
         }
         var ak = 0
         while ak < len(ins.args) {
-            match repl.get(ins.args[ak]) {
+            match repl.get(IrInstId.from(ins.args[ak])) {
                 Some(nv) => {
-                    ins.args[ak] = nv
+                    ins.args[ak] = nv.raw()
                     ch = true
                 }
                 None => {}
@@ -141,81 +141,75 @@ pure fn rewrite_inst_uses(inout f IrFunc, repl collections.Map[Int, Int]) {
 /// Wave 15B's `P1` inliner + `P4` general SROA see direct `ptr_add.ptr<as0>` chains across method boundaries!
 pure fn promote_readonly_param_slots(inout f IrFunc, ptr_size Int) {
     if len(f.blocks) == 0 { return }
-    var bb0_set = collections.Set[Int].new()
-    var b0i = 0
-    while b0i < len(f.blocks[0].insts) {
-        bb0_set.insert(f.blocks[0].insts[b0i])
-        b0i += 1
+    var bb0_set = collections.Set[IrInstId].new()
+    for _, inst_raw in f.blocks[0].insts {
+        bb0_set.insert(IrInstId.from(inst_raw))
     }
 
-    var store_cnt = collections.Map[Int, Int].new()
-    var store_src = collections.Map[Int, Int].new()
-    var store_inst = collections.Map[Int, Int].new()
-    var escaped = collections.Set[Int].new()
-    var loads_by_slot = collections.Map[Int, List[Int]].new()
+    var store_cnt = collections.Map[IrInstId, Int].new()
+    var store_src = collections.Map[IrInstId, IrInstId].new()
+    var store_inst = collections.Map[IrInstId, IrInstId].new()
+    var escaped = collections.Set[IrInstId].new()
+    var loads_by_slot = collections.Map[IrInstId, List[IrInstId]].new()
 
-    var i = 0
-    while i < len(f.insts) {
-        let ins = f.insts[i]
+    for _, ins in f.insts {
+        let cur_id = IrInstId.from(ins.id)
         match ins.op {
             IrOp.Store => {
-                if ins.a1 >= 0 { escaped.insert(ins.a1) }
+                if ins.a1 >= 0 { escaped.insert(IrInstId.from(ins.a1)) }
                 if ins.a0 >= 0 && ins.a0 < len(f.insts) && f.insts[ins.a0].op == IrOp.Alloca {
-                    let prev = store_cnt.get(ins.a0).unwrap_or(0)
-                    store_cnt.set(ins.a0, prev + 1)
-                    if prev == 0 && bb0_set.contains(ins.id) && ins.a1 >= 0 && ins.a1 < len(f.insts)
+                    let slot_key = IrInstId.from(ins.a0)
+                    let prev = store_cnt.get(slot_key).unwrap_or(0)
+                    store_cnt.set(slot_key, prev + 1)
+                    if prev == 0 && bb0_set.contains(cur_id) && ins.a1 >= 0 && ins.a1 < len(f.insts)
                         && f.insts[ins.a1].op == IrOp.Param
                     {
-                        store_src.set(ins.a0, ins.a1)
-                        store_inst.set(ins.a0, ins.id)
+                        store_src.set(slot_key, IrInstId.from(ins.a1))
+                        store_inst.set(slot_key, cur_id)
                     } else {
-                        escaped.insert(ins.a0)
+                        escaped.insert(slot_key)
                     }
                 }
             }
             IrOp.Load => {
                 if ins.a0 >= 0 && ins.a0 < len(f.insts) && f.insts[ins.a0].op == IrOp.Alloca {
-                    var lst = loads_by_slot.get(ins.a0).unwrap_or([])
-                    lst.push(ins.id)
-                    loads_by_slot.set(ins.a0, lst)
+                    let slot_key = IrInstId.from(ins.a0)
+                    var lst = loads_by_slot.get(slot_key).unwrap_or([])
+                    lst.push(cur_id)
+                    loads_by_slot.set(slot_key, lst)
                 }
             }
             IrOp.Jump | IrOp.Nop | IrOp.Alloca | IrOp.Param | IrOp.ConstInt | IrOp.ConstFloat
                 | IrOp.SymAddr | IrOp.LandingPad | IrOp.LandingPadSel | IrOp.Trap
                 | IrOp.Unreachable | IrOp.AtomicFence => {}
             _ => {
-                if ins.a0 >= 0 { escaped.insert(ins.a0) }
+                if ins.a0 >= 0 { escaped.insert(IrInstId.from(ins.a0)) }
                 if ins.a1 >= 0 && ins.op != IrOp.Branch && ins.op != IrOp.Switch && ins.op != IrOp.Invoke {
-                    escaped.insert(ins.a1)
+                    escaped.insert(IrInstId.from(ins.a1))
                 }
-                var ak = 0
-                while ak < len(ins.args) {
-                    if ins.args[ak] >= 0 { escaped.insert(ins.args[ak]) }
-                    ak += 1
+                for _, arg_raw in ins.args {
+                    if arg_raw >= 0 { escaped.insert(IrInstId.from(arg_raw)) }
                 }
             }
         }
-        i += 1
     }
 
-    var repl = collections.Map[Int, Int].new()
-    var dead_ids = collections.Set[Int].new()
-    i = 0
-    while i < len(f.insts) {
-        let slot_id = f.insts[i].id
-        if f.insts[i].op == IrOp.Alloca && !escaped.contains(slot_id)
+    var repl = collections.Map[IrInstId, IrInstId].new()
+    var dead_ids = collections.Set[IrInstId].new()
+    for _, inst_i in f.insts {
+        let slot_id = IrInstId.from(inst_i.id)
+        if inst_i.op == IrOp.Alloca && !escaped.contains(slot_id)
             && store_cnt.get(slot_id).unwrap_or(0) == 1
         {
             match store_src.get(slot_id) {
                 Some(param_id) => {
-                    let pidx = f.insts[param_id].int_val
+                    let pidx = f.insts[param_id.raw()].int_val
                     if pidx >= 0 && pidx < len(f.param_tys) {
                         let pty = f.param_tys[pidx]
                         let loads = loads_by_slot.get(slot_id).unwrap_or([])
                         var all_ok = true
-                        var li = 0
-                        while li < len(loads) {
-                            let ld = f.insts[loads[li]]
+                        for _, ld_id in loads {
+                            let ld = f.insts[ld_id.raw()]
                             let ok = match pty {
                                 IrTy.Ptr => ld.res_ty == IrTy.I64 && ld.aux == ptr_size
                                 IrTy.I64 => ld.res_ty == IrTy.I64 && ld.aux == 8
@@ -227,14 +221,11 @@ pure fn promote_readonly_param_slots(inout f IrFunc, ptr_size Int) {
                                 all_ok = false
                                 break
                             }
-                            li += 1
                         }
                         if all_ok {
-                            li = 0
-                            while li < len(loads) {
-                                repl.set(loads[li], param_id)
-                                dead_ids.insert(loads[li])
-                                li += 1
+                            for _, ld_id in loads {
+                                repl.set(ld_id, param_id)
+                                dead_ids.insert(ld_id)
                             }
                             dead_ids.insert(slot_id)
                             match store_inst.get(slot_id) {
@@ -247,16 +238,15 @@ pure fn promote_readonly_param_slots(inout f IrFunc, ptr_size Int) {
                 None => {}
             }
         }
-        i += 1
     }
 
     if !repl.is_empty() {
         rewrite_inst_uses(f, repl)
     }
     if !dead_ids.is_empty() {
-        i = 0
+        var i = 0
         while i < len(f.insts) {
-            if dead_ids.contains(f.insts[i].id) {
+            if dead_ids.contains(IrInstId.from(f.insts[i].id)) {
                 var ni = f.insts[i]
                 ni.op = IrOp.Nop
                 ni.a0 = -1; ni.a1 = -1; ni.args = []
@@ -270,28 +260,25 @@ pure fn promote_readonly_param_slots(inout f IrFunc, ptr_size Int) {
 pure fn dce_pure_insts(inout f IrFunc) {
     var pass = 0
     while pass < 3 {
-        var used = collections.Set[Int].new()
+        var used = collections.Set[IrInstId].new()
+        for _, ins in f.insts {
+            if ins.op != IrOp.Nop {
+                if ins.a0 >= 0 && ins.op != IrOp.Jump && ins.op != IrOp.Invoke {
+                    used.insert(IrInstId.from(ins.a0))
+                }
+                if ins.a1 >= 0 && ins.op != IrOp.Branch && ins.op != IrOp.Switch && ins.op != IrOp.Invoke {
+                    used.insert(IrInstId.from(ins.a1))
+                }
+                for _, arg_raw in ins.args {
+                    if arg_raw >= 0 { used.insert(IrInstId.from(arg_raw)) }
+                }
+            }
+        }
+        var removed = false
         var i = 0
         while i < len(f.insts) {
             let ins = f.insts[i]
-            if ins.op != IrOp.Nop {
-                if ins.a0 >= 0 && ins.op != IrOp.Jump && ins.op != IrOp.Invoke { used.insert(ins.a0) }
-                if ins.a1 >= 0 && ins.op != IrOp.Branch && ins.op != IrOp.Switch && ins.op != IrOp.Invoke {
-                    used.insert(ins.a1)
-                }
-                var ak = 0
-                while ak < len(ins.args) {
-                    if ins.args[ak] >= 0 { used.insert(ins.args[ak]) }
-                    ak += 1
-                }
-            }
-            i += 1
-        }
-        var removed = false
-        i = 0
-        while i < len(f.insts) {
-            let ins = f.insts[i]
-            if is_pure_dce_op(ins.op) && !used.contains(ins.id) {
+            if is_pure_dce_op(ins.op) && !used.contains(IrInstId.from(ins.id)) {
                 var ni = ins
                 ni.op = IrOp.Nop
                 ni.a0 = -1; ni.a1 = -1; ni.args = []

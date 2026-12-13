@@ -27,9 +27,9 @@ int main(void) {
     int val = RECUR; // expands once to (RECUR + 10) == 15!
     int pval = PING; // PING -> PONG -> PING (stops via hide-set at PING == 77!)
     int CAT(foo_, bar) = 42;
-    const char *s = STR(hello   anvil);
+    const char *s = STR(hello   carve);
     int c0 = __COUNTER__;
     int c1 = __COUNTER__;
     printf("c17:%d,%d,%d,%s,%d\n", val, pval, foo_bar, s, c1 - c0);
-    return (val == 15 && pval == 77 && foo_bar == 42 && strcmp(s, "hello anvil") == 0 && (c1 - c0) == 1) ? 0 : 1;
+    return (val == 15 && pval == 77 && foo_bar == 42 && strcmp(s, "hello carve") == 0 && (c1 - c0) == 1) ? 0 : 1;
 }

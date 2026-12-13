@@ -1,4 +1,4 @@
-// anvil-dg: exec std=c++20 diff=1 expect=dg78:150
+// carve-dg: exec std=c++20 diff=1 expect=dg78:150
 #include <stdio.h>
 struct Base { virtual int eval(int x) const { return x; } virtual ~Base() {} };
 struct Leaf final : Base { int eval(int x) const override { return x * 5; } };

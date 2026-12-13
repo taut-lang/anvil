@@ -1,4 +1,4 @@
-// anvil-dg: exec std=c++23 diff=1 expect=dg114:30
+// carve-dg: exec std=c++23 diff=1 expect=dg114:30
 #include <stdio.h>
 #include <utility>
 static int sel(int k) {

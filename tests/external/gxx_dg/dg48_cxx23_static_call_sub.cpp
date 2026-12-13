@@ -1,4 +1,4 @@
-// anvil-dg: exec std=c++23 diff=1 expect=dg48:25,37
+// carve-dg: exec std=c++23 diff=1 expect=dg48:25,37
 #include <stdio.h>
 struct FnObj {
     static int operator()(int a, int b) { return a + b; }

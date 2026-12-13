@@ -1,4 +1,4 @@
-// anvil-dg: exec std=c++20 diff=1 expect=dg31:1,65,1
+// carve-dg: exec std=c++20 diff=1 expect=dg31:1,65,1
 #include <stdio.h>
 int main(void) {
     char8_t c = u8'A';

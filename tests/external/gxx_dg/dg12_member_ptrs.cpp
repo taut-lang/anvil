@@ -1,4 +1,4 @@
-// anvil-dg: exec std=c++17 diff=1 expect=dg12:15,45
+// carve-dg: exec std=c++17 diff=1 expect=dg12:15,45
 #include <stdio.h>
 struct Calc {
     int x;

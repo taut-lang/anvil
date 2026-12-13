@@ -1,4 +1,4 @@
-// anvil-dg: exec std=c++20 diff=1 expect=dg27:120,42
+// carve-dg: exec std=c++20 diff=1 expect=dg27:120,42
 #include <stdio.h>
 consteval int fact(int n) {
     int r = 1;

@@ -1,4 +1,4 @@
-// anvil-dg: exec std=c++17 diff=1 expect=dg13:1,42,42
+// carve-dg: exec std=c++17 diff=1 expect=dg13:1,42,42
 #include <stdio.h>
 static int g_inits = 0;
 int get_singleton(int seed) {

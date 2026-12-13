@@ -1,4 +1,4 @@
-// anvil-dg: exec-unix std=c++20 diff=0 expect=dg77:1,42,0
+// carve-dg: exec-unix std=c++20 diff=0 expect=dg77:1,42,0
 #include <exception>
 #include <stdio.h>
 int main() {

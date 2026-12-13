@@ -1,4 +1,4 @@
-// anvil-dg: exec std=c++26 diff=0 expect=dg54:1,4,8,50
+// carve-dg: exec std=c++26 diff=0 expect=dg54:1,4,8,50
 #include <stdio.h>
 template<typename... Ts> struct Tup { using T0 = Ts...[0]; using T1 = Ts...[1]; using T2 = Ts...[2]; };
 template<typename... Args> int pick(Args... a) { return (int)a...[0] + (int)a...[2]; }

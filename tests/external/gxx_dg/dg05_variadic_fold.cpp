@@ -1,4 +1,4 @@
-// anvil-dg: exec std=c++17 diff=1 expect=dg05:15,120,5
+// carve-dg: exec std=c++17 diff=1 expect=dg05:15,120,5
 #include <stdio.h>
 template<typename... Args> int sum_all(Args... xs) { return (xs + ...); }
 template<typename... Args> int mul_all(Args... xs) { return (1 * ... * xs); }

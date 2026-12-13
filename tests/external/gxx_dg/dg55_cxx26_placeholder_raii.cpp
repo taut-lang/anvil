@@ -1,4 +1,4 @@
-// anvil-dg: exec std=c++26 diff=0 expect=dg55:9,21
+// carve-dg: exec std=c++26 diff=0 expect=dg55:9,21
 #include <stdio.h>
 static int g_c = 0;
 int step(int k) { g_c += k; return g_c; }

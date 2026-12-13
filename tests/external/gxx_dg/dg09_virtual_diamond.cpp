@@ -1,4 +1,4 @@
-// anvil-dg: exec std=c++17 diff=1 expect=dg09:10,20,30,1
+// carve-dg: exec std=c++17 diff=1 expect=dg09:10,20,30,1
 #include <stdio.h>
 struct VBase {
     int tag;

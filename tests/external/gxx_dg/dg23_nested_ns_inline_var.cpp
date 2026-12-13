@@ -1,4 +1,4 @@
-// anvil-dg: exec std=c++17 diff=1 expect=dg23:77,100
+// carve-dg: exec std=c++17 diff=1 expect=dg23:77,100
 #include <stdio.h>
 namespace a::b::c {
 inline int g_val = 77;

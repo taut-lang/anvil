@@ -1,4 +1,4 @@
-// anvil-dg: exec std=c++20 diff=1 expect=dg83:26
+// carve-dg: exec std=c++20 diff=1 expect=dg83:26
 #include <stdio.h>
 struct Shape { virtual int area() const = 0; virtual ~Shape() {} };
 struct Rect : Shape { int w, h; Rect(int a, int b) : w(a), h(b) {} int area() const override { return w * h; } };

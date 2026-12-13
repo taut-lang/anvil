@@ -1,4 +1,4 @@
-// anvil-dg: exec std=c++20 diff=1 expect=dg25:20,40
+// carve-dg: exec std=c++20 diff=1 expect=dg25:20,40
 #include <stdio.h>
 #include <concepts>
 template<typename T>

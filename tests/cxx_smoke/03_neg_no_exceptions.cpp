@@ -1,4 +1,4 @@
-// 03_neg_no_exceptions.cpp — MUST FAIL under `anvil++ -std=c++20 -fno-exceptions`
+// 03_neg_no_exceptions.cpp — MUST FAIL under `carve++ -std=c++20 -fno-exceptions`
 int main() {
     try {
         throw 42;

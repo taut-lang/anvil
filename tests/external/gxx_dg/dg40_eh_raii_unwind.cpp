@@ -1,4 +1,4 @@
-// anvil-dg: exec-unix std=c++20 diff=1 expect=dg40:77,21
+// carve-dg: exec-unix std=c++20 diff=1 expect=dg40:77,21
 #include <stdio.h>
 static int g_dtor = 0;
 struct Scoped {

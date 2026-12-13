@@ -9,7 +9,7 @@
 #include <vector>
 
 int main() {
-    std::string s("Anvil");
+    std::string s("Carve");
     s += "+Kova";
 
     std::unordered_map<int, int> mp;

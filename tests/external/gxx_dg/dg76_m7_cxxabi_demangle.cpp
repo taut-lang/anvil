@@ -1,4 +1,4 @@
-// anvil-dg: exec std=c++20 diff=0 expect=dg76:0,foo(int),ns::Bar::baz(int, double),Vec::len() const,vtable for Base,-2
+// carve-dg: exec std=c++20 diff=0 expect=dg76:0,foo(int),ns::Bar::baz(int, double),Vec::len() const,vtable for Base,-2
 #include <cxxabi.h>
 #include <stdio.h>
 #include <stdlib.h>

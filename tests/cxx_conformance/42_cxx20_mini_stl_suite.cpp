@@ -61,8 +61,8 @@ int main() {
     int opt_res = d1.value_or(-1) + d2.value_or(9);
 
     // 4. std::string_view
-    std::string_view sv("anvil-cxx20-compiler");
-    int sv_sw = sv.starts_with("anvil") ? 1 : 0;
+    std::string_view sv("carve-cxx20-compiler");
+    int sv_sw = sv.starts_with("carve") ? 1 : 0;
     int sv_ew = sv.ends_with("compiler") ? 1 : 0;
     size_t dash = sv.find('-');
     std::string_view mid = sv.substr(dash + 1, 5);

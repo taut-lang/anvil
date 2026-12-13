@@ -1,4 +1,4 @@
-// anvil-dg: exec std=c++23 diff=1 expect=dg100:120,55
+// carve-dg: exec std=c++23 diff=1 expect=dg100:120,55
 #include <stdio.h>
 int main() {
     auto fact = [](this auto&& self, int n) -> int { return n <= 1 ? 1 : n * self(n - 1); };

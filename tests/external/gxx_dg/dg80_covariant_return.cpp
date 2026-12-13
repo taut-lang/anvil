@@ -1,4 +1,4 @@
-// anvil-dg: exec std=c++20 diff=1 expect=dg80:77,77
+// carve-dg: exec std=c++20 diff=1 expect=dg80:77,77
 #include <stdio.h>
 struct Base { int v; Base(int x) : v(x) {} virtual Base* self_ptr() { return this; } virtual ~Base() {} };
 struct Der : Base { Der(int x) : Base(x) {} Der* self_ptr() override { return this; } };

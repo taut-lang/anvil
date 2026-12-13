@@ -1,4 +1,4 @@
-// anvil-dg: exec std=c++17 diff=1 expect=dg03:10,20
+// carve-dg: exec std=c++17 diff=1 expect=dg03:10,20
 #include <stdio.h>
 #include <type_traits>
 template<typename T, typename = typename std::enable_if<std::is_integral<T>::value>::type>

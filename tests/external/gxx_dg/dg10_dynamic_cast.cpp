@@ -1,4 +1,4 @@
-// anvil-dg: exec std=c++17 diff=1 expect=dg10:77,1,0
+// carve-dg: exec std=c++17 diff=1 expect=dg10:77,1,0
 #include <stdio.h>
 struct Shape {
     virtual ~Shape() {}

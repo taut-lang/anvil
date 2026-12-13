@@ -1,4 +1,4 @@
-// anvil-dg: exec std=c++26 diff=0 expect=dg118:45
+// carve-dg: exec std=c++26 diff=0 expect=dg118:45
 #include <execution>
 #include <stdio.h>
 namespace ex = std::execution;

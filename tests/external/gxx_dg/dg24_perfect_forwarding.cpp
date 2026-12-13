@@ -1,4 +1,4 @@
-// anvil-dg: exec std=c++17 diff=1 expect=dg24:1,2,20
+// carve-dg: exec std=c++17 diff=1 expect=dg24:1,2,20
 #include <stdio.h>
 #include <utility>
 int which(int&) { return 1; }

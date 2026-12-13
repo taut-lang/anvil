@@ -34,9 +34,9 @@ int main() {
     int r1 = t1.apply(10);
     int r2 = t2.apply(10);
     int r3 = sum_dynamic(6);
-    const char8_t *u8s = u8"Anvil";
-    char8_t c0 = u8'A';
-    int u8_ok = (sizeof(char8_t) == 1 && u8s[0] == c0 && u8s[4] == u8'l') ? 1 : 0;
+    const char8_t *u8s = u8"Carve";
+    char8_t c0 = u8'C';
+    int u8_ok = (sizeof(char8_t) == 1 && u8s[0] == c0 && u8s[4] == u8'e') ? 1 : 0;
     std::printf("c20m5:%d,%d,%d,%d,%d\n", r1, r2, r3, u8_ok, (int)u8s[0]);
-    return (r1 == 37 && r2 == 52 && r3 == 91 && u8_ok == 1 && (int)u8s[0] == 65) ? 0 : 1;
+    return (r1 == 37 && r2 == 52 && r3 == 91 && u8_ok == 1 && (int)u8s[0] == 67) ? 0 : 1;
 }

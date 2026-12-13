@@ -1,4 +1,4 @@
-// anvil-dg: exec std=c++20 diff=1 expect=dg36:30,1,0
+// carve-dg: exec std=c++20 diff=1 expect=dg36:30,1,0
 #include <stdio.h>
 #include <unordered_map>
 int main(void) {

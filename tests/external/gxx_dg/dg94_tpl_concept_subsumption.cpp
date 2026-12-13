@@ -1,4 +1,4 @@
-// anvil-dg: exec std=c++20 diff=1 expect=dg94:1,2
+// carve-dg: exec std=c++20 diff=1 expect=dg94:1,2
 #include <stdio.h>
 template<typename T> concept HasA = requires(T t) { t.a; };
 template<typename T> concept HasAB = HasA<T> && requires(T t) { t.b; };
