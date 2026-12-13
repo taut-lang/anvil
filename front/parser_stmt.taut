@@ -20,12 +20,13 @@ pure fn parse_compound_stmt(inout p Parser) Int {
             discard p_expect(p, TokKind.LParen, "`(`")
             let ce = parse_assign_expr(p)
             var msg = ""
+            var msg_e = -1
             var has_msg = false
             if p_match(p, TokKind.Comma) {
                 has_msg = true
-                if p_check(p, TokKind.StrLit) {
-                    msg = p_advance(p).text
-                }
+                let (m_s, m_e) = parse_static_assert_second_arg(p, kw)
+                msg = m_s
+                msg_e = m_e
             }
             if !has_msg && ((!p.opts.is_cxx && p.opts.std_year < 2023) || (p.opts.is_cxx && p.opts.std_year < 2017)) {
                 p.diags.pedantic_ext(
@@ -42,7 +43,24 @@ pure fn parse_compound_stmt(inout p Parser) Int {
             var ss = make_empty_stmt(StmtKind.StaticAssert, kw.file, kw.line, kw.col)
             ss.expr_a = ce
             ss.label_name = msg
+            ss.msg_expr = msg_e
             stmts.push(p.unit.add_stmt(ss))
+            continue
+        }
+        // C++ `namespace alias = a::b;` inside compound statement
+        if p.opts.is_cxx && p_check(p, TokKind.KwNamespace)
+            && p_peek_at(p, 1).kind == TokKind.Ident && p_peek_at(p, 2).kind == TokKind.Assign
+        {
+            discard p_advance(p) // namespace
+            let alias = p_advance(p).text
+            discard p_advance(p) // =
+            var target List[Text] = []
+            while p_check(p, TokKind.Ident) {
+                target.push(p_advance(p).text)
+                if !p_match(p, TokKind.ColonColon) { break }
+            }
+            discard p_expect(p, TokKind.Semi, "`;` after namespace alias")
+            p.ns_aliases.set(alias, target)
             continue
         }
         // C++ `using namespace a::b;`, `using enum Color;` (C++20), or `using Alias = Type;` inside block
@@ -80,7 +98,23 @@ pure fn parse_compound_stmt(inout p Parser) Int {
             discard p_match(p, TokKind.Semi)
             continue
         }
-        // C++17 structured bindings `auto [a, b] = expr;`
+        // C++23 `[[assume(expr)]]`, C++26 `contract_assert(expr)`, C++26 `template for (...)`
+        if looks_like_cxx23_assume_stmt(p) {
+            saw_stmt = true
+            stmts.push(parse_cxx23_assume_stmt(p))
+            continue
+        }
+        if looks_like_cxx26_contract_assert(p) {
+            saw_stmt = true
+            stmts.push(parse_cxx26_contract_assert(p))
+            continue
+        }
+        if looks_like_cxx26_template_for(p) {
+            saw_stmt = true
+            stmts.push(parse_cxx26_template_for(p))
+            continue
+        }
+        // C++17/26 structured bindings `[constexpr] auto [a, ...rest] = expr;`
         if looks_like_struct_bind(p) {
             stmts.push(parse_cxx_struct_bind(p))
             continue
@@ -189,6 +223,9 @@ pure fn parse_stmt(inout p Parser) Int {
     if try_diagnose_disabled_coro_kw(p) {
         return p.unit.add_stmt(make_empty_stmt(StmtKind.Empty, t.file, t.line, t.col))
     }
+    if looks_like_cxx23_assume_stmt(p) { return parse_cxx23_assume_stmt(p) }
+    if looks_like_cxx26_contract_assert(p) { return parse_cxx26_contract_assert(p) }
+    if looks_like_cxx26_template_for(p) { return parse_cxx26_template_for(p) }
     match t.kind {
         TokKind.KwCoReturn => parse_co_return_stmt(p)
         TokKind.LBrace => parse_compound_stmt(p)
@@ -198,6 +235,8 @@ pure fn parse_stmt(inout p Parser) Int {
         }
         TokKind.KwIf => {
             discard p_advance(p)
+            let if_ce_s = try_parse_cxx23_if_consteval(p, t)
+            if if_ce_s >= 0 { return if_ce_s }
             var is_ce = false
             if p.opts.is_cxx && p_match(p, TokKind.KwConstexpr) {
                 is_ce = true
@@ -510,6 +549,18 @@ pure fn parse_top_level_item(inout p Parser) {
         var is_inl_ns = false
         if p_match(p, TokKind.KwInline) { is_inl_ns = true }
         let nst = p_advance(p) // 'namespace'
+        if !is_inl_ns && p_check(p, TokKind.Ident) && p_peek_at(p, 1).kind == TokKind.Assign {
+            let alias = p_advance(p).text
+            discard p_advance(p)
+            var target List[Text] = []
+            while p_check(p, TokKind.Ident) {
+                target.push(p_advance(p).text)
+                if !p_match(p, TokKind.ColonColon) { break }
+            }
+            discard p_expect(p, TokKind.Semi, "`;` after namespace alias")
+            p.ns_aliases.set(alias, target)
+            return
+        }
         var added = 0
         var ns_added List[Text] = []
         while p_check(p, TokKind.Ident) {
@@ -788,6 +839,7 @@ pub pure fn parse_translation_unit(
         template_classes = collections.Set[Text].new(),
         template_fns = collections.Set[Text].new(),
         concept_names = collections.Set[Text].new(),
+        ns_aliases = collections.Map[Text, List[Text]].new(),
         in_template_args = false,
         pack_stack = [],
         cur_pack = 0,
@@ -847,6 +899,7 @@ pub pure fn parse_standalone_expr(
         template_classes = collections.Set[Text].new(),
         template_fns = collections.Set[Text].new(),
         concept_names = collections.Set[Text].new(),
+        ns_aliases = collections.Map[Text, List[Text]].new(),
         in_template_args = false,
         pack_stack = [],
         cur_pack = 0,

@@ -817,7 +817,7 @@ def bitintStorageBytes (bw : Nat) : Nat :=
   else if bw ≤ 64 then 8
   else 16
 
-theorem bitint_storage_pow2_and_fits (bw : Nat) (hlo : 1 ≤ bw) (hhi : bw ≤ 128) :
+theorem bitint_storage_pow2_and_fits (bw : Nat) (_hlo : 1 ≤ bw) (hhi : bw ≤ 128) :
     bitintStorageBytes bw * 8 ≥ bw ∧
     (bitintStorageBytes bw = 1 ∨ bitintStorageBytes bw = 2 ∨
      bitintStorageBytes bw = 4 ∨ bitintStorageBytes bw = 8 ∨
@@ -833,7 +833,7 @@ theorem bitint_storage_pow2_and_fits (bw : Nat) (hlo : 1 ≤ bw) (hhi : bw ≤ 1
         · simp [h1, h2, h3, h4]
         · simp [h1, h2, h3, h4]; omega
 
-theorem bitint_storage_monotone (a b : Nat) (ha : 1 ≤ a) (hab : a ≤ b) (hb : b ≤ 128) :
+theorem bitint_storage_monotone (a b : Nat) (_ha : 1 ≤ a) (hab : a ≤ b) (hb : b ≤ 128) :
     bitintStorageBytes a ≤ bitintStorageBytes b := by
   unfold bitintStorageBytes
   repeat (first | split | omega)
@@ -860,6 +860,107 @@ theorem cxx_std_m5_coro_modules_lattice (s1 s2 : CxxStd)
     (cxxHasClassNttp s1 = true → cxxHasClassNttp s2 = true) := by
   cases s1 <;> cases s2 <;>
     simp [cxxStdYear, cxxHasCoroutines, cxxHasModules, cxxHasChar8t, cxxHasClassNttp] at hle ⊢
+
+-- ============================================================================
+-- 13. M6 ISO C++23 & C++26 Gates, Contracts, Pack Indexing, `mdspan`, Reflection
+-- ============================================================================
+
+def cxx23Gate (isCxx : Bool) (yr : Nat) : Nat :=
+  if isCxx && yr ≥ 2023 then 1 else 0
+
+def cxx26Gate (isCxx : Bool) (yr : Nat) (enabled : Bool) : Nat :=
+  if isCxx && yr ≥ 2026 && enabled then 1 else 0
+
+theorem cxx23_26_gate_monotonic (isCxx en : Bool) (y1 y2 : Nat) (hle : y1 ≤ y2) :
+    cxx23Gate isCxx y1 ≤ cxx23Gate isCxx y2 ∧
+    cxx26Gate isCxx y1 en ≤ cxx26Gate isCxx y2 en := by
+  unfold cxx23Gate cxx26Gate
+  cases isCxx <;> cases en <;> simp
+  · by_cases h1 : 2023 ≤ y1 <;> by_cases h2 : 2023 ≤ y2 <;> simp [h1, h2] <;> omega
+  · constructor
+    · by_cases h1 : 2023 ≤ y1 <;> by_cases h2 : 2023 ≤ y2 <;> simp [h1, h2] <;> omega
+    · by_cases h1 : 2026 ≤ y1 <;> by_cases h2 : 2026 ≤ y2 <;> simp [h1, h2] <;> omega
+
+theorem cxx26_implies_cxx23_gate (isCxx en : Bool) (yr : Nat) :
+    cxx26Gate isCxx yr en = 1 → cxx23Gate isCxx yr = 1 := by
+  unfold cxx23Gate cxx26Gate
+  cases isCxx <;> cases en <;> simp
+  by_cases h26 : 2026 ≤ yr <;> by_cases h23 : 2023 ≤ yr <;> simp [h26, h23] <;> omega
+
+def contractSemanticTraps (mode : Nat) : Bool :=
+  decide (mode ≥ 2)
+
+theorem contract_semantic_traps_iff (mode : Nat) (h : mode ≤ 3) :
+    contractSemanticTraps mode = true ↔ (mode = 2 ∨ mode = 3) := by
+  unfold contractSemanticTraps
+  simp only [decide_eq_true_eq]
+  omega
+
+def packIndexBoundsOk (idx len : Int) : Bool :=
+  decide (0 ≤ idx ∧ idx < len)
+
+theorem pack_index_bounds_iff (idx len : Int) :
+    packIndexBoundsOk idx len = true ↔ (0 ≤ idx ∧ idx < len) := by
+  unfold packIndexBoundsOk
+  simp only [decide_eq_true_eq]
+
+def mdspanFlatOffset2D (i j cols : Nat) : Nat := i * cols + j
+
+/-- Nonlinear universal 2D `std::mdspan` bounds soundness:
+    every in-bounds `(i, j)` pair maps strictly inside `[0, rows * cols)`. -/
+theorem mdspan_flat_offset_2d_in_bounds (i j rows cols : Nat)
+    (hi : i < rows) (hj : j < cols) :
+    mdspanFlatOffset2D i j cols < rows * cols := by
+  unfold mdspanFlatOffset2D
+  have h1 : i + 1 ≤ rows := hi
+  have h2 : (i + 1) * cols ≤ rows * cols := Nat.mul_le_mul_right cols h1
+  rw [Nat.add_mul, Nat.one_mul] at h2
+  omega
+
+/-- Nonlinear universal 2D `std::mdspan` injectivity:
+    distinct valid `(i, j)` coordinates NEVER alias the same linear element! -/
+theorem mdspan_flat_offset_2d_injective (i1 j1 i2 j2 cols : Nat)
+    (hj1 : j1 < cols) (hj2 : j2 < cols)
+    (heq : mdspanFlatOffset2D i1 j1 cols = mdspanFlatOffset2D i2 j2 cols) :
+    i1 = i2 ∧ j1 = j2 := by
+  unfold mdspanFlatOffset2D at heq
+  have hc : 0 < cols := by omega
+  have hdiv : (i1 * cols + j1) / cols = (i2 * cols + j2) / cols := congrArg (· / cols) heq
+  have hmod : (i1 * cols + j1) % cols = (i2 * cols + j2) % cols := congrArg (· % cols) heq
+  rw [Nat.add_comm (i1 * cols) j1, Nat.add_mul_div_right _ _ hc, Nat.div_eq_of_lt hj1] at hdiv
+  rw [Nat.add_comm (i2 * cols) j2, Nat.add_mul_div_right _ _ hc, Nat.div_eq_of_lt hj2] at hdiv
+  rw [Nat.add_comm (i1 * cols) j1, Nat.add_mul_mod_self_right, Nat.mod_eq_of_lt hj1] at hmod
+  rw [Nat.add_comm (i2 * cols) j2, Nat.add_mul_mod_self_right, Nat.mod_eq_of_lt hj2] at hmod
+  omega
+
+def reflectionKindTag (kind isType payload : Nat) : Nat :=
+  kind + isType * 16 + payload * 32
+
+theorem reflection_kind_tag_roundtrip (kind isType payload : Nat)
+    (hk : kind ≤ 15) (ht : isType ≤ 1) (_hp : payload ≤ 65535) :
+    reflectionKindTag kind isType payload % 16 = kind ∧
+    (reflectionKindTag kind isType payload / 16) % 2 = isType ∧
+    reflectionKindTag kind isType payload / 32 = payload := by
+  unfold reflectionKindTag
+  omega
+
+def cxxHasIfConsteval (s : CxxStd) : Bool := cxxStdYear s ≥ 2023
+def cxxHasMultiSubscript (s : CxxStd) : Bool := cxxStdYear s ≥ 2023
+def cxxHasContracts (s : CxxStd) : Bool := cxxStdYear s ≥ 2026
+def cxxHasReflection (s : CxxStd) : Bool := cxxStdYear s ≥ 2026
+def cxxHasPackIndexing (s : CxxStd) : Bool := cxxStdYear s ≥ 2026
+
+theorem cxx_std_m6_cxx23_26_lattice (s1 s2 : CxxStd)
+    (hle : cxxStdYear s1 ≤ cxxStdYear s2) :
+    (cxxHasDeducingThis s1 = true → cxxHasDeducingThis s2 = true) ∧
+    (cxxHasIfConsteval s1 = true → cxxHasIfConsteval s2 = true) ∧
+    (cxxHasMultiSubscript s1 = true → cxxHasMultiSubscript s2 = true) ∧
+    (cxxHasContracts s1 = true → cxxHasContracts s2 = true) ∧
+    (cxxHasReflection s1 = true → cxxHasReflection s2 = true) ∧
+    (cxxHasPackIndexing s1 = true → cxxHasPackIndexing s2 = true) := by
+  cases s1 <;> cases s2 <;>
+    simp [cxxStdYear, cxxHasDeducingThis, cxxHasIfConsteval, cxxHasMultiSubscript,
+          cxxHasContracts, cxxHasReflection, cxxHasPackIndexing] at hle ⊢
 
 -- Print axioms for machine-auditable zero-`sorry` / zero-custom-axiom verification!
 #print axioms std_c_monotonic_line_comments
@@ -923,5 +1024,13 @@ theorem cxx_std_m5_coro_modules_lattice (s1 s2 : CxxStd)
 #print axioms bitint_storage_monotone
 #print axioms pcm_header_tag_roundtrip
 #print axioms cxx_std_m5_coro_modules_lattice
+#print axioms cxx23_26_gate_monotonic
+#print axioms cxx26_implies_cxx23_gate
+#print axioms contract_semantic_traps_iff
+#print axioms pack_index_bounds_iff
+#print axioms mdspan_flat_offset_2d_in_bounds
+#print axioms mdspan_flat_offset_2d_injective
+#print axioms reflection_kind_tag_roundtrip
+#print axioms cxx_std_m6_cxx23_26_lattice
 
 end AnvilMetatheory

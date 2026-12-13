@@ -1,0 +1,909 @@
+// sema/cxx23_26.taut — ISO C++23 & ISO C++26 Semantic Analysis, Reflection & `template for` Expansion
+//
+// Implements:
+//   - C++26 P2996R13 Static Reflection (`^^T`, `^^expr`, `[: r :]` type & member splices,
+//     `std::meta::identifier_of`, `size_of`, `align_of`, `offset_of`, `type_of`,
+//     `nonstatic_data_members_of`, `member_count`, `is_integral_type`, `is_class_type`)
+//     tagged via verified `spec.reflection_kind_tag`
+//   - C++26 P1306R5 `template for` compile-time expansion statements
+//   - C++26 P2662R3 Pack Indexing bounds checks via verified `spec.pack_index_bounds_ok`
+//   - C++26 P2900R14 Contract specifier (`pre`/`post`) semantic checking
+//   - C++23 P0847R7 Deducing `this` explicit-object member dispatch helpers
+
+import std.collections
+import spec
+import front
+import options
+
+// =========================================================================
+// 1. Reflection Handle Allocation (Verified `spec.reflection_kind_tag`)
+// =========================================================================
+pure fn clamp_u16(v Int) Int {
+    if v < 0 { 0 } else if v > 65535 { 65535 } else { v }
+}
+
+pub pure fn sema_type_display_name(cu CheckedUnit, tid Int) Text {
+    let t = cu.type_of(tid)
+    match t.kind {
+        SemaTypeKind.Void => "void"
+        SemaTypeKind.Bool => "bool"
+        SemaTypeKind.Char | SemaTypeKind.SChar => "char"
+        SemaTypeKind.UChar => "unsigned char"
+        SemaTypeKind.Short => "short"
+        SemaTypeKind.UShort => "unsigned short"
+        SemaTypeKind.Int => "int"
+        SemaTypeKind.UInt => "unsigned int"
+        SemaTypeKind.Long => "long"
+        SemaTypeKind.ULong => "unsigned long"
+        SemaTypeKind.LLong => "long long"
+        SemaTypeKind.ULLong => "unsigned long long"
+        SemaTypeKind.Float => "float"
+        SemaTypeKind.Double => "double"
+        SemaTypeKind.LDouble => "long double"
+        SemaTypeKind.Struct | SemaTypeKind.Union => {
+            if t.rec_id >= 0 && t.rec_id < len(cu.records) { cu.records[t.rec_id].name } else { "struct" }
+        }
+        SemaTypeKind.Enum => {
+            if t.enum_id >= 0 && t.enum_id < len(cu.enums) { cu.enums[t.enum_id].name } else { "enum" }
+        }
+        SemaTypeKind.Ptr => f"{sema_type_display_name(cu, t.inner)}*"
+        SemaTypeKind.Ref => f"{sema_type_display_name(cu, t.inner)}&"
+        SemaTypeKind.RValueRef => f"{sema_type_display_name(cu, t.inner)}&&"
+        _ => "T"
+    }
+}
+
+pub pure fn register_reflection_type(inout cu CheckedUnit, sty Int) Int {
+    let t = cu.type_of(sty)
+    let id = len(cu.reflections)
+    let tag = spec.reflection_kind_tag(1, 1, clamp_u16(sty))
+    cu.reflections.push(ReflectionInfo {
+            kind = 1,
+            tag,
+            name = sema_type_display_name(cu, sty),
+            sema_ty = sty,
+            rec_id = t.rec_id,
+            field_idx = -1,
+            func_id = -1,
+            byte_size = t.size,
+            byte_align = t.align,
+            byte_offset = 0,
+    })
+    id
+}
+
+pub pure fn register_reflection_field(inout cu CheckedUnit, rec_id Int, field_idx Int) Int {
+    let id = len(cu.reflections)
+    if rec_id < 0 || rec_id >= len(cu.records) || field_idx < 0 || field_idx >= len(cu.records[rec_id].fields) {
+        let tag = spec.reflection_kind_tag(0, 0, 0)
+        cu.reflections.push(ReflectionInfo {
+                kind = 0,
+                tag,
+                name = "",
+                sema_ty = cu.ty_int,
+                rec_id = -1,
+                field_idx = -1,
+                func_id = -1,
+                byte_size = 0,
+                byte_align = 1,
+                byte_offset = 0,
+        })
+        return id
+    }
+    let f = cu.records[rec_id].fields[field_idx]
+    let ft = cu.type_of(f.type_id)
+    let tag = spec.reflection_kind_tag(2, 0, clamp_u16(field_idx))
+    cu.reflections.push(ReflectionInfo {
+            kind = 2,
+            tag,
+            name = f.name,
+            sema_ty = f.type_id,
+            rec_id,
+            field_idx,
+            func_id = -1,
+            byte_size = ft.size,
+            byte_align = ft.align,
+            byte_offset = f.byte_offset,
+    })
+    id
+}
+
+pub pure fn register_reflection_func(inout cu CheckedUnit, fid Int) Int {
+    let id = len(cu.reflections)
+    if fid < 0 || fid >= len(cu.funcs) {
+        let tag = spec.reflection_kind_tag(0, 0, 0)
+        cu.reflections.push(ReflectionInfo {
+                kind = 0,
+                tag,
+                name = "",
+                sema_ty = cu.ty_int,
+                rec_id = -1,
+                field_idx = -1,
+                func_id = -1,
+                byte_size = 0,
+                byte_align = 1,
+                byte_offset = 0,
+        })
+        return id
+    }
+    let fn_s = cu.funcs[fid]
+    let tag = spec.reflection_kind_tag(3, 0, clamp_u16(fid))
+    cu.reflections.push(ReflectionInfo {
+            kind = 3,
+            tag,
+            name = fn_s.name,
+            sema_ty = fn_s.ret_type,
+            rec_id = fn_s.owner_rec_id,
+            field_idx = -1,
+            func_id = fid,
+            byte_size = cu.opts.target.ptr_size,
+            byte_align = cu.opts.target.ptr_size,
+            byte_offset = 0,
+    })
+    id
+}
+
+/// Evaluates any reflection-producing expression (`^^T`, `^^fn`, `constexpr auto r = ...`, `type_of(m)`)
+/// to its `ReflectionInfo` ID (or `-1` if not a reflection).
+pub pure fn eval_refl_handle(inout cu CheckedUnit, expr_id Int) Int {
+    if expr_id < 0 || expr_id >= len(cu.unit.exprs) { return -1 }
+    match cu.expr_reflect_id.get(expr_id) {
+        Some(rid) => { return rid }
+        None => {}
+    }
+    let e = cu.unit.exprs[expr_id]
+    if e.kind == front.ExprKind.Reflect {
+        if e.int_val >= 0 && e.text_val == "__anvil_refl_const" {
+            cu.expr_reflect_id.set(expr_id, e.int_val)
+            return e.int_val
+        }
+        var rid = -1
+        if e.is_array_op {
+            let sty = resolve_ast_type(cu, e.type_id)
+            rid = register_reflection_type(cu, sty)
+        } else if e.a >= 0 && e.a < len(cu.unit.exprs) {
+            let op_e = cu.unit.exprs[e.a]
+            if op_e.kind == front.ExprKind.Ident {
+                match cu.rec_by_name.get(op_e.text_val) {
+                    Some(rc) => { rid = register_reflection_type(cu, make_record_sema_type(cu, rc)) }
+                    None => match cu.fn_by_name.get(op_e.text_val) {
+                        Some(fid) => { rid = register_reflection_func(cu, fid) }
+                        None => {}
+                    }
+                }
+            } else if op_e.kind == front.ExprKind.ScopedIdent {
+                let qn = join_scopes(op_e.scopes, op_e.text_val)
+                match cu.rec_by_name.get(qn) {
+                    Some(rc) => { rid = register_reflection_type(cu, make_record_sema_type(cu, rc)) }
+                    None => match cu.fn_by_name.get(qn) {
+                        Some(fid) => { rid = register_reflection_func(cu, fid) }
+                        None => {}
+                    }
+                }
+            }
+        }
+        if rid >= 0 { cu.expr_reflect_id.set(expr_id, rid) }
+        return rid
+    }
+    if e.kind == front.ExprKind.Ident {
+        return cu.meta_const_env.get(e.text_val).unwrap_or(-1)
+    }
+    if e.kind == front.ExprKind.Call && e.a >= 0 && e.a < len(cu.unit.exprs) {
+        let ce = cu.unit.exprs[e.a]
+        let is_meta = (ce.kind == front.ExprKind.ScopedIdent
+            && (join_scopes(ce.scopes, "") == "std::meta" || join_scopes(ce.scopes, "") == "meta"))
+            || ce.kind == front.ExprKind.Ident
+        if is_meta && ce.text_val == "type_of" && len(e.args) == 1 {
+            let inner = eval_refl_handle(cu, e.args[0])
+            if inner >= 0 && inner < len(cu.reflections) {
+                let tr = register_reflection_type(cu, cu.reflections[inner].sema_ty)
+                cu.expr_reflect_id.set(expr_id, tr)
+                return tr
+            }
+        }
+    }
+    -1
+}
+
+/// Checks if a call expression invokes a C++26 `std::meta::*` compile-time reflection metafunction.
+/// Returns `Some(sema_ty)` if handled, `None` otherwise.
+pub pure fn try_check_meta_query_call(
+    inout cu CheckedUnit,
+    inout ctx CheckCtx,
+    expr_id Int,
+    fn_name Text,
+    scopes List[Text],
+    args List[Int]
+) Option[Int] {
+    if !cu.opts.cxx_reflection { return None }
+    let sc_str = if len(scopes) == 2 && scopes[0] == "std" && scopes[1] == "meta" {
+        "std::meta"
+    } else if len(scopes) == 1 && scopes[0] == "meta" {
+        "meta"
+    } else {
+        ""
+    }
+    if sc_str.is_empty() { return None }
+    if len(args) != 1 { return None }
+    discard check_expr(cu, ctx, args[0])
+    let rid = eval_refl_handle(cu, args[0])
+    if rid < 0 || rid >= len(cu.reflections) { return None }
+    let rf = cu.reflections[rid]
+    match fn_name {
+        "identifier_of" => {
+            cu.expr_meta_str.set(expr_id, rf.name)
+            Some(cu.ty_char_ptr)
+        }
+        "size_of" => {
+            cu.expr_meta_int.set(expr_id, rf.byte_size)
+            Some(size_t_sema_type(cu))
+        }
+        "align_of" => {
+            cu.expr_meta_int.set(expr_id, rf.byte_align)
+            Some(size_t_sema_type(cu))
+        }
+        "offset_of" => {
+            cu.expr_meta_int.set(expr_id, rf.byte_offset)
+            Some(size_t_sema_type(cu))
+        }
+        "member_count" => {
+            var cnt = 0
+            if rf.rec_id >= 0 && rf.rec_id < len(cu.records) {
+                let fs = cu.records[rf.rec_id].fields
+                var i = 0
+                while i < len(fs) {
+                    if fs[i].name != "__vptr" && !fs[i].name.is_empty() { cnt += 1 }
+                    i += 1
+                }
+            }
+            cu.expr_meta_int.set(expr_id, cnt)
+            Some(size_t_sema_type(cu))
+        }
+        "is_integral_type" => {
+            let v = if cu.is_integer(rf.sema_ty) && cu.type_of(rf.sema_ty).kind != SemaTypeKind.Enum { 1 } else { 0 }
+            cu.expr_meta_int.set(expr_id, v)
+            Some(cu.ty_bool)
+        }
+        "is_class_type" => {
+            let k = cu.type_of(rf.sema_ty).kind
+            let v = if k == SemaTypeKind.Struct { 1 } else { 0 }
+            cu.expr_meta_int.set(expr_id, v)
+            Some(cu.ty_bool)
+        }
+        "type_of" => {
+            let tr = register_reflection_type(cu, rf.sema_ty)
+            cu.expr_reflect_id.set(expr_id, tr)
+            Some(cu.ty_ullong)
+        }
+        "nonstatic_data_members_of" => {
+            cu.expr_reflect_id.set(expr_id, rid)
+            Some(cu.ty_ullong)
+        }
+        _ => None
+    }
+}
+
+/// Resolves a C++26 type splice `[: r :]` into its concrete `SemaType` ID.
+pub pure fn resolve_cxx26_splice_type(inout cu CheckedUnit, expr_id Int) Int {
+    let rid = eval_refl_handle(cu, expr_id)
+    if rid >= 0 && rid < len(cu.reflections) {
+        return cu.reflections[rid].sema_ty
+    }
+    cu.ty_int
+}
+
+/// Type-checks `[: r :]` or `obj.[: r :]` / `ptr->[: r :]` splice expressions.
+pub pure fn check_cxx26_splice_expr(inout cu CheckedUnit, inout ctx CheckCtx, expr_id Int) Int {
+    let e = cu.unit.exprs[expr_id]
+    let rid = eval_refl_handle(cu, e.b)
+    if rid < 0 || rid >= len(cu.reflections) {
+        cu.diags.error(
+            "E_CXX26_SPLICE",
+            e.file,
+            e.line,
+            e.col,
+            "splice `[: ... :]` operand is not a compile-time reflection"
+        )
+        return cu.ty_int
+    }
+    let rf = cu.reflections[rid]
+    if e.a >= 0 {
+        // Member splice: `obj.[: m :]` or `ptr->[: m :]`
+        let base_ty = check_expr(cu, ctx, e.a)
+        var bt = cu.type_of(cu.strip_ref(base_ty))
+        if e.op == "->" && bt.kind == SemaTypeKind.Ptr && bt.inner >= 0 {
+            bt = cu.type_of(bt.inner)
+        }
+        if rf.kind == 2 && bt.rec_id >= 0 && bt.rec_id < len(cu.records) {
+            // Find field by index (or matching name if spliced on derived/alias)
+            let rec = cu.records[bt.rec_id]
+            var fidx = -1
+            if bt.rec_id == rf.rec_id && rf.field_idx >= 0 && rf.field_idx < len(rec.fields) {
+                fidx = rf.field_idx
+            } else {
+                var fi = 0
+                while fi < len(rec.fields) {
+                    if rec.fields[fi].name == rf.name {
+                        fidx = fi
+                        break
+                    }
+                    fi += 1
+                }
+            }
+            if fidx >= 0 {
+                cu.splice_field_info.set(expr_id, (bt.rec_id, fidx))
+                return rec.fields[fidx].type_id
+            }
+        }
+        cu.diags.error(
+            "E_CXX26_SPLICE",
+            e.file,
+            e.line,
+            e.col,
+            f"reflected member `{rf.name}` is not a field of base object"
+        )
+        return cu.ty_int
+    }
+    // Standalone splice `[: fn_refl :]` -> function pointer
+    if rf.kind == 3 && rf.func_id >= 0 && rf.func_id < len(cu.funcs) {
+        cu.expr_reflect_id.set(expr_id, rid)
+        cu.call_target_fn[expr_id] = rf.func_id
+        return cu.make_ptr(func_sema_type(cu, rf.func_id))
+    }
+    rf.sema_ty
+}
+
+// =========================================================================
+// 2. C++26 P1306R5 `template for` AST Cloner & Compile-Time Unroller
+// =========================================================================
+pure fn make_const_refl_expr(inout cu CheckedUnit, refl_id Int, file Text, line Int, col Int) Int {
+    var re = front.make_empty_expr(front.ExprKind.Reflect, file, line, col)
+    re.text_val = "__anvil_refl_const"
+    re.int_val = refl_id
+    let id = cu.unit.add_expr(re)
+    cu.sync_expr_arrays()
+    cu.expr_reflect_id.set(id, refl_id)
+    id
+}
+
+pure fn clone_type_for_meta(inout cu CheckedUnit, tid Int, var_name Text, refl_id Int) Int {
+    if tid < 0 || tid >= len(cu.unit.types) { return tid }
+    let t = cu.unit.types[tid]
+    var nt = t
+    if t.inner >= 0 { nt.inner = clone_type_for_meta(cu, t.inner, var_name, refl_id) }
+    if t.expr_id >= 0 { nt.expr_id = clone_expr_for_meta(cu, t.expr_id, var_name, refl_id) }
+    cu.unit.add_type(nt)
+}
+
+pure fn clone_expr_for_meta(inout cu CheckedUnit, eid Int, var_name Text, refl_id Int) Int {
+    if eid < 0 || eid >= len(cu.unit.exprs) { return eid }
+    let e = cu.unit.exprs[eid]
+    if e.kind == front.ExprKind.Ident && e.text_val == var_name {
+        return make_const_refl_expr(cu, refl_id, e.file, e.line, e.col)
+    }
+    var ne = e
+    ne.a = clone_expr_for_meta(cu, e.a, var_name, refl_id)
+    ne.b = clone_expr_for_meta(cu, e.b, var_name, refl_id)
+    ne.c = clone_expr_for_meta(cu, e.c, var_name, refl_id)
+    if e.type_id >= 0 { ne.type_id = clone_type_for_meta(cu, e.type_id, var_name, refl_id) }
+    var nargs List[Int] = []
+    var i = 0
+    while i < len(e.args) {
+        nargs.push(clone_expr_for_meta(cu, e.args[i], var_name, refl_id))
+        i += 1
+    }
+    ne.args = nargs
+    var nils List[front.InitElem] = []
+    i = 0
+    while i < len(e.init_elems) {
+        let ie = e.init_elems[i]
+        nils.push(front.InitElem { desigs = ie.desigs, value = clone_expr_for_meta(cu, ie.value, var_name, refl_id) })
+        i += 1
+    }
+    ne.init_elems = nils
+    let id = cu.unit.add_expr(ne)
+    cu.sync_expr_arrays()
+    id
+}
+
+pure fn clone_stmt_for_meta(inout cu CheckedUnit, sid Int, var_name Text, refl_id Int) Int {
+    if sid < 0 || sid >= len(cu.unit.stmts) { return sid }
+    let s = cu.unit.stmts[sid]
+    var ns = s
+    ns.expr_a = clone_expr_for_meta(cu, s.expr_a, var_name, refl_id)
+    ns.expr_b = clone_expr_for_meta(cu, s.expr_b, var_name, refl_id)
+    ns.expr_c = clone_expr_for_meta(cu, s.expr_c, var_name, refl_id)
+    ns.stmt_a = clone_stmt_for_meta(cu, s.stmt_a, var_name, refl_id)
+    ns.stmt_b = clone_stmt_for_meta(cu, s.stmt_b, var_name, refl_id)
+    ns.init_stmt = clone_stmt_for_meta(cu, s.init_stmt, var_name, refl_id)
+    var nstmts List[Int] = []
+    var i = 0
+    while i < len(s.stmts) {
+        nstmts.push(clone_stmt_for_meta(cu, s.stmts[i], var_name, refl_id))
+        i += 1
+    }
+    ns.stmts = nstmts
+    var ndecls List[front.LocalVarItem] = []
+    i = 0
+    while i < len(s.decls) {
+        let dv = s.decls[i]
+        ndecls.push(front.LocalVarItem {
+                name = dv.name,
+                type_id = clone_type_for_meta(cu, dv.type_id, var_name, refl_id),
+                init_expr = clone_expr_for_meta(cu, dv.init_expr, var_name, refl_id),
+                is_static = dv.is_static,
+                is_thread_local = dv.is_thread_local,
+                is_const = dv.is_const,
+                is_constexpr = dv.is_constexpr,
+                is_constinit = dv.is_constinit,
+                is_unused = dv.is_unused,
+                align_expr = dv.align_expr,
+        })
+        i += 1
+    }
+    ns.decls = ndecls
+    cu.unit.add_stmt(ns)
+}
+
+/// Expands C++26 `template for (constexpr auto m : std::meta::nonstatic_data_members_of(^^S)) body`
+/// at compile time, checking every unrolled iteration with concrete member reflections!
+pub pure fn check_cxx26_template_for_stmt(inout cu CheckedUnit, inout ctx CheckCtx, stmt_id Int) {
+    let s = cu.unit.stmts[stmt_id]
+    discard check_expr(cu, ctx, s.expr_a)
+    var refl_items List[Int] = []
+    let range_e = cu.unit.exprs[s.expr_a]
+    if range_e.kind == front.ExprKind.InitList {
+        var i = 0
+        while i < len(range_e.init_elems) {
+            let rid = eval_refl_handle(cu, range_e.init_elems[i].value)
+            if rid >= 0 { refl_items.push(rid) }
+            i += 1
+        }
+    } else {
+        let base_rid = eval_refl_handle(cu, s.expr_a)
+        if base_rid >= 0 && base_rid < len(cu.reflections) {
+            let rrec = cu.reflections[base_rid].rec_id
+            if rrec >= 0 && rrec < len(cu.records) {
+                let fs = cu.records[rrec].fields
+                var fi = 0
+                while fi < len(fs) {
+                    if fs[fi].name != "__vptr" && !fs[fi].name.is_empty() {
+                        refl_items.push(register_reflection_field(cu, rrec, fi))
+                    }
+                    fi += 1
+                }
+            }
+        }
+    }
+    var expanded List[Int] = []
+    var k = 0
+    while k < len(refl_items) {
+        let rid = refl_items[k]
+        cu.meta_const_env.set(s.label_name, rid)
+        let cloned = clone_stmt_for_meta(cu, s.stmt_a, s.label_name, rid)
+        ctx_push(ctx)
+        check_stmt(cu, ctx, cloned)
+        ctx_pop(ctx, cu)
+        expanded.push(cloned)
+        k += 1
+    }
+    cu.template_for_expanded.set(stmt_id, expanded)
+}
+
+/// Verifies C++26 pack index bounds via direct-production `spec.pack_index_bounds_ok`.
+pub pure fn verify_cxx26_pack_index(
+    inout cu CheckedUnit,
+    idx Int,
+    pack_len Int,
+    file Text,
+    line Int,
+    col Int
+) Bool {
+    let c_idx = if idx < -1024 { -1024 } else if idx > 4096 { 4096 } else { idx }
+    let c_len = if pack_len < 0 { 0 } else if pack_len > 4096 { 4096 } else { pack_len }
+    if spec.pack_index_bounds_ok(c_idx, c_len) == 0 {
+        cu.diags.error(
+            "E_CXX26_PACK_OOB",
+            file,
+            line,
+            col,
+            f"pack index `{idx}` out of range for pack of size `{pack_len}`",
+        )
+        return false
+    }
+    true
+}
+
+/// Checks C++26 P2900R14 function `pre(...)` and `post(r: ...)` contract expressions in function scope.
+pub pure fn check_cxx26_fn_contracts(
+    inout cu CheckedUnit,
+    inout ctx CheckCtx,
+    contracts List[front.ContractSpec],
+    ret_ty Int
+) {
+    var i = 0
+    while i < len(contracts) {
+        let cs = contracts[i]
+        if cs.is_post && !cs.result_name.is_empty() {
+            ctx_push(ctx)
+            ctx_define(
+                ctx,
+                cs.result_name,
+                LocalVarInfo {
+                    type_id = ret_ty,
+                    is_const = true,
+                    has_cval = false,
+                    cval = 0,
+                    used = true,
+                    name = cs.result_name,
+                    file = cs.file,
+                    line = cs.line,
+                    col = cs.col,
+                },
+            )
+            discard check_expr(cu, ctx, cs.cond_expr)
+            ctx_pop(ctx, cu)
+        } else {
+            discard check_expr(cu, ctx, cs.cond_expr)
+        }
+        i += 1
+    }
+}
+
+/// Evaluates `std::meta::*` integer queries during Pass 2.75 `static_assert` / `eval_const_int`.
+pub pure fn try_eval_meta_const_int_call(inout cu CheckedUnit, expr_id Int) Option[Int] {
+    match cu.expr_meta_int.get(expr_id) {
+        Some(v) => { return Some(v) }
+        None => {}
+    }
+    if expr_id < 0 || expr_id >= len(cu.unit.exprs) { return None }
+    let e = cu.unit.exprs[expr_id]
+    if e.kind != front.ExprKind.Call || e.a < 0 || e.a >= len(cu.unit.exprs) { return None }
+    let ce = cu.unit.exprs[e.a]
+    if ce.kind != front.ExprKind.ScopedIdent || len(ce.scopes) == 0 { return None }
+    let is_meta = (len(ce.scopes) == 2 && ce.scopes[0] == "std" && ce.scopes[1] == "meta")
+        || (len(ce.scopes) == 1 && ce.scopes[0] == "meta")
+    if !is_meta || len(e.args) != 1 { return None }
+    let fn_nm = ce.text_val
+    let rid = eval_refl_handle(cu, e.args[0])
+    if rid < 0 || rid >= len(cu.reflections) { return None }
+    let info = cu.reflections[rid]
+    if fn_nm == "size_of" {
+        let v = info.byte_size
+        cu.expr_meta_int.set(expr_id, v)
+        return Some(v)
+    }
+    if fn_nm == "align_of" {
+        let v = info.byte_align
+        cu.expr_meta_int.set(expr_id, v)
+        return Some(v)
+    }
+    if fn_nm == "offset_of" {
+        let v = if info.kind == 2 { info.byte_offset } else { 0 }
+        cu.expr_meta_int.set(expr_id, v)
+        return Some(v)
+    }
+    if fn_nm == "member_count" {
+        var cnt = 0
+        if info.rec_id >= 0 && info.rec_id < len(cu.records) {
+            let fs = cu.records[info.rec_id].fields
+            var i = 0
+            while i < len(fs) {
+                if fs[i].name != "__vptr" && !fs[i].name.is_empty() { cnt += 1 }
+                i += 1
+            }
+        }
+        cu.expr_meta_int.set(expr_id, cnt)
+        return Some(cnt)
+    }
+    if fn_nm == "is_integral_type" {
+        let v = if info.sema_ty >= 0 && cu.is_integer(info.sema_ty)
+            && cu.type_of(info.sema_ty).kind != SemaTypeKind.Enum { 1 } else { 0 }
+        cu.expr_meta_int.set(expr_id, v)
+        return Some(v)
+    }
+    if fn_nm == "is_class_type" {
+        let st = cu.type_of(info.sema_ty)
+        let v = if st.kind == SemaTypeKind.Struct || st.kind == SemaTypeKind.Union { 1 } else { 0 }
+        cu.expr_meta_int.set(expr_id, v)
+        return Some(v)
+    }
+    if fn_nm == "type_of" {
+        let tid = if info.sema_ty >= 0 { info.sema_ty } else { cu.ty_int }
+        let t_rid = register_reflection_type(cu, tid)
+        cu.expr_meta_int.set(expr_id, t_rid)
+        return Some(t_rid)
+    }
+    None
+}
+
+/// Formats a C++11/C++26 P2573R2 deleted function diagnostic including optional `= delete("reason")`.
+pub pure fn format_deleted_diag(base_msg Text, reason Text) Text {
+    if reason.is_empty() { base_msg } else { f"{base_msg}: {reason}" }
+}
+
+/// Evaluates C++26 P2741R3 user-generated `static_assert(cond, msg_expr)` message expression.
+pub pure fn eval_static_assert_msg_text(inout cu CheckedUnit, msg Text, msg_expr Int) Text {
+    if !msg.is_empty() { return msg }
+    if msg_expr < 0 || msg_expr >= len(cu.unit.exprs) { return "" }
+    let e = cu.unit.exprs[msg_expr]
+    if e.kind == front.ExprKind.StrLit { return e.text_val }
+    match cu.expr_meta_str.get(msg_expr) {
+        Some(ms) => { return ms }
+        None => {}
+    }
+    if e.kind == front.ExprKind.CompoundLit && e.a >= 0 && e.a < len(cu.unit.exprs) {
+        let il = cu.unit.exprs[e.a]
+        if len(il.init_elems) > 0 {
+            return eval_static_assert_msg_text(cu, "", il.init_elems[0].value)
+        }
+    }
+    if e.kind == front.ExprKind.Call && e.a >= 0 && e.a < len(cu.unit.exprs) {
+        let ce = cu.unit.exprs[e.a]
+        if ce.kind == front.ExprKind.ScopedIdent {
+            let fn_nm = ce.text_val
+            if fn_nm == "identifier_of" && len(e.args) == 1 {
+                let rid = eval_refl_handle(cu, e.args[0])
+                if rid >= 0 && rid < len(cu.reflections) { return cu.reflections[rid].name }
+            }
+        }
+        // Check constexpr helper returning `const char*` / `string_view` literal
+        if ce.kind == front.ExprKind.Ident {
+            let fid = find_constexpr_fn(cu, ce.text_val, [], [])
+            if fid >= 0 && cu.funcs[fid].body_stmt >= 0 {
+                let bs = cu.unit.stmts[cu.funcs[fid].body_stmt]
+                var si = 0
+                while si < len(bs.stmts) {
+                    let st = cu.unit.stmts[bs.stmts[si]]
+                    if st.kind == front.StmtKind.Return && st.expr_a >= 0 {
+                        return eval_static_assert_msg_text(cu, "", st.expr_a)
+                    }
+                    si += 1
+                }
+            }
+        }
+    }
+    ""
+}
+
+/// C++23 P0847R7: desugars `R foo(this auto&& self, Args...)` member functions into template methods
+/// parameterized on `__this_self`, enabling zero-overhead CRTP-less mixin inheritance dispatch!
+pub pure fn try_desugar_explicit_this_method(inout cu CheckedUnit, d front.DeclNode, di Int) Bool {
+    if !d.has_explicit_this || len(d.params) == 0 || d.owner_record.is_empty() { return false }
+    if !ast_type_has_auto(cu.unit, d.params[0].type_id) { return false }
+    let orid = ensure_record_slot(cu, d.owner_record, false)
+    var nd = d
+    let tp_name = "__this_self"
+    var ntps List[front.TemplateParam] = [
+        front.TemplateParam {
+            name = tp_name,
+            is_type = true,
+            is_pack = false,
+            non_type_ty = -1,
+            default_ty = -1,
+            default_expr = -1,
+            concept_name = "",
+            concept_scopes = [],
+            concept_args = [],
+        },
+    ]
+    var i = 0
+    while i < len(d.template_params) {
+        ntps.push(d.template_params[i])
+        i += 1
+    }
+    nd.template_params = ntps
+    var nps List[front.ParamItem] = []
+    let p0 = d.params[0]
+    let rep0 = replace_auto_with_tparam(cu, p0.type_id, tp_name)
+    nps.push(front.ParamItem {
+            name = p0.name,
+            type_id = rep0,
+            default_expr = p0.default_expr,
+            is_pack = false,
+            is_explicit_this = true,
+    })
+    i = 1
+    while i < len(d.params) {
+        nps.push(d.params[i])
+        i += 1
+    }
+    nd.params = nps
+    let nd_id = cu.unit.add_decl(nd)
+    let mkey = f"{orid}:{d.name}"
+    var lst = cu.template_methods.get(mkey).unwrap_or([])
+    lst.push(nd_id)
+    cu.template_methods.set(mkey, lst)
+    discard di
+    true
+}
+
+/// Finds and instantiates a deducing-`this` or inherited template method on `target_rid` or its bases.
+pub pure fn try_instantiate_deducing_this_method(
+    inout cu CheckedUnit,
+    target_rid Int,
+    mname Text,
+    explicit_targs List[front.TemplateArg],
+    arg_tys List[Int],
+    arg_lvals List[Bool],
+    arg_xvals List[Bool],
+    file Text,
+    line Int,
+    col Int
+) Int {
+    if target_rid < 0 || target_rid >= len(cu.records) { return -1 }
+    // Walk target_rid and its direct/transitive bases looking for template methods named `mname`
+    var queue List[Int] = [target_rid]
+    var qi = 0
+    while qi < len(queue) {
+        let rid = queue[qi]
+        let tm_key = f"{rid}:{mname}"
+        if cu.template_methods.contains_key(tm_key) {
+            let decls = cu.template_methods.get(tm_key).unwrap_or([])
+            var di = 0
+            while di < len(decls) {
+                let td = cu.unit.decls[decls[di]]
+                if td.has_explicit_this && len(td.template_params) > 0 && td.template_params[0].name == "__this_self" {
+                    // Prepend `target_rid` as explicit type arg 0 (`__this_self = Derived`)!
+                    let self_ast = sema_type_to_ast_type(cu, make_record_sema_type(cu, target_rid))
+                    var all_targs List[front.TemplateArg] = [
+                        front.TemplateArg { is_type = true, type_id = self_ast, expr_id = -1 },
+                    ]
+                    var k = 0
+                    while k < len(explicit_targs) {
+                        all_targs.push(explicit_targs[k])
+                        k += 1
+                    }
+                    // Pass target_rid as arg 0 (matching forwarding ref `this __this_self&& self`)
+                    var all_atys List[Int] = [make_record_sema_type(cu, target_rid)]
+                    var all_alvs List[Bool] = [false]
+                    var all_axvs List[Bool] = [true]
+                    k = 0
+                    while k < len(arg_tys) {
+                        all_atys.push(arg_tys[k])
+                        all_alvs.push(if k < len(arg_lvals) { arg_lvals[k] } else { false })
+                        all_axvs.push(if k < len(arg_xvals) { arg_xvals[k] } else { false })
+                        k += 1
+                    }
+                    let fid = instantiate_func_template(
+                        cu,
+                        [decls[di]],
+                        target_rid,
+                        all_targs,
+                        all_atys,
+                        all_alvs,
+                        all_axvs,
+                        file,
+                        line,
+                        col,
+                    )
+                    if fid >= 0 { return fid }
+                }
+                di += 1
+            }
+        }
+        let rec = cu.records[rid]
+        var bi = 0
+        while bi < len(rec.bases) {
+            queue.push(rec.bases[bi].base_rec_id)
+            bi += 1
+        }
+        qi += 1
+    }
+    -1
+}
+
+/// Evaluates compile-time field values for C++26 P2686R5 `constexpr auto [a, b] = ...;` structured bindings.
+pub pure fn eval_constexpr_struct_bind_elem(
+    inout cu CheckedUnit,
+    init_expr Int,
+    elem_idx Int,
+    local_consts collections.Map[Text, Int]
+) Option[Int] {
+    if init_expr < 0 || init_expr >= len(cu.unit.exprs) { return None }
+    let e = cu.unit.exprs[init_expr]
+    if e.kind == front.ExprKind.InitList {
+        if elem_idx >= 0 && elem_idx < len(e.init_elems) {
+            return eval_const_int(cu, e.init_elems[elem_idx].value, local_consts)
+        }
+        return None
+    }
+    if e.kind == front.ExprKind.CompoundLit && e.a >= 0 {
+        return eval_constexpr_struct_bind_elem(cu, e.a, elem_idx, local_consts)
+    }
+    if e.kind == front.ExprKind.Ident {
+        match cu.local_constexpr_inits.get(e.text_val) {
+            Some(li) => { return eval_constexpr_struct_bind_elem(cu, li, elem_idx, local_consts) }
+            None => {}
+        }
+        match cu.global_by_name.get(e.text_val) {
+            Some(gid) => {
+                let g = cu.globals[gid]
+                if g.init_expr >= 0 {
+                    return eval_constexpr_struct_bind_elem(cu, g.init_expr, elem_idx, local_consts)
+                }
+            }
+            None => {}
+        }
+    }
+    None
+}
+
+/// Fallback template operator overload resolution (supports C++20/26 pipe adaptors `s | ex::then(f)`, etc.).
+pub pure fn try_resolve_template_binary_op(
+    inout cu CheckedUnit,
+    op_name Text,
+    lhs_ty Int,
+    rhs_ty Int,
+    lhs_lv Bool,
+    rhs_lv Bool,
+    rhs_xv Bool,
+    file Text,
+    line Int,
+    col Int
+) (Int, Bool) {
+    let lt = cu.type_of(cu.strip_ref(lhs_ty))
+    if lt.rec_id >= 0 {
+        let tm_key = f"{lt.rec_id}:{op_name}"
+        if cu.template_methods.contains_key(tm_key) {
+            let mfid = instantiate_func_template(
+                cu,
+                cu.template_methods.get(tm_key).unwrap_or([]),
+                lt.rec_id,
+                [],
+                [rhs_ty],
+                [rhs_lv],
+                [rhs_xv],
+                file,
+                line,
+                col,
+            )
+            if mfid >= 0 { return (mfid, true) }
+        }
+    }
+    var tpl_cands List[Int] = cu.template_funcs.get(op_name).unwrap_or([])
+    append_adl_tpl_fns(cu, op_name, [lhs_ty, rhs_ty], tpl_cands)
+    if len(tpl_cands) > 0 {
+        let ffid = instantiate_func_template(
+            cu,
+            tpl_cands,
+            -1,
+            [],
+            [lhs_ty, rhs_ty],
+            [lhs_lv, rhs_lv],
+            [false, rhs_xv],
+            file,
+            line,
+            col,
+        )
+        if ffid >= 0 { return (ffid, false) }
+    }
+    (-1, false)
+}
+
+/// Checks if record type `param_rec_id` has a viable 1-arg converting constructor from `raw_at_id`
+/// (e.g. `const char*` -> `std::string` when passing string literal to `const std::string&`).
+pub pure fn rank_converting_ctor_conv(
+    cu CheckedUnit,
+    param_rec_id Int,
+    raw_at_id Int,
+    arg_is_lval Bool,
+    arg_is_xval Bool
+) Int {
+    if param_rec_id < 0 || param_rec_id >= len(cu.records) { return -1 }
+    let rec = cu.records[param_rec_id]
+    var ci = 0
+    while ci < len(rec.ctor_ids) {
+        let cf = cu.funcs[rec.ctor_ids[ci]]
+        if !cf.is_deleted && len(cf.param_types) == 2 {
+            let p1 = cf.param_types[1]
+            let p1t = cu.type_of(cu.strip_ref(p1))
+            if p1t.rec_id != param_rec_id {
+                let r = rank_arg_conversion(cu, p1, raw_at_id, arg_is_lval, arg_is_xval)
+                if r >= 0 && r <= 3 { return 4 }
+            }
+        }
+        ci += 1
+    }
+    -1
+}

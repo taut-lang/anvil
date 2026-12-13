@@ -451,12 +451,10 @@ pure fn parse_postfix_tail(inout p Parser, base_in Int) Int {
     while true {
         let t = p_peek(p)
         if p_match(p, TokKind.LBracket) {
-            let idx = parse_expr(p)
-            discard p_expect(p, TokKind.RBracket, "`]`")
-            var e = make_empty_expr(ExprKind.Index, t.file, t.line, t.col)
-            e.a = cur
-            e.b = idx
-            cur = p.unit.add_expr(e)
+            cur = parse_cxx_subscript_expr(p, cur, t)
+        } else if p.opts.is_cxx && p_check(p, TokKind.Ellipsis) && p_peek_at(p, 1).kind == TokKind.LBracket {
+            let pki = try_parse_cxx26_expr_pack_index(p, cur)
+            if pki >= 0 { cur = pki } else { break }
         } else if p.opts.is_cxx && p_check(p, TokKind.Lt) && looks_like_template_call_args(p) {
             let targs = parse_template_arg_list(p)
             if p_match(p, TokKind.LParen) {
@@ -500,6 +498,10 @@ pure fn parse_postfix_tail(inout p Parser, base_in Int) Int {
         } else if p_check(p, TokKind.Dot) || p_check(p, TokKind.Arrow) {
             let op_t = p_advance(p)
             if p.opts.is_cxx { discard p_match(p, TokKind.KwTemplate) }
+            if looks_like_cxx26_splice(p) {
+                cur = parse_cxx26_splice_expr(p, cur, op_t.text)
+                continue
+            }
             var mname = ""
             var scs List[Text] = []
             if p.opts.is_cxx && p_match(p, TokKind.Tilde) {
@@ -609,7 +611,14 @@ pure fn parse_primary_expr(inout p Parser) Int {
             ge.gen_assocs = assocs
             p.unit.add_expr(ge)
         }
+        TokKind.CaretCaret if p.opts.is_cxx => parse_cxx26_reflect_expr(p)
+        TokKind.LBracket if looks_like_cxx26_splice(p) => parse_cxx26_splice_expr(p, -1, "")
         TokKind.LBracket if p.opts.is_cxx => parse_cxx_lambda(p)
+        TokKind.KwAuto if p.opts.is_cxx
+            && (p_peek_at(p, 1).kind == TokKind.LParen || p_peek_at(p, 1).kind == TokKind.LBrace) => {
+            discard p_advance(p)
+            parse_cxx23_auto_decay_copy(p, t)
+        }
         TokKind.KwRequires if p.opts.is_cxx => {
             discard p_advance(p)
             parse_cxx20_requires_expr(p, t)
@@ -814,7 +823,10 @@ pure fn parse_primary_expr(inout p Parser) Int {
             }
             // C++ scoped identifier `ns::inner::name` (and `std::pair<int, int>(1, 2)`)
             if p.opts.is_cxx && p_check(p, TokKind.ColonColon) {
-                var scs List[Text] = [t.text]
+                var scs List[Text] = match p.ns_aliases.get(t.text) {
+                    Some(aliased) => aliased
+                    None => [t.text]
+                }
                 while p_match(p, TokKind.ColonColon) {
                     if p_check(p, TokKind.Ident) {
                         scs.push(p_advance(p).text)

@@ -41,7 +41,9 @@ pub record EncodedFn {
     ret_width        Int
     ret_signed       Bool
     decls            List[Text]
+    pre_cond         Text
     ub_obligations   List[UbObligation]
+    post_obligations List[UbObligation]
     ret_term         Text
     ret_flag         Text
 }
@@ -51,7 +53,9 @@ record EncCtx {
     wrapv           Bool
     sym_counter     Int
     decls           List[Text]
+    pre_cond        Text
     ub_obligations  List[UbObligation]
+    post_obligations List[UbObligation]
     env             collections.Map[Text, BvVal]
     ret_flag        Text
     ret_val         BvVal
@@ -233,6 +237,7 @@ pure fn encode_expr_u(
             BvVal { term = bv_const(e.int_val, w), width = w, is_signed = signed }
         }
         front.ExprKind.BoolLit => BvVal { term = bv_const(e.int_val, 32), width = 32, is_signed = true }
+        front.ExprKind.AutoDecayCopy => encode_expr_u(ec, u, e.a, path_cond, is_contract)
         front.ExprKind.Ident => {
             match ec.env.get(e.text_val) {
                 Some(v) => v
@@ -601,6 +606,38 @@ pure fn encode_stmt(inout ec EncCtx, sid Int, path_cond Text) {
     let u = ec.cu.unit
     match s.kind {
         front.StmtKind.Empty | front.StmtKind.StaticAssert => {}
+        front.StmtKind.Assume => {
+            if s.expr_a >= 0 {
+                let av = encode_expr_u(ec, u, s.expr_a, path_cond, true)
+                let ab = enc_fresh_bool(ec, "asm", bv_to_bool(av))
+                let active = and_cond(path_cond, f"(not {ec.ret_flag})")
+                ec.pre_cond = and_cond(ec.pre_cond, f"(=> {active} {ab})")
+            }
+        }
+        front.StmtKind.ContractAssert => {
+            if s.expr_a >= 0 {
+                let cv = encode_expr_u(ec, u, s.expr_a, path_cond, true)
+                let cb = enc_fresh_bool(ec, "ca", bv_to_bool(cv))
+                add_ub(
+                    ec,
+                    "contract_violation",
+                    "contract_assert",
+                    path_cond,
+                    f"(not {cb})",
+                    s.file,
+                    s.line,
+                    s.col,
+                    "C++26 `contract_assert` violation",
+                )
+            }
+        }
+        front.StmtKind.IfConsteval => {
+            if s.is_const_bind {
+                if s.stmt_a >= 0 { encode_stmt(ec, s.stmt_a, path_cond) }
+            } else {
+                if s.stmt_b >= 0 { encode_stmt(ec, s.stmt_b, path_cond) }
+            }
+        }
         front.StmtKind.Expr => {
             discard encode_expr_u(ec, u, s.expr_a, path_cond, false)
         }
@@ -722,7 +759,9 @@ pub pure fn encode_c_function(cu sema.CheckedUnit, sf sema.SemaFunc) EncodedFn {
         wrapv = cu.opts.wrapv,
         sym_counter = 0,
         decls = [],
+        pre_cond = "true",
         ub_obligations = [],
+        post_obligations = [],
         env = collections.Map[Text, BvVal].new(),
         ret_flag = "false",
         ret_val = BvVal { term = bv_const(0, r_w), width = r_w, is_signed = r_s },
@@ -755,11 +794,52 @@ pub pure fn encode_c_function(cu sema.CheckedUnit, sf sema.SemaFunc) EncodedFn {
         pi += 1
     }
 
+    // Encode C++26 P2900R14 `pre(...)` assumptions before body encoding!
+    if ec.supported && len(sf.contracts) > 0 {
+        var ci = 0
+        while ci < len(sf.contracts) && ec.supported {
+            let cs = sf.contracts[ci]
+            if !cs.is_post && cs.cond_expr >= 0 {
+                let pv = encode_expr_u(ec, cu.unit, cs.cond_expr, "true", true)
+                let pb = enc_fresh_bool(ec, "pre", bv_to_bool(pv))
+                ec.pre_cond = and_cond(ec.pre_cond, pb)
+            }
+            ci += 1
+        }
+    }
+
     if ec.supported {
         encode_stmt(ec, sf.body_stmt, "true")
     }
     if ec.supported {
         ec.decls.push(f"(define-fun p_result () (_ BitVec {r_w}) {ec.ret_val.term})")
+    }
+    // Encode C++26 P2900R14 `post(r: ...)` obligations against `p_result`!
+    if ec.supported && len(sf.contracts) > 0 {
+        var ci = 0
+        while ci < len(sf.contracts) && ec.supported {
+            let cs = sf.contracts[ci]
+            if cs.is_post && cs.cond_expr >= 0 {
+                let saved_env = clone_env(ec.env)
+                if !cs.result_name.is_empty() {
+                    ec.env.set(cs.result_name, BvVal { term = "p_result", width = r_w, is_signed = r_s })
+                }
+                let qv = encode_expr_u(ec, cu.unit, cs.cond_expr, "true", true)
+                let qb = enc_fresh_bool(ec, "post", bv_to_bool(qv))
+                ec.env = saved_env
+                ec.post_obligations.push(UbObligation {
+                        kind = "contract_violation",
+                        op = "post",
+                        path_cond = "true",
+                        ub_cond = f"(not {qb})",
+                        file = cs.file,
+                        line = cs.line,
+                        col = cs.col,
+                        desc = "C++26 `post(...)` contract violation",
+                })
+            }
+            ci += 1
+        }
     }
 
     EncodedFn {
@@ -773,7 +853,9 @@ pub pure fn encode_c_function(cu sema.CheckedUnit, sf sema.SemaFunc) EncodedFn {
         ret_width = r_w,
         ret_signed = r_s,
         decls = ec.decls,
+        pre_cond = ec.pre_cond,
         ub_obligations = ec.ub_obligations,
+        post_obligations = ec.post_obligations,
         ret_term = "p_result",
         ret_flag = ec.ret_flag,
     }
@@ -794,7 +876,9 @@ pub pure fn encode_contract_expr(
         wrapv = true, // contracts evaluate mathematical bitvector semantics without generating UB alerts
         sym_counter = 9000,
         decls = [],
+        pre_cond = "true",
         ub_obligations = [],
+        post_obligations = [],
         env = collections.Map[Text, BvVal].new(),
         ret_flag = "false",
         ret_val = BvVal { term = "p_result", width = ef.ret_width, is_signed = ef.ret_signed },

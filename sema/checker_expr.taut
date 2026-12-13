@@ -100,6 +100,15 @@ pure fn int_lit_type(cu CheckedUnit, e front.ExprNode) Int {
     if e.int_suf == 8 && cu.opts.cxx_char8_t {
         return cu.ty_char8
     }
+    if e.int_suf == front.INT_SUF_SIZE {
+        return if e.is_unsigned {
+            size_t_sema_type(cu)
+        } else if cu.opts.target.size_t_size == 8 {
+            if cu.opts.target.long_size == 8 { cu.ty_long } else { cu.ty_llong }
+        } else {
+            cu.ty_int
+        }
+    }
     if e.int_suf == front.INT_SUF_LLONG {
         return if e.is_unsigned { cu.ty_ullong } else { cu.ty_llong }
     }
@@ -170,7 +179,7 @@ pub pure fn is_lvalue_expr(cu CheckedUnit, eid Int) Bool {
         front.ExprKind.Ident => !cu.enumerator_vals.contains_key(e.text_val)
             || cu.global_by_name.contains_key(e.text_val)
         front.ExprKind.ScopedIdent => !cu.enumerator_vals.contains_key(join_scopes(e.scopes, e.text_val))
-        front.ExprKind.Member | front.ExprKind.Index => true
+        front.ExprKind.Member | front.ExprKind.Index | front.ExprKind.SpliceExpr | front.ExprKind.PackIndexExpr => true
         front.ExprKind.Binary => (e.op == ".*" || e.op == "->*")
             && cu.type_of(cu.expr_types[eid]).kind != SemaTypeKind.Func
         front.ExprKind.Unary => e.op == "*" || e.op == "++pre" || e.op == "--pre"
@@ -587,7 +596,7 @@ pure fn check_expr(inout cu CheckedUnit, inout ctx CheckCtx, expr_id Int) Int {
             }
             if cu.opts.is_cxx && (cu.is_aggregate(lt_raw) || cu.is_aggregate(rt_raw)) {
                 let op_nm = f"operator{e.op}"
-                let (op_fid, is_mem) = resolve_operator_overload(
+                let (op_fid0, is_mem0) = resolve_operator_overload(
                     cu,
                     op_nm,
                     lt_raw,
@@ -597,6 +606,13 @@ pure fn check_expr(inout cu CheckedUnit, inout ctx CheckCtx, expr_id Int) Int {
                     is_xvalue_expr(cu, e.b),
                     false,
                 )
+                let (op_fid, is_mem) = if op_fid0 >= 0 {
+                    (op_fid0, is_mem0)
+                } else {
+                    try_resolve_template_binary_op(
+                        cu, op_nm, lt_raw, rt_raw, is_lvalue_expr(cu, e.a), is_lvalue_expr(cu, e.b), is_xvalue_expr(cu, e.b), e.file, e.line, e.col
+                    )
+                }
                 if op_fid >= 0 {
                     if cu.funcs[op_fid].is_deleted {
                         cu.diags.error(
@@ -696,6 +712,28 @@ pure fn check_expr(inout cu CheckedUnit, inout ctx CheckCtx, expr_id Int) Int {
         }
         front.ExprKind.Index => {
             let bt_raw = cu.strip_ref(check_expr(cu, ctx, e.a))
+            if cu.opts.is_cxx && cu.is_aggregate(bt_raw) && len(e.args) >= 2 {
+                var iatys List[Int] = []
+                var ialvs List[Bool] = []
+                var iaxvs List[Bool] = []
+                var k = 0
+                while k < len(e.args) {
+                    iatys.push(check_expr(cu, ctx, e.args[k]))
+                    ialvs.push(is_lvalue_expr(cu, e.args[k]))
+                    iaxvs.push(is_xvalue_expr(cu, e.args[k]))
+                    k += 1
+                }
+                let rid = cu.type_of(bt_raw).rec_id
+                let mcands = collect_method_candidates(cu, rid, "operator[]")
+                let (bfid, _) = resolve_overload(cu, mcands, iatys, ialvs, iaxvs, cu.type_of(bt_raw).is_const)
+                if bfid >= 0 {
+                    cu.call_target_fn[expr_id] = bfid
+                    cu.expr_is_member_op.set(expr_id, !cu.funcs[bfid].is_static)
+                    let rty = cu.funcs[bfid].ret_type
+                    cu.expr_types[expr_id] = rty
+                    return rty
+                }
+            }
             let it_raw = cu.strip_ref(check_expr(cu, ctx, e.b))
             if cu.opts.is_cxx && cu.is_aggregate(bt_raw) {
                 let (op_fid, is_mem) = resolve_operator_overload(
@@ -710,7 +748,7 @@ pure fn check_expr(inout cu CheckedUnit, inout ctx CheckCtx, expr_id Int) Int {
                 )
                 if op_fid >= 0 {
                     cu.call_target_fn[expr_id] = op_fid
-                    cu.expr_is_member_op.set(expr_id, is_mem)
+                    cu.expr_is_member_op.set(expr_id, is_mem && !cu.funcs[op_fid].is_static)
                     let rty = cu.funcs[op_fid].ret_type
                     cu.expr_types[expr_id] = rty
                     return rty
@@ -868,6 +906,20 @@ pure fn check_expr(inout cu CheckedUnit, inout ctx CheckCtx, expr_id Int) Int {
                             e.col,
                         )
                     }
+                    if resolved_fid < 0 {
+                        resolved_fid = try_instantiate_deducing_this_method(
+                            cu,
+                            target_rid,
+                            mname,
+                            e.template_args,
+                            arg_tys,
+                            arg_lvals,
+                            arg_xvals,
+                            e.file,
+                            e.line,
+                            e.col,
+                        )
+                    }
                     if resolved_fid >= 0 {
                         let rf = cu.funcs[resolved_fid]
                         if rf.is_deleted {
@@ -876,7 +928,7 @@ pure fn check_expr(inout cu CheckedUnit, inout ctx CheckCtx, expr_id Int) Int {
                                 e.file,
                                 e.line,
                                 e.col,
-                                f"call to deleted member function `{mname}`"
+                                format_deleted_diag(f"call to deleted member function `{mname}`", rf.delete_reason),
                             )
                         }
                         cu.call_target_fn[expr_id] = resolved_fid
@@ -966,7 +1018,7 @@ pure fn check_expr(inout cu CheckedUnit, inout ctx CheckCtx, expr_id Int) Int {
                                 e.file,
                                 e.line,
                                 e.col,
-                                f"call to deleted function `{ce.text_val}`"
+                                format_deleted_diag(f"call to deleted function `{ce.text_val}`", rf.delete_reason),
                             )
                         }
                         cu.call_target_fn[expr_id] = resolved_f
@@ -1028,6 +1080,14 @@ pure fn check_expr(inout cu CheckedUnit, inout ctx CheckCtx, expr_id Int) Int {
                     }
                 }
                 var resolved_f = -1
+                // C++26 P2996R13 `std::meta::*` compile-time reflection metafunctions
+                match try_check_meta_query_call(cu, ctx, expr_id, ce.text_val, ce.scopes, e.args) {
+                    Some(mty) => {
+                        cu.expr_types[expr_id] = mty
+                        return mty
+                    }
+                    None => {}
+                }
                 // Special fast-path for `std::move(x)` -> always returns `T&&` xvalue!
                 if ce.text_val == "move" && len(ce.scopes) == 1 && ce.scopes[0] == "std" && len(arg_tys) == 1 {
                     let rref_ty = cu.make_ref(cu.strip_ref(arg_tys[0]), true)
@@ -1092,7 +1152,13 @@ pure fn check_expr(inout cu CheckedUnit, inout ctx CheckCtx, expr_id Int) Int {
                 if resolved_f >= 0 {
                     let rf = cu.funcs[resolved_f]
                     if rf.is_deleted {
-                        cu.diags.error("E_CXX_DELETED_FN", e.file, e.line, e.col, f"call to deleted function `{qn}`")
+                        cu.diags.error(
+                            "E_CXX_DELETED_FN",
+                            e.file,
+                            e.line,
+                            e.col,
+                            format_deleted_diag(f"call to deleted function `{qn}`", rf.delete_reason),
+                        )
                     }
                     cu.call_target_fn[expr_id] = resolved_f
                     discard check_consteval_call(cu, ctx, expr_id, resolved_f, e.file, e.line, e.col)
@@ -1131,7 +1197,7 @@ pure fn check_expr(inout cu CheckedUnit, inout ctx CheckCtx, expr_id Int) Int {
                 }
                 if op_fid >= 0 {
                     cu.call_target_fn[expr_id] = op_fid
-                    cu.expr_is_member_op.set(expr_id, true)
+                    cu.expr_is_member_op.set(expr_id, !cu.funcs[op_fid].is_static)
                     let rty = cu.funcs[op_fid].ret_type
                     cu.expr_types[expr_id] = rty
                     return rty
@@ -1347,6 +1413,30 @@ pure fn check_expr(inout cu CheckedUnit, inout ctx CheckCtx, expr_id Int) Int {
             cu.trait_const_vals.set(expr_id, tv)
             cu.ty_bool
         }
+        front.ExprKind.AutoDecayCopy => {
+            let it = check_expr(cu, ctx, e.a)
+            cu.decay_type(cu.strip_ref(it))
+        }
+        front.ExprKind.PackIndexExpr => {
+            let idx = eval_const_int(cu, e.a, ctx_local_consts(ctx)).unwrap_or(-1)
+            match cu.struct_bind_pack_tys.get(e.text_val) {
+                Some(ptys) => {
+                    if verify_cxx26_pack_index(cu, idx, len(ptys), e.file, e.line, e.col) && idx >= 0
+                        && idx < len(ptys) {
+                        ptys[idx]
+                    } else {
+                        cu.ty_int
+                    }
+                }
+                None => cu.ty_int
+            }
+        }
+        front.ExprKind.Reflect => {
+            discard eval_refl_handle(cu, expr_id)
+            cu.ty_ullong
+        }
+        front.ExprKind.SpliceExpr => check_cxx26_splice_expr(cu, ctx, expr_id)
+        front.ExprKind.MetaQuery => cu.ty_ullong
     }
     cu.expr_types[expr_id] = ty
     ty

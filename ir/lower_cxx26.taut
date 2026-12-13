@@ -1,0 +1,582 @@
+// ir/lower_cxx26.taut — ISO C++23 & ISO C++26 IR Lowering
+//
+// Lowers:
+//   - C++23 `[[assume(expr)]]` -> Kova KIR `assume %cond` (`IrOp.Assume`)
+//   - C++23 `if consteval` / `if !consteval` runtime branch selection
+//   - C++23 multidimensional `operator[](i, j, ...)` & `static operator[]`
+//   - C++23 `auto(x)` / `auto{x}` decay-copy temporaries
+//   - C++26 P2900R14 `pre(...)` / `post(r: ...)` / `contract_assert(...)`
+//     (honoring `spec.contract_semantic_traps(opts.contract_semantic)`:
+//      ignore / observe / enforce / quick_enforce -> trap + `IrOp.Assume`)
+//   - C++26 P2996R13 Static Reflection (`^^T`, `std::meta::*`, `[: r :]` member/fn splices)
+//   - C++26 P1306R5 `template for` compile-time unrolled expansion blocks
+//   - C++26 P2662R3 / P1061R10 structured binding pack indexing `rest...[I]` & pack fold
+
+import std.collections
+import spec
+import front
+import sema
+
+/// Conservative purity check for C++23 `[[assume(expr)]]` so expressions with side effects
+/// are never evaluated at runtime (ISO C++23 [dcl.attr.assume]).
+pure fn assume_expr_is_pure(unit front.AstUnit, expr_id Int, depth Int) Bool {
+    if depth > 24 || expr_id < 0 || expr_id >= len(unit.exprs) { return false }
+    let e = unit.exprs[expr_id]
+    match e.kind {
+        front.ExprKind.IntLit | front.ExprKind.FloatLit | front.ExprKind.BoolLit
+            | front.ExprKind.NullPtr | front.ExprKind.Ident | front.ExprKind.ScopedIdent
+            | front.ExprKind.SizeofType | front.ExprKind.AlignofType
+            | front.ExprKind.Offsetof | front.ExprKind.TypeTrait => true
+        front.ExprKind.Unary => {
+            if e.op == "++pre" || e.op == "--pre" || e.op == "++post" || e.op == "--post" {
+                return false
+            }
+            assume_expr_is_pure(unit, e.a, depth + 1)
+        }
+        front.ExprKind.Binary => {
+            assume_expr_is_pure(unit, e.a, depth + 1) && assume_expr_is_pure(unit, e.b, depth + 1)
+        }
+        front.ExprKind.Cond => {
+            assume_expr_is_pure(unit, e.a, depth + 1)
+                && (e.b < 0 || assume_expr_is_pure(unit, e.b, depth + 1))
+                && assume_expr_is_pure(unit, e.c, depth + 1)
+        }
+        front.ExprKind.Cast | front.ExprKind.Member | front.ExprKind.AutoDecayCopy => {
+            assume_expr_is_pure(unit, e.a, depth + 1)
+        }
+        front.ExprKind.Index => {
+            assume_expr_is_pure(unit, e.a, depth + 1) && assume_expr_is_pure(unit, e.b, depth + 1)
+        }
+        _ => false
+    }
+}
+
+/// Lowers C++23 `[[assume(expr)]]` into `IrOp.Assume` when side-effect-free.
+pub pure fn lower_cxx23_assume_stmt(inout lc LowerCtx, cond_expr Int) {
+    if cond_expr < 0 || !assume_expr_is_pure(lc.cu.unit, cond_expr, 0) { return }
+    let (cv, ct) = lower_expr(lc, cond_expr)
+    let cond = lower_to_bool_i64(lc, cv, ct)
+    var ins = make_ir_inst(0, IrOp.Assume, IrTy.Void)
+    ins.a0 = cond
+    discard lc_emit(lc, ins)
+}
+
+/// Lowers C++23 `if consteval` / `if !consteval` at runtime (outside constant evaluation).
+pub pure fn lower_cxx23_if_consteval(inout lc LowerCtx, s front.StmtNode) {
+    if s.is_const_bind {
+        // `if !consteval { stmt_a } else { stmt_b }` -> runtime takes `stmt_a`!
+        if s.stmt_a >= 0 { lower_stmt(lc, s.stmt_a) }
+    } else {
+        // `if consteval { stmt_a } else { stmt_b }` -> runtime takes `stmt_b`!
+        if s.stmt_b >= 0 { lower_stmt(lc, s.stmt_b) }
+    }
+}
+
+/// Lowers a single C++26 P2900R14 contract check (`pre`, `post`, `contract_assert`).
+pub pure fn lower_cxx26_contract_check(
+    inout lc LowerCtx,
+    cond_expr Int,
+    is_post Bool,
+    res_name Text,
+    res_val Int,
+    res_ty Int
+) {
+    if !lc.cu.opts.cxx_contracts || cond_expr < 0 { return }
+    let raw_mode = lc.cu.opts.contract_semantic
+    let mode = if raw_mode < 0 { 0 } else if raw_mode > 3 { 3 } else { raw_mode }
+    if mode == 0 { return }
+
+    let bound_res = is_post && !res_name.is_empty() && res_val >= 0
+    if bound_res {
+        lc_push_scope(lc)
+        let rt = lc.cu.type_of(res_ty)
+        let rsz = if rt.size > 0 { rt.size } else { 8 }
+        let ral = if rt.align > 0 { rt.align } else { 8 }
+        let rslot = lc_alloca(lc, rsz, ral)
+        lc_store_ty(lc, rslot, res_val, res_ty, res_ty)
+        lc_define_local(
+            lc,
+            res_name,
+            LocalSlot {
+                addr_val = rslot,
+                type_id = res_ty,
+                is_static = false,
+                is_vla = false,
+                vla_size_val = -1,
+                sym_name = "",
+            },
+        )
+    }
+
+    let (cv, ct) = lower_expr(lc, cond_expr)
+    let cond = lower_to_bool_i64(lc, cv, ct)
+
+    if bound_res {
+        lc_pop_scope(lc)
+    }
+
+    let ok_bb = lc.cur_f.add_block()
+    let fail_bb = lc.cur_f.add_block()
+    lc_br(lc, cond, ok_bb, fail_bb)
+
+    lc.cur_bb = fail_bb
+    if spec.contract_semantic_traps(mode) != 0 {
+        var tr = make_ir_inst(0, IrOp.Trap, IrTy.Void)
+        tr.int_val = 99
+        discard lc_emit(lc, tr)
+    } else {
+        // `observe` semantic: log violation if hosted, then continue!
+        if !lc.cu.opts.freestanding {
+            lc.uses_stdio = true
+            ensure_puts_extern(lc)
+            let sym = lc_intern_str(lc, "[anvil:contract] violation observed")
+            let msg_ptr = lc_sym_addr(lc, sym)
+            var pc = make_ir_inst(0, IrOp.Call, IrTy.I64)
+            pc.sym_name = "puts"
+            pc.args = [msg_ptr]
+            pc.arg_tys = [IrTy.Ptr]
+            pc.ret_tys = [IrTy.I32]
+            discard lc_emit(lc, pc)
+        }
+        lc_jmp(lc, ok_bb)
+    }
+
+    lc.cur_bb = ok_bb
+    if spec.contract_semantic_traps(mode) != 0 {
+        // After passing an enforcing contract check, inform Kova optimizer via `assume`!
+        var as_ins = make_ir_inst(0, IrOp.Assume, IrTy.Void)
+        as_ins.a0 = cond
+        discard lc_emit(lc, as_ins)
+    }
+}
+
+pure fn ensure_puts_extern(inout lc LowerCtx) {
+    ensure_eh_extern(lc, "puts", [IrTy.Ptr], [IrTy.I32])
+}
+
+/// Lowers all `pre(...)` contract assertions at function entry.
+pub pure fn lower_cxx26_entry_pre_contracts(inout lc LowerCtx, sf sema.SemaFunc) {
+    if len(sf.contracts) == 0 { return }
+    var i = 0
+    while i < len(sf.contracts) {
+        let cs = sf.contracts[i]
+        if !cs.is_post {
+            lower_cxx26_contract_check(lc, cs.cond_expr, false, "", -1, lc.cu.ty_void)
+        }
+        i += 1
+    }
+}
+
+/// Lowers all `post(r: ...)` contract assertions before function return.
+pub pure fn lower_cxx26_return_post_contracts(inout lc LowerCtx, sf sema.SemaFunc, rvals List[Int]) {
+    if len(sf.contracts) == 0 { return }
+    let res_val = if len(rvals) > 0 {
+        rvals[0]
+    } else if lc.cur_sret_val >= 0 {
+        lc.cur_sret_val
+    } else {
+        -1
+    }
+    var i = 0
+    while i < len(sf.contracts) {
+        let cs = sf.contracts[i]
+        if cs.is_post {
+            lower_cxx26_contract_check(lc, cs.cond_expr, true, cs.result_name, res_val, sf.ret_type)
+        }
+        i += 1
+    }
+}
+
+/// Lowers C++26 P1306R5 `template for` expanded statements in sequence.
+pub pure fn lower_cxx26_template_for(inout lc LowerCtx, stmt_id Int) {
+    match lc.cu.template_for_expanded.get(stmt_id) {
+        Some(st_ids) => {
+            var i = 0
+            while i < len(st_ids) {
+                lower_stmt(lc, st_ids[i])
+                i += 1
+            }
+        }
+        None => {}
+    }
+}
+
+/// Lowers C++26 `std::meta::*` compile-time calls (`identifier_of`, `size_of`, `align_of`, `offset_of`, ...).
+pub pure fn try_lower_cxx26_meta_call(inout lc LowerCtx, expr_id Int, ty_id Int) Option[(Int, Int)] {
+    match lc.cu.expr_meta_str.get(expr_id) {
+        Some(ms) => {
+            let sym = lc_intern_str(lc, ms)
+            return Some((lc_sym_addr(lc, sym), lc.cu.ty_char_ptr))
+        }
+        None => {}
+    }
+    match lc.cu.expr_meta_int.get(expr_id) {
+        Some(mv) => { return Some((lc_const_i64(lc, mv), ty_id)) }
+        None => {}
+    }
+    match lc.cu.expr_reflect_id.get(expr_id) {
+        Some(rid) => { return Some((lc_const_i64(lc, rid), ty_id)) }
+        None => {}
+    }
+    None
+}
+
+/// Computes the memory address of a C++26 member splice lvalue `obj.[: m :]` / `ptr->[: m :]`.
+pub pure fn lower_cxx26_splice_lval_addr(inout lc LowerCtx, expr_id Int) Int {
+    let e = lc.cu.unit.exprs[expr_id]
+    match lc.cu.splice_field_info.get(expr_id) {
+        Some((rec_id, fidx)) => {
+            if rec_id >= 0 && rec_id < len(lc.cu.records) && fidx >= 0 && fidx < len(lc.cu.records[rec_id].fields) {
+                let fl = lc.cu.records[rec_id].fields[fidx]
+                let base_addr = if e.op == "->" {
+                    let (pv, _) = lower_expr(lc, e.a)
+                    pv
+                } else if sema.is_lvalue_expr(lc.cu, e.a) {
+                    lower_lval_addr(lc, e.a)
+                } else {
+                    let (pv, _) = lower_expr(lc, e.a)
+                    pv
+                }
+                let f_addr = lc_ptr_add_imm(lc, base_addr, fl.byte_offset)
+                if lc.cu.is_ref(fl.type_id) {
+                    return lc_load_ty(lc, f_addr, lc.cu.ty_void_ptr)
+                }
+                return f_addr
+            }
+        }
+        None => {}
+    }
+    lc_const_i64(lc, 0)
+}
+
+/// Computes the memory address of a C++26 structured binding pack element `rest...[I]`.
+pub pure fn lower_cxx26_pack_index_lval_addr(inout lc LowerCtx, expr_id Int) Int {
+    let e = lc.cu.unit.exprs[expr_id]
+    match lc.cu.struct_bind_packs.get(e.text_val) {
+        Some(names) => {
+            let idx = sema.eval_const_int(lc.cu, e.a, collections.Map[Text, Int].new()).unwrap_or(-1)
+            if idx >= 0 && idx < len(names) {
+                match lc_lookup_local(lc, names[idx]) {
+                    Some(sl) => {
+                        if lc.cu.is_ref(sl.type_id) {
+                            return lc_load_ty(lc, sl.addr_val, lc.cu.ty_void_ptr)
+                        }
+                        return sl.addr_val
+                    }
+                    None => {}
+                }
+            }
+        }
+        None => {}
+    }
+    lc_const_i64(lc, 0)
+}
+
+/// Lowers C++23/C++26 expressions (`AutoDecayCopy`, `Reflect`, `SpliceExpr`, `PackIndexExpr`, `MetaQuery`).
+pub pure fn lower_cxx26_expr(inout lc LowerCtx, expr_id Int, e front.ExprNode, ty_id Int) (Int, Int) {
+    match e.kind {
+        front.ExprKind.AutoDecayCopy => {
+            let (raw_v, raw_t) = lower_expr(lc, e.a)
+            let stripped = lc.cu.strip_ref(raw_t)
+            if lc.cu.is_aggregate(stripped) {
+                let st = lc.cu.type_of(stripped)
+                let tmp = lc_alloca(lc, if st.size > 0 { st.size } else { 8 }, if st.align > 0 { st.align } else { 8 })
+                var mc = make_ir_inst(0, IrOp.Memcpy, IrTy.Void)
+                mc.a0 = tmp; mc.a1 = raw_v; mc.int_val = st.size
+                discard lc_emit(lc, mc)
+                return (tmp, stripped)
+            }
+            if lc.cu.is_ref(raw_t) {
+                return lower_deref_scalar_ref(lc, raw_v, raw_t)
+            }
+            (lower_coerce(lc, raw_v, raw_t, ty_id), ty_id)
+        }
+        front.ExprKind.Reflect => {
+            (lc_const_i64(lc, lc.cu.expr_reflect_id.get(expr_id).unwrap_or(0)), ty_id)
+        }
+        front.ExprKind.SpliceExpr => {
+            match lc.cu.splice_field_info.get(expr_id) {
+                Some((rec_id, fidx)) => {
+                    if rec_id >= 0 && rec_id < len(lc.cu.records) && fidx >= 0
+                        && fidx < len(lc.cu.records[rec_id].fields) {
+                        let fty = lc.cu.records[rec_id].fields[fidx].type_id
+                        let addr = lower_cxx26_splice_lval_addr(lc, expr_id)
+                        let t = lc.cu.type_of(fty)
+                        if t.kind == sema.SemaTypeKind.Array || lc.cu.is_aggregate(fty) {
+                            return (addr, fty)
+                        }
+                        return (lc_load_ty(lc, addr, fty), fty)
+                    }
+                }
+                None => {}
+            }
+            let rid = lc.cu.expr_reflect_id.get(expr_id).unwrap_or(-1)
+            if rid >= 0 && rid < len(lc.cu.reflections) {
+                let rf = lc.cu.reflections[rid]
+                if rf.kind == 3 && rf.func_id >= 0 && rf.func_id < len(lc.cu.funcs) {
+                    let fsym = lc.cu.funcs[rf.func_id].mangled_name
+                    return (lc_sym_addr(lc, fsym), ty_id)
+                }
+            }
+            (lc_const_i64(lc, 0), ty_id)
+        }
+        front.ExprKind.PackIndexExpr => {
+            let addr = lower_cxx26_pack_index_lval_addr(lc, expr_id)
+            let t = lc.cu.type_of(ty_id)
+            if t.kind == sema.SemaTypeKind.Array || lc.cu.is_aggregate(ty_id) {
+                return (addr, ty_id)
+            }
+            (lc_load_ty(lc, addr, ty_id), ty_id)
+        }
+        front.ExprKind.MetaQuery => {
+            (lc_const_i64(lc, lc.cu.expr_meta_int.get(expr_id).unwrap_or(0)), ty_id)
+        }
+        front.ExprKind.SizeofPack => {
+            match lc.cu.struct_bind_packs.get(e.text_val) {
+                Some(names) => (lc_const_i64(lc, len(names)), ty_id)
+                None => (lc_const_i64(lc, 0), ty_id)
+            }
+        }
+        front.ExprKind.FoldExpr => lower_cxx26_struct_bind_fold(lc, e, ty_id)
+        _ => (lc_const_i64(lc, 0), ty_id)
+    }
+}
+
+/// Lowers a C++26 fold expression over a structured binding pack (e.g. `(rest + ...)`).
+pure fn lower_cxx26_struct_bind_fold(inout lc LowerCtx, e front.ExprNode, ty_id Int) (Int, Int) {
+    let pack_expr = if e.a >= 0 { e.a } else { e.b }
+    if pack_expr < 0 || pack_expr >= len(lc.cu.unit.exprs) { return (lc_const_i64(lc, 0), ty_id) }
+    let pe = lc.cu.unit.exprs[pack_expr]
+    if pe.kind != front.ExprKind.Ident { return (lc_const_i64(lc, 0), ty_id) }
+    let pnames = lc.cu.struct_bind_packs.get(pe.text_val).unwrap_or([])
+    if len(pnames) == 0 {
+        if e.a >= 0 && e.b >= 0 {
+            let init_e = if pack_expr == e.a { e.b } else { e.a }
+            return lower_expr(lc, init_e)
+        }
+        return (lc_const_i64(lc, if e.op == "*" || e.op == "&&" { 1 } else { 0 }), ty_id)
+    }
+    var acc = lc_const_i64(lc, 0)
+    var has_acc = false
+    if e.a >= 0 && e.b >= 0 {
+        let init_e = if pack_expr == e.a { e.b } else { e.a }
+        let (iv, it) = lower_expr(lc, init_e)
+        acc = lower_coerce(lc, iv, it, ty_id)
+        has_acc = true
+    }
+    var i = 0
+    while i < len(pnames) {
+        var ev = lc_const_i64(lc, 0)
+        match lc_lookup_local(lc, pnames[i]) {
+            Some(sl) => {
+                let raw_t = lc.cu.strip_ref(sl.type_id)
+                let addr = if lc.cu.is_ref(sl.type_id) {
+                    lc_load_ty(lc, sl.addr_val, lc.cu.ty_void_ptr)
+                } else {
+                    sl.addr_val
+                }
+                ev = lower_coerce(lc, lc_load_ty(lc, addr, raw_t), raw_t, ty_id)
+            }
+            None => {}
+        }
+        if !has_acc {
+            acc = ev
+            has_acc = true
+        } else {
+            let iop = match e.op {
+                "+" => IrOp.Add
+                "-" => IrOp.Sub
+                "*" => IrOp.Mul
+                "&" => IrOp.BitAnd
+                "|" => IrOp.BitOr
+                "^" => IrOp.BitXor
+                _ => IrOp.Add
+            }
+            var ins = make_ir_inst(0, iop, IrTy.I64)
+            ins.a0 = acc; ins.a1 = ev
+            acc = lc_emit(lc, ins)
+        }
+        i += 1
+    }
+    (acc, ty_id)
+}
+
+/// Lowers C++23 multidimensional `operator[](i, j, ...)` and `static operator[]`.
+pub pure fn lower_cxx23_index_op(inout lc LowerCtx, expr_id Int, op_fid Int, e front.ExprNode) (Int, Int) {
+    let is_mem = lc.cu.expr_is_member_op.get(expr_id).unwrap_or(false)
+    let args = if len(e.args) > 0 { e.args } else if e.b >= 0 { [e.b] } else { [] }
+    if is_mem {
+        let this_ptr = if sema.is_lvalue_expr(lc.cu, e.a) {
+            lower_lval_addr(lc, e.a)
+        } else {
+            let (v, _) = lower_expr(lc, e.a)
+            v
+        }
+        return lower_direct_fn_call(lc, op_fid, this_ptr, args)
+    }
+    // `static operator[]`: no `this` parameter!
+    lower_direct_fn_call(lc, op_fid, -1, args)
+}
+
+/// Lowers C++26 structured binding packs `auto [a, ...rest, z] = agg;` and placeholder `_` slots.
+pub pure fn lower_cxx26_struct_bind_pack_or_plain(
+    inout lc LowerCtx,
+    stmt_id Int,
+    s front.StmtNode,
+    base_addr Int,
+    btys List[Int],
+    boffs List[Int]
+) {
+    var i = 0
+    while i < len(s.bind_names) && i < len(btys) && i < len(boffs) {
+        let bind_nm = lc.cu.placeholder_names.get(f"{stmt_id}:{i}").unwrap_or(s.bind_names[i])
+        if i == s.bind_pack_idx {
+            let pnames = lc.cu.struct_bind_packs.get(s.bind_names[i]).unwrap_or([])
+            let ptys = lc.cu.struct_bind_pack_tys.get(s.bind_names[i]).unwrap_or([])
+            let poffs = lc.cu.struct_bind_pack_offs.get(s.bind_names[i]).unwrap_or([])
+            var pk = 0
+            while pk < len(pnames) && pk < len(ptys) && pk < len(poffs) {
+                bind_one_struct_elem(lc, base_addr, poffs[pk], ptys[pk], pnames[pk], s.is_ref_bind)
+                pk += 1
+            }
+        } else {
+            bind_one_struct_elem(lc, base_addr, boffs[i], btys[i], bind_nm, s.is_ref_bind)
+        }
+        i += 1
+    }
+}
+
+pure fn bind_one_struct_elem(
+    inout lc LowerCtx,
+    base_addr Int,
+    off Int,
+    bty Int,
+    name Text,
+    is_ref_bind Bool
+) {
+    let f_addr = lc_ptr_add_imm(lc, base_addr, off)
+    if is_ref_bind {
+        let rty = lc.cu.make_ref(bty, false)
+        let rslot = lc_alloca(lc, 8, 8)
+        var sr = make_ir_inst(0, IrOp.Store, IrTy.Void)
+        sr.a0 = rslot; sr.a1 = f_addr; sr.aux = 8
+        discard lc_emit(lc, sr)
+        lc_define_local(
+            lc,
+            name,
+            LocalSlot {
+                addr_val = rslot,
+                type_id = rty,
+                is_static = false,
+                is_vla = false,
+                vla_size_val = -1,
+                sym_name = "",
+            },
+        )
+    } else {
+        let bt = lc.cu.type_of(bty)
+        let sz = if bt.size > 0 { bt.size } else { 8 }
+        let al = if bt.align > 0 { bt.align } else { 8 }
+        let vslot = lc_alloca(lc, sz, al)
+        if lc.cu.is_aggregate(bty) {
+            var mc = make_ir_inst(0, IrOp.Memcpy, IrTy.Void)
+            mc.a0 = vslot; mc.a1 = f_addr; mc.int_val = sz
+            discard lc_emit(lc, mc)
+        } else {
+            let loaded = lc_load_ty(lc, f_addr, bty)
+            lc_store_ty(lc, vslot, loaded, bty, bty)
+        }
+        lc_define_local(
+            lc,
+            name,
+            LocalSlot {
+                addr_val = vslot,
+                type_id = bty,
+                is_static = false,
+                is_vla = false,
+                vla_size_val = -1,
+                sym_name = "",
+            },
+        )
+    }
+}
+
+pure fn prescan_labels_in_expr(inout lc LowerCtx, expr_id Int) {
+    if expr_id < 0 || expr_id >= len(lc.cu.unit.exprs) { return }
+    let e = lc.cu.unit.exprs[expr_id]
+    if e.kind == front.ExprKind.StmtExpr {
+        prescan_labels(lc, e.stmt_id)
+        return
+    }
+    if e.a >= 0 { prescan_labels_in_expr(lc, e.a) }
+    if e.b >= 0 { prescan_labels_in_expr(lc, e.b) }
+    if e.c >= 0 { prescan_labels_in_expr(lc, e.c) }
+    var ai = 0
+    while ai < len(e.args) {
+        prescan_labels_in_expr(lc, e.args[ai])
+        ai += 1
+    }
+}
+
+pure fn prescan_labels(inout lc LowerCtx, stmt_id Int) {
+    if stmt_id < 0 || stmt_id >= len(lc.cu.unit.stmts) { return }
+    let s = lc.cu.unit.stmts[stmt_id]
+    if s.expr_a >= 0 { prescan_labels_in_expr(lc, s.expr_a) }
+    if s.expr_b >= 0 { prescan_labels_in_expr(lc, s.expr_b) }
+    if s.expr_c >= 0 { prescan_labels_in_expr(lc, s.expr_c) }
+    if s.kind == front.StmtKind.VarDecl {
+        var di = 0
+        while di < len(s.decls) {
+            if s.decls[di].init_expr >= 0 { prescan_labels_in_expr(lc, s.decls[di].init_expr) }
+            di += 1
+        }
+    }
+    match s.kind {
+        front.StmtKind.Block => {
+            var i = 0
+            while i < len(s.stmts) {
+                prescan_labels(lc, s.stmts[i])
+                i += 1
+            }
+        }
+        front.StmtKind.Label => {
+            if !s.label_name.is_empty() && lc.labels.get(s.label_name).is_none() {
+                let lbb = lc.cur_f.add_block()
+                lc.labels.set(s.label_name, lbb)
+                let tag_id = len(lc.label_tag_vals) + 1
+                let tag_sym = f"__anvil_lbl_{lc.cur_f.name}_{s.label_name}_{tag_id}"
+                lc.label_tag_syms.set(s.label_name, tag_sym)
+                lc.label_tag_vals.push(tag_id)
+                lc.label_tag_bbs.push(lbb)
+                var tb = Bytes.with_capacity(4)
+                tb.push((tag_id & 255) as UInt8)
+                tb.push(((tag_id >> 8) & 255) as UInt8)
+                tb.push(((tag_id >> 16) & 255) as UInt8)
+                tb.push(((tag_id >> 24) & 255) as UInt8)
+                lc.mod.globals.push(IrGlobal {
+                        name = tag_sym,
+                        kind = GLOBAL_RODATA,
+                        size = 4,
+                        align = 4,
+                        data = tb,
+                        is_local = true,
+                        is_weak = false,
+                        is_hidden = false,
+                        is_common = false,
+                        section_name = "",
+                        relocs = [],
+                })
+            }
+            prescan_labels(lc, s.stmt_a)
+        }
+        front.StmtKind.If | front.StmtKind.For | front.StmtKind.TryCatch => {
+            prescan_labels(lc, s.stmt_a)
+            prescan_labels(lc, s.stmt_b)
+        }
+        front.StmtKind.While | front.StmtKind.DoWhile | front.StmtKind.Switch
+            | front.StmtKind.Case | front.StmtKind.Default => {
+            prescan_labels(lc, s.stmt_a)
+        }
+        _ => {}
+    }
+}

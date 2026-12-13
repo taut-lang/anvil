@@ -194,7 +194,7 @@ fn verify_single_fn(
     var ui = 0
     while ui < total_ub {
         let ob = ef.ub_obligations[ui]
-        let query = build_smt_script(ef, [], and_cond(ob.path_cond, ob.ub_cond), false)
+        let query = build_smt_script(ef, [], and_cond(ef.pre_cond, and_cond(ob.path_cond, ob.ub_cond)), false)
         match run_z3_query(query) {
             Ok((status, raw_out)) => {
                 if status == "unsat" {
@@ -243,11 +243,65 @@ fn verify_single_fn(
         ui += 1
     }
 
+    // 1.5. Check C++26 P2900R14 `post(r: ...)` contracts under `ef.pre_cond`!
+    var post_proved = 0
+    var pi = 0
+    while pi < len(ef.post_obligations) {
+        let pob = ef.post_obligations[pi]
+        let query = build_smt_script(ef, [], and_cond(ef.pre_cond, pob.ub_cond), true)
+        match run_z3_query(query) {
+            Ok((status, raw_out)) => {
+                if status == "unsat" {
+                    post_proved += 1
+                } else if status == "sat" {
+                    let wit = format_witness(raw_out, ef, true)
+                    return FnVerifyReceipt {
+                        fn_name = sf.name,
+                        verdict = "refuted",
+                        kind = pob.kind,
+                        ub_checked = total_ub,
+                        ub_proved = proved_ub,
+                        contract = "post",
+                        location = f"{pob.file}:{pob.line}:{pob.col}",
+                        witness = wit,
+                        reason = pob.desc,
+                    }
+                } else {
+                    return FnVerifyReceipt {
+                        fn_name = sf.name,
+                        verdict = "unknown",
+                        kind = pob.kind,
+                        ub_checked = total_ub,
+                        ub_proved = proved_ub,
+                        contract = "post",
+                        location = f"{pob.file}:{pob.line}:{pob.col}",
+                        witness = "",
+                        reason = f"solver returned `{status}` on {pob.desc}",
+                    }
+                }
+            }
+            Err(emsg) => {
+                return FnVerifyReceipt {
+                    fn_name = sf.name,
+                    verdict = "unknown",
+                    kind = "solver_error",
+                    ub_checked = total_ub,
+                    ub_proved = proved_ub,
+                    contract = "post",
+                    location = "",
+                    witness = "",
+                    reason = emsg,
+                }
+            }
+        }
+        pi += 1
+    }
+
     // 2. Check optional `--contract <expr>` over all inputs!
     if !contract.is_empty() {
         match encode_contract_expr(cu, ef, contract) {
             Ok((cdecls, cpred)) => {
-                let query = build_smt_script(ef, cdecls, f"(not {cpred})", true)
+                let query = build_smt_script(ef, cdecls, and_cond(ef.pre_cond, f"(not {cpred})"), true)
                 match run_z3_query(query) {
                     Ok((status, raw_out)) => {
                         if status == "unsat" {
@@ -326,16 +380,17 @@ fn verify_single_fn(
         }
     }
 
+    let post_note = if post_proved > 0 { f" & {post_proved} C++26 post-contract(s)" } else { "" }
     FnVerifyReceipt {
         fn_name = sf.name,
         verdict = "proved",
         kind = "ok",
         ub_checked = total_ub,
         ub_proved = proved_ub,
-        contract = "",
+        contract = if post_proved > 0 { "C++26 pre/post" } else { "" },
         location = "",
         witness = "",
-        reason = f"pre-optimization UB-free ({proved_ub}/{total_ub} obligations proved across QF_BV domain)",
+        reason = f"pre-optimization UB-free ({proved_ub}/{total_ub} obligations{post_note} proved across QF_BV domain)",
     }
 }
 
