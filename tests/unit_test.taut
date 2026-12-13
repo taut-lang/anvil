@@ -11,6 +11,7 @@
 //   - `front` + `sema` + `ir` + `backend.kova`: full C & C++ pipeline emitting verified Kova KIR v0.1
 
 import std.text
+import spec
 import layout
 import options
 import preproc
@@ -609,4 +610,132 @@ fn test_m4_cxx20_switches_spaceship_and_spec() {
     let lkir = kova.emit_kir_module(ir.lower_unit(lchk, false))
     assert lkir.contains("\"%.1f\\n\\x00\"")
     assert !lkir.contains("\"%.1Lf\\n\\x00\"")
+}
+
+@test
+fn test_m5_header_api_coro_modules_and_spec() {
+    // 1. Reusable C/C++ Header Index API (`front.AnvilHeaderIndex.parse_c_header`, CL-05)
+    let hdr = "typedef unsigned long my_size_t;\n"
+        ++ "enum Status { ST_OK = 0, ST_ERR = -1, ST_BUSY = 4 };\n"
+        ++ "struct Packet {\n"
+        ++ "    unsigned char tag;\n"
+        ++ "    long payload;\n"
+        ++ "    unsigned int flags : 3;\n"
+        ++ "    unsigned int mode  : 5;\n"
+        ++ "};\n"
+        ++ "int send_pkt(const struct Packet *p, my_size_t n, ...);\n"
+
+    let lp64_opts = options.LangOptions.for_std(
+        options.LangStd.C17,
+        layout.TargetSpec.for_target(layout.TargetId.DarwinArm64),
+    )
+    match front.AnvilHeaderIndex.parse_c_header("pkt.h", hdr, lp64_opts) {
+        Ok(idx) => {
+            assert idx.target_triple == "arm64-apple-darwin"
+            match idx.find_typedef("my_size_t") {
+                Some(td) => { assert td.size == 8 && td.align == 8 }
+                None => { assert false }
+            }
+            match idx.find_enum("Status") {
+                Some(en) => {
+                    assert len(en.constants) == 3
+                    assert en.constants[0].name == "ST_OK" && en.constants[0].value == 0
+                    assert en.constants[1].name == "ST_ERR" && en.constants[1].value == -1
+                    assert en.constants[2].name == "ST_BUSY" && en.constants[2].value == 4
+                }
+                None => { assert false }
+            }
+            match idx.find_struct("Packet") {
+                Some(pkt) => {
+                    assert pkt.size == 24 && pkt.align == 8
+                    assert len(pkt.fields) == 4
+                    assert pkt.fields[0].name == "tag" && pkt.fields[0].byte_offset == 0
+                    assert pkt.fields[1].name == "payload" && pkt.fields[1].byte_offset == 8 && pkt.fields[1].size == 8
+                    assert pkt.fields[2].name == "flags" && pkt.fields[2].is_bitfield && pkt.fields[2].bit_width == 3
+                    assert pkt.fields[3].name == "mode" && pkt.fields[3].is_bitfield && pkt.fields[3].bit_width == 5
+                }
+                None => { assert false }
+            }
+            match idx.find_func("send_pkt") {
+                Some(fn_p) => { assert fn_p.is_variadic && fn_p.is_extern_c && len(fn_p.params) == 2 }
+                None => { assert false }
+            }
+        }
+        Err(_) => { assert false }
+    }
+
+    // Same header on Windows x86_64 (LLP64: `sizeof(long) == 4`, `sizeof(struct Packet) == 12`)
+    let win_opts = options.LangOptions.for_std(
+        options.LangStd.C17,
+        layout.TargetSpec.for_target(layout.TargetId.WindowsAmd64),
+    )
+    match front.AnvilHeaderIndex.parse_c_header("pkt.h", hdr, win_opts) {
+        Ok(widx) => {
+            match widx.find_typedef("my_size_t") {
+                Some(wtd) => { assert wtd.size == 4 && wtd.align == 4 }
+                None => { assert false }
+            }
+            match widx.find_struct("Packet") {
+                Some(wpkt) => {
+                    assert wpkt.size == 12 && wpkt.align == 4
+                    assert wpkt.fields[1].byte_offset == 4 && wpkt.fields[1].size == 4
+                }
+                None => { assert false }
+            }
+        }
+        Err(_) => { assert false }
+    }
+
+    // 2. M5 Direct-Production Verified `spec/` Kernels
+    assert spec.coro_frame_header_bytes(8) == 24
+    assert spec.coro_frame_header_bytes(4) == 12
+    assert spec.coro_next_state_id(0, 0) == 1
+    assert spec.coro_next_state_id(3, 1) == -1
+    assert spec.coro_next_state_id(-1, 0) == -1
+    assert spec.bitint_storage_bytes(1) == 1 && spec.bitint_storage_bytes(8) == 1
+    assert spec.bitint_storage_bytes(9) == 2 && spec.bitint_storage_bytes(24) == 4
+    assert spec.bitint_storage_bytes(48) == 8 && spec.bitint_storage_bytes(128) == 16
+    let tag = spec.pcm_header_tag(1, 2020 - 1989) as Int
+    assert (tag & 255) == 1 && ((tag >> 8) & 63) == 31
+
+    // 3. C++20 `.pcm` BMI deterministic serialization, roundtrip & tamper detection
+    let pcm1 = front.serialize_pcm("math:helpers", 2020, "aarch64-macos", "int add(int a, int b);\n")
+    let pcm2 = front.serialize_pcm("math:helpers", 2020, "aarch64-macos", "int add(int a, int b);\n")
+    assert pcm1 == pcm2
+    assert front.resolve_module_ref("math:helpers", ":core") == "math:core"
+    assert front.pcm_default_filename("math:helpers") == "math-helpers.pcm"
+    match front.deserialize_pcm(pcm1) {
+        Ok((mn, src)) => {
+            assert mn == "math:helpers"
+            assert src.contains("int add(int a, int b);")
+        }
+        Err(_) => { assert false }
+    }
+    let bad_pcm = f"ANVIL-PCM-V1\nTAG {tag}\nMODULE math:helpers\nSTD 2020\nTARGET aarch64-macos\nHASH 0000000000000000\nEXPORTS_BEGIN\nint add(int a, int b);\nEXPORTS_END\n"
+    assert front.deserialize_pcm(bad_pcm).is_err()
+
+    // 4. Built-in M5 STL headers & strict flag gating (`-fno-coroutines`, `-std=c++17`, `-nostdinc++`)
+    let std20 = options.LangOptions.for_std(
+        options.LangStd.Cxx20,
+        layout.TargetSpec.for_target(layout.TargetId.DarwinArm64),
+    )
+    assert preproc.lookup_builtin_header("coroutine", std20).is_some()
+    assert preproc.lookup_builtin_header("type_traits", std20).is_some()
+    assert preproc.lookup_builtin_header("string", std20).is_some()
+    assert preproc.lookup_builtin_header("tuple", std20).is_some()
+    assert preproc.lookup_builtin_header("variant", std20).is_some()
+    assert preproc.lookup_builtin_header("functional", std20).is_some()
+    assert preproc.lookup_builtin_header("unordered_map", std20).is_some()
+    assert preproc.lookup_builtin_header("ranges", std20).is_some()
+    assert preproc.lookup_builtin_header("format", std20).is_some()
+    var no_coro = std20
+    no_coro.cxx_coroutines = false
+    assert preproc.lookup_builtin_header("coroutine", no_coro).is_none()
+    let std17 = options.LangOptions.for_std(
+        options.LangStd.Cxx17,
+        layout.TargetSpec.for_target(layout.TargetId.DarwinArm64),
+    )
+    assert preproc.lookup_builtin_header("coroutine", std17).is_none()
+    assert preproc.lookup_builtin_header("ranges", std17).is_none()
+    assert preproc.lookup_builtin_header("format", std17).is_none()
 }

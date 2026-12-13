@@ -1,0 +1,511 @@
+// front/header_api.taut — Reusable Pure-Taut C/C++ Header Index API (`CL-05`)
+//
+// Provides a standalone, zero-dependency Pure-Taut API (`AnvilHeaderIndex.parse_c_header`)
+// so downstream Taut ecosystem tools (`plumb`, `spindle`, `taut-bindgen`) can directly reuse
+// Anvil's ISO C/C++ lexer, parser, and formally verified `layout/` engine to extract:
+//   - Struct & union layouts (exact target-accurate sizes, alignments, field offsets, bitfields)
+//   - Enum declarations & constant values (respecting `-fshort-enums` & C23 fixed types)
+//   - Typedef aliases with resolved target sizes & alignments
+//   - `extern "C"` and C function prototypes (parameter names, types, variadic flags)
+
+import std.collections
+import std.text
+import spec
+import layout
+import options
+
+pub record HeaderFieldInfo {
+    name        Text
+    type_str    Text
+    byte_offset Int
+    size        Int
+    align       Int
+    is_bitfield Bool
+    bit_offset  Int
+    bit_width   Int
+}
+
+pub record HeaderStructInfo {
+    name     Text
+    is_union Bool
+    size     Int
+    align    Int
+    fields   List[HeaderFieldInfo]
+}
+
+pub record HeaderEnumConst {
+    name  Text
+    value Int
+}
+
+pub record HeaderEnumInfo {
+    name      Text
+    size      Int
+    is_signed Bool
+    constants List[HeaderEnumConst]
+}
+
+pub record HeaderTypedefInfo {
+    name        Text
+    target_type Text
+    size        Int
+    align       Int
+}
+
+pub record HeaderParamInfo {
+    name     Text
+    type_str Text
+    size     Int
+}
+
+pub record HeaderFuncProto {
+    name        Text
+    ret_type    Text
+    params      List[HeaderParamInfo]
+    is_variadic Bool
+    is_extern_c Bool
+}
+
+pub record AnvilHeaderIndex {
+    filename      Text
+    target_triple Text
+    structs       List[HeaderStructInfo]
+    enums         List[HeaderEnumInfo]
+    typedefs      List[HeaderTypedefInfo]
+    funcs         List[HeaderFuncProto]
+}
+
+pure fn hapi_eval_const(u AstUnit, eid Int, enums collections.Map[Text, Int]) Int {
+    if eid < 0 || eid >= len(u.exprs) { return 0 }
+    let e = u.exprs[eid]
+    match e.kind {
+        ExprKind.IntLit | ExprKind.BoolLit => e.int_val
+        ExprKind.Ident => enums.get(e.text_val).unwrap_or(0)
+        ExprKind.Unary => {
+            let v = hapi_eval_const(u, e.a, enums)
+            match e.op {
+                "-" => 0 - v
+                "~" => v ^ -1
+                "!" => if v == 0 { 1 } else { 0 }
+                _ => v
+            }
+        }
+        ExprKind.Binary => {
+            let l = hapi_eval_const(u, e.a, enums)
+            let r = hapi_eval_const(u, e.b, enums)
+            match e.op {
+                "+" => l + r
+                "-" => l - r
+                "*" => l * r
+                "/" => if r == 0 { 0 } else { l / r }
+                "%" => if r == 0 { 0 } else { l % r }
+                "<<" => l << (r & 63)
+                ">>" => l >> (r & 63)
+                "&" => l & r
+                "|" => l | r
+                "^" => l ^ r
+                _ => 0
+            }
+        }
+        ExprKind.Cast => hapi_eval_const(u, e.a, enums)
+        _ => 0
+    }
+}
+
+pure fn hapi_format_type(u AstUnit, tid Int) Text {
+    if tid < 0 || tid >= len(u.types) { return "int" }
+    let t = u.types[tid]
+    let base = match t.kind {
+        AstTypeKind.Void => "void"
+        AstTypeKind.Bool => "bool"
+        AstTypeKind.Char => "char"
+        AstTypeKind.SChar => "signed char"
+        AstTypeKind.UChar => "unsigned char"
+        AstTypeKind.Char8 => "char8_t"
+        AstTypeKind.Short => "short"
+        AstTypeKind.UShort => "unsigned short"
+        AstTypeKind.Int => "int"
+        AstTypeKind.UInt => "unsigned int"
+        AstTypeKind.Long => "long"
+        AstTypeKind.ULong => "unsigned long"
+        AstTypeKind.LLong => "long long"
+        AstTypeKind.ULLong => "unsigned long long"
+        AstTypeKind.Float => "float"
+        AstTypeKind.Double => "double"
+        AstTypeKind.LDouble => "long double"
+        AstTypeKind.BitInt => {
+            let bw = hapi_eval_const(u, t.expr_id, collections.Map[Text, Int].new())
+            if bw == 128 {
+                if t.is_unsigned { "unsigned __int128" } else { "__int128" }
+            } else if t.is_unsigned {
+                f"unsigned _BitInt({bw})"
+            } else {
+                f"_BitInt({bw})"
+            }
+        }
+        AstTypeKind.Ptr => f"{hapi_format_type(u, t.inner)}*"
+        AstTypeKind.Ref => f"{hapi_format_type(u, t.inner)}&"
+        AstTypeKind.RValueRef => f"{hapi_format_type(u, t.inner)}&&"
+        AstTypeKind.Array => {
+            let inner_s = hapi_format_type(u, t.inner)
+            if t.expr_id >= 0 {
+                let n = hapi_eval_const(u, t.expr_id, collections.Map[Text, Int].new())
+                f"{inner_s}[{n}]"
+            } else {
+                f"{inner_s}[]"
+            }
+        }
+        AstTypeKind.StructRef => f"struct {t.tag_name}"
+        AstTypeKind.UnionRef => f"union {t.tag_name}"
+        AstTypeKind.EnumRef => f"enum {t.tag_name}"
+        AstTypeKind.TypedefRef => t.tag_name
+        AstTypeKind.Func => f"{hapi_format_type(u, t.inner)}(...)"
+        _ => "int"
+    }
+    if t.is_const && t.kind != AstTypeKind.Ptr { f"const {base}" } else { base }
+}
+
+pure fn hapi_type_size_align(
+    u AstUnit,
+    tid Int,
+    opts options.LangOptions,
+    td_map collections.Map[Text, Int],
+    rec_sz collections.Map[Text, (Int, Int)],
+    enum_sz collections.Map[Text, (Int, Bool)],
+    enums collections.Map[Text, Int],
+    depth Int
+) (Int, Int, Bool) {
+    if depth >= 16 || tid < 0 || tid >= len(u.types) { return (4, 4, true) }
+    let t = u.types[tid]
+    let tgt = opts.target
+    match t.kind {
+        AstTypeKind.Void => (0, 1, false)
+        AstTypeKind.Bool | AstTypeKind.Char8 | AstTypeKind.UChar => (1, 1, false)
+        AstTypeKind.Char => (1, 1, opts.signed_char)
+        AstTypeKind.SChar => (1, 1, true)
+        AstTypeKind.Short => (2, 2, true)
+        AstTypeKind.UShort => (2, 2, false)
+        AstTypeKind.Int => (4, 4, true)
+        AstTypeKind.UInt => (4, 4, false)
+        AstTypeKind.Long => (tgt.long_size, tgt.long_size, true)
+        AstTypeKind.ULong => (tgt.long_size, tgt.long_size, false)
+        AstTypeKind.LLong => (8, 8, true)
+        AstTypeKind.ULLong => (8, 8, false)
+        AstTypeKind.Float => (4, 4, true)
+        AstTypeKind.Double | AstTypeKind.LDouble => (8, 8, true)
+        AstTypeKind.BitInt => {
+            let bw0 = hapi_eval_const(u, t.expr_id, enums)
+            let bw = if bw0 >= 1 && bw0 <= 128 { bw0 } else { 32 }
+            let sz = spec.bitint_storage_bytes(bw)
+            (sz, sz, !t.is_unsigned)
+        }
+        AstTypeKind.Ptr | AstTypeKind.Ref | AstTypeKind.RValueRef | AstTypeKind.Func => {
+            (tgt.ptr_size, tgt.ptr_size, false)
+        }
+        AstTypeKind.Array => {
+            let (esz, eal, _) = hapi_type_size_align(u, t.inner, opts, td_map, rec_sz, enum_sz, enums, depth + 1)
+            if t.expr_id >= 0 {
+                let cnt = hapi_eval_const(u, t.expr_id, enums)
+                let tot = if cnt > 0 && esz > 0 { esz * cnt } else { 0 }
+                (tot, eal, false)
+            } else {
+                (0, eal, false)
+            }
+        }
+        AstTypeKind.StructRef | AstTypeKind.UnionRef => {
+            match rec_sz.get(t.tag_name) {
+                Some((s, a)) => (s, a, false)
+                None => (0, 1, false)
+            }
+        }
+        AstTypeKind.EnumRef => {
+            match enum_sz.get(t.tag_name) {
+                Some((s, sg)) => (s, s, sg)
+                None => (4, 4, true)
+            }
+        }
+        AstTypeKind.TypedefRef => {
+            match td_map.get(t.tag_name) {
+                Some(inner_id) => hapi_type_size_align(u, inner_id, opts, td_map, rec_sz, enum_sz, enums, depth + 1)
+                None => {
+                    match t.tag_name {
+                        "int8_t" => (1, 1, true)
+                        "uint8_t" => (1, 1, false)
+                        "int16_t" => (2, 2, true)
+                        "uint16_t" => (2, 2, false)
+                        "int32_t" => (4, 4, true)
+                        "uint32_t" => (4, 4, false)
+                        "int64_t" | "ssize_t" | "ptrdiff_t" | "intptr_t" => (tgt.ptr_size, tgt.ptr_size, true)
+                        "uint64_t" | "size_t" | "uintptr_t" => (tgt.ptr_size, tgt.ptr_size, false)
+                        _ => (tgt.ptr_size, tgt.ptr_size, false)
+                    }
+                }
+            }
+        }
+        _ => (4, 4, true)
+    }
+}
+
+/// Strips raw `#...` preprocessor lines when callers pass raw unpreprocessed `.h` source text.
+pure fn strip_hash_directives(src Text) Text {
+    let tb = text.TextBuilder.new()
+    var i = 0
+    let n = src.len()
+    while i < n {
+        var ls = i
+        while ls < n && (src.byte_at(ls) == 32 || src.byte_at(ls) == 9) { ls += 1 }
+        var nl = i
+        while nl < n && src.byte_at(nl) != 10 { nl += 1 }
+        if ls < nl && src.byte_at(ls) == 35 {
+            tb.push("\n")
+        } else {
+            tb.push(src[i..nl])
+            if nl < n { tb.push("\n") }
+        }
+        i = if nl < n { nl + 1 } else { n }
+    }
+    tb.finish()
+}
+
+impl AnvilHeaderIndex {
+    /// Parses a C or `extern "C"` header source string and extracts all structs/unions (with verified
+    /// `layout/` byte offsets), enums, typedefs, and function prototypes for `opts.target`.
+    pub pure fn parse_c_header(
+        filename Text,
+        header_src Text,
+        opts options.LangOptions
+    ) Result[AnvilHeaderIndex, Text] {
+        var diags = options.DiagBag.new()
+        let clean_src = strip_hash_directives(header_src)
+        let toks = lex_c_tokens(clean_src, filename, opts, diags)
+        if diags.has_errors() {
+            return Err(diags.format_all())
+        }
+        let (u, pdiags) = parse_translation_unit(filename, toks, opts, diags)
+        if pdiags.has_errors() {
+            return Err(pdiags.format_all())
+        }
+
+        var td_map = collections.Map[Text, Int].new()
+        var rec_sz = collections.Map[Text, (Int, Int)].new()
+        var enum_sz = collections.Map[Text, (Int, Bool)].new()
+        var enum_vals = collections.Map[Text, Int].new()
+
+        var structs List[HeaderStructInfo] = []
+        var enums List[HeaderEnumInfo] = []
+        var typedefs List[HeaderTypedefInfo] = []
+        var funcs List[HeaderFuncProto] = []
+
+        var di = 0
+        while di < len(u.decls) {
+            let d = u.decls[di]
+            match d.kind {
+                DeclKind.Typedef => {
+                    td_map.set(d.name, d.type_id)
+                    let (sz, al, _) = hapi_type_size_align(u, d.type_id, opts, td_map, rec_sz, enum_sz, enum_vals, 0)
+                    typedefs.push(HeaderTypedefInfo {
+                            name = d.name,
+                            target_type = hapi_format_type(u, d.type_id),
+                            size = sz,
+                            align = al,
+                    })
+                }
+                DeclKind.Enum => {
+                    var consts List[HeaderEnumConst] = []
+                    var cur = 0
+                    var min_v = 0
+                    var max_v = 0
+                    var ei = 0
+                    while ei < len(d.enumerators) {
+                        let en = d.enumerators[ei]
+                        if en.val_expr >= 0 {
+                            cur = hapi_eval_const(u, en.val_expr, enum_vals)
+                        }
+                        if ei == 0 || cur < min_v { min_v = cur }
+                        if ei == 0 || cur > max_v { max_v = cur }
+                        enum_vals.set(en.name, cur)
+                        consts.push(HeaderEnumConst { name = en.name, value = cur })
+                        cur += 1
+                        ei += 1
+                    }
+                    let has_fix = d.type_id >= 0
+                    let (s0, _, fsgn) = if has_fix {
+                        hapi_type_size_align(u, d.type_id, opts, td_map, rec_sz, enum_sz, enum_vals, 0)
+                    } else {
+                        (4, 4, true)
+                    }
+                    let fsz = if s0 == 1 || s0 == 2 || s0 == 4 || s0 == 8 { s0 } else { 4 }
+                    let el = layout.compute_enum_layout(min_v, max_v, has_fix, fsz, fsgn, opts.short_enums)
+                    if !d.name.is_empty() { enum_sz.set(d.name, (el.size, el.is_signed)) }
+                    enums.push(HeaderEnumInfo {
+                            name = d.name,
+                            size = el.size,
+                            is_signed = el.is_signed,
+                            constants = consts,
+                    })
+                }
+                DeclKind.Record => {
+                    if len(d.fields) > 0 {
+                        var fin List[layout.StructFieldInput] = []
+                        var f_tstrs List[Text] = []
+                        var f_szs List[Int] = []
+                        var f_als List[Int] = []
+                        var fi = 0
+                        while fi < len(d.fields) {
+                            let fl = d.fields[fi]
+                            let (fsz0, fal0, fsgn) = hapi_type_size_align(
+                                u,
+                                fl.type_id,
+                                opts,
+                                td_map,
+                                rec_sz,
+                                enum_sz,
+                                enum_vals,
+                                0,
+                            )
+                            let clamped_sz = if fsz0 >= 0 && fsz0 <= layout.MAX_LAYOUT_SIZE { fsz0 } else { 0 }
+                            let norm_al = layout.normalize_pow2_align(fal0)
+                            let is_flex = fl.type_id >= 0 && fl.type_id < len(u.types)
+                                && u.types[fl.type_id].kind == AstTypeKind.Array && u.types[fl.type_id].expr_id < 0
+                            let bw0 = if fl.is_bitfield && fl.bit_width_expr >= 0 {
+                                hapi_eval_const(u, fl.bit_width_expr, enum_vals)
+                            } else {
+                                0
+                            }
+                            let bw = if bw0 >= 0 && bw0 <= 64 { bw0 } else { 0 }
+                            let ex_al0 = if fl.align_expr >= 0 { hapi_eval_const(u, fl.align_expr, enum_vals) } else { 0 }
+                            let ex_al = if ex_al0 >= 0 && ex_al0 <= 128 { ex_al0 } else { 0 }
+                            fin.push(layout.StructFieldInput {
+                                    size = clamped_sz,
+                                    align = norm_al,
+                                    explicit_align = ex_al,
+                                    is_bitfield = fl.is_bitfield,
+                                    bit_width = bw,
+                                    is_signed = fsgn,
+                                    is_flex_array = is_flex,
+                            })
+                            f_tstrs.push(hapi_format_type(u, fl.type_id))
+                            f_szs.push(clamped_sz)
+                            f_als.push(norm_al)
+                            fi += 1
+                        }
+                        let pk = if d.pack_align >= 0 && d.pack_align <= 128 { d.pack_align } else { 0 }
+                        let rl_res = if d.is_union {
+                            layout.compute_union_layout(fin, pk, 0)
+                        } else {
+                            layout.compute_struct_layout(fin, pk, 0)
+                        }
+                        match rl_res {
+                            Ok(rl) => {
+                                var hfs List[HeaderFieldInfo] = []
+                                fi = 0
+                                while fi < len(d.fields) && fi < len(rl.fields) {
+                                    let rf = rl.fields[fi]
+                                    hfs.push(HeaderFieldInfo {
+                                            name = d.fields[fi].name,
+                                            type_str = f_tstrs[fi],
+                                            byte_offset = rf.byte_offset,
+                                            size = f_szs[fi],
+                                            align = f_als[fi],
+                                            is_bitfield = rf.is_bitfield,
+                                            bit_offset = rf.bit_offset,
+                                            bit_width = rf.bit_width,
+                                    })
+                                    fi += 1
+                                }
+                                if !d.name.is_empty() { rec_sz.set(d.name, (rl.size, rl.align)) }
+                                structs.push(HeaderStructInfo {
+                                        name = d.name,
+                                        is_union = d.is_union,
+                                        size = rl.size,
+                                        align = rl.align,
+                                        fields = hfs,
+                                })
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                }
+                DeclKind.Func => {
+                    if !d.is_method {
+                        var hps List[HeaderParamInfo] = []
+                        var pi = 0
+                        while pi < len(d.params) {
+                            let pr = d.params[pi]
+                            let (psz, _, _) = hapi_type_size_align(
+                                u,
+                                pr.type_id,
+                                opts,
+                                td_map,
+                                rec_sz,
+                                enum_sz,
+                                enum_vals,
+                                0,
+                            )
+                            hps.push(HeaderParamInfo {
+                                    name = pr.name,
+                                    type_str = hapi_format_type(u, pr.type_id),
+                                    size = psz,
+                            })
+                            pi += 1
+                        }
+                        funcs.push(HeaderFuncProto {
+                                name = d.name,
+                                ret_type = hapi_format_type(u, d.type_id),
+                                params = hps,
+                                is_variadic = d.is_variadic,
+                                is_extern_c = d.is_extern_c || !opts.is_cxx,
+                        })
+                    }
+                }
+                _ => {}
+            }
+            di += 1
+        }
+
+        Ok(AnvilHeaderIndex {
+                filename,
+                target_triple = opts.target.triple,
+                structs,
+                enums,
+                typedefs,
+                funcs,
+        })
+    }
+
+    pub pure fn find_struct(self, name Text) Option[HeaderStructInfo] {
+        var i = 0
+        while i < len(self.structs) {
+            if self.structs[i].name == name { return Some(self.structs[i]) }
+            i += 1
+        }
+        None
+    }
+
+    pub pure fn find_enum(self, name Text) Option[HeaderEnumInfo] {
+        var i = 0
+        while i < len(self.enums) {
+            if self.enums[i].name == name { return Some(self.enums[i]) }
+            i += 1
+        }
+        None
+    }
+
+    pub pure fn find_typedef(self, name Text) Option[HeaderTypedefInfo] {
+        var i = 0
+        while i < len(self.typedefs) {
+            if self.typedefs[i].name == name { return Some(self.typedefs[i]) }
+            i += 1
+        }
+        None
+    }
+
+    pub pure fn find_func(self, name Text) Option[HeaderFuncProto] {
+        var i = 0
+        while i < len(self.funcs) {
+            if self.funcs[i].name == name { return Some(self.funcs[i]) }
+            i += 1
+        }
+        None
+    }
+}

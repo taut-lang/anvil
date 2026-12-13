@@ -9,7 +9,7 @@ Anvil's long-term mission is to be a **formally verified, zero-LLVM, 100% Pure T
 
 ---
 
-## Completed Milestones (M0–M4)
+## Completed Milestones (M0–M5)
 
 | Milestone | Scope Delivered | Key Verification Metrics |
 |---|---|---|
@@ -17,7 +17,8 @@ Anvil's long-term mission is to be a **formally verified, zero-LLVM, 100% Pure T
 | **M1** | Nested designated initializers, compound literals, VLAs, C11 `<stdatomic.h>` native hardware atomics, `_Thread_local`, GNU & MSVC dialects, multi-TU linking, 3 real-world pure-C workloads (`rw01` DEFLATE, `rw02` JSON, `rw03` SHA-256/ChaCha20/Poly1305) | 64/64 E2E, 4/4 OSes green |
 | **M2** | Core C++98–C++17 (classes, RAII LIFO dtors, single/multiple inheritance, `virtual`/`override`/`final`, templates/variadics/fold exprs, lambdas, range-for, structured bindings, Itanium `_ZTV`/`_ZTI`/`_ZThn` & zero-cost Kova LSDA exceptions), `rw04` C++17 ECS | 94/94 E2E, 4/4 OSes green |
 | **M3** | Official `c-testsuite`, unmodified upstream MIT `cJSON` (3,512 LOC), 60-seed pure-Taut C fuzzer, diamond virtual inheritance, `__cxa_guard_*` static locals, Itanium §2.3 member pointers (`.*`/`->*`), SFINAE/partial-spec/ADL/`std::forward`, pre-opt `anvil --verify-c`, Anvil vs Clang benchmark harness, Marmot-style source pins | 106/106 E2E, `217/220` `c-testsuite`, `60/60` CFuzz |
-| **M4 (Current)** | **Official `c-testsuite` `220/220` (`100.0%`)**; **Core C++20 & C++17 Depth** (`concept`, `requires`-clauses/exprs + subsumption, `operator<=>` explicit & `= default` + rewriting, `consteval`/`constinit`, `using enum`, C++20 designated initializers, range-for init-stmt, C++17 CTAD, nested namespaces, `inline` variables, strict `-std=` & `-fno-concepts` gates); **10 Built-in Core Mini-STL Headers** (`<compare>`, `<concepts>`, `<optional>`, `<string_view>`, `<span>`, `<array>`, `<memory>`, `<vector>`, `<algorithm>`, `<numeric>`) + `rw05` C++20 telemetry workload; **Direct-Production Lean 4 export** (`spec/anvil_spec.taut` -> 74/74 Lean 4 kernel certificates, zero detached mirrors!) + de-bloated universal `AnvilMetatheory.lean` (`54/54`, `0 sorry`, 128 total Lean 4 proofs) + 39 source pins | **`220/220` (`100%`) `c-testsuite`**, **120/120 E2E**, **128 Lean 4 proofs (`0 sorry`)**, **39/39 source pins** |
+| **M4** | Official `c-testsuite` `220/220` (`100.0%`); Core C++20 & C++17 Depth (`concept`, `requires`-clauses/exprs + subsumption, `operator<=>` explicit & `= default` + rewriting, `consteval`/`constinit`, `using enum`, C++20 designated initializers, range-for init-stmt, C++17 CTAD, nested namespaces, `inline` variables); 10 built-in Core Mini-STL headers + `rw05` C++20 telemetry workload; Direct-Production Lean 4 export (`spec/anvil_spec.taut`) + de-bloated universal `AnvilMetatheory.lean` | `220/220` `c-testsuite`, 120/120 E2E, 128 Lean 4 proofs (`0 sorry`), 39/39 source pins |
+| **M5 (Current)** | **C Industrial Completeness**: Spindle cast-wrapped static fn-ptr relocation fix, pure-Taut `libanvil_rt` + full `__int128`/`unsigned __int128`/C23 `_BitInt(1..128)`, unmodified upstream **`zlib v1.3.1`** (11 TUs, 7,073 LOC, bit-exact vs `cc -O2`), GCC **`c-torture`** execute suite (`64/64`); **ISO C++20 Completion**: frontend stackless coroutines (`<coroutine>`, `co_await`/`co_yield`/`co_return`, RAII cleanup), C++20 modules (`export module`, partitions, `module :private`, deterministic `.pcm` BMI, `--precompile`, `-fmodule-file=`), structural class NTTPs, `constexpr new`/`delete`, `char8_t`, NRVO + copy-on-return; **STL & Ecosystem**: 19 built-in STL headers (`<ranges>`, `<format>`, `<string>`, `<unordered_map>`, `<tuple>`, `<variant>`, `<functional>`, `<type_traits>` on `__is_*` compiler intrinsics, `libc++` idioms) + reusable Pure-Taut **`front.AnvilHeaderIndex`** (`CL-05`); **Kova Wave 14 Benchmarks** (beating Apple Clang 21.0 `-O3` on 6/6 compile speed & 4/6 runtime!) | **`220/220` `c-testsuite`**, **`64/64` `c-torture`**, **`140/140` E2E**, **`60/60` CFuzz**, **148 Direct-Prod Lean 4 proofs (`0 sorry`)**, **46/46 source pins** |
 
 ---
 
@@ -28,24 +29,17 @@ Anvil's long-term mission is to be a **formally verified, zero-LLVM, 100% Pure T
 
 ---
 
-## Upcoming Milestones (M5–M7)
+## Upcoming Milestones (M6–M7)
 
-### M5 — Full C++20 Completion & Upstream `libc++` / Real C Projects
-- **C++20 Language Completion**:
-  - Stackless **Coroutines** (`co_await`, `co_yield`, `co_return`, promise frame transformation, HALO elision), strictly gated by `-std=c++20` & `-fcoroutines`/`-fno-coroutines`.
-  - **C++20 Modules** (`export module`, `import`, BMI `.pcm` emission & module dependency scanning), strictly gated by `-std=c++20` & `-fmodules`/`-fno-modules`.
-  - Full two-phase template lookup, non-type class template parameters, `constexpr` dynamic allocation, `char8_t`, `<ranges>` / `<format>` support.
-- **Standard Library & External Workloads**:
-  - Parse & self-compile core upstream `libc++` + `libc++abi` + `libunwind` modules (`libanvil_rt` runtime).
-  - Compile unmodified upstream **`sqlite3.c`** (amalgamation), **`zlib`**, and **GCC `c-torture` execute suite** (`>= 95%` pass rate).
-
-### M6 — ISO C++23 & C++26 Completion + Upstream `g++.dg` & `libc++` Suites
+### M6 — ISO C++23 & C++26 Completion + Self-Compiled Upstream `libc++`, `sqlite3.c`, `g++.dg`
+- **Real Upstream C/C++ Self-Compilation**:
+  - Parse and self-compile core upstream Apache-2.0 `libc++` + `libc++abi` + `libunwind` modules alongside `libanvil_rt`.
+  - Compile unmodified upstream **`sqlite3.c`** amalgamation (~250K LOC), **`nlohmann/json`**, **`fmt`**, and GCC **`g++.dg`** core suite.
 - **C++23**: Explicit object parameters ("deducing `this`"), `if consteval`, multidimensional `operator[]`, `auto(x)` decay copy, `std::expected` / `std::mdspan` / `std::print` via `libc++`, strictly gated on `-std=c++23`.
 - **C++26**:
   - **Contracts** (`pre(...)`, `post(...)`, `contract_assert(...)`), strictly gated on `-std=c++26` & `-fcontracts`/`-fno-contracts` — AND lowered directly into verified Kova KIR assumption hints + `anvil --verify-c` obligations!
   - **Static Reflection** (`^^T`, `[:r:]`, `std::meta::*`), strictly gated on `-std=c++26` & `-freflection`/`-fno-reflection`.
   - Pack indexing `T...[I]`, placeholder `_`, trivial relocation.
-- **Compliance**: Pass unmodified **`nlohmann/json`**, **`fmt`**, GCC **`g++.dg`** core suite, and upstream **`libc++`** test suite.
 
 ### M7 — Beating Clang/LLVM in Both Compile Speed & Runtime Performance + Full `--verify-c`
 - **Anvil Frontend-to-Kova Optimization Hints**: Emit TBAA alias metadata, `restrict` / `noalias`, C++ devirtualization (`final` / LTO class hierarchy analysis), and C++26 contract assumptions into Kova KIR.

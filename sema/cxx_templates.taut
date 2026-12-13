@@ -44,6 +44,16 @@ pub pure fn sema_type_to_ast_type(inout cu CheckedUnit, sema_tid Int) Int {
         SemaTypeKind.Void => front.make_simple_type(front.AstTypeKind.Void)
         SemaTypeKind.Bool => front.make_simple_type(front.AstTypeKind.Bool)
         SemaTypeKind.Char => front.make_simple_type(front.AstTypeKind.Char)
+        SemaTypeKind.Char8 => front.make_simple_type(front.AstTypeKind.Char8)
+        SemaTypeKind.BitInt => {
+            var we = front.make_empty_expr(front.ExprKind.IntLit, "<tpl>", 0, 0)
+            we.int_val = st.bit_width
+            let wid = cu.unit.add_expr(we)
+            var bt = front.make_simple_type(front.AstTypeKind.BitInt)
+            bt.expr_id = wid
+            bt.is_unsigned = !st.is_signed
+            bt
+        }
         SemaTypeKind.SChar => front.make_simple_type(front.AstTypeKind.SChar)
         SemaTypeKind.UChar => front.make_simple_type(front.AstTypeKind.UChar)
         SemaTypeKind.Short => front.make_simple_type(front.AstTypeKind.Short)
@@ -182,6 +192,23 @@ pure fn subst_ast_expr(inout cu CheckedUnit, eid Int, sm SubstMap) Int {
         return subst_requires_expr(cu, eid, sm)
     }
 
+    // C++20 structural NTTP member access (`Cfg.field` -> concrete integer literal!)
+    if e.kind == front.ExprKind.Member && e.op == "." && e.a >= 0 && e.a < len(cu.unit.exprs) {
+        let base_e = cu.unit.exprs[e.a]
+        if base_e.kind == front.ExprKind.Ident {
+            match sm.val_map.get(f"{base_e.text_val}.{e.text_val}") {
+                Some(cv) => {
+                    var ne = front.make_empty_expr(front.ExprKind.IntLit, e.file, e.line, e.col)
+                    ne.int_val = cv
+                    let id = cu.unit.add_expr(ne)
+                    cu.sync_expr_arrays()
+                    return id
+                }
+                None => {}
+            }
+        }
+    }
+
     // Identifier substitution (non-type template param `N` or renamed pack element)
     if e.kind == front.ExprKind.Ident {
         match sm.val_map.get(e.text_val) {
@@ -273,13 +300,33 @@ pure fn subst_ast_expr(inout cu CheckedUnit, eid Int, sm SubstMap) Int {
     }
     ne.init_elems = nelems
 
-    // Explicit template args on calls
+    // Explicit template args on calls & type traits (with variadic `PackExpansion` expansion!)
     var ntargs List[front.TemplateArg] = []
     var ti = 0
     while ti < len(e.template_args) {
         let ta = e.template_args[ti]
         if ta.is_type {
-            ntargs.push(front.TemplateArg { is_type = true, type_id = subst_ast_type(cu, ta.type_id, sm), expr_id = -1 })
+            if ta.type_id >= 0 && ta.type_id < len(cu.unit.types)
+                && cu.unit.types[ta.type_id].kind == front.AstTypeKind.PackExpansion
+                && !sm.pack_ty_name.is_empty()
+            {
+                let base_pt = cu.unit.types[ta.type_id].inner
+                var pk_i = 0
+                while pk_i < len(sm.pack_ast_tys) {
+                    var sm_k = sm
+                    var tm = sm.type_map
+                    tm.set(sm.pack_ty_name, sm.pack_ast_tys[pk_i])
+                    sm_k.type_map = tm
+                    ntargs.push(front.TemplateArg {
+                            is_type = true,
+                            type_id = subst_ast_type(cu, base_pt, sm_k),
+                            expr_id = -1,
+                    })
+                    pk_i += 1
+                }
+            } else {
+                ntargs.push(front.TemplateArg { is_type = true, type_id = subst_ast_type(cu, ta.type_id, sm), expr_id = -1 })
+            }
         } else {
             ntargs.push(front.TemplateArg { is_type = false, type_id = -1, expr_id = subst_ast_expr(cu, ta.expr_id, sm) })
         }
@@ -804,6 +851,95 @@ pub pure fn instantiate_template_spec_type(
     make_record_sema_type(cu, rid)
 }
 
+/// Binds a non-type template parameter `tp` (scalar integer OR C++20 structural class NTTP) into `sm`,
+/// returning `(mangle_code, sema_ty_or_neg1, primary_val)`.
+pub pure fn bind_nontype_template_arg(
+    inout cu CheckedUnit,
+    tp front.TemplateParam,
+    expr_id Int,
+    empty_c collections.Map[Text, Int],
+    inout sm SubstMap
+) (Text, Int, Int) {
+    let nt_sty = if tp.non_type_ty >= 0 { resolve_ast_type(cu, tp.non_type_ty) } else { cu.ty_int }
+    let nt_st = cu.type_of(nt_sty)
+    if nt_st.rec_id >= 0 && nt_st.rec_id < len(cu.records) {
+        if !cu.opts.is_cxx || cu.opts.std_year < 2020 {
+            let ee = if expr_id >= 0 && expr_id < len(cu.unit.exprs) {
+                cu.unit.exprs[expr_id]
+            } else {
+                front.make_empty_expr(front.ExprKind.IntLit, cu.unit.filename, 1, 1)
+            }
+            cu.diags.error(
+                "E_CXX20_NTTP_CLASS",
+                ee.file,
+                ee.line,
+                ee.col,
+                "class-type non-type template parameters require C++20 (`-std=c++20`)",
+            )
+        }
+        let rec = cu.records[nt_st.rec_id]
+        var fvals List[Int] = []
+        var fi = 0
+        while fi < len(rec.fields) {
+            let dv = if rec.fields[fi].init_expr >= 0 {
+                eval_const_int(cu, rec.fields[fi].init_expr, empty_c).unwrap_or(0)
+            } else {
+                0
+            }
+            fvals.push(dv)
+            fi += 1
+        }
+        if expr_id >= 0 && expr_id < len(cu.unit.exprs) {
+            let ae = cu.unit.exprs[expr_id]
+            let il_id = if ae.kind == front.ExprKind.CompoundLit {
+                ae.a
+            } else if ae.kind == front.ExprKind.InitList {
+                expr_id
+            } else {
+                -1
+            }
+            if il_id >= 0 && il_id < len(cu.unit.exprs) {
+                let elems = cu.unit.exprs[il_id].init_elems
+                var ei = 0
+                var cur_fi = 0
+                while ei < len(elems) {
+                    let el = elems[ei]
+                    let ev = eval_const_int(cu, el.value, empty_c).unwrap_or(0)
+                    if len(el.desigs) > 0 && el.desigs[0].is_field {
+                        var k = 0
+                        while k < len(rec.fields) {
+                            if rec.fields[k].name == el.desigs[0].field {
+                                fvals[k] = ev
+                                cur_fi = k + 1
+                                break
+                            }
+                            k += 1
+                        }
+                    } else if cur_fi < len(fvals) {
+                        fvals[cur_fi] = ev
+                        cur_fi += 1
+                    }
+                    ei += 1
+                }
+            }
+        }
+        var kcode = f"TL{nt_st.rec_id}"
+        fi = 0
+        while fi < len(rec.fields) {
+            sm.val_map.set(f"{tp.name}.{rec.fields[fi].name}", fvals[fi])
+            kcode = f"{kcode}_{fvals[fi]}"
+            fi += 1
+        }
+        kcode = f"{kcode}E"
+        let v0 = if len(fvals) > 0 { fvals[0] } else { 0 }
+        sm.val_map.set(tp.name, v0)
+        return (kcode, nt_sty, v0)
+    }
+    let cv = eval_const_int(cu, expr_id, empty_c).unwrap_or(0)
+    sm.val_map.set(tp.name, cv)
+    (abi.mangle_nontype_int_arg(cv), -1, cv)
+}
+
 pure fn bind_explicit_template_args_rich(
     inout cu CheckedUnit,
     tparams List[front.TemplateParam],
@@ -853,12 +989,11 @@ pure fn bind_explicit_template_args_rich(
             } else {
                 tp.default_expr
             }
-            let cv = eval_const_int(cu, expr_id, empty_c).unwrap_or(0)
-            sm.val_map.set(tp.name, cv)
-            codes.push(abi.mangle_nontype_int_arg(cv))
+            let (kcode, nsty, nv) = bind_nontype_template_arg(cu, tp, expr_id, empty_c, sm)
+            codes.push(kcode)
             arg_is_ty.push(false)
-            arg_sema_tys.push(-1)
-            arg_vals.push(cv)
+            arg_sema_tys.push(nsty)
+            arg_vals.push(nv)
         }
         i += 1
     }
@@ -1031,9 +1166,20 @@ pub pure fn instantiate_func_template(
     let conc_did = cu.unit.add_decl(conc_d)
 
     // Register concrete function with template-mangled Itanium name!
-    let ret_is_auto = conc_d.type_id >= 0 && conc_d.type_id < len(cu.unit.types)
-        && cu.unit.types[conc_d.type_id].kind == front.AstTypeKind.Auto
-    let ret_ty = if ret_is_auto { cu.ty_int } else { resolve_ast_type(cu, conc_d.type_id) }
+    let ret_is_auto_ref = conc_d.type_id >= 0 && conc_d.type_id < len(cu.unit.types)
+        && cu.unit.types[conc_d.type_id].kind == front.AstTypeKind.Ref
+        && cu.unit.types[conc_d.type_id].inner >= 0
+        && cu.unit.types[conc_d.type_id].inner < len(cu.unit.types)
+        && cu.unit.types[cu.unit.types[conc_d.type_id].inner].kind == front.AstTypeKind.Auto
+    let ret_is_auto = (conc_d.type_id >= 0 && conc_d.type_id < len(cu.unit.types)
+        && cu.unit.types[conc_d.type_id].kind == front.AstTypeKind.Auto) || ret_is_auto_ref
+    let ret_ty = if ret_is_auto_ref {
+        cu.make_ref(cu.ty_int, false)
+    } else if ret_is_auto {
+        cu.ty_int
+    } else {
+        resolve_ast_type(cu, conc_d.type_id)
+    }
 
     var ptys List[Int] = []
     var pnames List[Text] = []
@@ -1134,7 +1280,7 @@ pub pure fn instantiate_func_template(
         ctx_pop(fctx, cu)
         if fctx.deduced_ret_ty >= 0 {
             var sf2 = cu.funcs[fid]
-            sf2.ret_type = fctx.deduced_ret_ty
+            sf2.ret_type = if ret_is_auto_ref { cu.make_ref(fctx.deduced_ret_ty, false) } else { fctx.deduced_ret_ty }
             cu.funcs[fid] = sf2
         }
     }

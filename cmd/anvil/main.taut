@@ -71,6 +71,9 @@ pure fn strip_ext(path Text) Text {
 }
 
 pure fn default_output_name(in_path Text, opts options.LangOptions) Text {
+    if opts.precompile_pcm {
+        return f"{strip_ext(in_path)}.pcm"
+    }
     match opts.stop_stage {
         options.PipelineStop.EmitKir => f"{strip_ext(in_path)}.kir"
         options.PipelineStop.CompileObj => {
@@ -112,7 +115,8 @@ record CompiledUnit {
 fn compile_single_unit(
     in_path Text,
     opts options.LangOptions,
-    emit_data_reloc Bool
+    emit_data_reloc Bool,
+    inout pcm_map collections.Map[Text, Text]
 ) Result[CompiledUnit, Text] {
     let empty_mod = ir.IrModule {
         name = in_path,
@@ -148,9 +152,15 @@ fn compile_single_unit(
         })
     }
 
+    // 1.5 C++20 Modules BMI extraction & import prepending (strictly gated on `opts.cxx_modules`)
+    let (eff_src, _, _) = match prepare_cxx20_module_source(pp.output, opts, pcm_map) {
+        Ok(v) => v
+        Err(msg) => { return Err(f"anvil: module error in `{in_path}`: {msg}\n") }
+    }
+
     // 2. Lex & Parse
     var diags = pp.diags
-    let toks = front.lex_c_tokens(pp.output, in_path, opts, diags)
+    let toks = front.lex_c_tokens(eff_src, in_path, opts, diags)
     if diags.has_errors() {
         return Err(diags.format_all())
     }
@@ -373,6 +383,71 @@ pub fn main() Int {
         default_output_name(primary, opts)
     }
 
+    var pcm_map = match load_explicit_pcms(opts) {
+        Ok(m) => m
+        Err(msg) => {
+            io.eprintln(f"anvil: error: {msg}")
+            return 1
+        }
+    }
+
+    // Handle C++20 `--precompile` (emit deterministic `.pcm` BMI after full syntax+sema check!)
+    if opts.precompile_pcm {
+        if !opts.is_cxx || !opts.cxx_modules {
+            io.eprintln("anvil: error: `--precompile` requires `-std=c++20` with `-fmodules`")
+            return 1
+        }
+        let src = match fs.read(primary) {
+            Ok(s) => s
+            Err(e) => {
+                io.eprintln(f"anvil: cannot open `{primary}`: {e.message()}")
+                return 1
+            }
+        }
+        let pp = preproc.preprocess_source(primary, src, opts)
+        if pp.diags.has_errors() {
+            io.eprint(pp.diags.format_all())
+            return 1
+        }
+        let (eff_src, pmu, full_bmi) = match prepare_cxx20_module_source(pp.output, opts, pcm_map) {
+            Ok(v) => v
+            Err(msg) => {
+                io.eprintln(f"anvil: module error: {msg}")
+                return 1
+            }
+        }
+        if !pmu.is_interface || pmu.module_name.is_empty() {
+            io.eprintln(f"anvil: error: `{primary}` is not a C++20 module interface (`export module <name>;`)")
+            return 1
+        }
+        var diags = pp.diags
+        let toks = front.lex_c_tokens(eff_src, primary, opts, diags)
+        if diags.has_errors() {
+            io.eprint(diags.format_all())
+            return 1
+        }
+        let (ast_u, p_diags) = front.parse_translation_unit(primary, toks, opts, diags)
+        if p_diags.has_errors() {
+            io.eprint(p_diags.format_all())
+            return 1
+        }
+        let checked = sema.check_unit(ast_u, opts, p_diags)
+        if checked.diags.has_errors() {
+            io.eprint(checked.diags.format_all())
+            return 1
+        }
+        let payload = front.serialize_pcm(pmu.module_name, opts.std_year, opts.target.triple, full_bmi)
+        match fs.write(out_path, payload) {
+            Ok(_) => { return 0 }
+            Err(e) => {
+                io.eprintln(f"anvil: error writing `{out_path}`: {e.message()}")
+                return 1
+            }
+        }
+    }
+
+    src_files = order_cxx20_module_sources(src_files, opts)
+
     // Handle `--verify-c` (pre-optimization pure-C UB & contract verification directly on typed AST/Sema!)
     if opts.verify_c_mode {
         let src = match fs.read(primary) {
@@ -408,7 +483,7 @@ pub fn main() Int {
 
     // Handle `-E` / `-M` / `-MM`
     if opts.stop_stage == options.PipelineStop.Preprocess {
-        let cu0 = match compile_single_unit(primary, opts, false) {
+        let cu0 = match compile_single_unit(primary, opts, false, pcm_map) {
             Ok(v) => v
             Err(msg) => {
                 io.eprint(msg)
@@ -437,7 +512,7 @@ pub fn main() Int {
     if opts.stop_stage == options.PipelineStop.SyntaxOnly {
         var si = 0
         while si < len(src_files) {
-            match compile_single_unit(src_files[si], opts, false) {
+            match compile_single_unit(src_files[si], opts, false, pcm_map) {
                 Ok(cu_s) => {
                     emit_depfile_if_requested(src_files[si], out_path, cu_s.deps, opts)
                 }
@@ -467,7 +542,7 @@ pub fn main() Int {
         var si = 0
         while si < len(src_files) {
             let sf = src_files[si]
-            let cu_i = match compile_single_unit(sf, opts, true) {
+            let cu_i = match compile_single_unit(sf, opts, true, pcm_map) {
                 Ok(v) => v
                 Err(msg) => {
                     io.eprint(msg)
@@ -495,7 +570,7 @@ pub fn main() Int {
     var compiled List[CompiledUnit] = []
     var si = 0
     while si < len(src_files) {
-        let cu_i = match compile_single_unit(src_files[si], opts, is_obj || is_multi_tu) {
+        let cu_i = match compile_single_unit(src_files[si], opts, is_obj || is_multi_tu, pcm_map) {
             Ok(v) => v
             Err(msg) => {
                 io.eprint(msg)

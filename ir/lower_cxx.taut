@@ -141,6 +141,23 @@ pub pure fn emit_cxx_converting_ctor(
 /// `cur_sret_val` (when `has_sret`) or a zeroed temp slot (for register-returned aggregates).
 /// Returns `(sret_already_written, val, val_ty)`.
 pub pure fn lower_cxx_ret_expr(inout lc LowerCtx, has_sret Bool, expr_id Int) (Bool, Int, Int) {
+    if expr_id >= 0 && expr_id < len(lc.cu.unit.exprs)
+        && lc.cu.unit.exprs[expr_id].kind == front.ExprKind.InitList
+    {
+        if has_sret {
+            lower_local_init(lc, lc.cur_sret_val, lc.cur_ret_ty, expr_id)
+            return (true, 0, lc.cur_ret_ty)
+        }
+        let rdt = lc.cu.type_of(lc.cur_ret_ty)
+        let sz = if rdt.size > 0 { rdt.size } else { 8 }
+        let al = if rdt.align > 0 { rdt.align } else { 8 }
+        let tmp = lc_alloca(lc, sz, al)
+        lower_local_init(lc, tmp, lc.cur_ret_ty, expr_id)
+        if lc.cu.is_aggregate(lc.cur_ret_ty) {
+            return (false, tmp, lc.cur_ret_ty)
+        }
+        return (false, lc_load_ty(lc, tmp, lc.cur_ret_ty), lc.cur_ret_ty)
+    }
     let conv_ctor = find_cxx_converting_ctor(lc.cu, lc.cur_ret_ty, expr_id)
     if conv_ctor >= 0 && has_sret {
         emit_cxx_converting_ctor(lc, lc.cur_sret_val, lc.cur_ret_ty, conv_ctor, expr_id)
@@ -155,7 +172,33 @@ pub pure fn lower_cxx_ret_expr(inout lc LowerCtx, has_sret Bool, expr_id Int) (B
         return (false, tmp, lc.cur_ret_ty)
     }
     let (v, vt) = lower_expr(lc, expr_id)
+    if lc.cu.is_int128(lc.cur_ret_ty) {
+        let slot128 = lower_coerce_int128(lc, v, vt, lc.cur_ret_ty)
+        return (false, slot128, lc.cur_ret_ty)
+    }
     (false, v, vt)
+}
+
+/// Finds a copy constructor `C(const C&)` for `ret_ty` (used when returning a non-local lvalue by value).
+pub pure fn find_cxx_copy_ctor(cu sema.CheckedUnit, ret_ty Int) Int {
+    let rt = cu.type_of(ret_ty)
+    if (rt.kind != sema.SemaTypeKind.Struct && rt.kind != sema.SemaTypeKind.Union) || rt.rec_id < 0 {
+        return -1
+    }
+    let rec = cu.records[rt.rec_id]
+    var ci = 0
+    while ci < len(rec.ctor_ids) {
+        let cfid = rec.ctor_ids[ci]
+        let cf = cu.funcs[cfid]
+        if !cf.is_deleted && len(cf.param_types) == 2 {
+            let p1 = cu.type_of(cf.param_types[1])
+            if p1.kind == sema.SemaTypeKind.Ref && cu.type_of(p1.inner).rec_id == rt.rec_id {
+                return cfid
+            }
+        }
+        ci += 1
+    }
+    -1
 }
 
 /// Helper to pass a single C++ argument (handling `T&`/`T&&` references, derived->base ptr adj, aggregates, scalars).
@@ -226,7 +269,12 @@ pub pure fn lower_pass_single_arg(
     }
 
     let (av0, aty0) = lower_expr(lc, arg_expr)
-    let (av, raw_aty) = if lc.cu.is_ref(aty0) { lower_deref_scalar_ref(lc, av0, aty0) } else { (av0, aty0) }
+    let (av1, raw_aty0) = if lc.cu.is_ref(aty0) { lower_deref_scalar_ref(lc, av0, aty0) } else { (av0, aty0) }
+    let (av, raw_aty) = if lc.cu.is_int128(param_ty) && !lc.cu.is_int128(raw_aty0) {
+        (lower_coerce_int128(lc, av1, raw_aty0, param_ty), param_ty)
+    } else {
+        (av1, raw_aty0)
+    }
     let at = lc.cu.type_of(raw_aty)
 
     // C++ by-value aggregate parameter: invoke move/copy constructor into temporary slot!
@@ -1000,6 +1048,7 @@ pub pure fn register_local_raii(inout lc LowerCtx, slot Int, ty_id Int) {
                     rec_id = t.rec_id,
                     dtor_fid = dfid,
                     is_virtual = false,
+                    coro_flag_off = -1,
             })
             lc.raii_scopes[top] = ent
         }

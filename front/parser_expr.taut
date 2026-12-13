@@ -91,6 +91,9 @@ pure fn is_assign_op(k TokKind) Bool {
 }
 
 pub pure fn parse_assign_expr(inout p Parser) Int {
+    if p.opts.is_cxx && p_check(p, TokKind.KwCoYield) {
+        return parse_co_yield_expr(p)
+    }
     if p.opts.is_cxx && p_check(p, TokKind.KwThrow) {
         let tt = p_advance(p)
         if !p.opts.cxx_exceptions {
@@ -198,7 +201,8 @@ pure fn looks_like_cast_or_compound(p Parser) Bool {
             | TokKind.KwLong | TokKind.KwSigned | TokKind.KwUnsigned | TokKind.KwFloat
             | TokKind.KwDouble | TokKind.KwStruct | TokKind.KwUnion | TokKind.KwClass
             | TokKind.KwEnum | TokKind.KwConst | TokKind.KwVolatile | TokKind.KwRestrict
-            | TokKind.KwAtomic | TokKind.KwTypeof | TokKind.KwTypeofUnqual | TokKind.KwBitInt => true
+            | TokKind.KwAtomic | TokKind.KwTypeof | TokKind.KwTypeofUnqual | TokKind.KwBitInt
+            | TokKind.KwInt128 | TokKind.KwUInt128 | TokKind.KwChar8 => true
         TokKind.Ident => {
             if nx.text == "__attribute__" || nx.text == "__attribute" || nx.text == "__extension__" { return true }
             if p.opts.ms_extensions && nx.text == "__int64" { return true }
@@ -267,7 +271,23 @@ pure fn parse_cast_expr(inout p Parser) Int {
 
 pure fn parse_unary_expr(inout p Parser) Int {
     let t = p_peek(p)
+    if p.opts.is_cxx && !p.opts.cxx_coroutines && t.kind == TokKind.Ident
+        && (t.text == "co_await" || t.text == "co_yield")
+        && p_peek_at(p, 1).kind != TokKind.Semi && p_peek_at(p, 1).kind != TokKind.Comma
+        && p_peek_at(p, 1).kind != TokKind.RParen && p_peek_at(p, 1).kind != TokKind.Eq
+    {
+        p.diags.error(
+            "E_CXX20_COROUTINES",
+            t.file,
+            t.line,
+            t.col,
+            f"`{t.text}` requires C++20 coroutines (`-std=c++20` with `-fcoroutines`)",
+        )
+        discard p_advance(p)
+        return parse_unary_expr(p)
+    }
     match t.kind {
+        TokKind.KwCoAwait => parse_co_await_expr(p)
         TokKind.AmpAmp => {
             discard p_advance(p)
             if !p.opts.gnu_extensions {
@@ -544,6 +564,7 @@ pure fn parse_primary_expr(inout p Parser) Int {
             discard p_advance(p)
             var e = make_empty_expr(ExprKind.StrLit, t.file, t.line, t.col)
             e.text_val = t.text
+            e.int_suf = t.int_suf
             p.unit.add_expr(e)
         }
         TokKind.KwTrue | TokKind.KwFalse => {
@@ -675,6 +696,10 @@ pure fn parse_primary_expr(inout p Parser) Int {
                 return p.unit.add_expr(oe)
             }
             // Built-in vararg intrinsics
+            if p.opts.is_cxx && is_cxx_type_trait_intrinsic(t.text) && p_check(p, TokKind.LParen) {
+                p.pos -= 1
+                return parse_cxx_type_trait_expr(p)
+            }
             if t.text == "__builtin_va_start" {
                 discard p_expect(p, TokKind.LParen, "`(`")
                 let ap = parse_assign_expr(p)
@@ -736,19 +761,21 @@ pure fn parse_primary_expr(inout p Parser) Int {
                     return p.unit.add_expr(se)
                 }
                 if p_check(p, TokKind.LParen) || p_check(p, TokKind.LBrace) {
-                    let is_br = p_check(p, TokKind.LBrace)
-                    let close_k = if is_br { TokKind.RBrace } else { TokKind.RParen }
-                    discard p_advance(p)
-                    var elems List[InitElem] = []
-                    while !p_check(p, close_k) && !p_check(p, TokKind.Eof) {
-                        elems.push(InitElem { desigs = [], value = parse_assign_expr(p) })
-                        if !p_match(p, TokKind.Comma) { break }
+                    let il_id = if p_check(p, TokKind.LBrace) {
+                        parse_init_list(p)
+                    } else {
+                        discard p_advance(p)
+                        var elems List[InitElem] = []
+                        while !p_check(p, TokKind.RParen) && !p_check(p, TokKind.Eof) {
+                            elems.push(InitElem { desigs = [], value = parse_assign_expr(p) })
+                            if !p_match(p, TokKind.Comma) { break }
+                        }
+                        discard p_expect(p, TokKind.RParen, "closing delimiter")
+                        var il = make_empty_expr(ExprKind.InitList, t.file, t.line, t.col)
+                        il.op = "ctor"
+                        il.init_elems = elems
+                        p.unit.add_expr(il)
                     }
-                    discard p_expect(p, close_k, "closing delimiter")
-                    var il = make_empty_expr(ExprKind.InitList, t.file, t.line, t.col)
-                    il.op = "ctor"
-                    il.init_elems = elems
-                    let il_id = p.unit.add_expr(il)
                     var ts = make_simple_type(AstTypeKind.TemplateSpec)
                     ts.tag_name = t.text
                     ts.template_args = targs
@@ -762,19 +789,21 @@ pure fn parse_primary_expr(inout p Parser) Int {
             // C++ temporary object construction `Point(3, 4)` or `Point{3, 4}`
             if p.opts.is_cxx && p.cxx_tags.contains(t.text)
                 && (p_check(p, TokKind.LParen) || p_check(p, TokKind.LBrace)) {
-                let is_br = p_check(p, TokKind.LBrace)
-                let close_k = if is_br { TokKind.RBrace } else { TokKind.RParen }
-                discard p_advance(p)
-                var elems List[InitElem] = []
-                while !p_check(p, close_k) && !p_check(p, TokKind.Eof) {
-                    elems.push(InitElem { desigs = [], value = parse_assign_expr(p) })
-                    if !p_match(p, TokKind.Comma) { break }
+                let il_id = if p_check(p, TokKind.LBrace) {
+                    parse_init_list(p)
+                } else {
+                    discard p_advance(p)
+                    var elems List[InitElem] = []
+                    while !p_check(p, TokKind.RParen) && !p_check(p, TokKind.Eof) {
+                        elems.push(InitElem { desigs = [], value = parse_assign_expr(p) })
+                        if !p_match(p, TokKind.Comma) { break }
+                    }
+                    discard p_expect(p, TokKind.RParen, "closing delimiter")
+                    var il = make_empty_expr(ExprKind.InitList, t.file, t.line, t.col)
+                    il.op = "ctor"
+                    il.init_elems = elems
+                    p.unit.add_expr(il)
                 }
-                discard p_expect(p, close_k, "closing delimiter")
-                var il = make_empty_expr(ExprKind.InitList, t.file, t.line, t.col)
-                il.op = "ctor"
-                il.init_elems = elems
-                let il_id = p.unit.add_expr(il)
                 var td = make_simple_type(AstTypeKind.TypedefRef)
                 td.tag_name = t.text
                 var cl = make_empty_expr(ExprKind.CompoundLit, t.file, t.line, t.col)
@@ -813,19 +842,21 @@ pure fn parse_primary_expr(inout p Parser) Int {
                         return p.unit.add_expr(se)
                     }
                     if p_check(p, TokKind.LParen) || p_check(p, TokKind.LBrace) {
-                        let is_br = p_check(p, TokKind.LBrace)
-                        let close_k = if is_br { TokKind.RBrace } else { TokKind.RParen }
-                        discard p_advance(p)
-                        var elems List[InitElem] = []
-                        while !p_check(p, close_k) && !p_check(p, TokKind.Eof) {
-                            elems.push(InitElem { desigs = [], value = parse_assign_expr(p) })
-                            if !p_match(p, TokKind.Comma) { break }
+                        let il_id = if p_check(p, TokKind.LBrace) {
+                            parse_init_list(p)
+                        } else {
+                            discard p_advance(p)
+                            var elems List[InitElem] = []
+                            while !p_check(p, TokKind.RParen) && !p_check(p, TokKind.Eof) {
+                                elems.push(InitElem { desigs = [], value = parse_assign_expr(p) })
+                                if !p_match(p, TokKind.Comma) { break }
+                            }
+                            discard p_expect(p, TokKind.RParen, "closing delimiter")
+                            var il = make_empty_expr(ExprKind.InitList, t.file, t.line, t.col)
+                            il.op = "ctor"
+                            il.init_elems = elems
+                            p.unit.add_expr(il)
                         }
-                        discard p_expect(p, close_k, "closing delimiter")
-                        var il = make_empty_expr(ExprKind.InitList, t.file, t.line, t.col)
-                        il.op = "ctor"
-                        il.init_elems = elems
-                        let il_id = p.unit.add_expr(il)
                         var ts = make_simple_type(AstTypeKind.TemplateSpec)
                         ts.tag_name = final_name
                         ts.scopes = prefix
@@ -846,19 +877,21 @@ pure fn parse_primary_expr(inout p Parser) Int {
                     return p.unit.add_expr(se)
                 }
                 if p.cxx_tags.contains(final_name) && (p_check(p, TokKind.LParen) || p_check(p, TokKind.LBrace)) {
-                    let is_br = p_check(p, TokKind.LBrace)
-                    let close_k = if is_br { TokKind.RBrace } else { TokKind.RParen }
-                    discard p_advance(p)
-                    var elems List[InitElem] = []
-                    while !p_check(p, close_k) && !p_check(p, TokKind.Eof) {
-                        elems.push(InitElem { desigs = [], value = parse_assign_expr(p) })
-                        if !p_match(p, TokKind.Comma) { break }
+                    let il_id = if p_check(p, TokKind.LBrace) {
+                        parse_init_list(p)
+                    } else {
+                        discard p_advance(p)
+                        var elems List[InitElem] = []
+                        while !p_check(p, TokKind.RParen) && !p_check(p, TokKind.Eof) {
+                            elems.push(InitElem { desigs = [], value = parse_assign_expr(p) })
+                            if !p_match(p, TokKind.Comma) { break }
+                        }
+                        discard p_expect(p, TokKind.RParen, "closing delimiter")
+                        var il = make_empty_expr(ExprKind.InitList, t.file, t.line, t.col)
+                        il.op = "ctor"
+                        il.init_elems = elems
+                        p.unit.add_expr(il)
                     }
-                    discard p_expect(p, close_k, "closing delimiter")
-                    var il = make_empty_expr(ExprKind.InitList, t.file, t.line, t.col)
-                    il.op = "ctor"
-                    il.init_elems = elems
-                    let il_id = p.unit.add_expr(il)
                     var td = make_simple_type(AstTypeKind.TypedefRef)
                     td.tag_name = final_name
                     td.scopes = prefix

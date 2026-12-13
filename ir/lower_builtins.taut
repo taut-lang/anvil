@@ -44,6 +44,13 @@ pure fn pointee_width_signed(lc LowerCtx, ptr_ty_id Int) (Int, Bool, Int) {
     (w, et.is_signed, elem_ty)
 }
 
+pure fn ensure_fflush_extern(inout lc LowerCtx) {
+    if !lc.extern_set.contains("fflush") {
+        lc.extern_set.insert("fflush")
+        lc.mod.externs.push(IrFunc.new_extern("fflush", [IrTy.Ptr], [IrTy.I32], -1))
+    }
+}
+
 pure fn ensure_malloc_free_externs(inout lc LowerCtx) {
     if !lc.extern_set.contains("malloc") {
         lc.extern_set.insert("malloc")
@@ -194,6 +201,11 @@ pure fn try_lower_builtin_call(
     args List[Int],
     ret_ty Int
 ) Option[(Int, Int)] {
+    // 0. C++20 `<coroutine>` handle intrinsics
+    match try_lower_coro_builtin(lc, name, args) {
+        Some(res) => { return Some(res) }
+        None => {}
+    }
     // 1. C11 `<stdatomic.h>` native Kova atomics
     if name == "__anvil_atomic_load" && len(args) >= 1 {
         let (ptr_v, ptr_t) = lower_expr(lc, args[0])
@@ -636,4 +648,175 @@ pub pure fn try_lower_extern_printf_fmt_arg(
     kir_args.push(lc_sym_addr(lc, sym))
     kir_arg_tys.push(IrTy.Ptr)
     true
+}
+
+/// Emits `switch` dispatch: uses native `IrOp.Switch` when all case constants fit in signed 32-bit,
+/// and exact 64-bit `CmpEq`+`Branch` chain when any case value exceeds 32-bit range!
+pure fn emit_switch_dispatch(inout lc LowerCtx, sval Int, sw SwitchCtx) {
+    var needs_64 = false
+    var i = 0
+    while i < len(sw.case_vals) {
+        let v = sw.case_vals[i]
+        if v < -2147483648 || v > 2147483647 {
+            needs_64 = true
+            break
+        }
+        i += 1
+    }
+    if !needs_64 {
+        var sw_ins = make_ir_inst(0, IrOp.Switch, IrTy.Void)
+        sw_ins.a0 = sval
+        sw_ins.a1 = sw.default_bb
+        sw_ins.sw_vals = sw.case_vals
+        sw_ins.sw_bbs = sw.case_targs
+        discard lc_emit(lc, sw_ins)
+        return
+    }
+    i = 0
+    while i < len(sw.case_vals) && i < len(sw.case_targs) {
+        let next_bb = if i + 1 < len(sw.case_vals) { lc.cur_f.add_block() } else { sw.default_bb }
+        var cmp = make_ir_inst(0, IrOp.CmpEq, IrTy.I64)
+        cmp.a0 = sval
+        cmp.a1 = lc_const_i64(lc, sw.case_vals[i])
+        lc_br(lc, lc_emit(lc, cmp), sw.case_targs[i], next_bb)
+        lc.cur_bb = next_bb
+        i += 1
+    }
+    if len(sw.case_vals) == 0 {
+        lc_jmp(lc, sw.default_bb)
+    }
+}
+
+/// Detects whether an indirect variadic function-pointer call targets an Anvil-defined variadic
+/// function (stack-packed `va_buf` ABI) rather than an extern host libc variadic function.
+pure fn indirect_vararg_uses_vabuf(cu sema.CheckedUnit, param_tys List[Int], ret_ty Int) Bool {
+    let n_fixed = len(param_tys)
+    var has_def = false
+    var has_ext = false
+    var i = 0
+    while i < len(cu.funcs) {
+        let sf = cu.funcs[i]
+        if sf.is_variadic && len(sf.param_types) == n_fixed && cu.types_equal_unqual(sf.ret_type, ret_ty) {
+            var params_match = true
+            var k = 0
+            while k < n_fixed {
+                if !cu.types_equal_unqual(sf.param_types[k], param_tys[k]) {
+                    params_match = false
+                    break
+                }
+                k += 1
+            }
+            if params_match {
+                if sf.has_body { has_def = true } else { has_ext = true }
+            }
+        }
+        i += 1
+    }
+    has_def && !has_ext
+}
+
+/// Completes an indirect function-pointer call with full C-ABI aggregate return classification
+/// (`SRet`, `DirectInt`, `DirectPairInt`, `DirectHfa`, `DirectFp`, or scalar).
+pure fn lower_indirect_call_with_abi(
+    inout lc LowerCtx,
+    fp_val Int,
+    ty_id Int,
+    args_in List[Int],
+    arg_tys_in List[IrTy]
+) (Int, Int) {
+    let r_abi = lc.cu.classify_return_abi(ty_id)
+    var kir_args List[Int] = []
+    var kir_arg_tys List[IrTy] = []
+    var ret_tys List[IrTy] = []
+    var sret_slot = -1
+    if r_abi.class == layout.AbiClass.SRet {
+        let rt = lc.cu.type_of(ty_id)
+        sret_slot = lc_alloca(lc, if rt.size > 0 { rt.size } else { 8 }, if rt.align > 0 { rt.align } else { 8 })
+        kir_args.push(sret_slot)
+        kir_arg_tys.push(IrTy.Ptr)
+    } else if r_abi.class == layout.AbiClass.DirectInt {
+        ret_tys.push(if lc.cu.is_aggregate(ty_id) { IrTy.I64 } else { scalar_ir_ty(lc.cu, ty_id) })
+    } else if r_abi.class == layout.AbiClass.DirectPairInt {
+        ret_tys.push(IrTy.I64); ret_tys.push(IrTy.I64)
+    } else if r_abi.class == layout.AbiClass.DirectFp {
+        ret_tys.push(if r_abi.lane_bytes == 4 { IrTy.F32 } else { IrTy.F64 })
+    } else if r_abi.class == layout.AbiClass.DirectHfa {
+        var k = 0
+        while k < r_abi.reg_slots {
+            ret_tys.push(hfa_slot_ir_ty(r_abi.lane_bytes, r_abi.byte_size, k))
+            k += 1
+        }
+    }
+    var i = 0
+    while i < len(args_in) && i < len(arg_tys_in) {
+        kir_args.push(args_in[i])
+        kir_arg_tys.push(arg_tys_in[i])
+        i += 1
+    }
+    let res_ty = if len(ret_tys) == 0 {
+        IrTy.Void
+    } else if ret_tys[0] == IrTy.F32 || ret_tys[0] == IrTy.F64 {
+        ret_tys[0]
+    } else {
+        IrTy.I64
+    }
+    var ci = make_ir_inst(0, IrOp.CallIndirect, res_ty)
+    ci.a0 = fp_val
+    ci.aux = if lc.cu.type_of(ty_id).is_signed { 1 } else { 0 }
+    ci.args = kir_args
+    ci.arg_tys = kir_arg_tys
+    ci.ret_tys = ret_tys
+    let r0 = lc_emit(lc, ci)
+    if sret_slot >= 0 {
+        return (sret_slot, ty_id)
+    }
+    if r_abi.class == layout.AbiClass.DirectInt && lc.cu.is_aggregate(ty_id) {
+        let rt = lc.cu.type_of(ty_id)
+        let slot = lc_alloca(lc, if rt.size > 0 { rt.size } else { 8 }, if rt.align > 0 { rt.align } else { 8 })
+        let sw = if rt.size == 1 || rt.size == 2 || rt.size == 4 || rt.size == 8 { rt.size } else { 8 }
+        var st = make_ir_inst(0, IrOp.Store, IrTy.Void)
+        st.a0 = slot; st.a1 = r0; st.aux = sw
+        discard lc_emit(lc, st)
+        return (slot, ty_id)
+    }
+    if r_abi.class == layout.AbiClass.DirectPairInt {
+        let rt = lc.cu.type_of(ty_id)
+        let slot = lc_alloca(lc, if rt.size > 16 { rt.size } else { 16 }, if rt.align > 0 { rt.align } else { 8 })
+        var st0 = make_ir_inst(0, IrOp.Store, IrTy.Void)
+        st0.a0 = slot; st0.a1 = r0; st0.aux = 8
+        discard lc_emit(lc, st0)
+        var rv1 = make_ir_inst(0, IrOp.RetVal, IrTy.I64)
+        rv1.a0 = r0; rv1.int_val = 1
+        var st1 = make_ir_inst(0, IrOp.Store, IrTy.Void)
+        st1.a0 = lc_ptr_add_imm(lc, slot, 8); st1.a1 = lc_emit(lc, rv1); st1.aux = 8
+        discard lc_emit(lc, st1)
+        return (slot, ty_id)
+    }
+    if r_abi.class == layout.AbiClass.DirectHfa {
+        let rt = lc.cu.type_of(ty_id)
+        let lb = r_abi.lane_bytes
+        let slot = lc_alloca(lc, if rt.size > 0 { rt.size } else { 16 }, if rt.align > 0 { rt.align } else { 8 })
+        var k = 0
+        while k < r_abi.reg_slots {
+            let sw = hfa_slot_width(lb, r_abi.byte_size, k)
+            let vk = if k == 0 {
+                r0
+            } else {
+                var rvk = make_ir_inst(0, IrOp.RetVal, if sw == 4 { IrTy.F32 } else { IrTy.F64 })
+                rvk.a0 = r0; rvk.int_val = k
+                lc_emit(lc, rvk)
+            }
+            var stk = make_ir_inst(0, IrOp.Store, IrTy.Void)
+            stk.a0 = lc_ptr_add_imm(lc, slot, k * lb); stk.a1 = vk; stk.aux = sw
+            discard lc_emit(lc, stk)
+            k += 1
+        }
+        return (slot, ty_id)
+    }
+    if len(ret_tys) > 0 && ret_tys[0] == IrTy.F32 {
+        var ext = make_ir_inst(0, IrOp.Fext, IrTy.F64)
+        ext.a0 = r0
+        return (lc_emit(lc, ext), ty_id)
+    }
+    (r0, ty_id)
 }

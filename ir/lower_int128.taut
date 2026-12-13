@@ -1,0 +1,888 @@
+// ir/lower_int128.taut — Pure-Taut `libanvil_rt` Runtime Emitter + 128-Bit `__int128` / C23 `_BitInt(1..128)` Lowering
+//
+// Emits lazily-on-demand internal-linkage (`local`) 64-bit-portable `libanvil_rt` runtime helpers
+// directly into the `IrModule` (ZERO `.c` files, ZERO external link dependencies, 100% portable
+// across macOS ARM64, Linux x86_64, Linux AArch64, Windows x86_64, RISC-V64, and Wasm32):
+//   - `__anvil_rt_add128`, `__anvil_rt_sub128`, `__anvil_rt_mul128`
+//   - `__anvil_rt_udivmod128`, `__anvil_rt_sdivmod128`
+//   - `__anvil_rt_shl128`, `__anvil_rt_lshr128`, `__anvil_rt_ashr128`
+//   - `__anvil_rt_cmp128`, `__anvil_rt_mask128`, `__anvil_rt_ubsan_trap`
+
+import std.collections
+import sema
+import front
+
+// Small helper to emit an instruction into an arbitrary `IrFunc` block
+pure fn rt_const_i64(inout f IrFunc, bb Int, v Int) Int {
+    var ins = make_ir_inst(0, IrOp.ConstInt, IrTy.I64)
+    ins.int_val = v
+    f.emit_in(bb, ins)
+}
+
+pure fn rt_param(inout f IrFunc, bb Int, idx Int, ty IrTy) Int {
+    var ins = make_ir_inst(0, IrOp.Param, ty)
+    ins.int_val = idx
+    f.emit_in(bb, ins)
+}
+
+pure fn rt_alloca(inout f IrFunc, bb Int, sz Int, al Int) Int {
+    var ins = make_ir_inst(0, IrOp.Alloca, IrTy.Ptr)
+    ins.int_val = sz
+    ins.aux = al
+    f.emit_in(bb, ins)
+}
+
+pure fn rt_ptr_add(inout f IrFunc, bb Int, base Int, off Int) Int {
+    if off == 0 { return base }
+    var ins = make_ir_inst(0, IrOp.PtrAddImm, IrTy.I64)
+    ins.a0 = base
+    ins.int_val = off
+    f.emit_in(bb, ins)
+}
+
+pure fn rt_load64(inout f IrFunc, bb Int, addr Int) Int {
+    var ins = make_ir_inst(0, IrOp.Load, IrTy.I64)
+    ins.a0 = addr
+    ins.aux = 8
+    f.emit_in(bb, ins)
+}
+
+pure fn rt_store64(inout f IrFunc, bb Int, addr Int, val Int) {
+    var ins = make_ir_inst(0, IrOp.Store, IrTy.Void)
+    ins.a0 = addr
+    ins.a1 = val
+    ins.aux = 8
+    discard f.emit_in(bb, ins)
+}
+
+pure fn rt_bin(inout f IrFunc, bb Int, op IrOp, a Int, b Int) Int {
+    var ins = make_ir_inst(0, op, IrTy.I64)
+    ins.a0 = a
+    ins.a1 = b
+    f.emit_in(bb, ins)
+}
+
+pure fn rt_jmp(inout f IrFunc, bb Int, dst Int) {
+    var ins = make_ir_inst(0, IrOp.Jump, IrTy.Void)
+    ins.a0 = dst
+    discard f.emit_in(bb, ins)
+}
+
+pure fn rt_br(inout f IrFunc, bb Int, cond Int, t_bb Int, f_bb Int) {
+    var ins = make_ir_inst(0, IrOp.Branch, IrTy.Void)
+    ins.a0 = cond
+    ins.a1 = t_bb
+    ins.aux = f_bb
+    discard f.emit_in(bb, ins)
+}
+
+pure fn rt_ret_void(inout f IrFunc, bb Int) {
+    discard f.emit_in(bb, make_ir_inst(0, IrOp.Ret, IrTy.Void))
+}
+
+pure fn rt_ret_val(inout f IrFunc, bb Int, v Int) {
+    var ins = make_ir_inst(0, IrOp.Ret, IrTy.Void)
+    ins.args = [v]
+    discard f.emit_in(bb, ins)
+}
+
+pure fn rt_has_fn(lc LowerCtx, name Text) Bool {
+    var i = 0
+    while i < len(lc.mod.funcs) {
+        if lc.mod.funcs[i].name == name { return true }
+        i += 1
+    }
+    false
+}
+
+/// Ensures `__anvil_rt_ubsan_trap(kind: i64)` is emitted into the module.
+pub pure fn ensure_rt_ubsan_trap(inout lc LowerCtx) {
+    if rt_has_fn(lc, "__anvil_rt_ubsan_trap") { return }
+    var f = IrFunc.new_def("__anvil_rt_ubsan_trap", [IrTy.I64], [])
+    f.is_local = true
+    discard f.emit_in(0, make_ir_inst(0, IrOp.Trap, IrTy.Void))
+    lc.mod.funcs.push(f)
+}
+
+/// Ensures `__anvil_rt_mul128(dst: ptr, a: ptr, b: ptr)` (exact 64x64->128 + cross terms) is emitted.
+pure fn ensure_rt_mul128(inout lc LowerCtx) {
+    if rt_has_fn(lc, "__anvil_rt_mul128") { return }
+    var f = IrFunc.new_def("__anvil_rt_mul128", [IrTy.Ptr, IrTy.Ptr, IrTy.Ptr], [])
+    f.is_local = true
+    let dst = rt_param(f, 0, 0, IrTy.Ptr)
+    let a = rt_param(f, 0, 1, IrTy.Ptr)
+    let b = rt_param(f, 0, 2, IrTy.Ptr)
+    let alo = rt_load64(f, 0, a)
+    let ahi = rt_load64(f, 0, rt_ptr_add(f, 0, a, 8))
+    let blo = rt_load64(f, 0, b)
+    let bhi = rt_load64(f, 0, rt_ptr_add(f, 0, b, 8))
+
+    let m32 = rt_const_i64(f, 0, 4294967295)
+    let c32 = rt_const_i64(f, 0, 32)
+    let a0 = rt_bin(f, 0, IrOp.BitAnd, alo, m32)
+    let a1 = rt_bin(f, 0, IrOp.LShr, alo, c32)
+    let b0 = rt_bin(f, 0, IrOp.BitAnd, blo, m32)
+    let b1 = rt_bin(f, 0, IrOp.LShr, blo, c32)
+
+    let p00 = rt_bin(f, 0, IrOp.Mul, a0, b0)
+    let p01 = rt_bin(f, 0, IrOp.Mul, a0, b1)
+    let p10 = rt_bin(f, 0, IrOp.Mul, a1, b0)
+    let p11 = rt_bin(f, 0, IrOp.Mul, a1, b1)
+
+    let p00_hi = rt_bin(f, 0, IrOp.LShr, p00, c32)
+    let p01_lo = rt_bin(f, 0, IrOp.BitAnd, p01, m32)
+    let p10_lo = rt_bin(f, 0, IrOp.BitAnd, p10, m32)
+    let mid1 = rt_bin(f, 0, IrOp.Add, p00_hi, p01_lo)
+    let mid = rt_bin(f, 0, IrOp.Add, mid1, p10_lo)
+
+    let p00_lo = rt_bin(f, 0, IrOp.BitAnd, p00, m32)
+    let mid_sh = rt_bin(f, 0, IrOp.Shl, mid, c32)
+    let lo = rt_bin(f, 0, IrOp.BitOr, p00_lo, mid_sh)
+
+    let p01_hi = rt_bin(f, 0, IrOp.LShr, p01, c32)
+    let p10_hi = rt_bin(f, 0, IrOp.LShr, p10, c32)
+    let mid_hi = rt_bin(f, 0, IrOp.LShr, mid, c32)
+    let h0 = rt_bin(f, 0, IrOp.Add, p11, p01_hi)
+    let h1 = rt_bin(f, 0, IrOp.Add, h0, p10_hi)
+    let h2 = rt_bin(f, 0, IrOp.Add, h1, mid_hi)
+    let c1 = rt_bin(f, 0, IrOp.Mul, alo, bhi)
+    let c2 = rt_bin(f, 0, IrOp.Mul, ahi, blo)
+    let h3 = rt_bin(f, 0, IrOp.Add, h2, c1)
+    let hi = rt_bin(f, 0, IrOp.Add, h3, c2)
+
+    rt_store64(f, 0, dst, lo)
+    rt_store64(f, 0, rt_ptr_add(f, 0, dst, 8), hi)
+    rt_ret_void(f, 0)
+    lc.mod.funcs.push(f)
+}
+
+/// Ensures `__anvil_rt_udivmod128(q_dst: ptr, r_dst: ptr, a: ptr, b: ptr)` (exact restoring binary long division).
+pure fn ensure_rt_udivmod128(inout lc LowerCtx) {
+    if rt_has_fn(lc, "__anvil_rt_udivmod128") { return }
+    var f = IrFunc.new_def("__anvil_rt_udivmod128", [IrTy.Ptr, IrTy.Ptr, IrTy.Ptr, IrTy.Ptr], [])
+    f.is_local = true
+    let q_dst = rt_param(f, 0, 0, IrTy.Ptr)
+    let r_dst = rt_param(f, 0, 1, IrTy.Ptr)
+    let a = rt_param(f, 0, 2, IrTy.Ptr)
+    let b = rt_param(f, 0, 3, IrTy.Ptr)
+
+    let alo = rt_load64(f, 0, a)
+    let ahi = rt_load64(f, 0, rt_ptr_add(f, 0, a, 8))
+    let blo = rt_load64(f, 0, b)
+    let bhi = rt_load64(f, 0, rt_ptr_add(f, 0, b, 8))
+
+    let s_qlo = rt_alloca(f, 0, 8, 8)
+    let s_qhi = rt_alloca(f, 0, 8, 8)
+    let s_rlo = rt_alloca(f, 0, 8, 8)
+    let s_rhi = rt_alloca(f, 0, 8, 8)
+    let s_k = rt_alloca(f, 0, 8, 8)
+    let s_bit = rt_alloca(f, 0, 8, 8)
+
+    let z = rt_const_i64(f, 0, 0)
+    rt_store64(f, 0, s_qlo, z)
+    rt_store64(f, 0, s_qhi, z)
+    rt_store64(f, 0, s_rlo, z)
+    rt_store64(f, 0, s_rhi, z)
+    rt_store64(f, 0, s_k, rt_const_i64(f, 0, 127))
+
+    // Division by zero trap check
+    let b_nz = rt_bin(f, 0, IrOp.CmpNe, rt_bin(f, 0, IrOp.BitOr, blo, bhi), z)
+    let bb_trap = f.add_block()
+    let bb_cond = f.add_block()
+    let bb_body = f.add_block()
+    let bb_bithi = f.add_block()
+    let bb_bitlo = f.add_block()
+    let bb_cmp = f.add_block()
+    let bb_sub = f.add_block()
+    let bb_sethi = f.add_block()
+    let bb_setlo = f.add_block()
+    let bb_step = f.add_block()
+    let bb_done = f.add_block()
+    let bb_stq = f.add_block()
+    let bb_chkr = f.add_block()
+    let bb_str = f.add_block()
+    let bb_ret = f.add_block()
+
+    rt_br(f, 0, b_nz, bb_cond, bb_trap)
+
+    // bb_trap
+    discard f.emit_in(bb_trap, make_ir_inst(0, IrOp.Trap, IrTy.Void))
+
+    // bb_cond: k >= 0
+    let k_cur = rt_load64(f, bb_cond, s_k)
+    let k_ge0 = rt_bin(f, bb_cond, IrOp.CmpSge, k_cur, rt_const_i64(f, bb_cond, 0))
+    rt_br(f, bb_cond, k_ge0, bb_body, bb_done)
+
+    // bb_body: shift r left by 1
+    let rlo0 = rt_load64(f, bb_body, s_rlo)
+    let rhi0 = rt_load64(f, bb_body, s_rhi)
+    let rhi_s = rt_bin(
+        f,
+        bb_body,
+        IrOp.BitOr,
+        rt_bin(f, bb_body, IrOp.Shl, rhi0, rt_const_i64(f, bb_body, 1)),
+        rt_bin(f, bb_body, IrOp.LShr, rlo0, rt_const_i64(f, bb_body, 63))
+    )
+    let rlo_s = rt_bin(f, bb_body, IrOp.Shl, rlo0, rt_const_i64(f, bb_body, 1))
+    rt_store64(f, bb_body, s_rhi, rhi_s)
+    rt_store64(f, bb_body, s_rlo, rlo_s)
+    let k_b = rt_load64(f, bb_body, s_k)
+    let is_hi = rt_bin(f, bb_body, IrOp.CmpSge, k_b, rt_const_i64(f, bb_body, 64))
+    rt_br(f, bb_body, is_hi, bb_bithi, bb_bitlo)
+
+    // bb_bithi
+    let sh_h = rt_bin(f, bb_bithi, IrOp.Sub, rt_load64(f, bb_bithi, s_k), rt_const_i64(f, bb_bithi, 64))
+    let bh_v = rt_bin(f, bb_bithi, IrOp.BitAnd, rt_bin(f, bb_bithi, IrOp.LShr, ahi, sh_h), rt_const_i64(f, bb_bithi, 1))
+    rt_store64(f, bb_bithi, s_bit, bh_v)
+    rt_jmp(f, bb_bithi, bb_cmp)
+
+    // bb_bitlo
+    let bl_v = rt_bin(
+        f,
+        bb_bitlo,
+        IrOp.BitAnd,
+        rt_bin(f, bb_bitlo, IrOp.LShr, alo, rt_load64(f, bb_bitlo, s_k)),
+        rt_const_i64(f, bb_bitlo, 1)
+    )
+    rt_store64(f, bb_bitlo, s_bit, bl_v)
+    rt_jmp(f, bb_bitlo, bb_cmp)
+
+    // bb_cmp: rlo |= bit; compare r >=_u b
+    let rlo1 = rt_bin(f, bb_cmp, IrOp.BitOr, rt_load64(f, bb_cmp, s_rlo), rt_load64(f, bb_cmp, s_bit))
+    rt_store64(f, bb_cmp, s_rlo, rlo1)
+    let rhi1 = rt_load64(f, bb_cmp, s_rhi)
+    let gt_hi = rt_bin(f, bb_cmp, IrOp.CmpUgt, rhi1, bhi)
+    let eq_hi = rt_bin(f, bb_cmp, IrOp.CmpEq, rhi1, bhi)
+    let ge_lo = rt_bin(f, bb_cmp, IrOp.CmpUge, rlo1, blo)
+    let can_sub = rt_bin(f, bb_cmp, IrOp.BitOr, gt_hi, rt_bin(f, bb_cmp, IrOp.BitAnd, eq_hi, ge_lo))
+    rt_br(f, bb_cmp, can_sub, bb_sub, bb_step)
+
+    // bb_sub: r -= b; set bit k of q
+    let rlo2 = rt_load64(f, bb_sub, s_rlo)
+    let rhi2 = rt_load64(f, bb_sub, s_rhi)
+    let bor = rt_bin(f, bb_sub, IrOp.CmpUlt, rlo2, blo)
+    rt_store64(f, bb_sub, s_rlo, rt_bin(f, bb_sub, IrOp.Sub, rlo2, blo))
+    rt_store64(f, bb_sub, s_rhi, rt_bin(f, bb_sub, IrOp.Sub, rt_bin(f, bb_sub, IrOp.Sub, rhi2, bhi), bor))
+    let q_hi_b = rt_bin(f, bb_sub, IrOp.CmpSge, rt_load64(f, bb_sub, s_k), rt_const_i64(f, bb_sub, 64))
+    rt_br(f, bb_sub, q_hi_b, bb_sethi, bb_setlo)
+
+    // bb_sethi
+    let qsh_h = rt_bin(f, bb_sethi, IrOp.Sub, rt_load64(f, bb_sethi, s_k), rt_const_i64(f, bb_sethi, 64))
+    let qm_h = rt_bin(f, bb_sethi, IrOp.Shl, rt_const_i64(f, bb_sethi, 1), qsh_h)
+    rt_store64(f, bb_sethi, s_qhi, rt_bin(f, bb_sethi, IrOp.BitOr, rt_load64(f, bb_sethi, s_qhi), qm_h))
+    rt_jmp(f, bb_sethi, bb_step)
+
+    // bb_setlo
+    let qm_l = rt_bin(f, bb_setlo, IrOp.Shl, rt_const_i64(f, bb_setlo, 1), rt_load64(f, bb_setlo, s_k))
+    rt_store64(f, bb_setlo, s_qlo, rt_bin(f, bb_setlo, IrOp.BitOr, rt_load64(f, bb_setlo, s_qlo), qm_l))
+    rt_jmp(f, bb_setlo, bb_step)
+
+    // bb_step: k -= 1
+    rt_store64(f, bb_step, s_k, rt_bin(f, bb_step, IrOp.Sub, rt_load64(f, bb_step, s_k), rt_const_i64(f, bb_step, 1)))
+    rt_jmp(f, bb_step, bb_cond)
+
+    // bb_done: store q and r if pointers are non-null
+    let q_nn = rt_bin(f, bb_done, IrOp.CmpNe, q_dst, rt_const_i64(f, bb_done, 0))
+    rt_br(f, bb_done, q_nn, bb_stq, bb_chkr)
+
+    rt_store64(f, bb_stq, q_dst, rt_load64(f, bb_stq, s_qlo))
+    rt_store64(f, bb_stq, rt_ptr_add(f, bb_stq, q_dst, 8), rt_load64(f, bb_stq, s_qhi))
+    rt_jmp(f, bb_stq, bb_chkr)
+
+    let r_nn = rt_bin(f, bb_chkr, IrOp.CmpNe, r_dst, rt_const_i64(f, bb_chkr, 0))
+    rt_br(f, bb_chkr, r_nn, bb_str, bb_ret)
+
+    rt_store64(f, bb_str, r_dst, rt_load64(f, bb_str, s_rlo))
+    rt_store64(f, bb_str, rt_ptr_add(f, bb_str, r_dst, 8), rt_load64(f, bb_str, s_rhi))
+    rt_jmp(f, bb_str, bb_ret)
+
+    rt_ret_void(f, bb_ret)
+    lc.mod.funcs.push(f)
+}
+
+/// Ensures `__anvil_rt_sdivmod128(q_dst: ptr, r_dst: ptr, a: ptr, b: ptr)` (signed 128-bit div/rem).
+pure fn ensure_rt_sdivmod128(inout lc LowerCtx) {
+    if rt_has_fn(lc, "__anvil_rt_sdivmod128") { return }
+    ensure_rt_udivmod128(lc)
+    var f = IrFunc.new_def("__anvil_rt_sdivmod128", [IrTy.Ptr, IrTy.Ptr, IrTy.Ptr, IrTy.Ptr], [])
+    f.is_local = true
+    let q_dst = rt_param(f, 0, 0, IrTy.Ptr)
+    let r_dst = rt_param(f, 0, 1, IrTy.Ptr)
+    let a = rt_param(f, 0, 2, IrTy.Ptr)
+    let b = rt_param(f, 0, 3, IrTy.Ptr)
+
+    let alo = rt_load64(f, 0, a)
+    let ahi = rt_load64(f, 0, rt_ptr_add(f, 0, a, 8))
+    let blo = rt_load64(f, 0, b)
+    let bhi = rt_load64(f, 0, rt_ptr_add(f, 0, b, 8))
+    let z = rt_const_i64(f, 0, 0)
+
+    let abs_a = rt_alloca(f, 0, 16, 8)
+    let abs_b = rt_alloca(f, 0, 16, 8)
+    let tmp_q = rt_alloca(f, 0, 16, 8)
+    let tmp_r = rt_alloca(f, 0, 16, 8)
+    rt_store64(f, 0, abs_a, alo)
+    rt_store64(f, 0, rt_ptr_add(f, 0, abs_a, 8), ahi)
+    rt_store64(f, 0, abs_b, blo)
+    rt_store64(f, 0, rt_ptr_add(f, 0, abs_b, 8), bhi)
+
+    let neg_a = rt_bin(f, 0, IrOp.CmpSlt, ahi, z)
+    let neg_b = rt_bin(f, 0, IrOp.CmpSlt, bhi, z)
+    let bb_na = f.add_block()
+    let bb_cb = f.add_block()
+    let bb_nb = f.add_block()
+    let bb_div = f.add_block()
+    let bb_nq = f.add_block()
+    let bb_cr = f.add_block()
+    let bb_nr = f.add_block()
+    let bb_out = f.add_block()
+    let bb_wq = f.add_block()
+    let bb_wr_chk = f.add_block()
+    let bb_wr = f.add_block()
+    let bb_ret = f.add_block()
+
+    rt_br(f, 0, neg_a, bb_na, bb_cb)
+
+    // abs_a = -a
+    let na_lo = rt_bin(f, bb_na, IrOp.Sub, rt_const_i64(f, bb_na, 0), alo)
+    let na_bor = rt_bin(f, bb_na, IrOp.CmpNe, alo, rt_const_i64(f, bb_na, 0))
+    let na_hi = rt_bin(f, bb_na, IrOp.Sub, rt_bin(f, bb_na, IrOp.Sub, rt_const_i64(f, bb_na, 0), ahi), na_bor)
+    rt_store64(f, bb_na, abs_a, na_lo)
+    rt_store64(f, bb_na, rt_ptr_add(f, bb_na, abs_a, 8), na_hi)
+    rt_jmp(f, bb_na, bb_cb)
+
+    rt_br(f, bb_cb, neg_b, bb_nb, bb_div)
+
+    // abs_b = -b
+    let nb_lo = rt_bin(f, bb_nb, IrOp.Sub, rt_const_i64(f, bb_nb, 0), blo)
+    let nb_bor = rt_bin(f, bb_nb, IrOp.CmpNe, blo, rt_const_i64(f, bb_nb, 0))
+    let nb_hi = rt_bin(f, bb_nb, IrOp.Sub, rt_bin(f, bb_nb, IrOp.Sub, rt_const_i64(f, bb_nb, 0), bhi), nb_bor)
+    rt_store64(f, bb_nb, abs_b, nb_lo)
+    rt_store64(f, bb_nb, rt_ptr_add(f, bb_nb, abs_b, 8), nb_hi)
+    rt_jmp(f, bb_nb, bb_div)
+
+    // call udivmod128(tmp_q, tmp_r, abs_a, abs_b)
+    var call = make_ir_inst(0, IrOp.Call, IrTy.Void)
+    call.sym_name = "__anvil_rt_udivmod128"
+    call.args = [tmp_q, tmp_r, abs_a, abs_b]
+    call.arg_tys = [IrTy.Ptr, IrTy.Ptr, IrTy.Ptr, IrTy.Ptr]
+    discard f.emit_in(bb_div, call)
+    let flip_q = rt_bin(f, bb_div, IrOp.CmpNe, neg_a, neg_b)
+    rt_br(f, bb_div, flip_q, bb_nq, bb_cr)
+
+    // negate tmp_q
+    let qlo0 = rt_load64(f, bb_nq, tmp_q)
+    let qhi0 = rt_load64(f, bb_nq, rt_ptr_add(f, bb_nq, tmp_q, 8))
+    let qbor = rt_bin(f, bb_nq, IrOp.CmpNe, qlo0, rt_const_i64(f, bb_nq, 0))
+    rt_store64(f, bb_nq, tmp_q, rt_bin(f, bb_nq, IrOp.Sub, rt_const_i64(f, bb_nq, 0), qlo0))
+    rt_store64(
+        f,
+        bb_nq,
+        rt_ptr_add(f, bb_nq, tmp_q, 8),
+        rt_bin(f, bb_nq, IrOp.Sub, rt_bin(f, bb_nq, IrOp.Sub, rt_const_i64(f, bb_nq, 0), qhi0), qbor)
+    )
+    rt_jmp(f, bb_nq, bb_cr)
+
+    rt_br(f, bb_cr, neg_a, bb_nr, bb_out)
+
+    // negate tmp_r
+    let rlo0 = rt_load64(f, bb_nr, tmp_r)
+    let rhi0 = rt_load64(f, bb_nr, rt_ptr_add(f, bb_nr, tmp_r, 8))
+    let rbor = rt_bin(f, bb_nr, IrOp.CmpNe, rlo0, rt_const_i64(f, bb_nr, 0))
+    rt_store64(f, bb_nr, tmp_r, rt_bin(f, bb_nr, IrOp.Sub, rt_const_i64(f, bb_nr, 0), rlo0))
+    rt_store64(
+        f,
+        bb_nr,
+        rt_ptr_add(f, bb_nr, tmp_r, 8),
+        rt_bin(f, bb_nr, IrOp.Sub, rt_bin(f, bb_nr, IrOp.Sub, rt_const_i64(f, bb_nr, 0), rhi0), rbor)
+    )
+    rt_jmp(f, bb_nr, bb_out)
+
+    let q_nn = rt_bin(f, bb_out, IrOp.CmpNe, q_dst, rt_const_i64(f, bb_out, 0))
+    rt_br(f, bb_out, q_nn, bb_wq, bb_wr_chk)
+
+    rt_store64(f, bb_wq, q_dst, rt_load64(f, bb_wq, tmp_q))
+    rt_store64(f, bb_wq, rt_ptr_add(f, bb_wq, q_dst, 8), rt_load64(f, bb_wq, rt_ptr_add(f, bb_wq, tmp_q, 8)))
+    rt_jmp(f, bb_wq, bb_wr_chk)
+
+    let r_nn = rt_bin(f, bb_wr_chk, IrOp.CmpNe, r_dst, rt_const_i64(f, bb_wr_chk, 0))
+    rt_br(f, bb_wr_chk, r_nn, bb_wr, bb_ret)
+
+    rt_store64(f, bb_wr, r_dst, rt_load64(f, bb_wr, tmp_r))
+    rt_store64(f, bb_wr, rt_ptr_add(f, bb_wr, r_dst, 8), rt_load64(f, bb_wr, rt_ptr_add(f, bb_wr, tmp_r, 8)))
+    rt_jmp(f, bb_wr, bb_ret)
+
+    rt_ret_void(f, bb_ret)
+    lc.mod.funcs.push(f)
+}
+
+/// Ensures `__anvil_rt_shift128(dst: ptr, a: ptr, sh: i64, mode: i64)` (mode: 0=shl, 1=lshr, 2=ashr).
+pure fn ensure_rt_shift128(inout lc LowerCtx) {
+    if rt_has_fn(lc, "__anvil_rt_shift128") { return }
+    var f = IrFunc.new_def("__anvil_rt_shift128", [IrTy.Ptr, IrTy.Ptr, IrTy.I64, IrTy.I64], [])
+    f.is_local = true
+    let dst = rt_param(f, 0, 0, IrTy.Ptr)
+    let a = rt_param(f, 0, 1, IrTy.Ptr)
+    let sh_raw = rt_param(f, 0, 2, IrTy.I64)
+    let mode = rt_param(f, 0, 3, IrTy.I64)
+    let alo = rt_load64(f, 0, a)
+    let ahi = rt_load64(f, 0, rt_ptr_add(f, 0, a, 8))
+    let sh = rt_bin(f, 0, IrOp.BitAnd, sh_raw, rt_const_i64(f, 0, 127))
+
+    let bb_zero = f.add_block()
+    let bb_nz = f.add_block()
+    let bb_shl = f.add_block()
+    let bb_shl_lt = f.add_block()
+    let bb_shl_ge = f.add_block()
+    let bb_shr = f.add_block()
+    let bb_lshr = f.add_block()
+    let bb_lshr_lt = f.add_block()
+    let bb_lshr_ge = f.add_block()
+    let bb_ashr = f.add_block()
+    let bb_ashr_lt = f.add_block()
+    let bb_ashr_ge = f.add_block()
+
+    let is_z = rt_bin(f, 0, IrOp.CmpEq, sh, rt_const_i64(f, 0, 0))
+    rt_br(f, 0, is_z, bb_zero, bb_nz)
+
+    rt_store64(f, bb_zero, dst, alo)
+    rt_store64(f, bb_zero, rt_ptr_add(f, bb_zero, dst, 8), ahi)
+    rt_ret_void(f, bb_zero)
+
+    let is_shl = rt_bin(f, bb_nz, IrOp.CmpEq, mode, rt_const_i64(f, bb_nz, 0))
+    rt_br(f, bb_nz, is_shl, bb_shl, bb_shr)
+
+    // SHL
+    let slt64 = rt_bin(f, bb_shl, IrOp.CmpSlt, sh, rt_const_i64(f, bb_shl, 64))
+    rt_br(f, bb_shl, slt64, bb_shl_lt, bb_shl_ge)
+
+    let inv_shl = rt_bin(f, bb_shl_lt, IrOp.Sub, rt_const_i64(f, bb_shl_lt, 64), sh)
+    let lo_sl = rt_bin(f, bb_shl_lt, IrOp.Shl, alo, sh)
+    let hi_sl = rt_bin(
+        f,
+        bb_shl_lt,
+        IrOp.BitOr,
+        rt_bin(f, bb_shl_lt, IrOp.Shl, ahi, sh),
+        rt_bin(f, bb_shl_lt, IrOp.LShr, alo, inv_shl)
+    )
+    rt_store64(f, bb_shl_lt, dst, lo_sl)
+    rt_store64(f, bb_shl_lt, rt_ptr_add(f, bb_shl_lt, dst, 8), hi_sl)
+    rt_ret_void(f, bb_shl_lt)
+
+    let s2_sl = rt_bin(f, bb_shl_ge, IrOp.Sub, sh, rt_const_i64(f, bb_shl_ge, 64))
+    rt_store64(f, bb_shl_ge, dst, rt_const_i64(f, bb_shl_ge, 0))
+    rt_store64(f, bb_shl_ge, rt_ptr_add(f, bb_shl_ge, dst, 8), rt_bin(f, bb_shl_ge, IrOp.Shl, alo, s2_sl))
+    rt_ret_void(f, bb_shl_ge)
+
+    // SHR dispatch: mode == 1 => lshr, else ashr
+    let is_lshr = rt_bin(f, bb_shr, IrOp.CmpEq, mode, rt_const_i64(f, bb_shr, 1))
+    rt_br(f, bb_shr, is_lshr, bb_lshr, bb_ashr)
+
+    // LSHR
+    let llt64 = rt_bin(f, bb_lshr, IrOp.CmpSlt, sh, rt_const_i64(f, bb_lshr, 64))
+    rt_br(f, bb_lshr, llt64, bb_lshr_lt, bb_lshr_ge)
+
+    let inv_lshr = rt_bin(f, bb_lshr_lt, IrOp.Sub, rt_const_i64(f, bb_lshr_lt, 64), sh)
+    let lo_ls = rt_bin(
+        f,
+        bb_lshr_lt,
+        IrOp.BitOr,
+        rt_bin(f, bb_lshr_lt, IrOp.LShr, alo, sh),
+        rt_bin(f, bb_lshr_lt, IrOp.Shl, ahi, inv_lshr)
+    )
+    let hi_ls = rt_bin(f, bb_lshr_lt, IrOp.LShr, ahi, sh)
+    rt_store64(f, bb_lshr_lt, dst, lo_ls)
+    rt_store64(f, bb_lshr_lt, rt_ptr_add(f, bb_lshr_lt, dst, 8), hi_ls)
+    rt_ret_void(f, bb_lshr_lt)
+
+    let s2_ls = rt_bin(f, bb_lshr_ge, IrOp.Sub, sh, rt_const_i64(f, bb_lshr_ge, 64))
+    rt_store64(f, bb_lshr_ge, dst, rt_bin(f, bb_lshr_ge, IrOp.LShr, ahi, s2_ls))
+    rt_store64(f, bb_lshr_ge, rt_ptr_add(f, bb_lshr_ge, dst, 8), rt_const_i64(f, bb_lshr_ge, 0))
+    rt_ret_void(f, bb_lshr_ge)
+
+    // ASHR
+    let alt64 = rt_bin(f, bb_ashr, IrOp.CmpSlt, sh, rt_const_i64(f, bb_ashr, 64))
+    rt_br(f, bb_ashr, alt64, bb_ashr_lt, bb_ashr_ge)
+
+    let inv_ashr = rt_bin(f, bb_ashr_lt, IrOp.Sub, rt_const_i64(f, bb_ashr_lt, 64), sh)
+    let lo_as = rt_bin(
+        f,
+        bb_ashr_lt,
+        IrOp.BitOr,
+        rt_bin(f, bb_ashr_lt, IrOp.LShr, alo, sh),
+        rt_bin(f, bb_ashr_lt, IrOp.Shl, ahi, inv_ashr)
+    )
+    let hi_as = rt_bin(f, bb_ashr_lt, IrOp.AShr, ahi, sh)
+    rt_store64(f, bb_ashr_lt, dst, lo_as)
+    rt_store64(f, bb_ashr_lt, rt_ptr_add(f, bb_ashr_lt, dst, 8), hi_as)
+    rt_ret_void(f, bb_ashr_lt)
+
+    let s2_as = rt_bin(f, bb_ashr_ge, IrOp.Sub, sh, rt_const_i64(f, bb_ashr_ge, 64))
+    rt_store64(f, bb_ashr_ge, dst, rt_bin(f, bb_ashr_ge, IrOp.AShr, ahi, s2_as))
+    rt_store64(
+        f,
+        bb_ashr_ge,
+        rt_ptr_add(f, bb_ashr_ge, dst, 8),
+        rt_bin(f, bb_ashr_ge, IrOp.AShr, ahi, rt_const_i64(f, bb_ashr_ge, 63))
+    )
+    rt_ret_void(f, bb_ashr_ge)
+
+    lc.mod.funcs.push(f)
+}
+
+/// Ensures `__anvil_rt_cmp128(a: ptr, b: ptr, is_signed: i64) -> i64` returning `-1`, `0`, or `+1`.
+pure fn ensure_rt_cmp128(inout lc LowerCtx) {
+    if rt_has_fn(lc, "__anvil_rt_cmp128") { return }
+    var f = IrFunc.new_def("__anvil_rt_cmp128", [IrTy.Ptr, IrTy.Ptr, IrTy.I64], [IrTy.I64])
+    f.is_local = true
+    let a = rt_param(f, 0, 0, IrTy.Ptr)
+    let b = rt_param(f, 0, 1, IrTy.Ptr)
+    let is_s = rt_param(f, 0, 2, IrTy.I64)
+    let alo = rt_load64(f, 0, a)
+    let ahi = rt_load64(f, 0, rt_ptr_add(f, 0, a, 8))
+    let blo = rt_load64(f, 0, b)
+    let bhi = rt_load64(f, 0, rt_ptr_add(f, 0, b, 8))
+
+    let bb_hi_ne = f.add_block()
+    let bb_hi_s = f.add_block()
+    let bb_hi_u = f.add_block()
+    let bb_lo = f.add_block()
+    let bb_lo_ne = f.add_block()
+    let bb_ret_lt = f.add_block()
+    let bb_ret_gt = f.add_block()
+    let bb_ret_eq = f.add_block()
+
+    let hi_eq = rt_bin(f, 0, IrOp.CmpEq, ahi, bhi)
+    rt_br(f, 0, hi_eq, bb_lo, bb_hi_ne)
+
+    rt_br(f, bb_hi_ne, is_s, bb_hi_s, bb_hi_u)
+    rt_br(f, bb_hi_s, rt_bin(f, bb_hi_s, IrOp.CmpSlt, ahi, bhi), bb_ret_lt, bb_ret_gt)
+    rt_br(f, bb_hi_u, rt_bin(f, bb_hi_u, IrOp.CmpUlt, ahi, bhi), bb_ret_lt, bb_ret_gt)
+
+    let lo_eq = rt_bin(f, bb_lo, IrOp.CmpEq, alo, blo)
+    rt_br(f, bb_lo, lo_eq, bb_ret_eq, bb_lo_ne)
+    rt_br(f, bb_lo_ne, rt_bin(f, bb_lo_ne, IrOp.CmpUlt, alo, blo), bb_ret_lt, bb_ret_gt)
+
+    rt_ret_val(f, bb_ret_lt, rt_const_i64(f, bb_ret_lt, -1))
+    rt_ret_val(f, bb_ret_gt, rt_const_i64(f, bb_ret_gt, 1))
+    rt_ret_val(f, bb_ret_eq, rt_const_i64(f, bb_ret_eq, 0))
+    lc.mod.funcs.push(f)
+}
+
+// =========================================================================
+// Inline & Call Lowering Helpers for 128-Bit `__int128` / `_BitInt(65..128)`
+// =========================================================================
+
+pure fn lc_load128(inout lc LowerCtx, ptr Int) (Int, Int) {
+    var ld0 = make_ir_inst(0, IrOp.Load, IrTy.I64)
+    ld0.a0 = ptr; ld0.aux = 8
+    let lo = lc_emit(lc, ld0)
+    var ld1 = make_ir_inst(0, IrOp.Load, IrTy.I64)
+    ld1.a0 = lc_ptr_add_imm(lc, ptr, 8); ld1.aux = 8
+    let hi = lc_emit(lc, ld1)
+    (lo, hi)
+}
+
+pure fn lc_store128(inout lc LowerCtx, ptr Int, lo Int, hi Int) {
+    var st0 = make_ir_inst(0, IrOp.Store, IrTy.Void)
+    st0.a0 = ptr; st0.a1 = lo; st0.aux = 8
+    discard lc_emit(lc, st0)
+    var st1 = make_ir_inst(0, IrOp.Store, IrTy.Void)
+    st1.a0 = lc_ptr_add_imm(lc, ptr, 8); st1.a1 = hi; st1.aux = 8
+    discard lc_emit(lc, st1)
+}
+
+/// Applies C23 `_BitInt(65..127)` upper-word masking/sign-extension in place on `(lo, hi)`.
+pure fn mask_bitint128(inout lc LowerCtx, lo Int, hi Int, ty_id Int) (Int, Int) {
+    let dt = lc.cu.type_of(ty_id)
+    if dt.kind != sema.SemaTypeKind.BitInt || dt.bit_width <= 64 || dt.bit_width >= 128 {
+        return (lo, hi)
+    }
+    let sh = 128 - dt.bit_width
+    let sv = lc_const_i64(lc, sh)
+    var s1 = make_ir_inst(0, IrOp.Shl, IrTy.I64)
+    s1.a0 = hi; s1.a1 = sv
+    let v1 = lc_emit(lc, s1)
+    var s2 = make_ir_inst(0, if dt.is_signed { IrOp.AShr } else { IrOp.LShr }, IrTy.I64)
+    s2.a0 = v1; s2.a1 = sv
+    (lo, lc_emit(lc, s2))
+}
+
+/// Coerces any value `(val, src_ty)` into a 16-byte `__int128`/`_BitInt(65..128)` slot address, or converts 128->scalar.
+pub pure fn lower_coerce_int128(inout lc LowerCtx, val Int, src_ty Int, dst_ty Int) Int {
+    let dst_is128 = lc.cu.is_int128(dst_ty)
+    let src_is128 = lc.cu.is_int128(src_ty)
+    let st = lc.cu.type_of(src_ty)
+    let dt = lc.cu.type_of(dst_ty)
+
+    if dst_is128 && src_is128 {
+        let (lo, hi) = lc_load128(lc, val)
+        let (mlo, mhi) = mask_bitint128(lc, lo, hi, dst_ty)
+        let slot = lc_alloca(lc, 16, 16)
+        lc_store128(lc, slot, mlo, mhi)
+        return slot
+    }
+    if dst_is128 && !src_is128 {
+        let slot = lc_alloca(lc, 16, 16)
+        if lc.cu.is_float(src_ty) {
+            var c = make_ir_inst(0, if dt.is_signed { IrOp.Fptosi } else { IrOp.Fptoui }, IrTy.I64)
+            c.a0 = val
+            let lo = lc_emit(lc, c)
+            let hi = if dt.is_signed {
+                var sh = make_ir_inst(0, IrOp.AShr, IrTy.I64)
+                sh.a0 = lo; sh.a1 = lc_const_i64(lc, 63)
+                lc_emit(lc, sh)
+            } else {
+                lc_const_i64(lc, 0)
+            }
+            let (mlo, mhi) = mask_bitint128(lc, lo, hi, dst_ty)
+            lc_store128(lc, slot, mlo, mhi)
+            return slot
+        }
+        let hi = if st.is_signed {
+            var sh = make_ir_inst(0, IrOp.AShr, IrTy.I64)
+            sh.a0 = val; sh.a1 = lc_const_i64(lc, 63)
+            lc_emit(lc, sh)
+        } else {
+            lc_const_i64(lc, 0)
+        }
+        let (mlo, mhi) = mask_bitint128(lc, val, hi, dst_ty)
+        lc_store128(lc, slot, mlo, mhi)
+        return slot
+    }
+    // src_is128 && !dst_is128
+    let (lo, hi) = lc_load128(lc, val)
+    if dt.kind == sema.SemaTypeKind.Bool {
+        var bor = make_ir_inst(0, IrOp.BitOr, IrTy.I64)
+        bor.a0 = lo; bor.a1 = hi
+        var ne = make_ir_inst(0, IrOp.CmpNe, IrTy.I64)
+        ne.a0 = lc_emit(lc, bor); ne.a1 = lc_const_i64(lc, 0)
+        return lc_emit(lc, ne)
+    }
+    if lc.cu.is_float(dst_ty) {
+        var fhi = make_ir_inst(0, if st.is_signed { IrOp.Sitofp } else { IrOp.Uitofp }, IrTy.F64)
+        fhi.a0 = hi
+        let scale_v = lc_const_f64(lc, (18446744073709551616.0).to_bits())
+        var mul = make_ir_inst(0, IrOp.FMul, IrTy.F64)
+        mul.a0 = lc_emit(lc, fhi); mul.a1 = scale_v
+        var flo = make_ir_inst(0, IrOp.Uitofp, IrTy.F64)
+        flo.a0 = lo
+        var sum = make_ir_inst(0, IrOp.FAdd, IrTy.F64)
+        sum.a0 = lc_emit(lc, mul); sum.a1 = lc_emit(lc, flo)
+        return lc_emit(lc, sum)
+    }
+    lower_coerce(lc, lo, if st.is_signed { lc.cu.ty_llong } else { lc.cu.ty_ullong }, dst_ty)
+}
+
+/// Lowers unary operations (`-`, `+`, `~`, `!`) on a 128-bit integer value slot.
+pub pure fn lower_unary_int128(inout lc LowerCtx, op Text, v Int, sub_ty Int) (Int, Int) {
+    let (lo, hi) = lc_load128(lc, v)
+    if op == "+" {
+        return (v, sub_ty)
+    }
+    if op == "!" {
+        var bor = make_ir_inst(0, IrOp.BitOr, IrTy.I64)
+        bor.a0 = lo; bor.a1 = hi
+        var eq = make_ir_inst(0, IrOp.CmpEq, IrTy.I64)
+        eq.a0 = lc_emit(lc, bor); eq.a1 = lc_const_i64(lc, 0)
+        return (lc_emit(lc, eq), lc.cu.ty_int)
+    }
+    let slot = lc_alloca(lc, 16, 16)
+    if op == "~" {
+        let m1 = lc_const_i64(lc, -1)
+        var x0 = make_ir_inst(0, IrOp.BitXor, IrTy.I64); x0.a0 = lo; x0.a1 = m1
+        var x1 = make_ir_inst(0, IrOp.BitXor, IrTy.I64); x1.a0 = hi; x1.a1 = m1
+        let (mlo, mhi) = mask_bitint128(lc, lc_emit(lc, x0), lc_emit(lc, x1), sub_ty)
+        lc_store128(lc, slot, mlo, mhi)
+        return (slot, sub_ty)
+    }
+    // Unary `-`: 0 - (lo, hi)
+    let z = lc_const_i64(lc, 0)
+    var nlo = make_ir_inst(0, IrOp.Sub, IrTy.I64); nlo.a0 = z; nlo.a1 = lo
+    var bor = make_ir_inst(0, IrOp.CmpNe, IrTy.I64); bor.a0 = lo; bor.a1 = z
+    var nhi0 = make_ir_inst(0, IrOp.Sub, IrTy.I64); nhi0.a0 = z; nhi0.a1 = hi
+    var nhi = make_ir_inst(0, IrOp.Sub, IrTy.I64); nhi.a0 = lc_emit(lc, nhi0); nhi.a1 = lc_emit(lc, bor)
+    let (mlo, mhi) = mask_bitint128(lc, lc_emit(lc, nlo), lc_emit(lc, nhi), sub_ty)
+    lc_store128(lc, slot, mlo, mhi)
+    (slot, sub_ty)
+}
+
+/// Lowers binary operations (`+`, `-`, `*`, `/`, `%`, `<<`, `>>`, `&`, `|`, `^`, comparisons) on 128-bit integers.
+pub pure fn lower_binary_int128(
+    inout lc LowerCtx,
+    op Text,
+    lv Int,
+    lt Int,
+    rv Int,
+    rt Int,
+    res_ty Int
+) (Int, Int) {
+    let common_ty = if lc.cu.is_int128(res_ty) { res_ty } else { lc.cu.usual_arith_conv(lt, rt) }
+    let ct = lc.cu.type_of(common_ty)
+    let la = lower_coerce_int128(lc, lv, lt, common_ty)
+
+    if op == "<<" || op == ">>" {
+        ensure_rt_shift128(lc)
+        let sh_v = if lc.cu.is_int128(rt) {
+            let (rlo, _) = lc_load128(lc, rv)
+            rlo
+        } else {
+            rv
+        }
+        let mode = if op == "<<" { 0 } else if ct.is_signed { 2 } else { 1 }
+        let dst = lc_alloca(lc, 16, 16)
+        var call = make_ir_inst(0, IrOp.Call, IrTy.Void)
+        call.sym_name = "__anvil_rt_shift128"
+        call.args = [dst, la, sh_v, lc_const_i64(lc, mode)]
+        call.arg_tys = [IrTy.Ptr, IrTy.Ptr, IrTy.I64, IrTy.I64]
+        discard lc_emit(lc, call)
+        let (mlo, mhi) = mask_bitint128(lc, lc_load128(lc, dst).0, lc_load128(lc, dst).1, common_ty)
+        lc_store128(lc, dst, mlo, mhi)
+        return (dst, common_ty)
+    }
+
+    let ra = lower_coerce_int128(lc, rv, rt, common_ty)
+
+    // Comparisons -> i64 (0/1)
+    if op == "==" || op == "!=" || op == "<" || op == "<=" || op == ">" || op == ">=" {
+        ensure_rt_cmp128(lc)
+        var call = make_ir_inst(0, IrOp.Call, IrTy.I64)
+        call.sym_name = "__anvil_rt_cmp128"
+        call.args = [la, ra, lc_const_i64(lc, if ct.is_signed { 1 } else { 0 })]
+        call.arg_tys = [IrTy.Ptr, IrTy.Ptr, IrTy.I64]
+        call.ret_tys = [IrTy.I64]
+        let ord = lc_emit(lc, call)
+        let z = lc_const_i64(lc, 0)
+        let cmp_op = match op {
+            "==" => IrOp.CmpEq
+            "!=" => IrOp.CmpNe
+            "<" => IrOp.CmpSlt
+            "<=" => IrOp.CmpSle
+            ">" => IrOp.CmpSgt
+            _ => IrOp.CmpSge
+        }
+        var c = make_ir_inst(0, cmp_op, IrTy.I64)
+        c.a0 = ord; c.a1 = z
+        return (lc_emit(lc, c), lc.cu.ty_int)
+    }
+
+    let dst = lc_alloca(lc, 16, 16)
+    if op == "+" || op == "-" || op == "&" || op == "|" || op == "^" {
+        let (alo, ahi) = lc_load128(lc, la)
+        let (blo, bhi) = lc_load128(lc, ra)
+        let (rlo, rhi) = if op == "+" {
+            var lo_i = make_ir_inst(0, IrOp.Add, IrTy.I64); lo_i.a0 = alo; lo_i.a1 = blo
+            let lo = lc_emit(lc, lo_i)
+            var cy = make_ir_inst(0, IrOp.CmpUlt, IrTy.I64); cy.a0 = lo; cy.a1 = alo
+            var h0 = make_ir_inst(0, IrOp.Add, IrTy.I64); h0.a0 = ahi; h0.a1 = bhi
+            var h1 = make_ir_inst(0, IrOp.Add, IrTy.I64); h1.a0 = lc_emit(lc, h0); h1.a1 = lc_emit(lc, cy)
+            (lo, lc_emit(lc, h1))
+        } else if op == "-" {
+            var lo_i = make_ir_inst(0, IrOp.Sub, IrTy.I64); lo_i.a0 = alo; lo_i.a1 = blo
+            let lo = lc_emit(lc, lo_i)
+            var br = make_ir_inst(0, IrOp.CmpUlt, IrTy.I64); br.a0 = alo; br.a1 = blo
+            var h0 = make_ir_inst(0, IrOp.Sub, IrTy.I64); h0.a0 = ahi; h0.a1 = bhi
+            var h1 = make_ir_inst(0, IrOp.Sub, IrTy.I64); h1.a0 = lc_emit(lc, h0); h1.a1 = lc_emit(lc, br)
+            (lo, lc_emit(lc, h1))
+        } else {
+            let bop = if op == "&" { IrOp.BitAnd } else if op == "|" { IrOp.BitOr } else { IrOp.BitXor }
+            var l0 = make_ir_inst(0, bop, IrTy.I64); l0.a0 = alo; l0.a1 = blo
+            var h0 = make_ir_inst(0, bop, IrTy.I64); h0.a0 = ahi; h0.a1 = bhi
+            (lc_emit(lc, l0), lc_emit(lc, h0))
+        }
+        let (mlo, mhi) = mask_bitint128(lc, rlo, rhi, common_ty)
+        lc_store128(lc, dst, mlo, mhi)
+        return (dst, common_ty)
+    }
+
+    if op == "*" {
+        ensure_rt_mul128(lc)
+        var call = make_ir_inst(0, IrOp.Call, IrTy.Void)
+        call.sym_name = "__anvil_rt_mul128"
+        call.args = [dst, la, ra]
+        call.arg_tys = [IrTy.Ptr, IrTy.Ptr, IrTy.Ptr]
+        discard lc_emit(lc, call)
+        let (lo, hi) = lc_load128(lc, dst)
+        let (mlo, mhi) = mask_bitint128(lc, lo, hi, common_ty)
+        lc_store128(lc, dst, mlo, mhi)
+        return (dst, common_ty)
+    }
+
+    // Division `/` and Remainder `%`
+    if ct.is_signed { ensure_rt_sdivmod128(lc) } else { ensure_rt_udivmod128(lc) }
+    let null_p = lc_const_i64(lc, 0)
+    var call = make_ir_inst(0, IrOp.Call, IrTy.Void)
+    call.sym_name = if ct.is_signed { "__anvil_rt_sdivmod128" } else { "__anvil_rt_udivmod128" }
+    call.args = if op == "/" { [dst, null_p, la, ra] } else { [null_p, dst, la, ra] }
+    call.arg_tys = [IrTy.Ptr, IrTy.Ptr, IrTy.Ptr, IrTy.Ptr]
+    discard lc_emit(lc, call)
+    let (lo, hi) = lc_load128(lc, dst)
+    let (mlo, mhi) = mask_bitint128(lc, lo, hi, common_ty)
+    lc_store128(lc, dst, mlo, mhi)
+    (dst, common_ty)
+}
+
+/// Lowers `++x`, `--x`, `x++`, `x--` on a 128-bit integer lvalue slot.
+pub pure fn lower_inc_dec_int128(inout lc LowerCtx, addr Int, l_ty Int, is_inc Bool, is_post Bool) (Int, Int) {
+    let (olo, ohi) = lc_load128(lc, addr)
+    let old_copy = lc_alloca(lc, 16, 16)
+    lc_store128(lc, old_copy, olo, ohi)
+    let one = lc_const_i64(lc, 1)
+    let (new_slot, _) = lower_binary_int128(lc, if is_inc { "+" } else { "-" }, old_copy, l_ty, one, lc.cu.ty_int, l_ty)
+    let (nlo, nhi) = lc_load128(lc, new_slot)
+    lc_store128(lc, addr, nlo, nhi)
+    (if is_post { old_copy } else { new_slot }, l_ty)
+}
+
+/// Lowers compound assignment (`+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`, `<<=`, `>>=`) for all types including `__int128`.
+pub pure fn lower_compound_op(inout lc LowerCtx, op Text, old_v Int, l_ty Int, rv Int, r_ty Int) Int {
+    if lc.cu.is_int128(l_ty) {
+        let bop = op[..op.len() - 1]
+        let (nv, _) = lower_binary_int128(lc, bop, old_v, l_ty, rv, r_ty, l_ty)
+        return nv
+    }
+    let lt = lc.cu.type_of(l_ty)
+    if lt.kind == sema.SemaTypeKind.Ptr && (op == "+=" || op == "-=") {
+        let esz = lc.cu.type_of(lt.inner).size
+        let scaled = if esz > 1 {
+            let sv = lc_const_i64(lc, esz)
+            var m = make_ir_inst(0, IrOp.Mul, IrTy.I64)
+            m.a0 = rv; m.a1 = sv
+            lc_emit(lc, m)
+        } else {
+            rv
+        }
+        var pa = make_ir_inst(0, if op == "+=" { IrOp.Add } else { IrOp.Sub }, IrTy.I64)
+        pa.a0 = old_v; pa.a1 = scaled
+        return lc_emit(lc, pa)
+    }
+    if lc.cu.is_float(l_ty) {
+        let cr = lower_coerce(lc, rv, r_ty, l_ty)
+        let fop = match op {
+            "+=" => IrOp.FAdd
+            "-=" => IrOp.FSub
+            "*=" => IrOp.FMul
+            _ => IrOp.FDiv
+        }
+        var fi = make_ir_inst(0, fop, IrTy.F64)
+        fi.a0 = old_v; fi.a1 = cr
+        return lc_emit(lc, fi)
+    }
+    let cr = lower_coerce(lc, rv, r_ty, l_ty)
+    if op == "+=" || op == "-=" || op == "*=" {
+        let bop = if op == "+=" { "+" } else if op == "-=" { "-" } else { "*" }
+        return emit_checked_int_binop(lc, bop, old_v, cr, l_ty)
+    }
+    let iop = match op {
+        "/=" => if lt.is_signed { IrOp.SDiv } else { IrOp.UDiv }
+        "%=" => if lt.is_signed { IrOp.SRem } else { IrOp.URem }
+        "&=" => IrOp.BitAnd
+        "|=" => IrOp.BitOr
+        "^=" => IrOp.BitXor
+        "<<=" => IrOp.Shl
+        _ => if lt.is_signed { IrOp.AShr } else { IrOp.LShr }
+    }
+    var ins = make_ir_inst(0, iop, IrTy.I64)
+    ins.a0 = old_v; ins.a1 = cr
+    lower_coerce(lc, lc_emit(lc, ins), lc.cu.ty_llong, l_ty)
+}

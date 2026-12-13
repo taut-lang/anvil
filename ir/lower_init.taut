@@ -232,48 +232,15 @@ pure fn serialize_init_into(
         return
     }
 
-    // Address of global / function pointer / static compound literal (`&g`, `&(T){...}`, `fn_name`)
-    if t.kind == sema.SemaTypeKind.Ptr {
-        if e.kind == front.ExprKind.Unary && e.op == "&" {
-            let sub = lc.cu.unit.exprs[e.a]
-            if sub.kind == front.ExprKind.CompoundLit {
-                let cl_ty = lc.cu.expr_types[e.a]
-                let sym = intern_static_compound_lit(lc, cl_ty, sub.a)
-                relocs.push(IrGlobalReloc { byte_off = base_off, sym_name = sym, addend = 0 })
+    // Address of global / function pointer / cast-wrapped pointer / address arithmetic
+    // (`(PyCFunction)my_fn`, `(void*)&g`, `&arr[k]`, `&s.field`, `arr + 2`, `&(T){...}`, `(const char*)"str"`)
+    if t.kind == sema.SemaTypeKind.Ptr || (lc.cu.is_integer(ty_id) && t.size == lc.cu.opts.target.ptr_size) {
+        match try_extract_static_reloc(lc, expr_id, 0) {
+            Some((sym, addend)) => {
+                relocs.push(IrGlobalReloc { byte_off = base_off, sym_name = sym, addend })
                 return
             }
-            if sub.kind == front.ExprKind.Ident {
-                match lc.cu.global_by_name.get(sub.text_val) {
-                    Some(gid) => {
-                        relocs.push(IrGlobalReloc { byte_off = base_off, sym_name = lc.cu.globals[gid].mangled_name, addend = 0 })
-                        return
-                    }
-                    None => {}
-                }
-                match lc.cu.fn_by_name.get(sub.text_val) {
-                    Some(fid) => {
-                        relocs.push(IrGlobalReloc { byte_off = base_off, sym_name = lc.cu.funcs[fid].mangled_name, addend = 0 })
-                        return
-                    }
-                    None => {}
-                }
-            }
-        }
-        if e.kind == front.ExprKind.Ident {
-            match lc.cu.fn_by_name.get(e.text_val) {
-                Some(fid) => {
-                    relocs.push(IrGlobalReloc { byte_off = base_off, sym_name = lc.cu.funcs[fid].mangled_name, addend = 0 })
-                    return
-                }
-                None => {}
-            }
-            match lc.cu.global_by_name.get(e.text_val) {
-                Some(gid) => {
-                    relocs.push(IrGlobalReloc { byte_off = base_off, sym_name = lc.cu.globals[gid].mangled_name, addend = 0 })
-                    return
-                }
-                None => {}
-            }
+            None => {}
         }
     }
 
@@ -452,6 +419,10 @@ pure fn serialize_init_into(
             } else if t.kind == sema.SemaTypeKind.Double || t.kind == sema.SemaTypeKind.LDouble {
                 let dbits = (cv as Float).to_bits()
                 write_le_bytes(buf, base_off, dbits, 8)
+            } else if t.kind == sema.SemaTypeKind.BitInt && t.bit_width > 64 {
+                write_le_bytes(buf, base_off, cv, 8)
+                let hi = if t.is_signed && cv < 0 { -1 } else { 0 }
+                write_le_bytes(buf, base_off + 8, hi, 8)
             } else {
                 let w = if t.size > 0 && t.size <= 8 { t.size } else { 4 }
                 write_le_bytes(buf, base_off, cv, w)
@@ -459,6 +430,138 @@ pure fn serialize_init_into(
         }
         None => {}
     }
+}
+
+/// Recursively extracts a static relocation `(sym_name, byte_addend)` from constant address expressions,
+/// including cast-wrapped function pointers (`(PyCFunction)my_fn`), string casts, `&arr[k]`, `&s.field`,
+/// `arr + k`, `&(T){...}`, and C++ qualified identifiers (`ns::fn`).
+pure fn try_extract_static_reloc(inout lc LowerCtx, expr_id Int, depth Int) Option[(Text, Int)] {
+    if depth > 16 || expr_id < 0 || expr_id >= len(lc.cu.unit.exprs) { return None }
+    let e = lc.cu.unit.exprs[expr_id]
+    if e.kind == front.ExprKind.Cast {
+        return try_extract_static_reloc(lc, e.a, depth + 1)
+    }
+    if e.kind == front.ExprKind.StrLit {
+        let sym = lc_intern_str(lc, e.text_val)
+        return Some((sym, 0))
+    }
+    if e.kind == front.ExprKind.AddrOfLabel {
+        match lc.label_tag_syms.get(e.text_val) {
+            Some(tsym) => { return Some((tsym, 0)) }
+            None => { return None }
+        }
+    }
+    if e.kind == front.ExprKind.CompoundLit {
+        let cl_ty = lc.cu.expr_types[expr_id]
+        let sym = intern_static_compound_lit(lc, cl_ty, e.a)
+        return Some((sym, 0))
+    }
+    if e.kind == front.ExprKind.Unary && e.op == "&" {
+        if e.a < 0 || e.a >= len(lc.cu.unit.exprs) { return None }
+        let sub = lc.cu.unit.exprs[e.a]
+        if sub.kind == front.ExprKind.Unary && sub.op == "*" {
+            return try_extract_static_reloc(lc, sub.a, depth + 1)
+        }
+        if sub.kind == front.ExprKind.Index {
+            match try_extract_static_reloc(lc, sub.a, depth + 1) {
+                Some((sym, base_add)) => {
+                    let idx_v = sema.eval_const_int(lc.cu, sub.b, collections.Map[Text, Int].new()).unwrap_or(0)
+                    let bt = lc.cu.type_of(lc.cu.expr_types[sub.a])
+                    let elem_sz = if (bt.kind == sema.SemaTypeKind.Array || bt.kind == sema.SemaTypeKind.Ptr)
+                        && bt.inner >= 0 {
+                        let s = lc.cu.type_of(bt.inner).size
+                        if s > 0 { s } else { 1 }
+                    } else {
+                        1
+                    }
+                    return Some((sym, base_add + idx_v * elem_sz))
+                }
+                None => { return None }
+            }
+        }
+        if sub.kind == front.ExprKind.Member && sub.op == "." {
+            match try_extract_static_reloc(lc, sub.a, depth + 1) {
+                Some((sym, base_add)) => {
+                    let bt = lc.cu.type_of(lc.cu.expr_types[sub.a])
+                    let foff = if bt.rec_id >= 0 {
+                        match lc.cu.find_field(bt.rec_id, sub.text_val) {
+                            Some(f) => f.byte_offset
+                            None => 0
+                        }
+                    } else {
+                        0
+                    }
+                    return Some((sym, base_add + foff))
+                }
+                None => { return None }
+            }
+        }
+        return try_extract_static_reloc(lc, e.a, depth + 1)
+    }
+    if e.kind == front.ExprKind.Binary && (e.op == "+" || e.op == "-") {
+        let sign = if e.op == "-" { -1 } else { 1 }
+        match try_extract_static_reloc(lc, e.a, depth + 1) {
+            Some((sym, base_add)) => {
+                match sema.eval_const_int(lc.cu, e.b, collections.Map[Text, Int].new()) {
+                    Some(off_n) => {
+                        let at = lc.cu.type_of(lc.cu.decay_type(lc.cu.expr_types[e.a]))
+                        let scale = if at.kind == sema.SemaTypeKind.Ptr && at.inner >= 0 {
+                            let s = lc.cu.type_of(at.inner).size
+                            if s > 0 { s } else { 1 }
+                        } else {
+                            1
+                        }
+                        return Some((sym, base_add + sign * off_n * scale))
+                    }
+                    None => {}
+                }
+            }
+            None => {}
+        }
+        if e.op == "+" {
+            match try_extract_static_reloc(lc, e.b, depth + 1) {
+                Some((sym, base_add)) => {
+                    match sema.eval_const_int(lc.cu, e.a, collections.Map[Text, Int].new()) {
+                        Some(off_n) => {
+                            let bt = lc.cu.type_of(lc.cu.decay_type(lc.cu.expr_types[e.b]))
+                            let scale = if bt.kind == sema.SemaTypeKind.Ptr && bt.inner >= 0 {
+                                let s = lc.cu.type_of(bt.inner).size
+                                if s > 0 { s } else { 1 }
+                            } else {
+                                1
+                            }
+                            return Some((sym, base_add + off_n * scale))
+                        }
+                        None => {}
+                    }
+                }
+                None => {}
+            }
+        }
+        return None
+    }
+    if e.kind == front.ExprKind.Ident {
+        match lc.cu.fn_by_name.get(e.text_val) {
+            Some(fid) => { return Some((lc.cu.funcs[fid].mangled_name, 0)) }
+            None => {}
+        }
+        match lc.cu.global_by_name.get(e.text_val) {
+            Some(gid) => { return Some((lc.cu.globals[gid].mangled_name, 0)) }
+            None => {}
+        }
+    }
+    if e.kind == front.ExprKind.ScopedIdent {
+        let qn = join_scopes_ir(e.scopes, e.text_val)
+        match lc.cu.fn_by_name.get(qn) {
+            Some(fid) => { return Some((lc.cu.funcs[fid].mangled_name, 0)) }
+            None => {}
+        }
+        match lc.cu.global_by_name.get(qn) {
+            Some(gid) => { return Some((lc.cu.globals[gid].mangled_name, 0)) }
+            None => {}
+        }
+    }
+    None
 }
 
 pure fn intern_static_compound_lit(inout lc LowerCtx, ty_id Int, init_expr Int) Text {
@@ -673,7 +776,7 @@ pure fn lower_local_init_cursor(
         if ek == front.ExprKind.InitList || ek == front.ExprKind.CompoundLit
             || is_str_for_char_array(lc.cu, first.value, ty_id)
             || ((t.kind == sema.SemaTypeKind.Struct || t.kind == sema.SemaTypeKind.Union)
-            && lc.cu.type_of(vt).rec_id == t.rec_id && t.rec_id >= 0)
+            && ((lc.cu.type_of(vt).rec_id == t.rec_id && t.rec_id >= 0) || lc.cu.is_aggregate(vt)))
         {
             lower_local_init(lc, slot, ty_id, first.value)
             idx += 1

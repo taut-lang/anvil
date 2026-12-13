@@ -36,6 +36,9 @@ pure fn lower_to_bool_i64(inout lc LowerCtx, val Int, src_ty Int) Int {
             return lc_emit(lc, cmp)
         }
     }
+    if lc.cu.is_int128(raw_st) {
+        return lower_coerce_int128(lc, v0, raw_st, lc.cu.ty_bool)
+    }
     if lc.cu.is_float(raw_st) {
         let z = lc_const_f64(lc, 0)
         var cmp = make_ir_inst(0, IrOp.FCmpNe, IrTy.I64)
@@ -59,6 +62,9 @@ pure fn lower_coerce(inout lc LowerCtx, val Int, src_ty Int, dst_ty Int) Int {
     }
     let st = lc.cu.type_of(src_ty)
     let dt = lc.cu.type_of(dst_ty)
+    if lc.cu.is_int128(dst_ty) || lc.cu.is_int128(src_ty) {
+        return lower_coerce_int128(lc, val, src_ty, dst_ty)
+    }
     if dt.kind == sema.SemaTypeKind.Void || lc.cu.is_aggregate(dst_ty) { return val }
     if st.kind == sema.SemaTypeKind.Ptr && dt.kind == sema.SemaTypeKind.Ptr {
         return lower_cxx_ptr_conv(lc, val, src_ty, dst_ty)
@@ -86,6 +92,10 @@ pure fn lower_coerce(inout lc LowerCtx, val Int, src_ty Int, dst_ty Int) Int {
     if dt.kind == sema.SemaTypeKind.Bool {
         return lower_to_bool_i64(lc, val, src_ty)
     }
+    // C23 `_BitInt(1..63)` exact arbitrary bit-width masking/sign-extension
+    if dt.kind == sema.SemaTypeKind.BitInt && dt.bit_width > 0 && dt.bit_width < 64 {
+        return trunc_extend_i64(lc, val, dt.bit_width, dt.is_signed)
+    }
     // Integer narrowing/widening mask or sign-extension
     if dt.size == 1 {
         return trunc_extend_i64(lc, val, 8, dt.is_signed)
@@ -95,9 +105,6 @@ pure fn lower_coerce(inout lc LowerCtx, val Int, src_ty Int, dst_ty Int) Int {
     }
     if dt.size == 4 {
         return trunc_extend_i64(lc, val, 32, dt.is_signed)
-    }
-    if dt.kind == sema.SemaTypeKind.BitInt && dt.bit_width > 0 && dt.bit_width < 64 {
-        return trunc_extend_i64(lc, val, dt.bit_width, dt.is_signed)
     }
     val
 }
@@ -744,6 +751,10 @@ pure fn lower_expr(inout lc LowerCtx, expr_id Int) (Int, Int) {
         front.ExprKind.NoexceptExpr => {
             (lc_const_i64(lc, if sema.expr_is_noexcept(lc.cu, e.a) { 1 } else { 0 }), lc.cu.ty_bool)
         }
+        front.ExprKind.CoAwait | front.ExprKind.CoYield => lower_coro_await_or_yield(lc, expr_id)
+        front.ExprKind.TypeTrait => {
+            (lc_const_i64(lc, lc.cu.trait_const_vals.get(expr_id).unwrap_or(0)), lc.cu.ty_bool)
+        }
         front.ExprKind.VaEnd | front.ExprKind.InitList | front.ExprKind.SizeofPack
             | front.ExprKind.FoldExpr | front.ExprKind.PackExpand => {
             (lc_const_i64(lc, 0), ty_id)
@@ -758,9 +769,7 @@ pure fn lower_unary_expr(inout lc LowerCtx, e front.ExprNode, ty_id Int) (Int, I
     if e.op == "*" {
         let (pv, _) = lower_expr(lc, e.a)
         let t = lc.cu.type_of(ty_id)
-        if t.kind == sema.SemaTypeKind.Struct || t.kind == sema.SemaTypeKind.Union
-            || t.kind == sema.SemaTypeKind.Array || t.kind == sema.SemaTypeKind.Func
-        {
+        if lc.cu.is_aggregate(ty_id) || t.kind == sema.SemaTypeKind.Array || t.kind == sema.SemaTypeKind.Func {
             return (pv, ty_id)
         }
         return (lc_load_ty(lc, pv, ty_id), ty_id)
@@ -788,6 +797,9 @@ pure fn lower_unary_expr(inout lc LowerCtx, e front.ExprNode, ty_id Int) (Int, I
             None => {}
         }
         let addr = lower_lval_addr(lc, e.a)
+        if lc.cu.is_int128(l_ty) {
+            return lower_inc_dec_int128(lc, addr, l_ty, is_inc, is_post)
+        }
         let old_v = lc_load_ty(lc, addr, l_ty)
         let new_v = if lc.cu.is_float(l_ty) {
             let one = lc_const_f64(lc, (1.0).to_bits())
@@ -809,6 +821,10 @@ pure fn lower_unary_expr(inout lc LowerCtx, e front.ExprNode, ty_id Int) (Int, I
     }
 
     let (v, vt) = lower_expr(lc, e.a)
+    if lc.cu.is_int128(vt) || lc.cu.is_int128(ty_id) {
+        let cv = if lc.cu.is_int128(ty_id) { lower_coerce_int128(lc, v, vt, ty_id) } else { v }
+        return lower_unary_int128(lc, e.op, cv, if lc.cu.is_int128(ty_id) { ty_id } else { vt })
+    }
     match e.op {
         "+" => (lower_coerce(lc, v, vt, ty_id), ty_id)
         "-" => {
@@ -868,6 +884,9 @@ pure fn lower_binary_expr(inout lc LowerCtx, e front.ExprNode, ty_id Int) (Int, 
     let (rv_raw, rt_raw) = lower_expr(lc, e.b)
     let lt = lc.cu.decay_type(lt_raw)
     let rt = lc.cu.decay_type(rt_raw)
+    if lc.cu.is_int128(lt) || lc.cu.is_int128(rt) || lc.cu.is_int128(ty_id) {
+        return lower_binary_int128(lc, e.op, lv_raw, lt, rv_raw, rt, ty_id)
+    }
     let l_is_ptr = lc.cu.type_of(lt).kind == sema.SemaTypeKind.Ptr
     let r_is_ptr = lc.cu.type_of(rt).kind == sema.SemaTypeKind.Ptr
 
@@ -1009,57 +1028,10 @@ pure fn lower_assign_expr(inout lc LowerCtx, e front.ExprNode, ty_id Int) (Int, 
         return (if lc.cu.is_aggregate(l_ty) { addr } else { lower_coerce(lc, rv, rt, l_ty) }, l_ty)
     }
 
-    let old_v = lc_load_ty(lc, addr, l_ty)
+    let old_v = if lc.cu.is_int128(l_ty) { addr } else { lc_load_ty(lc, addr, l_ty) }
     let new_v = lower_compound_op(lc, e.op, old_v, l_ty, rv, rt)
     lc_store_ty(lc, addr, new_v, l_ty, l_ty)
-    (new_v, l_ty)
-}
-
-pure fn lower_compound_op(inout lc LowerCtx, op Text, old_v Int, l_ty Int, rv Int, r_ty Int) Int {
-    let lt = lc.cu.type_of(l_ty)
-    if lt.kind == sema.SemaTypeKind.Ptr && (op == "+=" || op == "-=") {
-        let esz = lc.cu.type_of(lt.inner).size
-        let scaled = if esz > 1 {
-            let sv = lc_const_i64(lc, esz)
-            var m = make_ir_inst(0, IrOp.Mul, IrTy.I64)
-            m.a0 = rv; m.a1 = sv
-            lc_emit(lc, m)
-        } else {
-            rv
-        }
-        var pa = make_ir_inst(0, if op == "+=" { IrOp.Add } else { IrOp.Sub }, IrTy.I64)
-        pa.a0 = old_v; pa.a1 = scaled
-        return lc_emit(lc, pa)
-    }
-    if lc.cu.is_float(l_ty) {
-        let cr = lower_coerce(lc, rv, r_ty, l_ty)
-        let fop = match op {
-            "+=" => IrOp.FAdd
-            "-=" => IrOp.FSub
-            "*=" => IrOp.FMul
-            _ => IrOp.FDiv
-        }
-        var fi = make_ir_inst(0, fop, IrTy.F64)
-        fi.a0 = old_v; fi.a1 = cr
-        return lc_emit(lc, fi)
-    }
-    let cr = lower_coerce(lc, rv, r_ty, l_ty)
-    if op == "+=" || op == "-=" || op == "*=" {
-        let bop = if op == "+=" { "+" } else if op == "-=" { "-" } else { "*" }
-        return emit_checked_int_binop(lc, bop, old_v, cr, l_ty)
-    }
-    let iop = match op {
-        "/=" => if lt.is_signed { IrOp.SDiv } else { IrOp.UDiv }
-        "%=" => if lt.is_signed { IrOp.SRem } else { IrOp.URem }
-        "&=" => IrOp.BitAnd
-        "|=" => IrOp.BitOr
-        "^=" => IrOp.BitXor
-        "<<=" => IrOp.Shl
-        _ => if lt.is_signed { IrOp.AShr } else { IrOp.LShr }
-    }
-    var ins = make_ir_inst(0, iop, IrTy.I64)
-    ins.a0 = old_v; ins.a1 = cr
-    lower_coerce(lc, lc_emit(lc, ins), lc.cu.ty_llong, l_ty)
+    (if lc.cu.is_int128(l_ty) { addr } else { new_v }, l_ty)
 }
 
 /// Lowers direct calls, C++ member method calls, variadics, C-ABI struct args/returns, and indirect fn-ptr calls.
@@ -1166,9 +1138,26 @@ pure fn lower_call_expr(inout lc LowerCtx, expr_id Int, e front.ExprNode, ty_id 
     var kir_args List[Int] = []
     var kir_arg_tys List[IrTy] = []
     let n_fixed = len(fn_t.param_tys)
+    let use_vabuf = fn_t.is_variadic && indirect_vararg_uses_vabuf(lc.cu, fn_t.param_tys, ty_id)
     var fixed_gprs = 0
     var ai = 0
     while ai < len(e.args) {
+        if use_vabuf && ai == n_fixed {
+            let n_va = len(e.args) - ai
+            let buf_sz = if n_va > 0 { n_va * 8 } else { 8 }
+            let va_buf = lc_alloca(lc, buf_sz, 8)
+            var vi = 0
+            while ai < len(e.args) {
+                let (av, _) = lower_expr(lc, e.args[ai])
+                var st = make_ir_inst(0, IrOp.Store, IrTy.Void)
+                st.a0 = lc_ptr_add_imm(lc, va_buf, vi * 8); st.a1 = av; st.aux = 8
+                discard lc_emit(lc, st)
+                ai += 1; vi += 1
+            }
+            kir_args.push(va_buf)
+            kir_arg_tys.push(IrTy.Ptr)
+            break
+        }
         if fn_t.is_variadic && ai == n_fixed
             && lc.cu.opts.target.id == layout.TargetId.DarwinArm64
         {
@@ -1230,24 +1219,7 @@ pure fn lower_call_expr(inout lc LowerCtx, expr_id Int, e front.ExprNode, ty_id 
         ai += 1
     }
 
-    let r_kty = scalar_ir_ty(lc.cu, ty_id)
-    var ci = make_ir_inst(
-        0,
-        IrOp.CallIndirect,
-        if r_kty == IrTy.Void { IrTy.Void } else if r_kty == IrTy.F32 || r_kty == IrTy.F64 { r_kty } else { IrTy.I64 }
-    )
-    ci.a0 = fp_val
-    ci.aux = if lc.cu.type_of(ty_id).is_signed { 1 } else { 0 }
-    ci.args = kir_args
-    ci.arg_tys = kir_arg_tys
-    if r_kty != IrTy.Void { ci.ret_tys = [r_kty] }
-    let r_id = lc_emit(lc, ci)
-    if r_kty == IrTy.F32 {
-        var ext = make_ir_inst(0, IrOp.Fext, IrTy.F64)
-        ext.a0 = r_id
-        return (lc_emit(lc, ext), ty_id)
-    }
-    (r_id, ty_id)
+    lower_indirect_call_with_abi(lc, fp_val, ty_id, kir_args, kir_arg_tys)
 }
 
 pure fn lower_direct_fn_call(

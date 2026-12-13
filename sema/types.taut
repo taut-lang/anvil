@@ -42,6 +42,7 @@ pub enum SemaTypeKind {
     Ref = 24
     RValueRef = 25
     MemberPtr = 26
+    Char8 = 27
 }
 
 pub record SemaType {
@@ -296,6 +297,12 @@ pub record CheckedUnit {
     default_cmp_methods    collections.Map[Int, Int]
     consteval_fns          collections.Set[Int]
     in_consteval_fn        Bool
+    // M5 C++20 coroutines & compiler type-trait intrinsic tables
+    cur_check_fid          Int
+    cur_owner_rec_id       Int
+    coro_promise_by_fid    collections.Map[Int, Int]
+    co_await_info          collections.Map[Int, CoAwaitSemaInfo]
+    trait_const_vals       collections.Map[Int, Int]
     // Pre-interned canonical primitive type IDs
     ty_void          Int
     ty_bool          Int
@@ -316,6 +323,10 @@ pub record CheckedUnit {
     ty_nullptr       Int
     ty_void_ptr      Int
     ty_char_ptr      Int
+    ty_char8         Int
+    ty_char8_ptr     Int
+    ty_int128        Int
+    ty_uint128       Int
 }
 
 pure fn make_sema_type(k SemaTypeKind, sz Int, al Int, signed Bool) SemaType {
@@ -366,6 +377,19 @@ impl CheckedUnit {
         var cp = make_sema_type(SemaTypeKind.Ptr, t.ptr_size, t.ptr_size, false)
         cp.inner = ty_char
         let ty_char_ptr = len(types); types.push(cp)
+
+        let ty_char8 = len(types); types.push(make_sema_type(SemaTypeKind.Char8, 1, 1, false))
+        var c8p = make_sema_type(SemaTypeKind.Ptr, t.ptr_size, t.ptr_size, false)
+        c8p.inner = ty_char8
+        let ty_char8_ptr = len(types); types.push(c8p)
+
+        var i128_t = make_sema_type(SemaTypeKind.BitInt, 16, 16, true)
+        i128_t.bit_width = 128
+        let ty_int128 = len(types); types.push(i128_t)
+
+        var u128_t = make_sema_type(SemaTypeKind.BitInt, 16, 16, false)
+        u128_t.bit_width = 128
+        let ty_uint128 = len(types); types.push(u128_t)
 
         var etys List[Int] = []
         var gsel List[Int] = []
@@ -441,6 +465,11 @@ impl CheckedUnit {
             default_cmp_methods = collections.Map[Int, Int].new(),
             consteval_fns = collections.Set[Int].new(),
             in_consteval_fn = false,
+            cur_check_fid = -1,
+            cur_owner_rec_id = -1,
+            coro_promise_by_fid = collections.Map[Int, Int].new(),
+            co_await_info = collections.Map[Int, CoAwaitSemaInfo].new(),
+            trait_const_vals = collections.Map[Int, Int].new(),
             ty_void,
             ty_bool,
             ty_char,
@@ -460,6 +489,10 @@ impl CheckedUnit {
             ty_nullptr,
             ty_void_ptr,
             ty_char_ptr,
+            ty_char8,
+            ty_char8_ptr,
+            ty_int128,
+            ty_uint128,
         }
     }
 
@@ -564,11 +597,16 @@ impl CheckedUnit {
     pub pure fn is_integer(self, id Int) Bool {
         match self.type_of(id).kind {
             SemaTypeKind.Bool | SemaTypeKind.Char | SemaTypeKind.SChar | SemaTypeKind.UChar
-                | SemaTypeKind.Short | SemaTypeKind.UShort | SemaTypeKind.Int | SemaTypeKind.UInt
-                | SemaTypeKind.Long | SemaTypeKind.ULong | SemaTypeKind.LLong | SemaTypeKind.ULLong
-                | SemaTypeKind.BitInt | SemaTypeKind.Enum => true
+                | SemaTypeKind.Char8 | SemaTypeKind.Short | SemaTypeKind.UShort | SemaTypeKind.Int
+                | SemaTypeKind.UInt | SemaTypeKind.Long | SemaTypeKind.ULong | SemaTypeKind.LLong
+                | SemaTypeKind.ULLong | SemaTypeKind.BitInt | SemaTypeKind.Enum => true
             _ => false
         }
+    }
+
+    pub pure fn is_int128(self, id Int) Bool {
+        let t = self.type_of(id)
+        t.kind == SemaTypeKind.BitInt && t.bit_width > 64
     }
 
     pub pure fn is_pointer_like(self, id Int) Bool {
@@ -578,7 +616,7 @@ impl CheckedUnit {
 
     pub pure fn is_aggregate(self, id Int) Bool {
         let k = self.type_of(id).kind
-        k == SemaTypeKind.Struct || k == SemaTypeKind.Union || self.is_memptr_func(id)
+        k == SemaTypeKind.Struct || k == SemaTypeKind.Union || self.is_memptr_func(id) || self.is_int128(id)
     }
 
     /// Array-to-pointer and function-to-pointer decay.
@@ -595,14 +633,15 @@ impl CheckedUnit {
 
     /// ISO C 6.3.1.1 integer conversion rank.
     pub pure fn int_rank(self, id Int) Int {
-        match self.type_of(id).kind {
+        let t = self.type_of(id)
+        match t.kind {
             SemaTypeKind.Bool => 1
-            SemaTypeKind.Char | SemaTypeKind.SChar | SemaTypeKind.UChar => 2
+            SemaTypeKind.Char | SemaTypeKind.SChar | SemaTypeKind.UChar | SemaTypeKind.Char8 => 2
             SemaTypeKind.Short | SemaTypeKind.UShort => 3
             SemaTypeKind.Int | SemaTypeKind.UInt | SemaTypeKind.Enum => 4
             SemaTypeKind.Long | SemaTypeKind.ULong => 5
             SemaTypeKind.LLong | SemaTypeKind.ULLong => 6
-            SemaTypeKind.BitInt => 4
+            SemaTypeKind.BitInt => if t.bit_width > 64 { 8 } else if t.bit_width > 32 { 7 } else { 4 }
             _ => 0
         }
     }
@@ -612,7 +651,7 @@ impl CheckedUnit {
         let t = self.type_of(id)
         match t.kind {
             SemaTypeKind.Bool | SemaTypeKind.Char | SemaTypeKind.SChar
-                | SemaTypeKind.UChar | SemaTypeKind.Short | SemaTypeKind.UShort => self.ty_int
+                | SemaTypeKind.UChar | SemaTypeKind.Char8 | SemaTypeKind.Short | SemaTypeKind.UShort => self.ty_int
             SemaTypeKind.Enum => {
                 if t.size < 4 { self.ty_int }
                 else if t.size == 4 { if t.is_signed { self.ty_int } else { self.ty_uint } }
@@ -634,7 +673,15 @@ impl CheckedUnit {
         let pb = self.promote_integer(b)
         let tpa = self.type_of(pa)
         let tpb = self.type_of(pb)
-        if tpa.kind == tpb.kind { return pa }
+        if tpa.kind == tpb.kind {
+            if tpa.kind == SemaTypeKind.BitInt {
+                if tpa.bit_width > tpb.bit_width { return pa }
+                if tpb.bit_width > tpa.bit_width { return pb }
+                if !tpa.is_signed { return pa }
+                return pb
+            }
+            return pa
+        }
 
         let ra = self.int_rank(pa)
         let rb = self.int_rank(pb)
@@ -660,6 +707,17 @@ impl CheckedUnit {
             SemaTypeKind.LLong => self.ty_ullong
             _ => self.ty_uint
         }
+    }
+
+    /// Exact C++ type equality (`__is_same(T, U)` — preserves `const` & ref qualifiers).
+    pub pure fn types_equal_exact(self, a Int, b Int) Bool {
+        let ta = self.type_of(a)
+        let tb = self.type_of(b)
+        if ta.kind != tb.kind || ta.is_const != tb.is_const { return false }
+        if ta.kind == SemaTypeKind.Ref || ta.kind == SemaTypeKind.RValueRef || ta.kind == SemaTypeKind.Ptr {
+            return self.types_equal_exact(ta.inner, tb.inner)
+        }
+        self.types_equal_unqual(a, b)
     }
 
     /// Checks C11 `_Generic` type compatibility (exact unqualified type match).
@@ -700,6 +758,15 @@ impl CheckedUnit {
             SemaTypeKind.Void => abi.mangle_prim_code(abi.MangledPrim.Void)
             SemaTypeKind.Bool => abi.mangle_prim_code(abi.MangledPrim.Bool)
             SemaTypeKind.Char => abi.mangle_prim_code(abi.MangledPrim.Char)
+            SemaTypeKind.Char8 => "Du"
+            SemaTypeKind.BitInt => {
+                if t.bit_width == 128 {
+                    if t.is_signed { "n" } else { "o" }
+                } else {
+                    let p = if t.is_signed { "DB" } else { "DU" }
+                    f"{p}{t.bit_width}_"
+                }
+            }
             SemaTypeKind.SChar => abi.mangle_prim_code(abi.MangledPrim.SChar)
             SemaTypeKind.UChar => abi.mangle_prim_code(abi.MangledPrim.UChar)
             SemaTypeKind.Short => abi.mangle_prim_code(abi.MangledPrim.Short)

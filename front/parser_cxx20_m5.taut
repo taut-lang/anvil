@@ -1,0 +1,326 @@
+// front/parser_cxx20_m5.taut — C++20 Coroutines (`co_await`/`co_yield`/`co_return`),
+// C++20 Modules (`export`/`module`/`import`), and Compiler Type-Trait Intrinsics (`__is_*`)
+//
+// Strictly gated by `LangOptions`:
+//   - Coroutines: `opts.cxx_coroutines` (`-std=c++20` / `-fcoroutines`, rejected under `-std=c++17` & `-fno-coroutines`)
+//   - Modules: `opts.cxx_modules` (`-std=c++20` / `-fmodules`, rejected under `-std=c++17` & `-fno-modules`)
+//   - Type-trait intrinsics (`__is_same`, `__is_base_of`, `__is_trivially_copyable`, etc.): always available in C++ mode for STL/libc++
+
+import options
+
+/// Returns true if `name` is a Clang/GCC/MSVC compiler type-trait intrinsic taking `(Type [, Type...])`.
+pub pure fn is_cxx_type_trait_intrinsic(name Text) Bool {
+    match name {
+        "__is_same" | "__is_same_as" | "__is_base_of" | "__is_trivially_copyable"
+            | "__is_convertible" | "__is_convertible_to" | "__is_constructible"
+            | "__is_trivially_constructible" | "__is_nothrow_constructible"
+            | "__is_assignable" | "__is_trivially_assignable" | "__is_nothrow_assignable"
+            | "__is_trivially_destructible" | "__is_destructible" | "__is_nothrow_destructible"
+            | "__is_enum" | "__is_class" | "__is_union" | "__is_abstract" | "__is_polymorphic"
+            | "__is_empty" | "__is_final" | "__is_standard_layout" | "__is_pod" | "__is_trivial"
+            | "__is_arithmetic" | "__is_integral" | "__is_floating_point" | "__is_pointer"
+            | "__is_reference" | "__is_lvalue_reference" | "__is_rvalue_reference"
+            | "__is_const" | "__is_volatile" | "__is_signed" | "__is_unsigned" | "__is_void"
+            | "__is_array" | "__is_function" | "__is_scalar" | "__is_object" | "__is_compound"
+            | "__is_member_pointer" | "__is_member_function_pointer" | "__is_member_object_pointer"
+            | "__has_virtual_destructor" | "__is_aggregate" | "__is_bounded_array"
+            | "__is_unbounded_array" => true
+        _ => false
+    }
+}
+
+/// Parses a compiler type-trait intrinsic expression: `__is_base_of(Base, Derived)`.
+pub pure fn parse_cxx_type_trait_expr(inout p Parser) Int {
+    let t = p_advance(p)
+    discard p_expect(p, TokKind.LParen, f"`(` after `{t.text}`")
+    var targs List[TemplateArg] = []
+    while !p_check(p, TokKind.RParen) && !p_check(p, TokKind.Eof) {
+        let tid = parse_type_name(p)
+        targs.push(TemplateArg { is_type = true, type_id = tid, expr_id = -1 })
+        if !p_match(p, TokKind.Comma) { break }
+    }
+    discard p_expect(p, TokKind.RParen, f"`)` after `{t.text}`")
+    var e = make_empty_expr(ExprKind.TypeTrait, t.file, t.line, t.col)
+    e.op = t.text
+    e.template_args = targs
+    p.unit.add_expr(e)
+}
+
+/// Parses `co_await <cast-expr>` (when `opts.cxx_coroutines` is enabled).
+pub pure fn parse_co_await_expr(inout p Parser) Int {
+    let t = p_advance(p)
+    let sub = parse_cast_expr(p)
+    var e = make_empty_expr(ExprKind.CoAwait, t.file, t.line, t.col)
+    e.a = sub
+    p.unit.add_expr(e)
+}
+
+/// Parses `co_yield <assign-expr>` (when `opts.cxx_coroutines` is enabled).
+pub pure fn parse_co_yield_expr(inout p Parser) Int {
+    let t = p_advance(p)
+    let sub = if p_check(p, TokKind.LBrace) { parse_init_list(p) } else { parse_assign_expr(p) }
+    var e = make_empty_expr(ExprKind.CoYield, t.file, t.line, t.col)
+    e.a = sub
+    p.unit.add_expr(e)
+}
+
+/// Parses `co_return [expr];` statement (when `opts.cxx_coroutines` is enabled).
+pub pure fn parse_co_return_stmt(inout p Parser) Int {
+    let t = p_advance(p)
+    var s = make_empty_stmt(StmtKind.CoReturn, t.file, t.line, t.col)
+    if !p_check(p, TokKind.Semi) {
+        s.expr_a = if p_check(p, TokKind.LBrace) { parse_init_list(p) } else { parse_expr(p) }
+    }
+    discard p_expect(p, TokKind.Semi, "`;` after `co_return`")
+    p.unit.add_stmt(s)
+}
+
+/// Checks if current token starts a rejected coroutine keyword when `!opts.cxx_coroutines`
+/// (e.g. `-std=c++17` or `-std=c++20 -fno-coroutines`) and emits `E_CXX20_COROUTINES`.
+pub pure fn try_diagnose_disabled_coro_kw(inout p Parser) Bool {
+    if !p.opts.is_cxx || p.opts.cxx_coroutines { return false }
+    let t = p_peek(p)
+    if t.kind != TokKind.Ident { return false }
+    if t.text != "co_await" && t.text != "co_yield" && t.text != "co_return" { return false }
+    let nx = p_peek_at(p, 1).kind
+    // Only diagnose when syntactically used as coroutine operator/statement (not e.g. `int co_await = 1;`)
+    if nx == TokKind.Eq || nx == TokKind.Comma || nx == TokKind.RParen || nx == TokKind.Colon {
+        return false
+    }
+    if t.text == "co_return" || nx != TokKind.Semi {
+        p.diags.error(
+            "E_CXX20_COROUTINES",
+            t.file,
+            t.line,
+            t.col,
+            f"`{t.text}` requires C++20 coroutines (`-std=c++20` with `-fcoroutines`)",
+        )
+        discard p_advance(p)
+        if !p_check(p, TokKind.Semi) && !p_check(p, TokKind.RBrace) && !p_check(p, TokKind.Eof) {
+            discard parse_expr(p)
+        }
+        discard p_match(p, TokKind.Semi)
+        return true
+    }
+    false
+}
+
+/// Parses a C++20 module name (`a.b.c` and optional `:partition`).
+pure fn parse_cxx20_module_name(inout p Parser) Text {
+    var out = ""
+    if p_check(p, TokKind.Colon) {
+        discard p_advance(p)
+        out = ":"
+        if p_check(p, TokKind.Ident) || p_check(p, TokKind.KwPrivate) {
+            out = f":{p_advance(p).text}"
+        }
+        return out
+    }
+    if p_check(p, TokKind.Ident) {
+        out = p_advance(p).text
+        while p_match(p, TokKind.Dot) {
+            if p_check(p, TokKind.Ident) {
+                out = f"{out}.{p_advance(p).text}"
+            }
+        }
+    }
+    if p_match(p, TokKind.Colon) {
+        if p_check(p, TokKind.Ident) || p_check(p, TokKind.KwPrivate) {
+            out = f"{out}:{p_advance(p).text}"
+        }
+    }
+    out
+}
+
+/// Returns true if the current token sequence at top level is a C++20 module/import/export directive.
+pub pure fn is_cxx20_module_directive(p Parser) Bool {
+    if !p.opts.is_cxx { return false }
+    let t = p_peek(p)
+    if t.kind == TokKind.KwExport { return true }
+    if t.kind == TokKind.Ident && t.text == "export" {
+        let nx = p_peek_at(p, 1)
+        if nx.kind == TokKind.Ident && (nx.text == "module" || nx.text == "import") { return true }
+        if nx.kind == TokKind.LBrace || nx.kind == TokKind.KwNamespace || nx.kind == TokKind.KwTemplate
+            || nx.kind == TokKind.KwStruct || nx.kind == TokKind.KwClass || nx.kind == TokKind.KwEnum
+            || nx.kind == TokKind.KwUsing || nx.kind == TokKind.KwConstexpr || nx.kind == TokKind.KwConsteval
+            || nx.kind == TokKind.KwInline || nx.kind == TokKind.KwInt || nx.kind == TokKind.KwVoid
+            || nx.kind == TokKind.KwDouble || nx.kind == TokKind.KwBool || nx.kind == TokKind.KwAuto
+        {
+            return true
+        }
+    }
+    if t.kind == TokKind.Ident && t.text == "module" {
+        let nx = p_peek_at(p, 1)
+        // `module;` (global module fragment), `module :private;`, `module M;`, `module M:part;`
+        if nx.kind == TokKind.Semi || nx.kind == TokKind.Colon || nx.kind == TokKind.Ident {
+            // Distinguish `module M;` from `module x = 1;` (only treat as directive if `;` / `.` / `:` follows name)
+            if nx.kind == TokKind.Semi || nx.kind == TokKind.Colon { return true }
+            let nx2 = p_peek_at(p, 2).kind
+            if nx2 == TokKind.Semi || nx2 == TokKind.Dot || nx2 == TokKind.Colon { return true }
+        }
+    }
+    if t.kind == TokKind.Ident && t.text == "import" {
+        let nx = p_peek_at(p, 1)
+        if nx.kind == TokKind.Colon || nx.kind == TokKind.Lt || nx.kind == TokKind.StrLit { return true }
+        if nx.kind == TokKind.Ident {
+            let nx2 = p_peek_at(p, 2).kind
+            if nx2 == TokKind.Semi || nx2 == TokKind.Dot || nx2 == TokKind.Colon { return true }
+        }
+    }
+    false
+}
+
+/// Parses C++20 `export module M;`, `module M;`, `module :private;`, `export import M;`, `import M;`,
+/// or `export { decls... }` / `export <decl>`. Strictly enforces `opts.cxx_modules`!
+pub pure fn parse_cxx20_module_or_export(inout p Parser) {
+    let t0 = p_peek(p)
+    if !p.opts.cxx_modules {
+        p.diags.error(
+            "E_CXX20_MODULES",
+            t0.file,
+            t0.line,
+            t0.col,
+            f"C++20 modules (`{t0.text}`) require `-std=c++20` with `-fmodules`",
+        )
+        // Skip directive to semicolon or closing brace
+        while !p_check(p, TokKind.Semi) && !p_check(p, TokKind.LBrace) && !p_check(p, TokKind.Eof) {
+            discard p_advance(p)
+        }
+        discard p_match(p, TokKind.Semi)
+        return
+    }
+
+    let is_exp = t0.kind == TokKind.KwExport || (t0.kind == TokKind.Ident && t0.text == "export")
+    if is_exp {
+        discard p_advance(p)
+    }
+
+    let cur = p_peek(p)
+    // `export module M;` / `module M;` / `module;` / `module :private;`
+    if cur.kind == TokKind.Ident && cur.text == "module" {
+        discard p_advance(p)
+        var md = make_empty_decl(DeclKind.ModuleDecl, cur.file, cur.line, cur.col)
+        md.is_exported = is_exp
+        if !p_check(p, TokKind.Semi) {
+            md.module_name = parse_cxx20_module_name(p)
+            md.name = md.module_name
+        }
+        discard p_expect(p, TokKind.Semi, "`;` after module declaration")
+        discard p.unit.add_decl(md)
+        return
+    }
+
+    // `[export] import M[:part];` or `import <hdr>;` or `import "hdr";`
+    if cur.kind == TokKind.Ident && cur.text == "import" {
+        discard p_advance(p)
+        var id = make_empty_decl(DeclKind.ImportDecl, cur.file, cur.line, cur.col)
+        id.is_exported = is_exp
+        if p_check(p, TokKind.StrLit) {
+            id.module_name = p_advance(p).text
+        } else if p_match(p, TokKind.Lt) {
+            var hn = ""
+            while !p_check(p, TokKind.Gt) && !p_check(p, TokKind.Eof) {
+                hn = f"{hn}{p_advance(p).text}"
+            }
+            discard p_match(p, TokKind.Gt)
+            id.module_name = f"<{hn}>"
+        } else {
+            id.module_name = parse_cxx20_module_name(p)
+        }
+        id.name = id.module_name
+        discard p_expect(p, TokKind.Semi, "`;` after import declaration")
+        discard p.unit.add_decl(id)
+        return
+    }
+
+    // `export { decls... }`
+    if is_exp && p_match(p, TokKind.LBrace) {
+        let start_d = len(p.unit.decls)
+        while !p_check(p, TokKind.RBrace) && !p_check(p, TokKind.Eof) {
+            parse_top_level_item(p)
+        }
+        discard p_expect(p, TokKind.RBrace, "`}` closing `export { ... }` block")
+        var di = start_d
+        while di < len(p.unit.decls) {
+            var d = p.unit.decls[di]
+            d.is_exported = true
+            p.unit.decls[di] = d
+            di += 1
+        }
+        return
+    }
+
+    // `export <declaration>`
+    if is_exp {
+        let start_d = len(p.unit.decls)
+        parse_top_level_item(p)
+        var di = start_d
+        while di < len(p.unit.decls) {
+            var d = p.unit.decls[di]
+            d.is_exported = true
+            p.unit.decls[di] = d
+            di += 1
+        }
+    }
+}
+
+/// Parses a C++ nested named `struct`/`class`/`union` definition inside an enclosing class body
+/// (`struct IntGen { struct promise_type { ... }; };`), scoping it under `enclosing_tag` and
+/// registering it as a member typedef without turning it into an anonymous data field.
+pure fn try_parse_cxx_nested_record(
+    inout p Parser,
+    enclosing_tag Text,
+    inout rdecl DeclNode
+) Bool {
+    if !p.opts.is_cxx || enclosing_tag.is_empty() { return false }
+    if !(p_check(p, TokKind.KwStruct) || p_check(p, TokKind.KwClass) || p_check(p, TokKind.KwUnion)) {
+        return false
+    }
+    let id_t = p_peek_at(p, 1)
+    let nx_t = p_peek_at(p, 2)
+    if id_t.kind != TokKind.Ident { return false }
+    if nx_t.kind != TokKind.LBrace && nx_t.kind != TokKind.Colon && nx_t.kind != TokKind.Semi {
+        return false
+    }
+    let start_d = len(p.unit.decls)
+    p.scopes.push(enclosing_tag)
+    let nested_ty = parse_record_spec(p)
+    discard p.scopes.pop()
+    let unique_tag = f"{enclosing_tag}__{id_t.text}"
+    var di = start_d
+    while di < len(p.unit.decls) {
+        var nd = p.unit.decls[di]
+        if nd.kind == DeclKind.Record && nd.name == id_t.text {
+            nd.name = unique_tag
+            p.unit.decls[di] = nd
+        } else if nd.kind == DeclKind.Func && nd.owner_record == id_t.text {
+            nd.owner_record = unique_tag
+            p.unit.decls[di] = nd
+        }
+        di += 1
+    }
+    if nested_ty >= 0 && nested_ty < len(p.unit.types) {
+        var nt = p.unit.types[nested_ty]
+        nt.tag_name = unique_tag
+        p.unit.types[nested_ty] = nt
+    }
+    if p_match(p, TokKind.Semi) {
+        p_add_typedef(p, id_t.text)
+        rdecl.member_typedefs.push(MemberTypedefItem { name = id_t.text, type_id = nested_ty })
+        return true
+    }
+    let (fname, fty, _, _, _) = parse_declarator(p, nested_ty)
+    discard p_expect(p, TokKind.Semi, "`;` after nested struct field")
+    rdecl.fields.push(FieldItem {
+            name = fname,
+            type_id = fty,
+            is_bitfield = false,
+            bit_width_expr = -1,
+            align_expr = -1,
+            access = 0,
+            is_static = false,
+            is_mutable = false,
+            init_expr = -1,
+    })
+    true
+}

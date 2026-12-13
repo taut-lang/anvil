@@ -1,0 +1,183 @@
+// cmd/anvil/modules_driver.taut — C++20 Modules `.pcm` BMI Multi-TU & Precompile Driver
+
+import std.collections
+import std.os.fs
+import std.text
+import options
+import front
+
+/// Loads all explicitly passed `-fmodule-file=[M=]path.pcm` BMIs into `pcm_map`.
+fn load_explicit_pcms(opts options.LangOptions) Result[collections.Map[Text, Text], Text] {
+    var pcm_map = collections.Map[Text, Text].new()
+    var i = 0
+    while i < len(opts.module_files) {
+        let entry = opts.module_files[i]
+        var eq_pos = -1
+        var k = 0
+        while k < entry.len() {
+            if entry.byte_at(k) == 61 { // '='
+                eq_pos = k
+                break
+            }
+            k += 1
+        }
+        let path = if eq_pos >= 0 { entry[eq_pos + 1..] } else { entry }
+        let raw = match fs.read(path) {
+            Ok(s) => s
+            Err(e) => { return Err(f"cannot read module BMI `{path}`: {e.message()}") }
+        }
+        let (mod_nm, iface) = match front.deserialize_pcm(raw) {
+            Ok(v) => v
+            Err(msg) => { return Err(f"`{path}`: {msg}") }
+        }
+        let key = if eq_pos > 0 { entry[..eq_pos] } else { mod_nm }
+        pcm_map.set(key, iface)
+        i += 1
+    }
+    Ok(pcm_map)
+}
+
+/// Resolves an imported C++20 module name via in-memory `pcm_map` or `-fprebuilt-module-path=` directories.
+fn resolve_pcm_import(
+    mod_name Text,
+    opts options.LangOptions,
+    inout pcm_map collections.Map[Text, Text]
+) Result[Text, Text] {
+    match pcm_map.get(mod_name) {
+        Some(iface) => { return Ok(iface) }
+        None => {}
+    }
+    let fname = front.pcm_default_filename(mod_name)
+    var i = 0
+    while i < len(opts.prebuilt_mod_dirs) {
+        let dir = opts.prebuilt_mod_dirs[i]
+        let p = f"{dir}/{fname}"
+        match fs.read(p) {
+            Ok(raw) => {
+                let (_, iface) = match front.deserialize_pcm(raw) {
+                    Ok(v) => v
+                    Err(msg) => { return Err(f"`{p}`: {msg}") }
+                }
+                pcm_map.set(mod_name, iface)
+                return Ok(iface)
+            }
+            Err(_) => {}
+        }
+        i += 1
+    }
+    Err(f"cannot find C++20 module interface `{mod_name}` (expected `{fname}` via `-fmodule-file=` or `-fprebuilt-module-path=`)")
+}
+
+/// Transforms a preprocessed C++20 TU using `front.extract_cxx20_module_unit` + `pcm_map`,
+/// returning `(effective_source, parsed_module_unit, full_bmi_interface)`.
+/// Leaves non-module TUs and `-fno-modules` / pre-C++20 TUs completely untouched so the parser
+/// enforces `E_CXX20_MODULES` fail-closed!
+fn prepare_cxx20_module_source(
+    pp_out Text,
+    opts options.LangOptions,
+    inout pcm_map collections.Map[Text, Text]
+) Result[(Text, front.ParsedModuleUnit, Text), Text] {
+    let empty_pmu = front.ParsedModuleUnit {
+        module_name = "",
+        is_interface = false,
+        imports = [],
+        reexports = [],
+        interface_source = "",
+        compilable_source = pp_out,
+        has_module_syntax = false,
+    }
+    if !opts.is_cxx || !opts.cxx_modules {
+        return Ok((pp_out, empty_pmu, ""))
+    }
+    let pmu = front.extract_cxx20_module_unit(pp_out)
+    if !pmu.has_module_syntax {
+        return Ok((pp_out, pmu, ""))
+    }
+    let imp_tb = text.TextBuilder.new()
+    var seen = collections.Set[Text].new()
+    // Implementation unit `module M;` implicitly imports primary interface `M`!
+    if !pmu.is_interface && !pmu.module_name.is_empty() && !seen.contains(pmu.module_name) {
+        seen.insert(pmu.module_name)
+        match resolve_pcm_import(pmu.module_name, opts, pcm_map) {
+            Ok(iface) => {
+                imp_tb.push(iface)
+                imp_tb.push("\n")
+            }
+            Err(_) => {}
+        }
+    }
+    var i = 0
+    while i < len(pmu.imports) {
+        let imp = pmu.imports[i]
+        if !seen.contains(imp) {
+            seen.insert(imp)
+            let iface = match resolve_pcm_import(imp, opts, pcm_map) {
+                Ok(v) => v
+                Err(msg) => { return Err(msg) }
+            }
+            imp_tb.push(iface)
+            imp_tb.push("\n")
+        }
+        i += 1
+    }
+    var full_bmi = pmu.interface_source
+    if pmu.is_interface && !pmu.module_name.is_empty() {
+        let bmi_tb = text.TextBuilder.new()
+        var ri = 0
+        while ri < len(pmu.reexports) {
+            let rimp = pmu.reexports[ri]
+            match pcm_map.get(rimp) {
+                Some(riface) => {
+                    bmi_tb.push(riface)
+                    bmi_tb.push("\n")
+                }
+                None => {}
+            }
+            ri += 1
+        }
+        bmi_tb.push(pmu.interface_source)
+        full_bmi = bmi_tb.finish()
+        pcm_map.set(pmu.module_name, full_bmi)
+    }
+    imp_tb.push(pmu.compilable_source)
+    Ok((imp_tb.finish(), pmu, full_bmi))
+}
+
+/// Orders C++20 source files so module partitions (`.cppm` with `:`) compile before primary
+/// module interfaces (`.cppm`/`.ixx`/`.ccm`/`.cxxm`), which compile before consumers (`.cpp`).
+pure fn order_cxx20_module_sources(src_files List[Text], opts options.LangOptions) List[Text] {
+    if !opts.is_cxx || !opts.cxx_modules || len(src_files) <= 1 {
+        return src_files
+    }
+    var parts List[Text] = []
+    var ifaces List[Text] = []
+    var rest List[Text] = []
+    var i = 0
+    while i < len(src_files) {
+        let p = src_files[i]
+        if p.ends_with(".cppm") || p.ends_with(".ixx") || p.ends_with(".ccm") || p.ends_with(".cxxm") {
+            if p.contains("part") || p.contains("-") || p.contains(":") {
+                parts.push(p)
+            } else {
+                ifaces.push(p)
+            }
+        } else {
+            rest.push(p)
+        }
+        i += 1
+    }
+    var out List[Text] = []
+    i = 0; while i < len(parts) {
+        out.push(parts[i])
+        i += 1
+    }
+    i = 0; while i < len(ifaces) {
+        out.push(ifaces[i])
+        i += 1
+    }
+    i = 0; while i < len(rest) {
+        out.push(rest[i])
+        i += 1
+    }
+    out
+}

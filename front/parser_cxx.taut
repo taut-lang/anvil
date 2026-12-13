@@ -79,10 +79,19 @@ pure fn looks_like_template_call_args(p Parser) Bool {
     var angle = 1
     var paren = 0
     var brack = 0
+    var brace = 0
     while true {
         let t = p_peek_at(p, off)
         match t.kind {
-            TokKind.Eof | TokKind.Semi | TokKind.LBrace | TokKind.RBrace => { return false }
+            TokKind.Eof | TokKind.Semi => { return false }
+            TokKind.LBrace => {
+                if !p.opts.is_cxx || p.opts.std_year < 2020 { return false }
+                brace += 1
+            }
+            TokKind.RBrace => {
+                if brace == 0 { return false }
+                brace -= 1
+            }
             TokKind.LParen => { paren += 1 }
             TokKind.RParen => {
                 if paren == 0 { return false }
@@ -93,15 +102,15 @@ pure fn looks_like_template_call_args(p Parser) Bool {
                 if brack == 0 { return false }
                 brack -= 1
             }
-            TokKind.Lt if paren == 0 && brack == 0 => { angle += 1 }
-            TokKind.Gt if paren == 0 && brack == 0 => {
+            TokKind.Lt if paren == 0 && brack == 0 && brace == 0 => { angle += 1 }
+            TokKind.Gt if paren == 0 && brack == 0 && brace == 0 => {
                 angle -= 1
                 if angle == 0 {
                     let nx = p_peek_at(p, off + 1).kind
                     return nx == TokKind.LParen || nx == TokKind.ColonColon || nx == TokKind.LBrace
                 }
             }
-            TokKind.Shr if paren == 0 && brack == 0 => {
+            TokKind.Shr if paren == 0 && brack == 0 && brace == 0 => {
                 angle -= 2
                 if angle <= 0 {
                     let nx = p_peek_at(p, off + 1).kind
@@ -109,7 +118,7 @@ pure fn looks_like_template_call_args(p Parser) Bool {
                 }
             }
             TokKind.AmpAmp | TokKind.PipePipe | TokKind.Assign | TokKind.Eq | TokKind.Ne
-                | TokKind.Le | TokKind.Ge | TokKind.QMark if paren == 0 && brack == 0 && angle == 1 => {
+                | TokKind.Le | TokKind.Ge | TokKind.QMark if paren == 0 && brack == 0 && brace == 0 && angle == 1 => {
                 return false
             }
             _ => {}
@@ -172,9 +181,23 @@ pure fn parse_template_header(inout p Parser) (List[TemplateParam], Bool) {
         } else if looks_like_constrained_tparam(p) {
             params.push(parse_constrained_tparam(p))
         } else {
-            // Non-type template parameter: `int N = 4`
+            // Non-type template parameter: `int N = 4` (or C++20 structural class NTTP `Cfg C`)
+            let nt_tok = p_peek(p)
             let dspec = parse_decl_spec(p)
             let (pname, pty, _, _, _) = parse_declarator(p, dspec.base_type)
+            let ntt = p.unit.types[pty]
+            if p.opts.is_cxx && p.opts.std_year < 2020
+                && (ntt.kind == AstTypeKind.StructRef || ntt.kind == AstTypeKind.UnionRef
+                || (ntt.kind == AstTypeKind.TypedefRef && p.cxx_tags.contains(ntt.tag_name)))
+            {
+                p.diags.error(
+                    "E_CXX20_NTTP_CLASS",
+                    nt_tok.file,
+                    nt_tok.line,
+                    nt_tok.col,
+                    "class-type non-type template parameters require C++20 (`-std=c++20`)"
+                )
+            }
             var def_e = -1
             if p_match(p, TokKind.Assign) {
                 def_e = parse_cond_expr(p)
@@ -229,13 +252,21 @@ pure fn looks_like_tpl_value_expr(p Parser) Bool {
     false
 }
 
+pure fn looks_like_nttp_brace_init(p Parser) Bool {
+    var off = 0
+    while p_peek_at(p, off).kind == TokKind.Ident && p_peek_at(p, off + 1).kind == TokKind.ColonColon {
+        off += 2
+    }
+    p_peek_at(p, off).kind == TokKind.Ident && p_peek_at(p, off + 1).kind == TokKind.LBrace
+}
+
 pure fn parse_template_arg_list(inout p Parser) List[TemplateArg] {
     var args List[TemplateArg] = []
     if !p_match(p, TokKind.Lt) { return args }
     let prev_in_tpl = p.in_template_args
     p.in_template_args = true
     while !p_check(p, TokKind.Gt) && !p_check(p, TokKind.Shr) && !p_check(p, TokKind.Eof) {
-        if is_type_starter(p) && !looks_like_tpl_value_expr(p) {
+        if is_type_starter(p) && !looks_like_tpl_value_expr(p) && !looks_like_nttp_brace_init(p) {
             var ty = parse_type_name(p)
             if p_match(p, TokKind.Ellipsis) {
                 var pk = make_simple_type(AstTypeKind.PackExpansion)
@@ -701,6 +732,12 @@ pure fn parse_record_body_impl(
             continue
         }
 
+        // C++ nested named struct/class/union definition (`struct promise_type { ... };`)
+        if try_parse_cxx_nested_record(p, tag, rdecl) {
+            if has_m_tpl { p_pop_tpl_scope(p) }
+            continue
+        }
+
         let dspec = parse_decl_spec(p)
         // Anonymous struct/union member: `struct { int a; };`
         if p_match(p, TokKind.Semi) {
@@ -855,7 +892,10 @@ pure fn parse_record_body_impl(
     var m_ids List[Int] = []
     var mi = 0
     while mi < len(method_decls) {
-        let mid = p.unit.add_decl(method_decls[mi])
+        var md_cur = method_decls[mi]
+        if is_tpl_spec { md_cur.is_template_spec = true }
+        if md_cur.has_body { md_cur.is_inline = true }
+        let mid = p.unit.add_decl(md_cur)
         m_ids.push(mid)
         mi += 1
     }
@@ -1405,59 +1445,5 @@ pure fn parse_cxx_struct_bind(inout p Parser) Int {
     s.is_ref_bind = is_r
     s.is_const_bind = is_c
     s.expr_a = init_e
-    p.unit.add_stmt(s)
-}
-
-pure fn parse_cxx_try_catch(inout p Parser, t Token) Int {
-    if !p.opts.cxx_exceptions {
-        p.diags.error(
-            "E_CXX_NO_EXCEPTIONS",
-            t.file,
-            t.line,
-            t.col,
-            "cannot use `try` with exceptions disabled (`-fno-exceptions`)",
-        )
-    }
-    discard p_advance(p) // 'try'
-    let try_b = parse_compound_stmt(p)
-    var catches List[CatchClause] = []
-    while p_match(p, TokKind.KwCatch) {
-        discard p_expect(p, TokKind.LParen, "`(` after `catch`")
-        var is_all = false
-        var cty = -1
-        var cname = ""
-        var is_ref = false
-        if p_match(p, TokKind.Ellipsis) {
-            is_all = true
-        } else {
-            let cds = parse_decl_spec(p)
-            let (cn, ct, _, _, _) = parse_declarator(p, cds.base_type)
-            cty = ct
-            cname = cn
-            if ct >= 0 && ct < len(p.unit.types) {
-                let tn = p.unit.types[ct]
-                if tn.kind == AstTypeKind.Ref || tn.kind == AstTypeKind.RValueRef {
-                    is_ref = true
-                }
-            }
-        }
-        discard p_expect(p, TokKind.RParen, "`)` after `catch`")
-        let cb = parse_compound_stmt(p)
-        catches.push(CatchClause {
-                type_id = cty,
-                var_name = cname,
-                is_catch_all = is_all,
-                is_ref,
-                body_stmt = cb,
-        })
-    }
-    var s = make_empty_stmt(StmtKind.TryCatch, t.file, t.line, t.col)
-    s.stmt_a = try_b
-    s.catches = catches
-    if len(catches) > 0 {
-        s.stmt_b = catches[0].body_stmt
-        s.catch_type_id = catches[0].type_id
-        s.label_name = catches[0].var_name
-    }
     p.unit.add_stmt(s)
 }

@@ -10,6 +10,7 @@
 //   - Emits `-Wall` unused-variable warnings (honoring `-Werror` and `-Wno-unused-variable`)
 
 import std.collections
+import spec
 import layout
 import options
 import abi
@@ -146,15 +147,20 @@ pub pure fn resolve_ast_type(inout cu CheckedUnit, ast_ty_id Int) Int {
         front.AstTypeKind.LDouble => cu.ty_ldouble
         front.AstTypeKind.NullPtrType => cu.ty_nullptr
         front.AstTypeKind.Auto => cu.ty_int
+        front.AstTypeKind.Char8 => cu.ty_char8
         front.AstTypeKind.BitInt => {
             let bw = match eval_const_int(cu, at.expr_id, collections.Map[Text, Int].new()) {
-                Some(w) => if w > 0 && w <= 64 { w } else { 32 }
+                Some(w) => if w > 0 && w <= 128 { w } else { 32 }
                 None => 32
             }
-            let sz = if bw <= 8 { 1 } else if bw <= 16 { 2 } else if bw <= 32 { 4 } else { 8 }
-            var st = make_sema_type(SemaTypeKind.BitInt, sz, sz, !at.is_unsigned)
-            st.bit_width = bw
-            cu.add_type(st)
+            if bw == 128 {
+                if at.is_unsigned { cu.ty_uint128 } else { cu.ty_int128 }
+            } else {
+                let sz = spec.bitint_storage_bytes(bw)
+                var st = make_sema_type(SemaTypeKind.BitInt, sz, sz, !at.is_unsigned)
+                st.bit_width = bw
+                cu.add_type(st)
+            }
         }
         front.AstTypeKind.Ptr => {
             let inner = resolve_ast_type(cu, at.inner)
@@ -279,6 +285,16 @@ pub pure fn resolve_ast_type(inout cu CheckedUnit, ast_ty_id Int) Int {
             }
         }
         front.AstTypeKind.TypedefRef => {
+            if cu.cur_owner_rec_id >= 0 {
+                match cu.member_typedefs.get(f"{cu.cur_owner_rec_id}:{at.tag_name}") {
+                    Some(mtid) => { return mtid }
+                    None => {}
+                }
+                let cur_rn = cu.records[cu.cur_owner_rec_id].name
+                if cur_rn == at.tag_name || cur_rn.ends_with(f"__{at.tag_name}") {
+                    return make_record_sema_type(cu, cu.cur_owner_rec_id)
+                }
+            }
             match cu.typedef_map.get(at.tag_name) {
                 Some(tid) => tid
                 None => {
@@ -383,6 +399,15 @@ pure fn detect_hfa(cu CheckedUnit, fields List[SemaField], is_union Bool) (Bool,
 /// and registering C++ `static` data members.
 pure fn finalize_record_decl(inout cu CheckedUnit, d front.DeclNode, decl_id Int) {
     let rid = ensure_record_slot(cu, d.name, d.is_union)
+    let prev_owner_rid = cu.cur_owner_rec_id
+    cu.cur_owner_rec_id = rid
+    var pre_mti = 0
+    while pre_mti < len(d.member_typedefs) {
+        let mtd = d.member_typedefs[pre_mti]
+        let rty = resolve_ast_type(cu, mtd.type_id)
+        cu.member_typedefs.set(f"{rid}:{mtd.name}", rty)
+        pre_mti += 1
+    }
     var inputs List[layout.StructFieldInput] = []
     var raw_types List[Int] = []
     var raw_names List[Text] = []
@@ -528,6 +553,14 @@ pure fn finalize_record_decl(inout cu CheckedUnit, d front.DeclNode, decl_id Int
         if fl.is_static && cu.opts.is_cxx {
             let sscopes = append_text(d.scopes, d.name)
             let qn = join_scopes(sscopes, fl.name)
+            match cu.global_by_name.get(qn) {
+                Some(egid) => {
+                    static_gids.push(egid)
+                    fi += 1
+                    continue
+                }
+                None => {}
+            }
             let mangled = abi.mangle_itanium_var(sscopes, fl.name, false)
             var has_cv = false
             var cv = 0
@@ -870,10 +903,11 @@ pure fn finalize_record_decl(inout cu CheckedUnit, d front.DeclNode, decl_id Int
             rec.hfa_lanes = hfa_lanes
             rec.hfa_lane_bytes = hfa_lb
             rec.friend_names = d.friend_names
+            inherit_base_static_members(cu, d.scopes, d.name, all_base_rids, static_gids)
             rec.static_field_gids = static_gids
             rec.decl_id = decl_id
             cu.records[rid] = rec
-            // Resolve member `using Alias = T;` / `typedef T Alias;` into `cu.member_typedefs`
+            // Re-resolve member typedefs in case they refer to `Self`
             var mti = 0
             while mti < len(d.member_typedefs) {
                 let mtd = d.member_typedefs[mti]
@@ -881,6 +915,7 @@ pure fn finalize_record_decl(inout cu CheckedUnit, d front.DeclNode, decl_id Int
                 cu.member_typedefs.set(f"{rid}:{mtd.name}", rty)
                 mti += 1
             }
+            cu.cur_owner_rec_id = prev_owner_rid
             var ti = 0
             while ti < len(cu.types) {
                 let ct = cu.types[ti]
@@ -1010,7 +1045,7 @@ pure fn finalize_enum_decl(inout cu CheckedUnit, d front.DeclNode) {
 pub pure fn register_func_decl(inout cu CheckedUnit, d front.DeclNode, di Int) {
     // Store template functions & specializations in template tables (instantiated on demand!)
     if len(d.template_params) > 0 || d.is_template_spec {
-        if d.is_method && !d.owner_record.is_empty() {
+        if (d.is_method || d.is_static) && !d.owner_record.is_empty() {
             // Skip template-class methods (they are instantiated with their owning class template!)
             if cu.template_records.contains_key(d.owner_record) { return }
             let orid = ensure_record_slot(cu, d.owner_record, false)
@@ -1032,20 +1067,24 @@ pub pure fn register_func_decl(inout cu CheckedUnit, d front.DeclNode, di Int) {
         return
     }
 
+    var owner_rid = -1
+    if d.is_method && !d.owner_record.is_empty() {
+        owner_rid = ensure_record_slot(cu, d.owner_record, false)
+    } else if d.is_static && !d.owner_record.is_empty() {
+        owner_rid = ensure_record_slot(cu, d.owner_record, false)
+    }
+    let prev_owner_rid = cu.cur_owner_rec_id
+    if owner_rid >= 0 { cu.cur_owner_rec_id = owner_rid }
     let ret_ty = resolve_ast_type(cu, d.type_id)
     var ptys List[Int] = []
     var pnames List[Text] = []
     var pdefs List[Int] = []
     var mangle_pcodes List[Text] = []
-    var owner_rid = -1
 
-    if d.is_method && !d.owner_record.is_empty() {
-        owner_rid = ensure_record_slot(cu, d.owner_record, false)
+    if d.is_method && owner_rid >= 0 {
         let this_ty = cu.make_ptr(make_record_sema_type(cu, owner_rid))
         ptys.push(this_ty)
         pnames.push("this")
-    } else if d.is_static && !d.owner_record.is_empty() {
-        owner_rid = ensure_record_slot(cu, d.owner_record, false)
     }
 
     var pi = 0
@@ -1104,6 +1143,9 @@ pub pure fn register_func_decl(inout cu CheckedUnit, d front.DeclNode, di Int) {
         if !d.section_name.is_empty() { ef.section_name = d.section_name }
         if d.is_extern { ef.is_extern = true }
         cu.funcs[existing] = ef
+    }
+    if existing >= 0 && !d.is_method {
+        register_fn_overload(cu, qn, existing)
     } else if existing < 0 {
         var sf = make_empty_sema_func(di, d.name, mangled)
         sf.scopes = d.scopes
@@ -1175,6 +1217,7 @@ pub pure fn register_func_decl(inout cu CheckedUnit, d front.DeclNode, di Int) {
             }
         }
     }
+    cu.cur_owner_rec_id = prev_owner_rid
 }
 
 /// Runs full semantic checking on a parsed `AstUnit`.
@@ -1304,7 +1347,8 @@ pub pure fn check_unit(
                             mangled_name = mangled,
                             scopes = d.scopes,
                             type_id = gty,
-                            is_static = d.is_static,
+                            is_static = d.is_static
+                            || (opts.is_cxx && (d.is_const || d.is_constexpr) && !d.is_extern && !d.is_inline),
                             is_extern = d.is_extern,
                             is_thread_local = d.is_thread_local,
                             is_weak = d.is_weak || d.is_inline,
@@ -1384,71 +1428,6 @@ pub pure fn check_unit(
         gi += 1
     }
 
-    var fi = 0
-    while fi < len(cu.funcs) {
-        let f = cu.funcs[fi]
-        if f.has_body && !f.is_synthesized && (f.body_stmt >= 0 || len(f.member_inits) > 0) {
-            var ctx = CheckCtx {
-                scopes = [],
-                cur_ret_ty = f.ret_type,
-                cur_rec_id = f.owner_rec_id,
-                fn_scopes = f.scopes,
-                using_ns = cu.using_namespaces,
-                deduced_ret_ty = -1,
-            }
-            ctx_push(ctx)
-            var pi = 0
-            while pi < len(f.param_names) {
-                let pn = f.param_names[pi]
-                if !pn.is_empty() {
-                    ctx_define(
-                        ctx,
-                        pn,
-                        LocalVarInfo {
-                            type_id = f.param_types[pi],
-                            is_const = false,
-                            has_cval = false,
-                            cval = 0,
-                            used = true,
-                            name = pn,
-                            file = cu.unit.filename,
-                            line = 1,
-                            col = 1,
-                        },
-                    )
-                }
-                pi += 1
-            }
-            // Type-check constructor member initializer list expressions
-            var mi = 0
-            while mi < len(f.member_inits) {
-                var aj = 0
-                while aj < len(f.member_inits[mi].args) {
-                    discard check_expr(cu, ctx, f.member_inits[mi].args[aj])
-                    aj += 1
-                }
-                mi += 1
-            }
-            // Check in-class default member initializers when checking a constructor
-            if f.is_ctor && f.owner_rec_id >= 0 && f.owner_rec_id < len(cu.records) {
-                let rfs = cu.records[f.owner_rec_id].fields
-                var rfi = 0
-                while rfi < len(rfs) {
-                    if rfs[rfi].owner_rec_id == f.owner_rec_id && rfs[rfi].init_expr >= 0 {
-                        discard check_expr(cu, ctx, rfs[rfi].init_expr)
-                    }
-                    rfi += 1
-                }
-            }
-            if f.body_stmt >= 0 {
-                cu.in_consteval_fn = cu.consteval_fns.contains(fi)
-                check_stmt(cu, ctx, f.body_stmt)
-                cu.in_consteval_fn = false
-            }
-            ctx_pop(ctx, cu)
-        }
-        fi += 1
-    }
-
+    check_all_function_bodies(cu)
     cu
 }
