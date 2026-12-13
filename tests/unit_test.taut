@@ -188,6 +188,18 @@ fn test_layout_bitfields_pack_and_cabi() {
     assert p_win64_12.class == layout.AbiClass.Indirect
     let r_win64_16 = layout.classify_c_return(layout.TargetId.WindowsAmd64, 16, false, true, false, 0, 0)
     assert r_win64_16.class == layout.AbiClass.SRet
+    // SysV AMD64 all-float eightbytes: 4B=(f32), 8B=(f64), 12B=(f64,f32), 16B=(f64,f64)
+    let p_x64_f1 = layout.classify_c_param(layout.TargetId.LinuxAmd64, 4, false, true, true, 1, 4)
+    let p_x64_f2 = layout.classify_c_param(layout.TargetId.LinuxAmd64, 8, false, true, true, 2, 4)
+    let p_x64_f3 = layout.classify_c_param(layout.TargetId.LinuxAmd64, 12, false, true, true, 3, 4)
+    let p_x64_f4 = layout.classify_c_param(layout.TargetId.LinuxAmd64, 16, false, true, true, 4, 4)
+    assert p_x64_f1.class == layout.AbiClass.DirectHfa && p_x64_f1.reg_slots == 1 && p_x64_f1.lane_bytes == 4
+    assert p_x64_f2.class == layout.AbiClass.DirectHfa && p_x64_f2.reg_slots == 1 && p_x64_f2.lane_bytes == 8
+    assert p_x64_f3.class == layout.AbiClass.DirectHfa && p_x64_f3.reg_slots == 2 && p_x64_f3.lane_bytes == 8
+    assert ir.hfa_slot_width(p_x64_f3.lane_bytes, p_x64_f3.byte_size, 0) == 8
+    assert ir.hfa_slot_width(p_x64_f3.lane_bytes, p_x64_f3.byte_size, 1) == 4
+    assert p_x64_f4.class == layout.AbiClass.DirectHfa && p_x64_f4.reg_slots == 2 && p_x64_f4.lane_bytes == 8
+    assert ir.hfa_slot_width(p_x64_f4.lane_bytes, p_x64_f4.byte_size, 1) == 8
     assert layout.promote_c_vararg(layout.CVarArgKind.F32) == layout.CVarArgKind.F64
     assert layout.promote_c_vararg(layout.CVarArgKind.I8) == layout.CVarArgKind.I32
 }
@@ -533,4 +545,68 @@ fn test_m3_vbase_memptr_and_verify_c_preopt_encoding() {
     let ntk = front.lex_c_tokens(npp.output, "hooks.c", win_no_ms, ndg)
     let (_, npd) = front.parse_translation_unit("hooks.c", ntk, win_no_ms, ndg)
     assert npd.has_errors()
+}
+
+@test
+fn test_m4_cxx20_switches_spaceship_and_spec() {
+    // 1. Strict `-fconcepts`/`-fno-concepts`, `-fno-coroutines`, `-fno-modules`, `-fcontracts`, `-freflection`
+    let opts20 = must_opts("anvil++", ["-std=c++20", "-fno-concepts", "-fno-coroutines", "-fno-modules", "a.cpp"])
+    assert opts20.is_cxx && opts20.std_year == 2020
+    assert !opts20.cxx_concepts && !opts20.cxx_coroutines && !opts20.cxx_modules
+    assert opts20.cxx_spaceship
+
+    let opts26 = must_opts("anvil++", ["-std=c++26", "a.cpp"])
+    assert opts26.cxx_concepts && opts26.cxx_spaceship && opts26.cxx_contracts && opts26.cxx_reflection
+
+    let opts17_con = must_opts("anvil++", ["-std=c++17", "-fconcepts", "a.cpp"])
+    assert opts17_con.cxx_concepts && !opts17_con.cxx_spaceship
+
+    // 2. Itanium C++20 `operator<=>` mangling (`ss`)
+    let sp_m = abi.mangle_itanium_fn(["Point"], "operator<=>", ["RK5Point"], true, false)
+    assert sp_m.contains("5Pointss")
+
+    // 3. Built-in C++20 Mini-STL headers exist & respect `-nostdinc++`
+    let std20 = options.LangOptions.for_std(
+        options.LangStd.Cxx20,
+        layout.TargetSpec.for_target(layout.TargetId.DarwinArm64),
+    )
+    assert preproc.lookup_builtin_header("compare", std20).is_some()
+    assert preproc.lookup_builtin_header("concepts", std20).is_some()
+    assert preproc.lookup_builtin_header("vector", std20).is_some()
+    assert preproc.lookup_builtin_header("optional", std20).is_some()
+    assert preproc.lookup_builtin_header("string_view", std20).is_some()
+    assert preproc.lookup_builtin_header("span", std20).is_some()
+    assert preproc.lookup_builtin_header("array", std20).is_some()
+    assert preproc.lookup_builtin_header("memory", std20).is_some()
+    assert preproc.lookup_builtin_header("algorithm", std20).is_some()
+    assert preproc.lookup_builtin_header("numeric", std20).is_some()
+    var no_stl = std20
+    no_stl.nostdincxx = true
+    assert preproc.lookup_builtin_header("vector", no_stl).is_none()
+
+    // 4. Direct-production Lean-verified `spec` kernels
+    assert abi.itanium_vtable_words(4) == 6
+    assert abi.vmi_base_offset_flags(16, 1) == 16 * 256 + 2
+    assert abi.memptr_vfunc_tag(3, 8) == 25
+
+    // 5. Linux/glibc 128-bit `long double` printf format normalization (`%L[fFeEgGaA]` -> `%[fFeEgGaA]`)
+    assert ir.normalize_printf_ldouble_fmt("%.1Lf\n") == "%.1f\n"
+    assert ir.normalize_printf_ldouble_fmt("%.1Lf %.1Lf %.1Lf\n") == "%.1f %.1f %.1f\n"
+    assert ir.normalize_printf_ldouble_fmt("%.1s %.1f %.3s %.1Lf %.1Lf\n") == "%.1s %.1f %.3s %.1f %.1f\n"
+    assert ir.normalize_printf_ldouble_fmt("%%Lf %+10.2LE %1$.3Lg %La %s %d") == "%%Lf %+10.2E %1$.3g %a %s %d"
+    assert ir.normalize_printf_ldouble_fmt("literal Lf without percent") == "literal Lf without percent"
+    let ld_src = "int printf(const char*, ...);\nvoid f(long double x) { printf(\"%.1Lf\\n\", x); }\n"
+    let lin_a64 = options.LangOptions.for_std(
+        options.LangStd.Gnu17,
+        layout.TargetSpec.for_target(layout.TargetId.LinuxArm64),
+    )
+    let lpp = preproc.preprocess_source("ld.c", ld_src, lin_a64)
+    var ldg = lpp.diags
+    let ltk = front.lex_c_tokens(lpp.output, "ld.c", lin_a64, ldg)
+    let (last, lpd) = front.parse_translation_unit("ld.c", ltk, lin_a64, ldg)
+    let lchk = sema.check_unit(last, lin_a64, lpd)
+    assert !lchk.diags.has_errors()
+    let lkir = kova.emit_kir_module(ir.lower_unit(lchk, false))
+    assert lkir.contains("\"%.1f\\n\\x00\"")
+    assert !lkir.contains("\"%.1Lf\\n\\x00\"")
 }

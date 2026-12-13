@@ -119,10 +119,9 @@ pure fn compute_fn_abi(cu sema.CheckedUnit, sf sema.SemaFunc) FnSigAbi {
     } else if r_abi.class == layout.AbiClass.DirectFp {
         ret_tys.push(if r_abi.lane_bytes == 4 { IrTy.F32 } else { IrTy.F64 })
     } else if r_abi.class == layout.AbiClass.DirectHfa {
-        let lt = if r_abi.lane_bytes == 4 { IrTy.F32 } else { IrTy.F64 }
         var k = 0
         while k < r_abi.reg_slots {
-            ret_tys.push(lt)
+            ret_tys.push(hfa_slot_ir_ty(r_abi.lane_bytes, r_abi.byte_size, k))
             k += 1
         }
     }
@@ -152,10 +151,9 @@ pure fn compute_fn_abi(cu sema.CheckedUnit, sf sema.SemaFunc) FnSigAbi {
                 param_tys.push(if pa.lane_bytes == 4 { IrTy.F32 } else { IrTy.F64 })
             }
             layout.AbiClass.DirectHfa => {
-                let lt = if pa.lane_bytes == 4 { IrTy.F32 } else { IrTy.F64 }
                 var k = 0
                 while k < pa.reg_slots {
-                    param_tys.push(lt)
+                    param_tys.push(hfa_slot_ir_ty(pa.lane_bytes, pa.byte_size, k))
                     k += 1
                 }
             }
@@ -565,7 +563,10 @@ pure fn lower_stmt(inout lc LowerCtx, stmt_id Int) {
     if stmt_id < 0 || stmt_id >= len(lc.cu.unit.stmts) { return }
     let s = lc.cu.unit.stmts[stmt_id]
     match s.kind {
-        front.StmtKind.Empty | front.StmtKind.StaticAssert | front.StmtKind.UsingDir => {}
+        front.StmtKind.Empty | front.StmtKind.StaticAssert => {}
+        front.StmtKind.UsingDir => {
+            if len(s.bind_names) > 0 { lc.cu.using_namespaces.push(s.bind_names) }
+        }
         front.StmtKind.Expr => {
             discard lower_expr(lc, s.expr_a)
         }
@@ -964,6 +965,7 @@ pure fn lower_stmt(inout lc LowerCtx, stmt_id Int) {
         }
         front.StmtKind.RangeFor => lower_cxx_range_for(lc, stmt_id)
         front.StmtKind.StructBind => lower_cxx_struct_bind(lc, stmt_id)
+        front.StmtKind.UsingEnum => {}
     }
 }
 
@@ -982,8 +984,10 @@ pure fn lower_return_stmt(inout lc LowerCtx, expr_id Int) {
             }
             rvals.push(ref_addr)
         } else {
-            let (v, vt) = lower_expr(lc, expr_id)
-            if abi.has_sret {
+            let (sret_done, v, vt) = lower_cxx_ret_expr(lc, abi.has_sret, expr_id)
+            if sret_done {
+                // Already constructed in-place into `cur_sret_val` via C++ converting ctor.
+            } else if abi.has_sret {
                 var mc = make_ir_inst(0, IrOp.Memcpy, IrTy.Void)
                 mc.a0 = lc.cur_sret_val
                 mc.a1 = v
@@ -1024,10 +1028,11 @@ pure fn lower_return_stmt(inout lc LowerCtx, expr_id Int) {
                 let lb = abi.ret_abi.lane_bytes
                 var k = 0
                 while k < abi.ret_abi.reg_slots {
+                    let sw = hfa_slot_width(lb, abi.ret_abi.byte_size, k)
                     let pk = lc_ptr_add_imm(lc, v, k * lb)
-                    var ld = make_ir_inst(0, IrOp.Load, if lb == 4 { IrTy.F32 } else { IrTy.F64 })
+                    var ld = make_ir_inst(0, IrOp.Load, if sw == 4 { IrTy.F32 } else { IrTy.F64 })
                     ld.a0 = pk
-                    ld.aux = lb
+                    ld.aux = sw
                     rvals.push(lc_emit(lc, ld))
                     k += 1
                 }
@@ -1344,8 +1349,9 @@ pub pure fn lower_unit(cu sema.CheckedUnit, emit_data_reloc Bool) IrModule {
             let pslot0 = abi.param_slot_starts[pi]
             let pt = lc.cu.type_of(pty)
             let sz = if pt.size > 0 { pt.size } else { 8 }
+            let slot_sz = if pa.class == layout.AbiClass.DirectPairInt && sz < 16 { 16 } else { sz }
             let al = if pt.align > 0 { pt.align } else { 8 }
-            let slot = lc_alloca(lc, sz, al)
+            let slot = lc_alloca(lc, slot_sz, al)
 
             if pa.class == layout.AbiClass.Indirect {
                 var pp = make_ir_inst(0, IrOp.Param, IrTy.I64)
@@ -1375,12 +1381,13 @@ pub pure fn lower_unit(cu sema.CheckedUnit, emit_data_reloc Bool) IrModule {
                 let lb = pa.lane_bytes
                 var k = 0
                 while k < pa.reg_slots {
-                    var pk = make_ir_inst(0, IrOp.Param, if lb == 4 { IrTy.F32 } else { IrTy.F64 })
+                    let sw = hfa_slot_width(lb, pa.byte_size, k)
+                    var pk = make_ir_inst(0, IrOp.Param, if sw == 4 { IrTy.F32 } else { IrTy.F64 })
                     pk.int_val = pslot0 + k
                     let vk = lc_emit(lc, pk)
                     let dstk = lc_ptr_add_imm(lc, slot, k * lb)
                     var stk = make_ir_inst(0, IrOp.Store, IrTy.Void)
-                    stk.a0 = dstk; stk.a1 = vk; stk.aux = lb
+                    stk.a0 = dstk; stk.a1 = vk; stk.aux = sw
                     discard lc_emit(lc, stk)
                     k += 1
                 }
@@ -1422,10 +1429,17 @@ pub pure fn lower_unit(cu sema.CheckedUnit, emit_data_reloc Bool) IrModule {
         if sf.is_ctor {
             lower_cxx_ctor_prologue(lc, sf)
         }
+        let saved_uns = len(lc.cu.using_namespaces)
         if sf.body_stmt >= 0 {
             prescan_labels(lc, sf.body_stmt)
             lower_stmt(lc, sf.body_stmt)
+        } else {
+            match lc.cu.default_cmp_methods.get(fi) {
+                Some(cm) => lower_cxx20_defaulted_cmp_body(lc, sf, cm)
+                None => {}
+            }
         }
+        while len(lc.cu.using_namespaces) > saved_uns { discard lc.cu.using_namespaces.pop() }
 
         // Ensure implicit return at fallthrough end of function (ISO C99/C++ `main` returns 0!)
         if !lc.cur_f.block_terminated(lc.cur_bb) {

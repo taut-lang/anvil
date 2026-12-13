@@ -165,7 +165,12 @@ pure fn parse_template_header(inout p Parser) (List[TemplateParam], Bool) {
                     non_type_ty = -1,
                     default_ty = def_ty,
                     default_expr = -1,
+                    concept_name = "",
+                    concept_scopes = [],
+                    concept_args = [],
             })
+        } else if looks_like_constrained_tparam(p) {
+            params.push(parse_constrained_tparam(p))
         } else {
             // Non-type template parameter: `int N = 4`
             let dspec = parse_decl_spec(p)
@@ -181,6 +186,9 @@ pure fn parse_template_header(inout p Parser) (List[TemplateParam], Bool) {
                     non_type_ty = pty,
                     default_ty = -1,
                     default_expr = def_e,
+                    concept_name = "",
+                    concept_scopes = [],
+                    concept_args = [],
             })
         }
         if !p_match(p, TokKind.Comma) { break }
@@ -258,6 +266,12 @@ pure fn parse_template_arg_list(inout p Parser) List[TemplateArg] {
 pure fn parse_cxx_operator_name(inout p Parser) Text {
     discard p_expect(p, TokKind.KwOperator, "`operator`")
     let t = p_peek(p)
+    if t.kind == TokKind.Le && p_peek_at(p, 1).kind == TokKind.Gt && !p.opts.cxx_spaceship {
+        p.diags.error("E_CXX20_SPACESHIP", t.file, t.line, t.col, "three-way comparison `operator<=>` requires C++20 (`-std=c++20`)")
+        discard p_advance(p)
+        discard p_advance(p)
+        return "operator<=>"
+    }
     match t.kind {
         TokKind.Plus | TokKind.Minus | TokKind.Star | TokKind.Slash | TokKind.Percent
             | TokKind.Caret | TokKind.Amp | TokKind.Pipe | TokKind.Tilde | TokKind.Bang
@@ -355,6 +369,10 @@ pure fn parse_cxx_method_qualifiers(inout p Parser, inout md DeclNode) {
                 )
             }
             md.is_final_fn = true
+            continue
+        }
+        if p_check(p, TokKind.KwRequires) {
+            md.requires_expr = parse_cxx20_requires_clause(p)
             continue
         }
         break
@@ -686,6 +704,15 @@ pure fn parse_record_body_impl(
         let dspec = parse_decl_spec(p)
         // Anonymous struct/union member: `struct { int a; };`
         if p_match(p, TokKind.Semi) {
+            if p.opts.is_cxx && dspec.is_inline && p.opts.std_year < 2017 {
+                p.diags.error(
+                    "E_CXX17_INLINE_VAR",
+                    kw.file,
+                    kw.line,
+                    kw.col,
+                    "`inline` variables require C++17 (`-std=c++17`)"
+                )
+            }
             rdecl.fields.push(FieldItem {
                     name = "",
                     type_id = dspec.base_type,
@@ -757,6 +784,7 @@ pure fn parse_record_body_impl(
                 md.is_virtual = dspec.is_virtual
                 md.is_inline = dspec.is_inline
                 md.is_constexpr = dspec.is_constexpr
+                md.is_consteval = dspec.is_consteval
                 md.access = cur_access
                 md.template_params = merge_tpl_params(tpl_params, m_tpl_params)
                 parse_cxx_method_qualifiers(p, md)
@@ -774,6 +802,15 @@ pure fn parse_record_body_impl(
                 }
             }
 
+            if p.opts.is_cxx && dspec.is_inline && p.opts.std_year < 2017 {
+                p.diags.error(
+                    "E_CXX17_INLINE_VAR",
+                    kw.file,
+                    kw.line,
+                    kw.col,
+                    "`inline` variables require C++17 (`-std=c++17`)"
+                )
+            }
             rdecl.fields.push(FieldItem {
                     name = fname,
                     type_id = ftype,
@@ -877,6 +914,27 @@ pure fn parse_cxx_template_decl(inout p Parser) {
     let start_tok = p_peek(p)
     let (tparams, is_spec) = parse_template_header(p)
 
+    // Strict `-std=c++17` rejection of C++20 `concept` / `requires`
+    if check_cxx20_concept_kw_gate(p) {
+        while !p_check(p, TokKind.Semi) && !p_check(p, TokKind.Eof) { discard p_advance(p) }
+        discard p_match(p, TokKind.Semi)
+        p_pop_tpl_scope(p)
+        return
+    }
+
+    // C++20 `template<...> concept Name = constraint_expr;`
+    if p_check(p, TokKind.KwConcept) {
+        parse_cxx20_concept_decl(p, tparams)
+        p_pop_tpl_scope(p)
+        return
+    }
+
+    // Optional C++20 `requires`-clause right after `template<...>`
+    var head_req = -1
+    if p_check(p, TokKind.KwRequires) {
+        head_req = parse_cxx20_requires_clause(p)
+    }
+
     // `template<...> using Alias = Type;`
     if p_check(p, TokKind.KwUsing) {
         let ut = p_advance(p)
@@ -916,7 +974,12 @@ pure fn parse_cxx_template_decl(inout p Parser) {
             spec_targs = parse_template_arg_list(p)
         }
         let eff_is_spec = is_spec || len(spec_targs) > 0
-        discard parse_record_body_impl(p, kw, tag, is_union, is_class, rec_attrs, tparams, eff_is_spec, spec_targs)
+        let r_id = parse_record_body_impl(p, kw, tag, is_union, is_class, rec_attrs, tparams, eff_is_spec, spec_targs)
+        if r_id >= 0 && head_req >= 0 {
+            var r_upd = p.unit.decls[r_id]
+            r_upd.requires_expr = head_req
+            p.unit.decls[r_id] = r_upd
+        }
         discard p_match(p, TokKind.Semi)
         p_pop_tpl_scope(p)
         return
@@ -936,9 +999,11 @@ pure fn parse_cxx_template_decl(inout p Parser) {
         fd.is_static = dspec.is_static
         fd.is_inline = dspec.is_inline
         fd.is_constexpr = dspec.is_constexpr
+        fd.is_consteval = dspec.is_consteval
         fd.is_extern_c = false
         fd.template_params = tparams
         fd.is_template_spec = is_spec
+        fd.requires_expr = head_req
         parse_cxx_method_qualifiers(p, fd)
         parse_cxx_fn_body_or_spec(p, fd)
         discard p.unit.add_decl(fd)
@@ -1285,6 +1350,7 @@ pure fn parse_cxx_range_for(inout p Parser, ft Token) Int {
             is_thread_local = false,
             is_const = dspec.is_const,
             is_constexpr = false,
+            is_constinit = false,
             is_unused = false,
             align_expr = -1,
         }

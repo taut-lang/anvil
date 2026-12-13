@@ -161,7 +161,10 @@ pub pure fn is_lvalue_expr(cu CheckedUnit, eid Int) Bool {
     if eid < 0 || eid >= len(cu.unit.exprs) { return false }
     let e = cu.unit.exprs[eid]
     match e.kind {
-        front.ExprKind.Ident | front.ExprKind.ScopedIdent | front.ExprKind.Member | front.ExprKind.Index => true
+        front.ExprKind.Ident => !cu.enumerator_vals.contains_key(e.text_val)
+            || cu.global_by_name.contains_key(e.text_val)
+        front.ExprKind.ScopedIdent => !cu.enumerator_vals.contains_key(join_scopes(e.scopes, e.text_val))
+        front.ExprKind.Member | front.ExprKind.Index => true
         front.ExprKind.Binary => (e.op == ".*" || e.op == "->*")
             && cu.type_of(cu.expr_types[eid]).kind != SemaTypeKind.Func
         front.ExprKind.Unary => e.op == "*" || e.op == "++pre" || e.op == "--pre"
@@ -317,6 +320,12 @@ pure fn check_expr(inout cu CheckedUnit, inout ctx CheckCtx, expr_id Int) Int {
             }
         }
         front.ExprKind.Ident => {
+            if cu.opts.cxx_concepts && len(e.template_args) > 0 && is_concept_ref_name(cu, e.text_val, []) {
+                let ok = eval_concept_id(cu, e.text_val, [], e.template_args)
+                cu.expr_const_bool.set(expr_id, if ok { 1 } else { 0 })
+                cu.expr_types[expr_id] = cu.ty_bool
+                return cu.ty_bool
+            }
             match ctx_lookup_mark_used(ctx, e.text_val) {
                 Some(lv) => cu.strip_ref(lv.type_id)
                 None => {
@@ -404,6 +413,12 @@ pure fn check_expr(inout cu CheckedUnit, inout ctx CheckCtx, expr_id Int) Int {
             }
         }
         front.ExprKind.ScopedIdent => {
+            if cu.opts.cxx_concepts && len(e.template_args) > 0 && is_concept_ref_name(cu, e.text_val, e.scopes) {
+                let ok = eval_concept_id(cu, e.text_val, e.scopes, e.template_args)
+                cu.expr_const_bool.set(expr_id, if ok { 1 } else { 0 })
+                cu.expr_types[expr_id] = cu.ty_bool
+                return cu.ty_bool
+            }
             var eff_scopes = e.scopes
             if len(e.template_args) > 0 && len(e.scopes) >= 1 {
                 let tpl_name = e.scopes[len(e.scopes) - 1]
@@ -414,12 +429,13 @@ pure fn check_expr(inout cu CheckedUnit, inout ctx CheckCtx, expr_id Int) Int {
                     eff_scopes = append_text(r.scopes, r.name)
                 }
             }
-            // Build candidate scope prefixes: direct, current namespace stack, and active `using namespace`s.
+            // Build candidate scope prefixes: direct, all enclosing scope prefixes, and active `using namespace`s.
             var cand_scopes List[List[Text]] = [eff_scopes]
-            if len(ctx.fn_scopes) > 0 {
+            var plen = len(ctx.fn_scopes)
+            while plen > 0 {
                 var sc_cur List[Text] = []
                 var ni = 0
-                while ni < len(ctx.fn_scopes) {
+                while ni < plen {
                     sc_cur.push(ctx.fn_scopes[ni])
                     ni += 1
                 }
@@ -429,6 +445,7 @@ pure fn check_expr(inout cu CheckedUnit, inout ctx CheckCtx, expr_id Int) Int {
                     ni += 1
                 }
                 cand_scopes.push(sc_cur)
+                plen -= 1
             }
             var ui = 0
             while ui < len(ctx.using_ns) {
@@ -586,6 +603,14 @@ pure fn check_expr(inout cu CheckedUnit, inout ctx CheckCtx, expr_id Int) Int {
                     let rty = cu.funcs[op_fid].ret_type
                     cu.expr_types[expr_id] = rty
                     return rty
+                }
+            }
+            if cu.opts.cxx_spaceship
+                && (e.op == "<=>" || e.op == "==" || e.op == "!=" || e.op == "<" || e.op == "<=" || e.op == ">" || e.op == ">=")
+            {
+                let r_sp = try_resolve_cxx20_cmp_op(cu, expr_id, e, lt_raw, rt_raw)
+                if r_sp >= 0 {
+                    return r_sp
                 }
             }
             let lt = cu.decay_type(lt_raw)
@@ -846,6 +871,7 @@ pure fn check_expr(inout cu CheckedUnit, inout ctx CheckCtx, expr_id Int) Int {
                             )
                         }
                         cu.call_target_fn[expr_id] = resolved_fid
+                        discard check_consteval_call(cu, ctx, expr_id, resolved_fid, e.file, e.line, e.col)
                         if resolved_adj != 0 {
                             cu.expr_call_this_adj.set(expr_id, resolved_adj)
                         }
@@ -858,6 +884,11 @@ pure fn check_expr(inout cu CheckedUnit, inout ctx CheckCtx, expr_id Int) Int {
                         cu.expr_types[expr_id] = rf.ret_type
                         return rf.ret_type
                     }
+                }
+                if cu.opts.is_cxx && ce.text_val.starts_with("~") {
+                    // C++ pseudo-destructor or trivial-class explicit destructor call `p->~T()`: no-op!
+                    cu.expr_types[expr_id] = cu.ty_void
+                    return cu.ty_void
                 }
             }
             if ce.kind == front.ExprKind.Ident {
@@ -930,6 +961,7 @@ pure fn check_expr(inout cu CheckedUnit, inout ctx CheckCtx, expr_id Int) Int {
                             )
                         }
                         cu.call_target_fn[expr_id] = resolved_f
+                        discard check_consteval_call(cu, ctx, expr_id, resolved_f, e.file, e.line, e.col)
                         if resolved_adj != 0 {
                             cu.expr_call_this_adj.set(expr_id, resolved_adj)
                         }
@@ -941,6 +973,34 @@ pure fn check_expr(inout cu CheckedUnit, inout ctx CheckCtx, expr_id Int) Int {
                         }
                         cu.expr_types[expr_id] = rf.ret_type
                         return rf.ret_type
+                    } else if len(tpl_cands) > 0 && cu.opts.cxx_concepts {
+                        var had_con = false
+                        var tci = 0
+                        while tci < len(tpl_cands) {
+                            let td = cu.unit.decls[tpl_cands[tci]]
+                            if td.requires_expr >= 0 { had_con = true }
+                            var tpi = 0
+                            while tpi < len(td.template_params) {
+                                if !td.template_params[tpi].concept_name.is_empty() { had_con = true }
+                                tpi += 1
+                            }
+                            tci += 1
+                        }
+                        if had_con {
+                            if cu.in_sfinae_probe {
+                                cu.sfinae_failed = true
+                            } else {
+                                cu.diags.error(
+                                    "E_CXX20_CONCEPT_UNSAT",
+                                    e.file,
+                                    e.line,
+                                    e.col,
+                                    f"constraints not satisfied for call to `{ce.text_val}`",
+                                )
+                            }
+                            cu.expr_types[expr_id] = cu.ty_int
+                            return cu.ty_int
+                        }
                     }
                 }
             }
@@ -1014,6 +1074,7 @@ pure fn check_expr(inout cu CheckedUnit, inout ctx CheckCtx, expr_id Int) Int {
                         cu.diags.error("E_CXX_DELETED_FN", e.file, e.line, e.col, f"call to deleted function `{qn}`")
                     }
                     cu.call_target_fn[expr_id] = resolved_f
+                    discard check_consteval_call(cu, ctx, expr_id, resolved_f, e.file, e.line, e.col)
                     if cu.type_of(rf.ret_type).kind == SemaTypeKind.RValueRef {
                         cu.expr_is_xvalue.set(expr_id, true)
                     }
@@ -1157,6 +1218,11 @@ pure fn check_expr(inout cu CheckedUnit, inout ctx CheckCtx, expr_id Int) Int {
                 }
             }
             cu.ty_void
+        }
+        front.ExprKind.RequiresExpr => {
+            let ok = eval_requires_expr(cu, expr_id)
+            cu.expr_const_bool.set(expr_id, if ok { 1 } else { 0 })
+            cu.ty_bool
         }
         front.ExprKind.VaStart | front.ExprKind.VaEnd | front.ExprKind.VaCopy => {
             discard check_expr(cu, ctx, e.a)

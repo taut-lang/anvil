@@ -62,6 +62,8 @@ record DeclSpec {
     is_noreturn          Bool
     is_const             Bool
     is_constexpr         Bool
+    is_consteval         Bool
+    is_constinit         Bool
     is_stdcall           Bool
     is_virtual           Bool
     is_mutable           Bool
@@ -82,6 +84,7 @@ record Parser {
     template_param_scopes List[collections.Set[Text]]
     template_classes      collections.Set[Text]
     template_fns          collections.Set[Text]
+    concept_names         collections.Set[Text]
     in_template_args      Bool
     pack_stack            List[Int]
     cur_pack              Int
@@ -448,12 +451,17 @@ pure fn is_type_starter(p Parser) Bool {
             | TokKind.KwClass | TokKind.KwEnum | TokKind.KwConst | TokKind.KwVolatile
             | TokKind.KwRestrict | TokKind.KwAtomic | TokKind.KwStatic | TokKind.KwExtern
             | TokKind.KwTypedef | TokKind.KwRegister | TokKind.KwAuto | TokKind.KwInline
-            | TokKind.KwConstexpr | TokKind.KwAlignas | TokKind.KwNoreturn | TokKind.KwThreadLocal
+            | TokKind.KwConstexpr | TokKind.KwConsteval | TokKind.KwConstinit | TokKind.KwAlignas
+            | TokKind.KwNoreturn | TokKind.KwThreadLocal
             | TokKind.KwTypeof | TokKind.KwTypeofUnqual | TokKind.KwBitInt | TokKind.KwDecltype
             | TokKind.KwMutable | TokKind.KwVirtual | TokKind.KwExplicit | TokKind.KwTypename => true
         TokKind.LBracket => p_peek_at(p, 1).kind == TokKind.LBracket
         TokKind.Ident => {
             if t.text == "__extension__" || t.text == "__attribute__" || t.text == "__attribute" { return true }
+            if p.opts.cxx_concepts && p_is_concept_name(p, t.text) { return true }
+            if p.opts.is_cxx && p.opts.std_year < 2020 && (t.text == "consteval" || t.text == "constinit") {
+                return true
+            }
             if p.opts.ms_extensions
                 && (t.text == "__declspec" || t.text == "__int64" || t.text == "__stdcall" || t.text == "__cdecl")
             {
@@ -488,6 +496,8 @@ pure fn parse_decl_spec(inout p Parser) DeclSpec {
     var is_volatile = false
     var is_atomic = false
     var is_constexpr = false
+    var is_consteval = false
+    var is_constinit = false
     var is_stdcall = false
     var is_virtual = false
     var is_mutable = false
@@ -626,6 +636,15 @@ pure fn parse_decl_spec(inout p Parser) DeclSpec {
                 is_const = true
                 discard p_advance(p)
             }
+            TokKind.KwConsteval => {
+                is_consteval = true
+                is_constexpr = true
+                discard p_advance(p)
+            }
+            TokKind.KwConstinit => {
+                is_constinit = true
+                discard p_advance(p)
+            }
             TokKind.KwAlignas => {
                 discard p_advance(p)
                 discard p_expect(p, TokKind.LParen, "`(` after alignas")
@@ -721,6 +740,12 @@ pure fn parse_decl_spec(inout p Parser) DeclSpec {
                 custom_ty = parse_enum_spec(p)
             }
             TokKind.Ident => {
+                if p.opts.is_cxx && p.opts.std_year < 2020 && (t.text == "consteval" || t.text == "constinit") {
+                    let ecode = if t.text == "consteval" { "E_CXX20_CONSTEVAL" } else { "E_CXX20_CONSTINIT" }
+                    p.diags.error(ecode, t.file, t.line, t.col, f"`{t.text}` requires C++20 (`-std=c++20`)")
+                    discard p_advance(p)
+                    continue
+                }
                 if p.opts.ms_extensions {
                     if t.text == "__stdcall" {
                         is_stdcall = true
@@ -769,6 +794,8 @@ pure fn parse_decl_spec(inout p Parser) DeclSpec {
                             } else {
                                 custom_ty = ts_id
                             }
+                        } else if p.template_classes.contains(ty_tok.text) {
+                            custom_ty = make_cxx17_ctad_type(p, ty_tok, scs)
                         } else {
                             var td = make_simple_type(AstTypeKind.TypedefRef)
                             td.tag_name = ty_tok.text
@@ -776,7 +803,8 @@ pure fn parse_decl_spec(inout p Parser) DeclSpec {
                             custom_ty = p.unit.add_type(td)
                         }
                     } else {
-                        break
+                        let ca_id = try_parse_cxx20_concept_auto(p)
+                        if ca_id >= 0 { custom_ty = ca_id } else { break }
                     }
                 } else if !already_has_base && p_is_typedef_name(p, t.text) {
                     discard p_advance(p)
@@ -794,6 +822,8 @@ pure fn parse_decl_spec(inout p Parser) DeclSpec {
                         } else {
                             custom_ty = ts_id
                         }
+                    } else if p.opts.is_cxx && p.template_classes.contains(t.text) && !p_check(p, TokKind.Lt) {
+                        custom_ty = make_cxx17_ctad_type(p, t, [])
                     } else if p.opts.is_cxx && p_is_tpl_type_param(p, t.text) {
                         var tp = make_simple_type(AstTypeKind.TemplateParamRef)
                         tp.tag_name = t.text
@@ -803,6 +833,9 @@ pure fn parse_decl_spec(inout p Parser) DeclSpec {
                         td.tag_name = t.text
                         custom_ty = p.unit.add_type(td)
                     }
+                } else if !already_has_base {
+                    let ca_id = try_parse_cxx20_concept_auto(p)
+                    if ca_id >= 0 { custom_ty = ca_id } else { break }
                 } else {
                     break
                 }
@@ -874,6 +907,8 @@ pure fn parse_decl_spec(inout p Parser) DeclSpec {
         is_noreturn = is_noreturn || attrs.is_noreturn,
         is_const,
         is_constexpr,
+        is_consteval,
+        is_constinit,
         is_stdcall,
         is_virtual,
         is_mutable,
@@ -1309,10 +1344,12 @@ pure fn looks_like_param_list_start(p Parser) Bool {
                     return false // grouped member-pointer declarator `(Class::*fp)`!
                 }
                 if p_peek_at(p, off).kind == TokKind.Ident {
-                    return p_is_typedef_name(p, p_peek_at(p, off).text)
+                    let tnm = p_peek_at(p, off).text
+                    return p_is_typedef_name(p, tnm)
+                        || (p.opts.cxx_concepts && p_is_concept_name(p, tnm))
                 }
             }
-            p_is_typedef_name(p, nx.text)
+            p_is_typedef_name(p, nx.text) || (p.opts.cxx_concepts && p_is_concept_name(p, nx.text))
         }
         _ => false
     }

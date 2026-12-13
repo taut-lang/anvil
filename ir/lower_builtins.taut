@@ -10,6 +10,8 @@
 //   - Control & dynamic stack builtins (`__builtin_expect`, `__builtin_unreachable`, `__builtin_trap`, `__builtin_alloca`)
 
 import std.collections
+import std.text
+import spec
 import layout
 import options
 import front
@@ -18,12 +20,10 @@ import sema
 /// Maps ISO C11 `memory_order` (0=relaxed, 1=consume, 2=acquire, 3=release, 4=acq_rel, 5=seq_cst)
 /// to Kova KIR memory order (0=relaxed, 1=acquire, 2=release, 3=acq_rel, 4=seq_cst).
 pub pure fn map_c11_mem_order(c_ord Int) Int {
-    match c_ord {
-        0 => 0
-        1 | 2 => 1
-        3 => 2
-        4 => 3
-        _ => 4
+    if c_ord >= 0 && c_ord <= 5 {
+        spec.c11_to_kova_atomic_order(c_ord)
+    } else {
+        4
     }
 }
 
@@ -525,4 +525,115 @@ pure fn lower_overflow_builtin(
     lc.cur_bb = uend
     var uld = make_ir_inst(0, IrOp.Load, IrTy.I64); uld.a0 = u_slot; uld.aux = 8
     lc_emit(lc, uld)
+}
+
+/// Returns the 0-based format-string argument index for standard extern C `printf`-family calls, or `-1`.
+pub pure fn printf_fmt_arg_index(name Text) Int {
+    if name == "printf" { return 0 }
+    if name == "fprintf" || name == "dprintf" || name == "sprintf" { return 1 }
+    if name == "snprintf" { return 2 }
+    -1
+}
+
+/// Normalizes ISO C `printf` `long double` specifiers (`%...L[fFeEgGaA]` -> `%...[fFeEgGaA]`)
+/// for targets whose host libc uses 128-bit `long double` (`aarch64-linux`, `x86_64-linux`,
+/// `riscv64-linux`, `x86_64-macos`) while Anvil's `long double` representation is 64-bit IEEE-754 `f64`.
+/// Strictly preserves `%%` escapes, flags, width, precision, positional `$`, and non-float specifiers.
+pub pure fn normalize_printf_ldouble_fmt(fmt Text) Text {
+    let n = fmt.len()
+    if !fmt.contains("%") || !fmt.contains("L") { return fmt }
+    let tb = text.TextBuilder.new()
+    var i = 0
+    while i < n {
+        let b = fmt.byte_at(i)
+        if b != 37 { // '%'
+            tb.push_byte(b)
+            i += 1
+            continue
+        }
+        if i + 1 < n && fmt.byte_at(i + 1) == 37 { // '%%'
+            tb.push_byte(37)
+            tb.push_byte(37)
+            i += 2
+            continue
+        }
+        var j = i + 1
+        // Optional POSIX positional parameter `digits$`
+        var k = j
+        while k < n && fmt.byte_at(k) >= 48 && fmt.byte_at(k) <= 57 { k += 1 }
+        if k > j && k < n && fmt.byte_at(k) == 36 { j = k + 1 } // '$'
+        // Optional flags: '-', '+', ' ', '#', '0', '\''
+        while j < n {
+            let fb = fmt.byte_at(j)
+            if fb == 45 || fb == 43 || fb == 32 || fb == 35 || fb == 48 || fb == 39 {
+                j += 1
+            } else {
+                break
+            }
+        }
+        // Optional width: `*` (with optional `digits$`) or `digits`
+        if j < n && fmt.byte_at(j) == 42 { // '*'
+            j += 1
+            var wk = j
+            while wk < n && fmt.byte_at(wk) >= 48 && fmt.byte_at(wk) <= 57 { wk += 1 }
+            if wk > j && wk < n && fmt.byte_at(wk) == 36 { j = wk + 1 }
+        } else {
+            while j < n && fmt.byte_at(j) >= 48 && fmt.byte_at(j) <= 57 { j += 1 }
+        }
+        // Optional precision: `.` followed by `*` (with optional `digits$`) or `digits`
+        if j < n && fmt.byte_at(j) == 46 { // '.'
+            j += 1
+            if j < n && fmt.byte_at(j) == 42 {
+                j += 1
+                var pk = j
+                while pk < n && fmt.byte_at(pk) >= 48 && fmt.byte_at(pk) <= 57 { pk += 1 }
+                if pk > j && pk < n && fmt.byte_at(pk) == 36 { j = pk + 1 }
+            } else {
+                while j < n && fmt.byte_at(j) >= 48 && fmt.byte_at(j) <= 57 { j += 1 }
+            }
+        }
+        // Length modifier `'L'` (76) immediately followed by float conversion `f/F/e/E/g/G/a/A`
+        if j + 1 < n && fmt.byte_at(j) == 76 {
+            let conv = fmt.byte_at(j + 1)
+            let is_fp_conv = conv == 102 || conv == 70 || conv == 101 || conv == 69
+                || conv == 103 || conv == 71 || conv == 97 || conv == 65
+            if is_fp_conv {
+                var p = i
+                while p < j {
+                    tb.push_byte(fmt.byte_at(p))
+                    p += 1
+                }
+                tb.push_byte(conv)
+                i = j + 2
+                continue
+            }
+        }
+        // Copy `%` and advance 1 so normal text / other conversions are preserved verbatim
+        tb.push_byte(37)
+        i += 1
+    }
+    tb.finish()
+}
+
+/// Lowers the format-string argument of an extern C `printf`-family call, stripping `%L[fFeEgGaA]` -> `%[fFeEgGaA]`
+/// when the target's host libc expects 128-bit `long double` (`target.long_double_size > 8`).
+pub pure fn try_lower_extern_printf_fmt_arg(
+    inout lc LowerCtx,
+    fn_name Text,
+    arg_idx Int,
+    aexpr Int,
+    inout kir_args List[Int],
+    inout kir_arg_tys List[IrTy]
+) Bool {
+    if lc.cu.opts.target.long_double_size <= 8 { return false }
+    if printf_fmt_arg_index(fn_name) != arg_idx { return false }
+    if aexpr < 0 || aexpr >= len(lc.cu.unit.exprs) { return false }
+    let e = lc.cu.unit.exprs[aexpr]
+    if e.kind != front.ExprKind.StrLit { return false }
+    let norm = normalize_printf_ldouble_fmt(e.text_val)
+    if norm == e.text_val { return false }
+    let sym = lc_intern_str(lc, norm)
+    kir_args.push(lc_sym_addr(lc, sym))
+    kir_arg_tys.push(IrTy.Ptr)
+    true
 }
