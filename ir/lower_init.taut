@@ -417,21 +417,22 @@ pure fn is_all_zero(b Bytes) Bool {
 }
 
 pure fn emit_global_reloc_init_fn(inout lc LowerCtx) {
-    // Check if any global has pointer relocations
+    // Check if any global has pointer relocations OR C++ vtable/RTTI needs runtime initialization
     var total_relocs = 0
     var gi = 0
     while gi < len(lc.mod.globals) {
         total_relocs += len(lc.mod.globals[gi].relocs)
         gi += 1
     }
-    if total_relocs == 0 {
+    var init_f = IrFunc.new_def("__anvil_init_globals", [], [])
+    init_f.is_local = true
+    init_f.is_ctor = lc.mod.emit_data_reloc // `.init_array` / `__mod_init_func` for `-c` objects!
+    let has_cxx_init = emit_cxx_vtable_rtti_init_into(lc, init_f)
+    if total_relocs == 0 && !has_cxx_init {
         lc.has_glob_init = false
         return
     }
     lc.has_glob_init = true
-    var init_f = IrFunc.new_def("__anvil_init_globals", [], [])
-    init_f.is_local = true
-    init_f.is_ctor = lc.mod.emit_data_reloc // `.init_array` / `__mod_init_func` for `-c` objects!
     gi = 0
     while gi < len(lc.mod.globals) {
         let g = lc.mod.globals[gi]
@@ -618,6 +619,28 @@ pure fn lower_local_init(inout lc LowerCtx, slot Int, ty_id Int, init_expr Int) 
         return
     }
 
-    let (v, vt) = lower_expr(lc, init_expr)
-    lc_store_ty(lc, slot, v, vt, ty_id)
+    let (v_raw, vt) = lower_expr(lc, init_expr)
+    let raw_vt = lc.cu.strip_ref(vt)
+    let dt = lc.cu.type_of(ty_id)
+    let st = lc.cu.type_of(raw_vt)
+    var v = v_raw
+    // Captureless lambda -> function pointer decay!
+    if dt.kind == sema.SemaTypeKind.Ptr && lc.cu.type_of(dt.inner).kind == sema.SemaTypeKind.Func
+        && st.rec_id >= 0 && st.rec_id < len(lc.cu.records) && lc.cu.records[st.rec_id].lambda_fn_ptr_fid >= 0
+    {
+        let fp_fid = lc.cu.records[st.rec_id].lambda_fn_ptr_fid
+        let fsym = lc.cu.funcs[fp_fid].mangled_name
+        v = lc_sym_addr(lc, fsym)
+    } else if dt.kind == sema.SemaTypeKind.Ptr && st.kind == sema.SemaTypeKind.Ptr {
+        // Derived* -> Base* pointer adjustment!
+        let d_in = lc.cu.type_of(dt.inner)
+        let s_in = lc.cu.type_of(st.inner)
+        if d_in.rec_id >= 0 && s_in.rec_id >= 0 && d_in.rec_id != s_in.rec_id {
+            let (ok, boff) = sema.is_derived_from(lc.cu, s_in.rec_id, d_in.rec_id)
+            if ok && boff != 0 {
+                v = adjust_nullable_ptr(lc, v_raw, boff)
+            }
+        }
+    }
+    lc_store_ty(lc, slot, v, raw_vt, ty_id)
 }

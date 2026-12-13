@@ -1,0 +1,1089 @@
+// sema/cxx_templates.taut — C++98–C++17 Template Instantiation, Pack Expansion & C++17 Fold Expressions
+//
+// Termination-bounded (`MAX_TEMPLATE_DEPTH = 64`) AST-cloning template instantiation engine:
+//   - Class templates (`template<typename T, int N = 4> struct Vec`), explicit specializations
+//   - Function templates (automatic type deduction + explicit args + explicit specializations)
+//   - Member function templates & C++14 generic lambdas (`[](auto x)`)
+//   - Variadic templates (`typename... Args`, `sizeof...(Args)`, recursive pack peeling)
+//   - C++17 fold expressions (`(... op pack)`, `(pack op ...)`, `(init op ... op pack)`, `(pack op ... op init)`)
+//   - Alias templates (`template<typename T> using Ptr = T*;`)
+
+import std.collections
+import options
+import abi
+import front
+
+pub const MAX_TEMPLATE_DEPTH Int = 64
+
+pub record SubstMap {
+    type_map       collections.Map[Text, Int] // param name -> AstType ID
+    val_map        collections.Map[Text, Int] // non-type param name -> constant Int value
+    pack_ty_name   Text                       // variadic type pack name (e.g. "Args")
+    pack_ast_tys   List[Int]                  // concrete AstType IDs for the pack
+    pack_var_name  Text                       // variadic parameter name (e.g. "args")
+    pack_var_names List[Text]                 // expanded parameter names (`__pk_0`, `__pk_1`, ...)
+    var_rename     collections.Map[Text, Text]
+}
+
+pure fn make_empty_subst() SubstMap {
+    SubstMap {
+        type_map = collections.Map[Text, Int].new(),
+        val_map = collections.Map[Text, Int].new(),
+        pack_ty_name = "",
+        pack_ast_tys = [],
+        pack_var_name = "",
+        pack_var_names = [],
+        var_rename = collections.Map[Text, Text].new(),
+    }
+}
+
+/// Reconstructs an `AstType` ID representing a resolved concrete `SemaType` ID.
+pub pure fn sema_type_to_ast_type(inout cu CheckedUnit, sema_tid Int) Int {
+    let st = cu.type_of(sema_tid)
+    var at = match st.kind {
+        SemaTypeKind.Void => front.make_simple_type(front.AstTypeKind.Void)
+        SemaTypeKind.Bool => front.make_simple_type(front.AstTypeKind.Bool)
+        SemaTypeKind.Char => front.make_simple_type(front.AstTypeKind.Char)
+        SemaTypeKind.SChar => front.make_simple_type(front.AstTypeKind.SChar)
+        SemaTypeKind.UChar => front.make_simple_type(front.AstTypeKind.UChar)
+        SemaTypeKind.Short => front.make_simple_type(front.AstTypeKind.Short)
+        SemaTypeKind.UShort => front.make_simple_type(front.AstTypeKind.UShort)
+        SemaTypeKind.Int => front.make_simple_type(front.AstTypeKind.Int)
+        SemaTypeKind.UInt => front.make_simple_type(front.AstTypeKind.UInt)
+        SemaTypeKind.Long => front.make_simple_type(front.AstTypeKind.Long)
+        SemaTypeKind.ULong => front.make_simple_type(front.AstTypeKind.ULong)
+        SemaTypeKind.LLong => front.make_simple_type(front.AstTypeKind.LLong)
+        SemaTypeKind.ULLong => front.make_simple_type(front.AstTypeKind.ULLong)
+        SemaTypeKind.Float => front.make_simple_type(front.AstTypeKind.Float)
+        SemaTypeKind.Double => front.make_simple_type(front.AstTypeKind.Double)
+        SemaTypeKind.LDouble => front.make_simple_type(front.AstTypeKind.LDouble)
+        SemaTypeKind.NullPtr => front.make_simple_type(front.AstTypeKind.NullPtrType)
+        SemaTypeKind.Ptr => {
+            var pt = front.make_simple_type(front.AstTypeKind.Ptr)
+            pt.inner = sema_type_to_ast_type(cu, st.inner)
+            pt
+        }
+        SemaTypeKind.Ref => {
+            var rt = front.make_simple_type(front.AstTypeKind.Ref)
+            rt.inner = sema_type_to_ast_type(cu, st.inner)
+            rt
+        }
+        SemaTypeKind.RValueRef => {
+            var rt = front.make_simple_type(front.AstTypeKind.RValueRef)
+            rt.inner = sema_type_to_ast_type(cu, st.inner)
+            rt
+        }
+        SemaTypeKind.Array => {
+            var arr = front.make_simple_type(front.AstTypeKind.Array)
+            arr.inner = sema_type_to_ast_type(cu, st.inner)
+            if st.array_len >= 0 {
+                var le = front.make_empty_expr(front.ExprKind.IntLit, cu.unit.filename, 1, 1)
+                le.int_val = st.array_len
+                arr.expr_id = cu.unit.add_expr(le)
+            }
+            arr
+        }
+        SemaTypeKind.Struct | SemaTypeKind.Union => {
+            var rt = front.make_simple_type(
+                if st.kind == SemaTypeKind.Union { front.AstTypeKind.UnionRef } else { front.AstTypeKind.StructRef }
+            )
+            if st.rec_id >= 0 && st.rec_id < len(cu.records) {
+                rt.tag_name = cu.records[st.rec_id].name
+            }
+            rt
+        }
+        SemaTypeKind.Enum => {
+            var et = front.make_simple_type(front.AstTypeKind.EnumRef)
+            if st.enum_id >= 0 && st.enum_id < len(cu.enums) {
+                et.tag_name = cu.enums[st.enum_id].name
+            }
+            et
+        }
+        _ => front.make_simple_type(front.AstTypeKind.Int)
+    }
+    at.is_const = st.is_const
+    at.is_atomic = st.is_atomic
+    cu.sync_expr_arrays()
+    cu.unit.add_type(at)
+}
+
+// =========================================================================
+// 1. AST Cloning & Substitution
+// =========================================================================
+pure fn subst_ast_type(inout cu CheckedUnit, tid Int, sm SubstMap) Int {
+    if tid < 0 || tid >= len(cu.unit.types) { return tid }
+    let t = cu.unit.types[tid]
+    if t.kind == front.AstTypeKind.TemplateParamRef || t.kind == front.AstTypeKind.TypedefRef {
+        match sm.type_map.get(t.tag_name) {
+            Some(rep_id) => {
+                if t.is_const || t.is_volatile || t.is_atomic {
+                    var cp = cu.unit.types[rep_id]
+                    if t.is_const { cp.is_const = true }
+                    if t.is_volatile { cp.is_volatile = true }
+                    if t.is_atomic { cp.is_atomic = true }
+                    return cu.unit.add_type(cp)
+                }
+                return rep_id
+            }
+            None => {}
+        }
+    }
+    var nt = t
+    if t.inner >= 0 {
+        nt.inner = subst_ast_type(cu, t.inner, sm)
+    }
+    if t.expr_id >= 0 {
+        nt.expr_id = subst_ast_expr(cu, t.expr_id, sm)
+    }
+    var nparams List[Int] = []
+    var pi = 0
+    while pi < len(t.params) {
+        nparams.push(subst_ast_type(cu, t.params[pi], sm))
+        pi += 1
+    }
+    nt.params = nparams
+    var ntargs List[front.TemplateArg] = []
+    var ti = 0
+    while ti < len(t.template_args) {
+        let ta = t.template_args[ti]
+        if ta.is_type {
+            ntargs.push(front.TemplateArg { is_type = true, type_id = subst_ast_type(cu, ta.type_id, sm), expr_id = -1 })
+        } else {
+            ntargs.push(front.TemplateArg { is_type = false, type_id = -1, expr_id = subst_ast_expr(cu, ta.expr_id, sm) })
+        }
+        ti += 1
+    }
+    nt.template_args = ntargs
+    cu.unit.add_type(nt)
+}
+
+pure fn subst_ast_expr(inout cu CheckedUnit, eid Int, sm SubstMap) Int {
+    if eid < 0 || eid >= len(cu.unit.exprs) { return eid }
+    let e = cu.unit.exprs[eid]
+
+    // `sizeof...(Args)` / `sizeof...(args)` -> exact integer constant!
+    if e.kind == front.ExprKind.SizeofPack {
+        var ne = front.make_empty_expr(front.ExprKind.IntLit, e.file, e.line, e.col)
+        ne.int_val = len(sm.pack_ast_tys)
+        let id = cu.unit.add_expr(ne)
+        cu.sync_expr_arrays()
+        return id
+    }
+
+    // C++17 Fold expression expansion -> concrete binary expression tree!
+    if e.kind == front.ExprKind.FoldExpr {
+        return expand_fold_expr(cu, e, sm)
+    }
+
+    // Identifier substitution (non-type template param `N` or renamed pack element)
+    if e.kind == front.ExprKind.Ident {
+        match sm.val_map.get(e.text_val) {
+            Some(cv) => {
+                var ne = front.make_empty_expr(front.ExprKind.IntLit, e.file, e.line, e.col)
+                ne.int_val = cv
+                let id = cu.unit.add_expr(ne)
+                cu.sync_expr_arrays()
+                return id
+            }
+            None => {}
+        }
+        match sm.var_rename.get(e.text_val) {
+            Some(new_nm) => {
+                var ne = e
+                ne.text_val = new_nm
+                let id = cu.unit.add_expr(ne)
+                cu.sync_expr_arrays()
+                return id
+            }
+            None => {}
+        }
+    }
+
+    var ne = e
+    ne.a = subst_ast_expr(cu, e.a, sm)
+    ne.b = subst_ast_expr(cu, e.b, sm)
+    ne.c = subst_ast_expr(cu, e.c, sm)
+    if e.type_id >= 0 { ne.type_id = subst_ast_type(cu, e.type_id, sm) }
+    if e.stmt_id >= 0 { ne.stmt_id = subst_ast_stmt(cu, e.stmt_id, sm) }
+
+    // Call args (with variadic `PackExpand` expansion!)
+    var nargs List[Int] = []
+    var ai = 0
+    while ai < len(e.args) {
+        let a_id = e.args[ai]
+        if a_id >= 0 && a_id < len(cu.unit.exprs) && cu.unit.exprs[a_id].kind == front.ExprKind.PackExpand {
+            let pat = cu.unit.exprs[a_id].a
+            var pi = 0
+            while pi < len(sm.pack_var_names) {
+                var sm_elem = sm
+                var ren = sm.var_rename
+                ren.set(sm.pack_var_name, sm.pack_var_names[pi])
+                sm_elem.var_rename = ren
+                nargs.push(subst_ast_expr(cu, pat, sm_elem))
+                pi += 1
+            }
+        } else {
+            nargs.push(subst_ast_expr(cu, a_id, sm))
+        }
+        ai += 1
+    }
+    ne.args = nargs
+
+    // InitList elems (also expanding `PackExpand`)
+    var nelems List[front.InitElem] = []
+    var ii = 0
+    while ii < len(e.init_elems) {
+        let el = e.init_elems[ii]
+        if el.value >= 0 && el.value < len(cu.unit.exprs) && cu.unit.exprs[el.value].kind == front.ExprKind.PackExpand {
+            let pat = cu.unit.exprs[el.value].a
+            var pi = 0
+            while pi < len(sm.pack_var_names) {
+                var sm_elem = sm
+                var ren = sm.var_rename
+                ren.set(sm.pack_var_name, sm.pack_var_names[pi])
+                sm_elem.var_rename = ren
+                nelems.push(front.InitElem { desigs = el.desigs, value = subst_ast_expr(cu, pat, sm_elem) })
+                pi += 1
+            }
+        } else {
+            nelems.push(front.InitElem { desigs = el.desigs, value = subst_ast_expr(cu, el.value, sm) })
+        }
+        ii += 1
+    }
+    ne.init_elems = nelems
+
+    // Explicit template args on calls
+    var ntargs List[front.TemplateArg] = []
+    var ti = 0
+    while ti < len(e.template_args) {
+        let ta = e.template_args[ti]
+        if ta.is_type {
+            ntargs.push(front.TemplateArg { is_type = true, type_id = subst_ast_type(cu, ta.type_id, sm), expr_id = -1 })
+        } else {
+            ntargs.push(front.TemplateArg { is_type = false, type_id = -1, expr_id = subst_ast_expr(cu, ta.expr_id, sm) })
+        }
+        ti += 1
+    }
+    ne.template_args = ntargs
+
+    // Lambda params
+    var nlps List[front.ParamItem] = []
+    var lpi = 0
+    while lpi < len(e.lambda_params) {
+        let lp = e.lambda_params[lpi]
+        nlps.push(front.ParamItem {
+                name = lp.name,
+                type_id = subst_ast_type(cu, lp.type_id, sm),
+                default_expr = subst_ast_expr(cu, lp.default_expr, sm),
+                is_pack = lp.is_pack,
+        })
+        lpi += 1
+    }
+    ne.lambda_params = nlps
+
+    let id = cu.unit.add_expr(ne)
+    cu.sync_expr_arrays()
+    id
+}
+
+/// Expands a C++17 `FoldExpr` into nested `ExprKind.Binary` nodes over `sm.pack_var_names`.
+pure fn expand_fold_expr(inout cu CheckedUnit, e front.ExprNode, sm SubstMap) Int {
+    let is_left = e.is_array_op
+    let has_b = e.b >= 0
+    let n = len(sm.pack_var_names)
+
+    // Determine which side contains the pack vs init expression
+    var pack_pat = e.a
+    var init_e = -1
+    var init_on_left = false
+    if has_b {
+        if expr_mentions_ident(cu.unit, e.b, sm.pack_var_name) {
+            // `(init op ... op pack)` -> left fold starting with init
+            init_e = subst_ast_expr(cu, e.a, sm)
+            pack_pat = e.b
+            init_on_left = true
+        } else {
+            // `(pack op ... op init)` -> right fold ending with init
+            pack_pat = e.a
+            init_e = subst_ast_expr(cu, e.b, sm)
+            init_on_left = false
+        }
+    }
+
+    // Build concrete element expressions
+    var items List[Int] = []
+    var i = 0
+    while i < n {
+        var sm_elem = sm
+        var ren = sm.var_rename
+        ren.set(sm.pack_var_name, sm.pack_var_names[i])
+        sm_elem.var_rename = ren
+        items.push(subst_ast_expr(cu, pack_pat, sm_elem))
+        i += 1
+    }
+
+    // Empty pack handling
+    if len(items) == 0 {
+        if init_e >= 0 { return init_e }
+        var id_e = front.make_empty_expr(front.ExprKind.IntLit, e.file, e.line, e.col)
+        id_e.int_val = if e.op == "&&" || e.op == "*" { 1 } else { 0 }
+        let id = cu.unit.add_expr(id_e)
+        cu.sync_expr_arrays()
+        return id
+    }
+
+    if init_on_left || (!has_b && is_left) {
+        // Left fold: `(((init op e0) op e1) op e2)`
+        var acc = if init_e >= 0 { init_e } else { items[0] }
+        var k = if init_e >= 0 { 0 } else { 1 }
+        while k < len(items) {
+            var bin = front.make_empty_expr(front.ExprKind.Binary, e.file, e.line, e.col)
+            bin.op = e.op
+            bin.a = acc
+            bin.b = items[k]
+            acc = cu.unit.add_expr(bin)
+            cu.sync_expr_arrays()
+            k += 1
+        }
+        return acc
+    }
+
+    // Right fold: `(e0 op (e1 op (e2 op init)))`
+    var acc = if init_e >= 0 { init_e } else { items[len(items) - 1] }
+    var k = if init_e >= 0 { len(items) - 1 } else { len(items) - 2 }
+    while k >= 0 {
+        var bin = front.make_empty_expr(front.ExprKind.Binary, e.file, e.line, e.col)
+        bin.op = e.op
+        bin.a = items[k]
+        bin.b = acc
+        acc = cu.unit.add_expr(bin)
+        cu.sync_expr_arrays()
+        k -= 1
+    }
+    acc
+}
+
+pure fn expr_mentions_ident(u front.AstUnit, eid Int, name Text) Bool {
+    if eid < 0 || eid >= len(u.exprs) || name.is_empty() { return false }
+    let e = u.exprs[eid]
+    if e.kind == front.ExprKind.Ident && e.text_val == name { return true }
+    if expr_mentions_ident(u, e.a, name) { return true }
+    if expr_mentions_ident(u, e.b, name) { return true }
+    if expr_mentions_ident(u, e.c, name) { return true }
+    var i = 0
+    while i < len(e.args) {
+        if expr_mentions_ident(u, e.args[i], name) { return true }
+        i += 1
+    }
+    false
+}
+
+pure fn subst_ast_stmt(inout cu CheckedUnit, sid Int, sm SubstMap) Int {
+    if sid < 0 || sid >= len(cu.unit.stmts) { return sid }
+    let s = cu.unit.stmts[sid]
+    var ns = s
+    ns.expr_a = subst_ast_expr(cu, s.expr_a, sm)
+    ns.expr_b = subst_ast_expr(cu, s.expr_b, sm)
+    ns.expr_c = subst_ast_expr(cu, s.expr_c, sm)
+    ns.stmt_a = subst_ast_stmt(cu, s.stmt_a, sm)
+    ns.stmt_b = subst_ast_stmt(cu, s.stmt_b, sm)
+    if s.catch_type_id >= 0 { ns.catch_type_id = subst_ast_type(cu, s.catch_type_id, sm) }
+
+    var nstmts List[Int] = []
+    var i = 0
+    while i < len(s.stmts) {
+        nstmts.push(subst_ast_stmt(cu, s.stmts[i], sm))
+        i += 1
+    }
+    ns.stmts = nstmts
+
+    var ndecls List[front.LocalVarItem] = []
+    var di = 0
+    while di < len(s.decls) {
+        let lv = s.decls[di]
+        ndecls.push(front.LocalVarItem {
+                name = lv.name,
+                type_id = subst_ast_type(cu, lv.type_id, sm),
+                init_expr = subst_ast_expr(cu, lv.init_expr, sm),
+                is_static = lv.is_static,
+                is_thread_local = lv.is_thread_local,
+                is_const = lv.is_const,
+                is_constexpr = lv.is_constexpr,
+                is_unused = lv.is_unused,
+                align_expr = subst_ast_expr(cu, lv.align_expr, sm),
+        })
+        di += 1
+    }
+    ns.decls = ndecls
+
+    var ncatches List[front.CatchClause] = []
+    var ci = 0
+    while ci < len(s.catches) {
+        let cc = s.catches[ci]
+        ncatches.push(front.CatchClause {
+                type_id = if cc.type_id >= 0 { subst_ast_type(cu, cc.type_id, sm) } else { -1 },
+                var_name = cc.var_name,
+                is_catch_all = cc.is_catch_all,
+                is_ref = cc.is_ref,
+                body_stmt = subst_ast_stmt(cu, cc.body_stmt, sm),
+        })
+        ci += 1
+    }
+    ns.catches = ncatches
+
+    cu.unit.add_stmt(ns)
+}
+
+pure fn subst_func_decl(inout cu CheckedUnit, d front.DeclNode, sm_in SubstMap) front.DeclNode {
+    var sm = sm_in
+    var nparams List[front.ParamItem] = []
+    var pi = 0
+    while pi < len(d.params) {
+        let pr = d.params[pi]
+        if pr.is_pack && !sm.pack_ty_name.is_empty() {
+            sm.pack_var_name = pr.name
+            var pk_names List[Text] = []
+            // Unwrap PackExpansion outer AstType
+            let base_pt = if pr.type_id >= 0 && pr.type_id < len(cu.unit.types)
+                && cu.unit.types[pr.type_id].kind == front.AstTypeKind.PackExpansion
+            {
+                cu.unit.types[pr.type_id].inner
+            } else {
+                pr.type_id
+            }
+            var k = 0
+            while k < len(sm.pack_ast_tys) {
+                let pnm = f"__pk_{k}"
+                pk_names.push(pnm)
+                var sm_k = sm
+                var tm = sm.type_map
+                tm.set(sm.pack_ty_name, sm.pack_ast_tys[k])
+                sm_k.type_map = tm
+                let conc_ty = subst_ast_type(cu, base_pt, sm_k)
+                nparams.push(front.ParamItem {
+                        name = pnm,
+                        type_id = conc_ty,
+                        default_expr = -1,
+                        is_pack = false,
+                })
+                k += 1
+            }
+            sm.pack_var_names = pk_names
+        } else {
+            nparams.push(front.ParamItem {
+                    name = pr.name,
+                    type_id = subst_ast_type(cu, pr.type_id, sm),
+                    default_expr = subst_ast_expr(cu, pr.default_expr, sm),
+                    is_pack = false,
+            })
+        }
+        pi += 1
+    }
+
+    var nd = d
+    nd.template_params = []
+    nd.spec_targs = []
+    nd.is_template_spec = false
+    nd.type_id = subst_ast_type(cu, d.type_id, sm)
+    nd.params = nparams
+    var ninits List[front.MemberInit] = []
+    var mi = 0
+    while mi < len(d.member_inits) {
+        let m = d.member_inits[mi]
+        var margs List[Int] = []
+        var j = 0
+        while j < len(m.args) {
+            margs.push(subst_ast_expr(cu, m.args[j], sm))
+            j += 1
+        }
+        ninits.push(front.MemberInit { name = m.name, args = margs, is_base_or_del = m.is_base_or_del })
+        mi += 1
+    }
+    nd.member_inits = ninits
+    if d.has_body && d.body_stmt >= 0 {
+        nd.body_stmt = subst_ast_stmt(cu, d.body_stmt, sm)
+    }
+    nd
+}
+
+// =========================================================================
+// 2. Class & Alias Template Instantiation
+// =========================================================================
+pure fn format_targ_key(cu CheckedUnit, is_ty Bool, sema_ty Int, cval Int) Text {
+    if is_ty {
+        cu.mangle_type(sema_ty)
+    } else {
+        abi.mangle_nontype_int_arg(cval)
+    }
+}
+
+/// Instantiates a class template `Name<targs>` (or alias template) and returns its `SemaType` ID.
+pub pure fn instantiate_template_spec_type(
+    inout cu CheckedUnit,
+    name Text,
+    targs List[front.TemplateArg],
+    file Text,
+    line Int,
+    col Int
+) Int {
+    // 1. Check alias template `template<typename T> using Ptr = T*;`
+    match cu.template_aliases.get(name) {
+        Some(ad_id) => {
+            let ad = cu.unit.decls[ad_id]
+            let (sm, _) = bind_explicit_template_args(cu, ad.template_params, targs)
+            let conc_ast = subst_ast_type(cu, ad.type_id, sm)
+            return resolve_ast_type(cu, conc_ast)
+        }
+        None => {}
+    }
+
+    // 2. Look up class template declarations (primary + specializations)
+    let decl_ids = match cu.template_records.get(name) {
+        Some(lst) => lst
+        None => { return cu.ty_int }
+    }
+    if len(decl_ids) == 0 { return cu.ty_int }
+
+    // Find primary template (non-specialization) to fill defaults
+    var prim_id = decl_ids[0]
+    var di = 0
+    while di < len(decl_ids) {
+        if !cu.unit.decls[decl_ids[di]].is_template_spec {
+            prim_id = decl_ids[di]
+            break
+        }
+        di += 1
+    }
+    let prim = cu.unit.decls[prim_id]
+    let (sm, key_codes) = bind_explicit_template_args(cu, prim.template_params, targs)
+    let inst_key = f"{name}::{abi.mangle_template_args(key_codes)}"
+
+    match cu.instantiated_records.get(inst_key) {
+        Some(rid) => { return make_record_sema_type(cu, rid) }
+        None => {}
+    }
+    if cu.template_depth >= MAX_TEMPLATE_DEPTH {
+        cu.diags.error(
+            "E_CXX_TPL_DEPTH",
+            file,
+            line,
+            col,
+            f"template instantiation depth exceeded ({MAX_TEMPLATE_DEPTH}) for `{name}`"
+        )
+        return cu.ty_int
+    }
+
+    // Check explicit specializations `template<> struct Box<int>`
+    var chosen_id = prim_id
+    var use_sm = sm
+    di = 0
+    while di < len(decl_ids) {
+        let cand = cu.unit.decls[decl_ids[di]]
+        if cand.is_template_spec && len(cand.spec_targs) == len(key_codes) {
+            var match_all = true
+            var k = 0
+            while k < len(cand.spec_targs) {
+                let st = cand.spec_targs[k]
+                let scode = if st.is_type {
+                    let resolved = resolve_ast_type(cu, st.type_id)
+                    cu.mangle_type(resolved)
+                } else {
+                    let cv = eval_const_int(cu, st.expr_id, collections.Map[Text, Int].new()).unwrap_or(0)
+                    abi.mangle_nontype_int_arg(cv)
+                }
+                if scode != key_codes[k] {
+                    match_all = false
+                    break
+                }
+                k += 1
+            }
+            if match_all {
+                chosen_id = decl_ids[di]
+                use_sm = make_empty_subst()
+                break
+            }
+        }
+        di += 1
+    }
+
+    cu.template_depth += 1
+    let chosen = cu.unit.decls[chosen_id]
+    let conc_name = f"{name}__{abi.mangle_template_args(key_codes)}"
+    let rid = ensure_record_slot(cu, conc_name, chosen.is_union)
+    cu.instantiated_records.set(inst_key, rid)
+
+    // Clone & substitute record fields & bases
+    var nr = chosen
+    nr.name = conc_name
+    nr.template_params = []
+    nr.spec_targs = []
+    nr.is_template_spec = false
+    var nfields List[front.FieldItem] = []
+    var fi = 0
+    while fi < len(chosen.fields) {
+        let fl = chosen.fields[fi]
+        nfields.push(front.FieldItem {
+                name = fl.name,
+                type_id = subst_ast_type(cu, fl.type_id, use_sm),
+                is_bitfield = fl.is_bitfield,
+                bit_width_expr = subst_ast_expr(cu, fl.bit_width_expr, use_sm),
+                align_expr = subst_ast_expr(cu, fl.align_expr, use_sm),
+                access = fl.access,
+                is_static = fl.is_static,
+                is_mutable = fl.is_mutable,
+                init_expr = subst_ast_expr(cu, fl.init_expr, use_sm),
+        })
+        fi += 1
+    }
+    nr.fields = nfields
+    var nbases List[front.BaseSpec] = []
+    var bi = 0
+    while bi < len(chosen.bases) {
+        let bs = chosen.bases[bi]
+        var btargs List[front.TemplateArg] = []
+        var j = 0
+        while j < len(bs.template_args) {
+            let ta = bs.template_args[j]
+            if ta.is_type {
+                btargs.push(front.TemplateArg { is_type = true, type_id = subst_ast_type(cu, ta.type_id, use_sm), expr_id = -1 })
+            } else {
+                btargs.push(front.TemplateArg { is_type = false, type_id = -1, expr_id = subst_ast_expr(cu, ta.expr_id, use_sm) })
+            }
+            j += 1
+        }
+        nbases.push(front.BaseSpec {
+                name = bs.name,
+                scopes = bs.scopes,
+                template_args = btargs,
+                access = bs.access,
+                is_virtual = bs.is_virtual,
+        })
+        bi += 1
+    }
+    nr.bases = nbases
+
+    // Clone methods BEFORE finalizing so `record_decl_is_polymorphic` sees virtual methods!
+    var conc_mdecl_ids List[Int] = []
+    var mi = 0
+    while mi < len(chosen.method_decls) {
+        let orig_md = cu.unit.decls[chosen.method_decls[mi]]
+        // Check if method has its OWN extra template params beyond class template params!
+        let n_cls_tp = len(chosen.template_params)
+        if len(orig_md.template_params) > n_cls_tp {
+            var own_tps List[front.TemplateParam] = []
+            var k = n_cls_tp
+            while k < len(orig_md.template_params) {
+                own_tps.push(orig_md.template_params[k])
+                k += 1
+            }
+            var msub = subst_func_decl(cu, orig_md, use_sm)
+            msub.owner_record = conc_name
+            msub.scopes = append_text(chosen.scopes, conc_name)
+            msub.template_params = own_tps
+            let mid = cu.unit.add_decl(msub)
+            let mkey = f"{rid}:{msub.name}"
+            var mlst = cu.template_methods.get(mkey).unwrap_or([])
+            mlst.push(mid)
+            cu.template_methods.set(mkey, mlst)
+        } else {
+            var msub = subst_func_decl(cu, orig_md, use_sm)
+            msub.owner_record = conc_name
+            msub.scopes = append_text(chosen.scopes, conc_name)
+            let mid = cu.unit.add_decl(msub)
+            conc_mdecl_ids.push(mid)
+        }
+        mi += 1
+    }
+    nr.method_decls = conc_mdecl_ids
+    let nr_id = cu.unit.add_decl(nr)
+
+    let nr_copy = cu.unit.decls[nr_id]
+    finalize_record_decl(cu, nr_copy, nr_id)
+
+    // Register concrete methods of instantiated class
+    mi = 0
+    while mi < len(conc_mdecl_ids) {
+        let md_id = conc_mdecl_ids[mi]
+        let md_copy = cu.unit.decls[md_id]
+        register_func_decl(cu, md_copy, md_id)
+        mi += 1
+    }
+    build_class_vtable_and_specials(cu, rid)
+    cu.template_depth -= 1
+
+    make_record_sema_type(cu, rid)
+}
+
+pure fn bind_explicit_template_args(
+    inout cu CheckedUnit,
+    tparams List[front.TemplateParam],
+    targs List[front.TemplateArg]
+) (SubstMap, List[Text]) {
+    var sm = make_empty_subst()
+    var codes List[Text] = []
+    let empty_c = collections.Map[Text, Int].new()
+    var i = 0
+    while i < len(tparams) {
+        let tp = tparams[i]
+        if tp.is_pack {
+            sm.pack_ty_name = tp.name
+            var pk_asts List[Int] = []
+            var k = i
+            while k < len(targs) {
+                if targs[k].is_type {
+                    let st = resolve_ast_type(cu, targs[k].type_id)
+                    pk_asts.push(sema_type_to_ast_type(cu, st))
+                    codes.push(cu.mangle_type(st))
+                }
+                k += 1
+            }
+            sm.pack_ast_tys = pk_asts
+            break
+        }
+        if tp.is_type {
+            let ast_tid = if i < len(targs) && targs[i].is_type {
+                targs[i].type_id
+            } else {
+                tp.default_ty
+            }
+            let st = resolve_ast_type(cu, ast_tid)
+            let conc_ast = sema_type_to_ast_type(cu, st)
+            sm.type_map.set(tp.name, conc_ast)
+            codes.push(cu.mangle_type(st))
+        } else {
+            let expr_id = if i < len(targs) && !targs[i].is_type {
+                targs[i].expr_id
+            } else {
+                tp.default_expr
+            }
+            let cv = eval_const_int(cu, expr_id, empty_c).unwrap_or(0)
+            sm.val_map.set(tp.name, cv)
+            codes.push(abi.mangle_nontype_int_arg(cv))
+        }
+        i += 1
+    }
+    (sm, codes)
+}
+
+// =========================================================================
+// 3. Function & Member-Function Template Type Deduction & Instantiation
+// =========================================================================
+pure fn deduce_type_param_from_arg(
+    cu CheckedUnit,
+    param_ast_id Int,
+    arg_sema_id Int,
+    tp_names collections.Set[Text],
+    inout deduced collections.Map[Text, Int]
+) {
+    if param_ast_id < 0 || param_ast_id >= len(cu.unit.types) { return }
+    let pat = cu.unit.types[param_ast_id]
+    let raw_arg = cu.strip_ref(arg_sema_id)
+    let arg_t = cu.type_of(raw_arg)
+
+    if (pat.kind == front.AstTypeKind.TemplateParamRef || pat.kind == front.AstTypeKind.TypedefRef)
+        && tp_names.contains(pat.tag_name)
+    {
+        if !deduced.contains_key(pat.tag_name) {
+            deduced.set(pat.tag_name, raw_arg)
+        }
+        return
+    }
+    if (pat.kind == front.AstTypeKind.Ref || pat.kind == front.AstTypeKind.RValueRef) && pat.inner >= 0 {
+        deduce_type_param_from_arg(cu, pat.inner, raw_arg, tp_names, deduced)
+        return
+    }
+    if pat.kind == front.AstTypeKind.Ptr && pat.inner >= 0 && arg_t.kind == SemaTypeKind.Ptr && arg_t.inner >= 0 {
+        deduce_type_param_from_arg(cu, pat.inner, arg_t.inner, tp_names, deduced)
+        return
+    }
+    if pat.kind == front.AstTypeKind.Ptr && pat.inner >= 0 && arg_t.kind == SemaTypeKind.Array && arg_t.inner >= 0 {
+        deduce_type_param_from_arg(cu, pat.inner, arg_t.inner, tp_names, deduced)
+        return
+    }
+}
+
+/// Deduces and instantiates the best matching function template from `decl_ids`.
+/// Returns concrete `SemaFunc` ID (`-1` if none match).
+pub pure fn instantiate_func_template(
+    inout cu CheckedUnit,
+    decl_ids List[Int],
+    owner_rec_id Int,
+    explicit_targs List[front.TemplateArg],
+    arg_tys List[Int],
+    file Text,
+    line Int,
+    col Int
+) Int {
+    if len(decl_ids) == 0 { return -1 }
+    if cu.template_depth >= MAX_TEMPLATE_DEPTH {
+        cu.diags.error(
+            "E_CXX_TPL_DEPTH",
+            file,
+            line,
+            col,
+            f"template instantiation depth exceeded ({MAX_TEMPLATE_DEPTH})"
+        )
+        return -1
+    }
+
+    // Score & pick best matching template overload (prefer exact arity over variadic pack!)
+    var best_did = -1
+    var best_score = 999999
+    var di = 0
+    while di < len(decl_ids) {
+        let d = cu.unit.decls[decl_ids[di]]
+        if !d.is_template_spec {
+            var has_pack = false
+            var fixed_params = 0
+            var pi = 0
+            while pi < len(d.params) {
+                if d.params[pi].is_pack { has_pack = true }
+                else { fixed_params += 1 }
+                pi += 1
+            }
+            let n_args = len(arg_tys)
+            if (!has_pack && n_args == fixed_params) || (has_pack && n_args >= fixed_params) {
+                let score = if has_pack { 10 + (n_args - fixed_params) } else { 0 }
+                if score < best_score {
+                    best_score = score
+                    best_did = decl_ids[di]
+                }
+            }
+        }
+        di += 1
+    }
+    if best_did < 0 { return -1 }
+
+    let prim = cu.unit.decls[best_did]
+    var tp_names = collections.Set[Text].new()
+    var pack_tp_name = ""
+    var tpi = 0
+    while tpi < len(prim.template_params) {
+        let tp = prim.template_params[tpi]
+        if tp.is_type {
+            if tp.is_pack { pack_tp_name = tp.name }
+            else { tp_names.insert(tp.name) }
+        }
+        tpi += 1
+    }
+
+    // 1. Bind explicit template arguments first
+    var deduced_tys = collections.Map[Text, Int].new()
+    var sm = make_empty_subst()
+    let empty_c = collections.Map[Text, Int].new()
+    var ei = 0
+    while ei < len(explicit_targs) && ei < len(prim.template_params) {
+        let tp = prim.template_params[ei]
+        if tp.is_pack { break }
+        if tp.is_type && explicit_targs[ei].is_type {
+            deduced_tys.set(tp.name, resolve_ast_type(cu, explicit_targs[ei].type_id))
+        } else if !tp.is_type && !explicit_targs[ei].is_type {
+            let cv = eval_const_int(cu, explicit_targs[ei].expr_id, empty_c).unwrap_or(0)
+            sm.val_map.set(tp.name, cv)
+        }
+        ei += 1
+    }
+
+    // 2. Deduce remaining type params & variadic pack from concrete call arguments
+    var pack_sema_tys List[Int] = []
+    var pi = 0
+    while pi < len(prim.params) {
+        let pr = prim.params[pi]
+        if pr.is_pack {
+            var ai = pi
+            while ai < len(arg_tys) {
+                pack_sema_tys.push(cu.strip_ref(arg_tys[ai]))
+                ai += 1
+            }
+            break
+        }
+        if pi < len(arg_tys) {
+            deduce_type_param_from_arg(cu, pr.type_id, arg_tys[pi], tp_names, deduced_tys)
+        }
+        pi += 1
+    }
+
+    // Build SubstMap & canonical key codes
+    var key_codes List[Text] = []
+    tpi = 0
+    while tpi < len(prim.template_params) {
+        let tp = prim.template_params[tpi]
+        if tp.is_pack {
+            sm.pack_ty_name = tp.name
+            var pk_asts List[Int] = []
+            var k = 0
+            while k < len(pack_sema_tys) {
+                pk_asts.push(sema_type_to_ast_type(cu, pack_sema_tys[k]))
+                key_codes.push(cu.mangle_type(pack_sema_tys[k]))
+                k += 1
+            }
+            sm.pack_ast_tys = pk_asts
+        } else if tp.is_type {
+            let st = match deduced_tys.get(tp.name) {
+                Some(v) => v
+                None => if tp.default_ty >= 0 { resolve_ast_type(cu, tp.default_ty) } else { cu.ty_int }
+            }
+            sm.type_map.set(tp.name, sema_type_to_ast_type(cu, st))
+            key_codes.push(cu.mangle_type(st))
+        } else {
+            let cv = match sm.val_map.get(tp.name) {
+                Some(v) => v
+                None => eval_const_int(cu, tp.default_expr, empty_c).unwrap_or(0)
+            }
+            sm.val_map.set(tp.name, cv)
+            key_codes.push(abi.mangle_nontype_int_arg(cv))
+        }
+        tpi += 1
+    }
+
+    let targ_mangle = abi.mangle_template_args(key_codes)
+    let inst_key = f"{owner_rec_id}:{join_scopes(prim.scopes, prim.name)}:{targ_mangle}"
+    match cu.instantiated_funcs.get(inst_key) {
+        Some(fid) => { return fid }
+        None => {}
+    }
+
+    // Check explicit specializations `template<> int max_val<int>(...)`
+    var chosen_id = best_did
+    var use_sm = sm
+    di = 0
+    while di < len(decl_ids) {
+        let cand = cu.unit.decls[decl_ids[di]]
+        if cand.is_template_spec && len(cand.params) == len(prim.params) {
+            var ok = true
+            var k = 0
+            while k < len(cand.params) {
+                let cp_ty = cu.strip_ref(resolve_ast_type(cu, cand.params[k].type_id))
+                let prim_subst_ty = cu.strip_ref(resolve_ast_type(cu, subst_ast_type(cu, prim.params[k].type_id, sm)))
+                if !cu.types_equal_unqual(cp_ty, prim_subst_ty) {
+                    ok = false
+                    break
+                }
+                k += 1
+            }
+            if ok {
+                chosen_id = decl_ids[di]
+                use_sm = make_empty_subst()
+                break
+            }
+        }
+        di += 1
+    }
+
+    cu.template_depth += 1
+    let chosen = cu.unit.decls[chosen_id]
+    var conc_d = subst_func_decl(cu, chosen, use_sm)
+    let conc_did = cu.unit.add_decl(conc_d)
+
+    // Register concrete function with template-mangled Itanium name!
+    let ret_is_auto = conc_d.type_id >= 0 && conc_d.type_id < len(cu.unit.types)
+        && cu.unit.types[conc_d.type_id].kind == front.AstTypeKind.Auto
+    let ret_ty = if ret_is_auto { cu.ty_int } else { resolve_ast_type(cu, conc_d.type_id) }
+
+    var ptys List[Int] = []
+    var pnames List[Text] = []
+    var mangle_pcodes List[Text] = []
+    if owner_rec_id >= 0 {
+        let this_ty = cu.make_ptr(make_record_sema_type(cu, owner_rec_id))
+        ptys.push(this_ty)
+        pnames.push("this")
+    }
+    var k = 0
+    while k < len(conc_d.params) {
+        let pr = conc_d.params[k]
+        var pt = resolve_ast_type(cu, pr.type_id)
+        if cu.type_of(pt).kind == SemaTypeKind.Array {
+            pt = cu.make_ptr(cu.type_of(pt).inner)
+        }
+        ptys.push(pt)
+        pnames.push(pr.name)
+        mangle_pcodes.push(cu.mangle_type(pt))
+        k += 1
+    }
+    // Authentic Itanium C++ ABI template function mangling (`_Z...<unqual><I...E>...`)
+    var m_tb = ""
+    if len(conc_d.scopes) > 0 {
+        m_tb = "_ZN"
+        if conc_d.is_const_meth { m_tb = f"{m_tb}K" }
+        var si = 0
+        while si < len(conc_d.scopes) {
+            m_tb = f"{m_tb}{abi.mangle_source_name(conc_d.scopes[si])}"
+            si += 1
+        }
+        m_tb = f"{m_tb}{abi.mangle_unqual_name(conc_d.name)}{targ_mangle}E"
+    } else {
+        m_tb = f"_Z{abi.mangle_unqual_name(conc_d.name)}{targ_mangle}"
+    }
+    if len(mangle_pcodes) == 0 {
+        m_tb = f"{m_tb}v"
+    } else {
+        var pi2 = 0
+        while pi2 < len(mangle_pcodes) {
+            m_tb = f"{m_tb}{mangle_pcodes[pi2]}"
+            pi2 += 1
+        }
+    }
+    let mangled = m_tb
+    var sf = make_empty_sema_func(conc_did, conc_d.name, mangled)
+    sf.scopes = conc_d.scopes
+    sf.owner_rec_id = owner_rec_id
+    sf.is_method = owner_rec_id >= 0 && !conc_d.is_static
+    sf.is_const_method = conc_d.is_const_meth
+    sf.is_static = conc_d.is_static
+    sf.is_inline = true
+    sf.is_constexpr = conc_d.is_constexpr
+    sf.is_noexcept = conc_d.is_noexcept
+    sf.has_body = conc_d.has_body
+    sf.ret_type = ret_ty
+    sf.param_types = ptys
+    sf.param_names = pnames
+    sf.body_stmt = conc_d.body_stmt
+
+    let fid = len(cu.funcs)
+    cu.funcs.push(sf)
+    cu.instantiated_funcs.set(inst_key, fid)
+
+    // If return type is `auto` (e.g. generic lambda `[](auto x)` or C++14 auto return), check body now to deduce!
+    if ret_is_auto && sf.has_body && sf.body_stmt >= 0 {
+        var fctx = CheckCtx {
+            scopes = [],
+            cur_ret_ty = cu.ty_int,
+            cur_rec_id = owner_rec_id,
+            fn_scopes = sf.scopes,
+            using_ns = cu.using_namespaces,
+            deduced_ret_ty = -1,
+        }
+        ctx_push(fctx)
+        var j = 0
+        while j < len(pnames) {
+            if !pnames[j].is_empty() {
+                ctx_define(
+                    fctx,
+                    pnames[j],
+                    LocalVarInfo {
+                        type_id = ptys[j],
+                        is_const = false,
+                        has_cval = false,
+                        cval = 0,
+                        used = true,
+                        name = pnames[j],
+                        file,
+                        line,
+                        col,
+                    },
+                )
+            }
+            j += 1
+        }
+        check_stmt(cu, fctx, sf.body_stmt)
+        ctx_pop(fctx, cu)
+        if fctx.deduced_ret_ty >= 0 {
+            var sf2 = cu.funcs[fid]
+            sf2.ret_type = fctx.deduced_ret_ty
+            cu.funcs[fid] = sf2
+        }
+    }
+
+    cu.template_depth -= 1
+    fid
+}

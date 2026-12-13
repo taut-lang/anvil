@@ -13,9 +13,30 @@ import layout
 import front
 import sema
 
-/// Converts a scalar value `val` of `src_ty` to a `0`/`1` `I64` boolean.
+/// Converts a scalar value (or C++ class with `operator bool`) of `src_ty` to a `0`/`1` `I64` boolean.
 pure fn lower_to_bool_i64(inout lc LowerCtx, val Int, src_ty Int) Int {
-    if lc.cu.is_float(src_ty) {
+    let raw_st = lc.cu.strip_ref(src_ty)
+    let st = lc.cu.type_of(raw_st)
+    if lc.cu.opts.is_cxx && st.rec_id >= 0 {
+        let (op_fid, _) = sema.resolve_operator_overload(lc.cu, "operator bool", raw_st, lc.cu.ty_int, true, false, false, true)
+        if op_fid >= 0 {
+            let bf = lc.cu.funcs[op_fid]
+            let r = emit_call_or_invoke(
+                lc,
+                bf.mangled_name,
+                [val],
+                [IrTy.Ptr],
+                [scalar_ir_ty(lc.cu, bf.ret_type)],
+                false,
+                bf.is_noexcept
+            )
+            let z = lc_const_i64(lc, 0)
+            var cmp = make_ir_inst(0, IrOp.CmpNe, IrTy.I64)
+            cmp.a0 = r; cmp.a1 = z
+            return lc_emit(lc, cmp)
+        }
+    }
+    if lc.cu.is_float(raw_st) {
         let z = lc_const_f64(lc, 0)
         var cmp = make_ir_inst(0, IrOp.FCmpNe, IrTy.I64)
         cmp.a0 = val
@@ -197,21 +218,39 @@ pure fn lower_lval_addr(inout lc LowerCtx, expr_id Int) Int {
             match lc_lookup_local(lc, e.text_val) {
                 Some(sl) => {
                     if sl.is_static { return lc_sym_addr(lc, sl.sym_name) }
+                    if lc.cu.is_ref(sl.type_id) {
+                        return lc_load_ty(lc, sl.addr_val, lc.cu.ty_void_ptr)
+                    }
                     return sl.addr_val
                 }
                 None => {}
             }
-            // Implicit `this->field` inside C++ member methods!
+            // Implicit `this->field` (or static class member) inside C++ member methods!
             if lc.cur_rec_id >= 0 {
                 match lc.cu.find_field(lc.cur_rec_id, e.text_val) {
                     Some(f) => {
                         match lc_lookup_local(lc, "this") {
                             Some(ts) => {
                                 let this_ptr = lc_load_ty(lc, ts.addr_val, ts.type_id)
-                                return lc_ptr_add_imm(lc, this_ptr, f.byte_offset)
+                                let f_addr = lc_ptr_add_imm(lc, this_ptr, f.byte_offset)
+                                if lc.cu.is_ref(f.type_id) {
+                                    return lc_load_ty(lc, f_addr, lc.cu.ty_void_ptr)
+                                }
+                                return f_addr
                             }
                             None => {}
                         }
+                    }
+                    None => {}
+                }
+                let sr = lc.cu.records[lc.cur_rec_id]
+                var sscopes = sr.scopes
+                sscopes.push(sr.name)
+                let sqn = join_scopes_ir(sscopes, e.text_val)
+                match lc.cu.global_by_name.get(sqn) {
+                    Some(gid) => {
+                        let gsym = lc.cu.globals[gid].mangled_name
+                        return lc_global_addr(lc, gsym)
                     }
                     None => {}
                 }
@@ -219,29 +258,41 @@ pure fn lower_lval_addr(inout lc LowerCtx, expr_id Int) Int {
             let ql = join_scopes_ir(lc.cur_fn_scopes, e.text_val)
             match lc.cu.global_by_name.get(ql) {
                 Some(gid) => {
-                    let sym = lc.cu.globals[gid].mangled_name
-                    return lc_global_addr(lc, sym)
+                    let gsym = lc.cu.globals[gid].mangled_name
+                    return lc_global_addr(lc, gsym)
                 }
                 None => {}
             }
             match lc.cu.global_by_name.get(e.text_val) {
                 Some(gid) => {
-                    let sym = lc.cu.globals[gid].mangled_name
-                    return lc_global_addr(lc, sym)
+                    let gsym = lc.cu.globals[gid].mangled_name
+                    return lc_global_addr(lc, gsym)
                 }
                 None => {}
             }
+            var ui = 0
+            while ui < len(lc.cu.using_namespaces) {
+                let qu = join_scopes_ir(lc.cu.using_namespaces[ui], e.text_val)
+                match lc.cu.global_by_name.get(qu) {
+                    Some(gid) => {
+                        let gsym = lc.cu.globals[gid].mangled_name
+                        return lc_global_addr(lc, gsym)
+                    }
+                    None => {}
+                }
+                ui += 1
+            }
             match lc.cu.fn_by_name.get(ql) {
                 Some(fid) => {
-                    let sym = lc.cu.funcs[fid].mangled_name
-                    return lc_sym_addr(lc, sym)
+                    let fsym = lc.cu.funcs[fid].mangled_name
+                    return lc_sym_addr(lc, fsym)
                 }
                 None => {}
             }
             match lc.cu.fn_by_name.get(e.text_val) {
                 Some(fid) => {
-                    let sym = lc.cu.funcs[fid].mangled_name
-                    return lc_sym_addr(lc, sym)
+                    let fsym = lc.cu.funcs[fid].mangled_name
+                    return lc_sym_addr(lc, fsym)
                 }
                 None => {}
             }
@@ -270,8 +321,13 @@ pure fn lower_lval_addr(inout lc LowerCtx, expr_id Int) Int {
             pv
         }
         front.ExprKind.Index => {
-            let bt_id = lc.cu.expr_types[e.a]
-            let it_id = lc.cu.expr_types[e.b]
+            let op_fid = lc.cu.call_target_fn[expr_id]
+            if op_fid >= 0 {
+                let (v, _) = lower_cxx_operator_expr(lc, expr_id, op_fid, e.a, e.b)
+                return v
+            }
+            let bt_id = lc.cu.strip_ref(lc.cu.expr_types[e.a])
+            let it_id = lc.cu.strip_ref(lc.cu.expr_types[e.b])
             let a_is_ptr = lc.cu.is_pointer_like(bt_id)
             let (base_v, idx_v, ptr_ty) = if a_is_ptr {
                 let (bv, _) = lower_expr(lc, e.a)
@@ -293,9 +349,15 @@ pure fn lower_lval_addr(inout lc LowerCtx, expr_id Int) Int {
             lc_emit(lc, pa)
         }
         front.ExprKind.Member => {
-            let bt_id = lc.cu.expr_types[e.a]
+            let op_fid = lc.cu.call_target_fn[expr_id]
+            let bt_id = lc.cu.strip_ref(lc.cu.expr_types[e.a])
             let bt = lc.cu.type_of(bt_id)
-            let (base_addr, rec_id) = if e.op == "->" && bt.kind == sema.SemaTypeKind.Ptr {
+            let (base_addr, rec_id) = if op_fid >= 0 && e.op == "->" {
+                // Smart-pointer `operator->`!
+                let (pv, rty) = lower_cxx_operator_expr(lc, expr_id, op_fid, e.a, -1)
+                let pt = lc.cu.type_of(lc.cu.strip_ref(rty))
+                (pv, if pt.inner >= 0 { lc.cu.type_of(pt.inner).rec_id } else { -1 })
+            } else if e.op == "->" && bt.kind == sema.SemaTypeKind.Ptr {
                 let (pv, _) = lower_expr(lc, e.a)
                 (pv, lc.cu.type_of(bt.inner).rec_id)
             } else {
@@ -303,11 +365,42 @@ pure fn lower_lval_addr(inout lc LowerCtx, expr_id Int) Int {
             }
             if rec_id >= 0 {
                 match lc.cu.find_field(rec_id, e.text_val) {
-                    Some(f) => { return lc_ptr_add_imm(lc, base_addr, f.byte_offset) }
+                    Some(f) => {
+                        let f_addr = lc_ptr_add_imm(lc, base_addr, f.byte_offset)
+                        if lc.cu.is_ref(f.type_id) {
+                            return lc_load_ty(lc, f_addr, lc.cu.ty_void_ptr)
+                        }
+                        return f_addr
+                    }
                     None => {}
                 }
             }
             base_addr
+        }
+        front.ExprKind.Cond => {
+            let (cv, ct) = lower_expr(lc, e.a)
+            let cond = lower_to_bool_i64(lc, cv, ct)
+            let res_slot = lc_alloca(lc, 8, 8)
+            let t_bb = lc.cur_f.add_block()
+            let f_bb = lc.cur_f.add_block()
+            let end_bb = lc.cur_f.add_block()
+            lc_br(lc, cond, t_bb, f_bb)
+            lc.cur_bb = t_bb
+            let t_addr = lower_lval_addr(lc, if e.b < 0 { e.a } else { e.b })
+            var st1 = make_ir_inst(0, IrOp.Store, IrTy.Void)
+            st1.a0 = res_slot; st1.a1 = t_addr; st1.aux = 8
+            discard lc_emit(lc, st1)
+            lc_jmp(lc, end_bb)
+            lc.cur_bb = f_bb
+            let f_addr = lower_lval_addr(lc, e.c)
+            var st2 = make_ir_inst(0, IrOp.Store, IrTy.Void)
+            st2.a0 = res_slot; st2.a1 = f_addr; st2.aux = 8
+            discard lc_emit(lc, st2)
+            lc_jmp(lc, end_bb)
+            lc.cur_bb = end_bb
+            var ld = make_ir_inst(0, IrOp.Load, IrTy.I64)
+            ld.a0 = res_slot; ld.aux = 8
+            lc_emit(lc, ld)
         }
         front.ExprKind.CompoundLit => {
             let (addr, _) = lower_expr(lc, expr_id)
@@ -553,17 +646,27 @@ pure fn lower_expr(inout lc LowerCtx, expr_id Int) (Int, Int) {
         front.ExprKind.CompoundLit => {
             let t = lc.cu.type_of(ty_id)
             let slot = lc_alloca(lc, if t.size > 0 { t.size } else { 8 }, if t.align > 0 { t.align } else { 8 })
-            lower_local_init(lc, slot, ty_id, e.a)
+            let cfid = lc.cu.expr_ctor_target.get(expr_id).unwrap_or(-1)
+            if e.op == "ctor" && cfid >= 0 && e.a >= 0 {
+                let il = lc.cu.unit.exprs[e.a]
+                var cargs List[Int] = []
+                var k = 0
+                while k < len(il.init_elems) {
+                    cargs.push(il.init_elems[k].value)
+                    k += 1
+                }
+                lower_call_ctor(lc, slot, cfid, cargs)
+            } else {
+                lower_local_init(lc, slot, ty_id, e.a)
+            }
             if t.kind == sema.SemaTypeKind.Struct || t.kind == sema.SemaTypeKind.Union
                 || t.kind == sema.SemaTypeKind.Array {
                 return (slot, ty_id)
             }
             (lc_load_ty(lc, slot, ty_id), ty_id)
         }
-        front.ExprKind.Cast => {
-            let (v, vt) = lower_expr(lc, e.a)
-            (lower_coerce(lc, v, vt, ty_id), ty_id)
-        }
+        front.ExprKind.Cast => lower_cxx_cast_expr(lc, e, ty_id)
+        front.ExprKind.DynamicCast => lower_cxx_dynamic_cast(lc, expr_id)
         front.ExprKind.Member => {
             match try_lower_bitfield_lval(lc, expr_id) {
                 Some((base_addr, bf)) => {
@@ -580,6 +683,16 @@ pure fn lower_expr(inout lc LowerCtx, expr_id Int) (Int, Int) {
             (lc_load_ty(lc, addr, ty_id), ty_id)
         }
         front.ExprKind.Index => {
+            let op_fid = lc.cu.call_target_fn[expr_id]
+            if op_fid >= 0 {
+                let (v, rty) = lower_cxx_operator_expr(lc, expr_id, op_fid, e.a, e.b)
+                if lc.cu.is_ref(rty) {
+                    let inner = lc.cu.strip_ref(rty)
+                    if lc.cu.is_aggregate(inner) { return (v, inner) }
+                    return (lc_load_ty(lc, v, inner), inner)
+                }
+                return (v, rty)
+            }
             let addr = lower_lval_addr(lc, expr_id)
             let t = lc.cu.type_of(ty_id)
             if t.kind == sema.SemaTypeKind.Array || t.kind == sema.SemaTypeKind.Struct
@@ -588,9 +701,27 @@ pure fn lower_expr(inout lc LowerCtx, expr_id Int) (Int, Int) {
             }
             (lc_load_ty(lc, addr, ty_id), ty_id)
         }
-        front.ExprKind.Unary => lower_unary_expr(lc, e, ty_id)
-        front.ExprKind.Binary => lower_binary_expr(lc, e, ty_id)
-        front.ExprKind.Assign => lower_assign_expr(lc, e, ty_id)
+        front.ExprKind.Unary => {
+            let op_fid = lc.cu.call_target_fn[expr_id]
+            if op_fid >= 0 {
+                return lower_cxx_operator_expr(lc, expr_id, op_fid, e.a, -1)
+            }
+            lower_unary_expr(lc, e, ty_id)
+        }
+        front.ExprKind.Binary => {
+            let op_fid = lc.cu.call_target_fn[expr_id]
+            if op_fid >= 0 {
+                return lower_cxx_operator_expr(lc, expr_id, op_fid, e.a, e.b)
+            }
+            lower_binary_expr(lc, e, ty_id)
+        }
+        front.ExprKind.Assign => {
+            let op_fid = lc.cu.call_target_fn[expr_id]
+            if op_fid >= 0 {
+                return lower_cxx_operator_expr(lc, expr_id, op_fid, e.a, e.b)
+            }
+            lower_assign_expr(lc, e, ty_id)
+        }
         front.ExprKind.Cond => {
             let (cv, ct) = lower_expr(lc, e.a)
             let cond = lower_to_bool_i64(lc, cv, ct)
@@ -665,10 +796,19 @@ pure fn lower_expr(inout lc LowerCtx, expr_id Int) (Int, Int) {
             discard lc_emit(lc, st)
             (lc_const_i64(lc, 0), lc.cu.ty_void)
         }
-        front.ExprKind.VaEnd | front.ExprKind.Throw | front.ExprKind.TypeidType | front.ExprKind.TypeidExpr => {
-            (lc_const_i64(lc, 0), ty_id)
+        front.ExprKind.Throw => {
+            lower_cxx_throw(lc, e.a)
+            (lc_const_i64(lc, 0), lc.cu.ty_void)
         }
-        front.ExprKind.InitList => {
+        front.ExprKind.TypeidType | front.ExprKind.TypeidExpr => lower_cxx_typeid(lc, expr_id)
+        front.ExprKind.NewExpr => lower_cxx_new(lc, expr_id)
+        front.ExprKind.DeleteExpr => lower_cxx_delete(lc, expr_id)
+        front.ExprKind.LambdaExpr => lower_cxx_lambda(lc, expr_id)
+        front.ExprKind.NoexceptExpr => {
+            (lc_const_i64(lc, if sema.expr_is_noexcept(lc.cu, e.a) { 1 } else { 0 }), lc.cu.ty_bool)
+        }
+        front.ExprKind.VaEnd | front.ExprKind.InitList | front.ExprKind.SizeofPack
+            | front.ExprKind.FoldExpr | front.ExprKind.PackExpand => {
             (lc_const_i64(lc, 0), ty_id)
         }
     }
@@ -690,7 +830,7 @@ pure fn lower_unary_expr(inout lc LowerCtx, e front.ExprNode, ty_id Int) (Int, I
     if e.op == "++pre" || e.op == "--pre" || e.op == "++post" || e.op == "--post" {
         let is_inc = e.op == "++pre" || e.op == "++post"
         let is_post = e.op == "++post" || e.op == "--post"
-        let l_ty = lc.cu.expr_types[e.a]
+        let l_ty = lc.cu.strip_ref(lc.cu.expr_types[e.a])
         let lt = lc.cu.type_of(l_ty)
         let step_amt = if lt.kind == sema.SemaTypeKind.Ptr {
             let esz = lc.cu.type_of(lt.inner).size
@@ -907,7 +1047,7 @@ pure fn lower_binary_expr(inout lc LowerCtx, e front.ExprNode, ty_id Int) (Int, 
 }
 
 pure fn lower_assign_expr(inout lc LowerCtx, e front.ExprNode, ty_id Int) (Int, Int) {
-    let l_ty = lc.cu.expr_types[e.a]
+    let l_ty = lc.cu.strip_ref(lc.cu.expr_types[e.a])
     let (rv, rt) = lower_expr(lc, e.b)
 
     // Bitfield assignment
@@ -996,18 +1136,49 @@ pure fn lower_call_expr(inout lc LowerCtx, expr_id Int, e front.ExprNode, ty_id 
             }
         }
     }
+    // Fast-path `std::move(x)` -> zero-overhead lvalue address cast to `T&&`!
+    if e.a >= 0 && e.a < len(lc.cu.unit.exprs) {
+        let ce0 = lc.cu.unit.exprs[e.a]
+        if ce0.kind == front.ExprKind.ScopedIdent && ce0.text_val == "move"
+            && len(ce0.scopes) == 1 && ce0.scopes[0] == "std" && len(e.args) == 1
+        {
+            let addr = if sema.is_lvalue_expr(lc.cu, e.args[0]) {
+                lower_lval_addr(lc, e.args[0])
+            } else {
+                let (v, _) = lower_expr(lc, e.args[0])
+                v
+            }
+            return (addr, ty_id)
+        }
+    }
     let target_fid = lc.cu.call_target_fn[expr_id]
     if target_fid >= 0 {
         let sf = lc.cu.funcs[target_fid]
         var this_ptr = -1
         if sf.is_method {
+            let is_mem_op = lc.cu.expr_is_member_op.get(expr_id).unwrap_or(false)
             let ce = lc.cu.unit.exprs[e.a]
-            if ce.kind == front.ExprKind.Member {
-                if ce.op == "->" {
+            if is_mem_op {
+                // Functor / Lambda closure `obj(args...)` -> `operator()`!
+                this_ptr = if sema.is_lvalue_expr(lc.cu, e.a) {
+                    lower_lval_addr(lc, e.a)
+                } else {
+                    let (v, _) = lower_expr(lc, e.a)
+                    v
+                }
+            } else if ce.kind == front.ExprKind.Member {
+                let mem_op_fid = lc.cu.call_target_fn[e.a]
+                if mem_op_fid >= 0 && ce.op == "->" {
+                    let (pv, _) = lower_cxx_operator_expr(lc, e.a, mem_op_fid, ce.a, -1)
+                    this_ptr = pv
+                } else if ce.op == "->" {
                     let (pv, _) = lower_expr(lc, ce.a)
                     this_ptr = pv
-                } else {
+                } else if sema.is_lvalue_expr(lc.cu, ce.a) {
                     this_ptr = lower_lval_addr(lc, ce.a)
+                } else {
+                    let (pv, _) = lower_expr(lc, ce.a)
+                    this_ptr = pv
                 }
             } else {
                 match lc_lookup_local(lc, "this") {
@@ -1015,6 +1186,14 @@ pure fn lower_call_expr(inout lc LowerCtx, expr_id Int, e front.ExprNode, ty_id 
                     None => {}
                 }
             }
+            let this_adj = lc.cu.expr_call_this_adj.get(expr_id).unwrap_or(0)
+            if this_adj != 0 {
+                this_ptr = lc_ptr_add_imm(lc, this_ptr, this_adj)
+            }
+        }
+        let vslot = lc.cu.expr_call_vslot.get(expr_id).unwrap_or(-1)
+        if vslot >= 0 && this_ptr >= 0 {
+            return lower_cxx_virtual_call(lc, target_fid, vslot, this_ptr, e.args)
         }
         return lower_direct_fn_call(lc, target_fid, this_ptr, e.args)
     }
@@ -1091,12 +1270,23 @@ pure fn lower_direct_fn_call(
 
     let n_fixed = len(sf.param_types) - param_offset
     var ai = 0
-    while ai < len(arg_exprs) && ai < n_fixed {
+    while ai < n_fixed {
         let p_idx = ai + param_offset
         let pty = sf.param_types[p_idx]
         let pa = abi.param_abis[p_idx]
-        let (av, at) = lower_expr(lc, arg_exprs[ai])
-        push_abi_arg(lc, av, at, pty, pa, kir_args, kir_arg_tys)
+        let aexpr = if ai < len(arg_exprs) {
+            arg_exprs[ai]
+        } else if ai < len(sf.param_defaults) {
+            sf.param_defaults[ai]
+        } else {
+            -1
+        }
+        if aexpr >= 0 {
+            lower_pass_single_arg(lc, aexpr, pty, pa, kir_args, kir_arg_tys)
+        } else {
+            kir_args.push(lc_const_i64(lc, 0))
+            kir_arg_tys.push(IrTy.I64)
+        }
         ai += 1
     }
 
@@ -1152,20 +1342,15 @@ pure fn lower_direct_fn_call(
         }
     }
 
-    let first_rty = if len(abi.ret_tys) == 0 {
-        IrTy.Void
-    } else if abi.ret_tys[0] == IrTy.F32 || abi.ret_tys[0] == IrTy.F64 {
-        abi.ret_tys[0]
-    } else {
-        IrTy.I64
-    }
-    var call = make_ir_inst(0, IrOp.Call, first_rty)
-    call.sym_name = sf.mangled_name
-    call.aux = if lc.cu.type_of(sf.ret_type).is_signed { 1 } else { 0 }
-    call.args = kir_args
-    call.arg_tys = kir_arg_tys
-    call.ret_tys = abi.ret_tys
-    let r0 = lc_emit(lc, call)
+    let r0 = emit_call_or_invoke(
+        lc,
+        sf.mangled_name,
+        kir_args,
+        kir_arg_tys,
+        abi.ret_tys,
+        lc.cu.type_of(sf.ret_type).is_signed,
+        sf.is_noexcept,
+    )
 
     if abi.has_sret {
         return (sret_slot, sf.ret_type)
@@ -1214,7 +1399,7 @@ pure fn lower_direct_fn_call(
         }
         return (slot, sf.ret_type)
     }
-    if first_rty == IrTy.F32 {
+    if len(abi.ret_tys) > 0 && abi.ret_tys[0] == IrTy.F32 {
         var ext = make_ir_inst(0, IrOp.Fext, IrTy.F64)
         ext.a0 = r0
         return (lc_emit(lc, ext), sf.ret_type)

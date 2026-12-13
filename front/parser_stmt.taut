@@ -45,6 +45,42 @@ pure fn parse_compound_stmt(inout p Parser) Int {
             stmts.push(p.unit.add_stmt(ss))
             continue
         }
+        // C++ `using namespace a::b;` or `using Alias = Type;` inside block
+        if p.opts.is_cxx && p_check(p, TokKind.KwUsing) {
+            let ut = p_advance(p)
+            if p_match(p, TokKind.KwNamespace) {
+                var ns_parts List[Text] = []
+                while p_check(p, TokKind.Ident) {
+                    ns_parts.push(p_advance(p).text)
+                    if !p_match(p, TokKind.ColonColon) { break }
+                }
+                discard p_expect(p, TokKind.Semi, "`;` after using namespace")
+                var us = make_empty_stmt(StmtKind.UsingDir, ut.file, ut.line, ut.col)
+                us.bind_names = ns_parts
+                stmts.push(p.unit.add_stmt(us))
+                continue
+            }
+            if p_check(p, TokKind.Ident) && p_peek_at(p, 1).kind == TokKind.Assign {
+                let alias = p_advance(p).text
+                discard p_advance(p)
+                let target_ty = parse_type_name(p)
+                discard p_expect(p, TokKind.Semi, "`;` after using alias")
+                p_add_typedef(p, alias)
+                var td = make_empty_decl(DeclKind.Typedef, ut.file, ut.line, ut.col)
+                td.name = alias
+                td.type_id = target_ty
+                discard p.unit.add_decl(td)
+                continue
+            }
+            while !p_check(p, TokKind.Semi) && !p_check(p, TokKind.Eof) { discard p_advance(p) }
+            discard p_match(p, TokKind.Semi)
+            continue
+        }
+        // C++17 structured bindings `auto [a, b] = expr;`
+        if looks_like_struct_bind(p) {
+            stmts.push(parse_cxx_struct_bind(p))
+            continue
+        }
         // Check label `ident:` (not a declaration!)
         if p_check(p, TokKind.Ident) && p_peek_at(p, 1).kind == TokKind.Colon {
             saw_stmt = true
@@ -98,7 +134,7 @@ pure fn parse_local_decl_stmt(inout p Parser) Int {
             if p_match(p, TokKind.Assign) {
                 init_e = parse_initializer(p)
             } else if p.opts.is_cxx && p_check(p, TokKind.LParen) {
-                // C++ direct constructor initialization `Point p(3, 4);` -> encode as Call/InitList
+                // C++ direct constructor initialization `Point p(3, 4);`
                 let pt = p_advance(p)
                 var elems List[InitElem] = []
                 while !p_check(p, TokKind.RParen) && !p_check(p, TokKind.Eof) {
@@ -111,6 +147,8 @@ pure fn parse_local_decl_stmt(inout p Parser) Int {
                 il.op = "ctor"
                 il.init_elems = elems
                 init_e = p.unit.add_expr(il)
+            } else if p.opts.is_cxx && p_check(p, TokKind.LBrace) {
+                init_e = parse_init_list(p)
             }
             var al_e = dspec.align_expr
             if al_e < 0 && d_attrs.align > 0 {
@@ -151,7 +189,68 @@ pure fn parse_stmt(inout p Parser) Int {
         }
         TokKind.KwIf => {
             discard p_advance(p)
+            var is_ce = false
+            if p.opts.is_cxx && p_match(p, TokKind.KwConstexpr) {
+                is_ce = true
+                if !p.opts.cxx_if_constexpr {
+                    p.diags.error(
+                        "E_CXX17_IF_CONSTEXPR",
+                        t.file,
+                        t.line,
+                        t.col,
+                        "`if constexpr` requires C++17",
+                    )
+                }
+            }
             discard p_expect(p, TokKind.LParen, "`(` after `if`")
+            if p.opts.is_cxx && !is_ce && is_type_starter(p) {
+                // C++ condition-declaration: `if (Type x = expr) { ... } else { ... }`
+                p_push_scope(p)
+                let dt = p_peek(p)
+                let dspec = parse_decl_spec(p)
+                let (vname, vty, _, _, _) = parse_declarator(p, dspec.base_type)
+                var init_e = -1
+                if p_match(p, TokKind.Assign) {
+                    init_e = parse_initializer(p)
+                }
+                var cond_e = -1
+                if p_match(p, TokKind.Semi) {
+                    // C++17 `if (init; cond)`
+                    cond_e = parse_expr(p)
+                } else {
+                    var id_e = make_empty_expr(ExprKind.Ident, dt.file, dt.line, dt.col)
+                    id_e.text_val = vname
+                    cond_e = p.unit.add_expr(id_e)
+                }
+                discard p_expect(p, TokKind.RParen, "`)` after `if` condition")
+                let th = parse_stmt(p)
+                var el = -1
+                if p_match(p, TokKind.KwElse) {
+                    el = parse_stmt(p)
+                }
+                p_pop_scope(p)
+                var vd = make_empty_stmt(StmtKind.VarDecl, dt.file, dt.line, dt.col)
+                vd.decls = [LocalVarItem {
+                        name = vname,
+                        type_id = vty,
+                        init_expr = init_e,
+                        is_static = dspec.is_static,
+                        is_thread_local = dspec.is_thread_local,
+                        is_const = dspec.is_const,
+                        is_constexpr = dspec.is_constexpr,
+                        is_unused = dspec.attrs.is_unused,
+                        align_expr = dspec.align_expr,
+                }]
+                let vd_id = p.unit.add_stmt(vd)
+                var ifs = make_empty_stmt(StmtKind.If, t.file, t.line, t.col)
+                ifs.expr_a = cond_e
+                ifs.stmt_a = th
+                ifs.stmt_b = el
+                let ifs_id = p.unit.add_stmt(ifs)
+                var blk = make_empty_stmt(StmtKind.Block, t.file, t.line, t.col)
+                blk.stmts = [vd_id, ifs_id]
+                return p.unit.add_stmt(blk)
+            }
             let cond = parse_expr(p)
             discard p_expect(p, TokKind.RParen, "`)` after `if` condition")
             let th = parse_stmt(p)
@@ -159,7 +258,7 @@ pure fn parse_stmt(inout p Parser) Int {
             if p_match(p, TokKind.KwElse) {
                 el = parse_stmt(p)
             }
-            var s = make_empty_stmt(StmtKind.If, t.file, t.line, t.col)
+            var s = make_empty_stmt(if is_ce { StmtKind.IfConstexpr } else { StmtKind.If }, t.file, t.line, t.col)
             s.expr_a = cond
             s.stmt_a = th
             s.stmt_b = el
@@ -193,6 +292,9 @@ pure fn parse_stmt(inout p Parser) Int {
             discard p_advance(p)
             discard p_expect(p, TokKind.LParen, "`(` after `for`")
             p_push_scope(p)
+            if looks_like_range_for(p) {
+                return parse_cxx_range_for(p, t)
+            }
             var init_stmt = -1
             var init_expr = -1
             if p_match(p, TokKind.Semi) {
@@ -333,39 +435,7 @@ pure fn parse_stmt(inout p Parser) Int {
                 p.unit.add_stmt(s)
             }
         }
-        TokKind.KwTry => {
-            if !p.opts.cxx_exceptions {
-                p.diags.error(
-                    "E_CXX_NO_EXCEPTIONS",
-                    t.file,
-                    t.line,
-                    t.col,
-                    "cannot use `try` with exceptions disabled (`-fno-exceptions`)"
-                )
-            }
-            discard p_advance(p)
-            let try_b = parse_compound_stmt(p)
-            var catch_b = -1
-            var catch_ty = -1
-            var catch_var = ""
-            if p_match(p, TokKind.KwCatch) {
-                discard p_expect(p, TokKind.LParen, "`(` after `catch`")
-                if !p_match(p, TokKind.Ellipsis) {
-                    let cds = parse_decl_spec(p)
-                    let (cn, ct, _, _, _) = parse_declarator(p, cds.base_type)
-                    catch_ty = ct
-                    catch_var = cn
-                }
-                discard p_expect(p, TokKind.RParen, "`)` after `catch`")
-                catch_b = parse_compound_stmt(p)
-            }
-            var s = make_empty_stmt(StmtKind.TryCatch, t.file, t.line, t.col)
-            s.stmt_a = try_b
-            s.stmt_b = catch_b
-            s.catch_type_id = catch_ty
-            s.label_name = catch_var
-            p.unit.add_stmt(s)
-        }
+        TokKind.KwTry => parse_cxx_try_catch(p, t)
         TokKind.Ident if p_peek_at(p, 1).kind == TokKind.Colon => {
             let lbl = p_advance(p).text
             discard p_advance(p) // ':'
@@ -403,20 +473,47 @@ pure fn parse_top_level_item(inout p Parser) {
         return
     }
 
-    // C++ `namespace foo [:: bar] { ... }`
-    if p.opts.is_cxx && p_check(p, TokKind.KwNamespace) {
-        discard p_advance(p)
+    // C++ `template<...> ...`
+    if p.opts.is_cxx && p_check(p, TokKind.KwTemplate) {
+        parse_cxx_template_decl(p)
+        return
+    }
+
+    // C++ `[inline] namespace foo [:: bar] { ... }`
+    if p.opts.is_cxx
+        && (p_check(p, TokKind.KwNamespace)
+        || (p_check(p, TokKind.KwInline) && p_peek_at(p, 1).kind == TokKind.KwNamespace))
+    {
+        var is_inl_ns = false
+        if p_match(p, TokKind.KwInline) { is_inl_ns = true }
+        let nst = p_advance(p) // 'namespace'
         var added = 0
+        var ns_added List[Text] = []
         while p_check(p, TokKind.Ident) {
-            p.scopes.push(p_advance(p).text)
+            let seg = p_advance(p).text
+            p.scopes.push(seg)
+            ns_added.push(seg)
             added += 1
             if !p_match(p, TokKind.ColonColon) { break }
         }
+        if added >= 2 && !p.opts.cxx_nested_ns {
+            p.diags.error(
+                "E_CXX17_NESTED_NS",
+                nst.file,
+                nst.line,
+                nst.col,
+                "nested namespace definitions `namespace a::b` require C++17",
+            )
+        }
         if added == 0 {
-            p.scopes.push(f"__anon_ns_{p.anon_counter}")
+            let anon = f"__anon_ns_{p.anon_counter}"
+            p.scopes.push(anon)
+            ns_added.push(anon)
             p.anon_counter += 1
             added = 1
+            is_inl_ns = true // anonymous namespace members are visible in enclosing scope
         }
+        let full_ns_path = p.scopes
         discard p_expect(p, TokKind.LBrace, "`{` opening namespace")
         while !p_check(p, TokKind.RBrace) && !p_check(p, TokKind.Eof) {
             parse_top_level_item(p)
@@ -426,6 +523,12 @@ pure fn parse_top_level_item(inout p Parser) {
         while k < added {
             discard p.scopes.pop()
             k += 1
+        }
+        if is_inl_ns {
+            var ud = make_empty_decl(DeclKind.UsingDir, nst.file, nst.line, nst.col)
+            ud.scopes = p.scopes
+            ud.using_ns = full_ns_path
+            discard p.unit.add_decl(ud)
         }
         return
     }
@@ -448,12 +551,20 @@ pure fn parse_top_level_item(inout p Parser) {
         return
     }
 
-    // C++ `using Alias = Type;` or `using namespace foo;`
+    // C++ `using Alias = Type;` or `using namespace foo::bar;`
     if p.opts.is_cxx && p_check(p, TokKind.KwUsing) {
         let ut = p_advance(p)
         if p_match(p, TokKind.KwNamespace) {
-            while !p_check(p, TokKind.Semi) && !p_check(p, TokKind.Eof) { discard p_advance(p) }
-            discard p_match(p, TokKind.Semi)
+            var ns_parts List[Text] = []
+            while p_check(p, TokKind.Ident) {
+                ns_parts.push(p_advance(p).text)
+                if !p_match(p, TokKind.ColonColon) { break }
+            }
+            discard p_expect(p, TokKind.Semi, "`;` after using namespace")
+            var ud = make_empty_decl(DeclKind.UsingDir, ut.file, ut.line, ut.col)
+            ud.scopes = p.scopes
+            ud.using_ns = ns_parts
+            discard p.unit.add_decl(ud)
             return
         }
         if p_check(p, TokKind.Ident) && p_peek_at(p, 1).kind == TokKind.Assign {
@@ -464,12 +575,18 @@ pure fn parse_top_level_item(inout p Parser) {
             p_add_typedef(p, alias)
             var td = make_empty_decl(DeclKind.Typedef, ut.file, ut.line, ut.col)
             td.name = alias
+            td.scopes = p.scopes
             td.type_id = target_ty
             discard p.unit.add_decl(td)
             return
         }
         while !p_check(p, TokKind.Semi) && !p_check(p, TokKind.Eof) { discard p_advance(p) }
         discard p_match(p, TokKind.Semi)
+        return
+    }
+
+    // C++ out-of-line `ClassName::ClassName(...)` / `ClassName::~ClassName()`
+    if try_parse_out_of_line_ctor_dtor(p) {
         return
     }
 
@@ -505,16 +622,21 @@ pure fn parse_top_level_item(inout p Parser) {
         // Function definition or prototype
         if is_direct_fn || p_check(p, TokKind.LBrace) {
             var fd = make_empty_decl(DeclKind.Func, start_tok.file, start_tok.line, start_tok.col)
-            fd.name = dname
-            fd.scopes = p.scopes
+            fd.is_static = dspec.is_static
+            if p.opts.is_cxx {
+                apply_cxx_qualified_decl_name(fd, dname, p.scopes)
+            } else {
+                fd.name = dname
+                fd.scopes = p.scopes
+            }
             let ft_node = p.unit.types[dty]
             fd.type_id = if ft_node.kind == AstTypeKind.Func { ft_node.inner } else { dspec.base_type }
             fd.params = fn_params
             fd.is_variadic = fn_var
-            fd.is_static = dspec.is_static
             fd.is_extern = dspec.is_extern
             fd.is_extern_c = p.in_extern_c || !p.opts.is_cxx
             fd.is_inline = dspec.is_inline
+            fd.is_constexpr = dspec.is_constexpr
             fd.is_noreturn = dspec.is_noreturn || d_attrs.is_noreturn
             fd.is_weak = d_attrs.is_weak
             fd.is_unused = d_attrs.is_unused
@@ -523,6 +645,14 @@ pure fn parse_top_level_item(inout p Parser) {
             fd.is_dllimport = d_attrs.is_dllimport
             fd.is_stdcall = dspec.is_stdcall
             fd.section_name = d_attrs.section_name
+            if p.opts.is_cxx {
+                parse_cxx_method_qualifiers(p, fd)
+                if p_check(p, TokKind.Assign) {
+                    parse_cxx_fn_body_or_spec(p, fd)
+                    discard p.unit.add_decl(fd)
+                    break
+                }
+            }
             if p_check(p, TokKind.LBrace) {
                 fd.has_body = true
                 fd.body_stmt = parse_compound_stmt(p)
@@ -537,10 +667,24 @@ pure fn parse_top_level_item(inout p Parser) {
             continue
         }
 
-        // Global variable declaration
+        // Global variable declaration (or out-of-line C++ static data member `int Cls::s = 10;`)
         var init_e = -1
         if p_match(p, TokKind.Assign) {
             init_e = parse_initializer(p)
+        } else if p.opts.is_cxx && p_check(p, TokKind.LParen) {
+            let pt = p_advance(p)
+            var elems List[InitElem] = []
+            while !p_check(p, TokKind.RParen) && !p_check(p, TokKind.Eof) {
+                elems.push(InitElem { desigs = [], value = parse_assign_expr(p) })
+                if !p_match(p, TokKind.Comma) { break }
+            }
+            discard p_expect(p, TokKind.RParen, "`)`")
+            var il = make_empty_expr(ExprKind.InitList, pt.file, pt.line, pt.col)
+            il.op = "ctor"
+            il.init_elems = elems
+            init_e = p.unit.add_expr(il)
+        } else if p.opts.is_cxx && p_check(p, TokKind.LBrace) {
+            init_e = parse_init_list(p)
         }
         var al_e = dspec.align_expr
         if al_e < 0 && d_attrs.align > 0 {
@@ -549,8 +693,12 @@ pure fn parse_top_level_item(inout p Parser) {
             al_e = p.unit.add_expr(ae)
         }
         var gv = make_empty_decl(DeclKind.GlobalVar, start_tok.file, start_tok.line, start_tok.col)
-        gv.name = dname
-        gv.scopes = p.scopes
+        if p.opts.is_cxx {
+            apply_cxx_qualified_decl_name(gv, dname, p.scopes)
+        } else {
+            gv.name = dname
+            gv.scopes = p.scopes
+        }
         gv.type_id = dty
         gv.is_static = dspec.is_static
         gv.is_extern = dspec.is_extern
@@ -590,6 +738,10 @@ pub pure fn parse_translation_unit(
         diags = initial_diags,
         typedef_scopes = [collections.Set[Text].new()],
         cxx_tags = collections.Set[Text].new(),
+        template_param_scopes = [],
+        template_classes = collections.Set[Text].new(),
+        template_fns = collections.Set[Text].new(),
+        in_template_args = false,
         pack_stack = [],
         cur_pack = 0,
         scopes = [],

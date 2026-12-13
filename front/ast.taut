@@ -41,22 +41,35 @@ pub enum AstTypeKind {
     TypeofType = 26
     Auto = 27
     NullPtrType = 28
+    RValueRef = 29
+    TemplateParamRef = 30
+    TemplateSpec = 31
+    PackExpansion = 32
+    DecltypeExpr = 33
+}
+
+pub record TemplateArg {
+    is_type Bool
+    type_id Int
+    expr_id Int
 }
 
 pub record AstType {
-    kind          AstTypeKind
-    inner         Int         // pointee / elem / return type / typeof-type
-    expr_id       Int         // array size expr / typeof expr / BitInt width expr
-    params        List[Int]   // Func parameter type IDs
-    is_variadic   Bool
-    is_const      Bool
-    is_volatile   Bool
-    is_atomic     Bool
-    is_unsigned   Bool        // for BitInt
-    is_unqual     Bool        // for typeof_unqual
-    tag_name      Text        // struct/union/enum/typedef name
-    decl_id       Int         // inline struct/union/enum Decl ID if defined inline (-1 otherwise)
-    align_override Int        // 0 or _Alignas(N)
+    kind           AstTypeKind
+    inner          Int         // pointee / elem / return type / typeof-type
+    expr_id        Int         // array size expr / typeof expr / BitInt width expr / decltype expr
+    params         List[Int]   // Func parameter type IDs
+    is_variadic    Bool
+    is_const       Bool
+    is_volatile    Bool
+    is_atomic      Bool
+    is_unsigned    Bool        // for BitInt
+    is_unqual      Bool        // for typeof_unqual
+    tag_name       Text        // struct/union/enum/typedef/template name
+    scopes         List[Text]  // qualified C++ type scopes (`std::pair`)
+    template_args  List[TemplateArg]
+    decl_id        Int         // inline struct/union/enum Decl ID if defined inline (-1 otherwise)
+    align_override Int         // 0 or _Alignas(N)
 }
 
 // =========================================================================
@@ -99,6 +112,50 @@ pub enum ExprKind {
     TypeidExpr = 31
     AddrOfLabel = 32
     Offsetof = 33
+    NewExpr = 34
+    DeleteExpr = 35
+    LambdaExpr = 36
+    SizeofPack = 37
+    FoldExpr = 38
+    NoexceptExpr = 39
+    DynamicCast = 40
+    PackExpand = 41
+}
+
+pub record LambdaCapture {
+    name   Text
+    by_ref Bool
+}
+
+pub record CatchClause {
+    type_id       Int
+    var_name      Text
+    is_catch_all  Bool
+    is_ref        Bool
+    body_stmt     Int
+}
+
+pub record TemplateParam {
+    name         Text
+    is_type      Bool
+    is_pack      Bool
+    non_type_ty  Int
+    default_ty   Int
+    default_expr Int
+}
+
+pub record BaseSpec {
+    name          Text
+    scopes        List[Text]
+    template_args List[TemplateArg]
+    access        Int   // 0=public, 1=protected, 2=private
+    is_virtual    Bool
+}
+
+pub record MemberInit {
+    name          Text
+    args          List[Int]
+    is_base_or_del Bool
 }
 
 pub record Designator {
@@ -138,9 +195,14 @@ pub record ExprNode {
     type_id     Int         // Cast / SizeofType / AlignofType / CompoundLit / VaArg / TypeidType
     stmt_id     Int         // StmtExpr block
     args        List[Int]   // Call args
-    init_elems  List[InitElem]
-    gen_assocs  List[GenericAssoc]
-    desigs      List[Designator] // Offsetof member path `.a.b[2].c`
+    init_elems    List[InitElem]
+    gen_assocs    List[GenericAssoc]
+    desigs        List[Designator] // Offsetof member path `.a.b[2].c`
+    template_args List[TemplateArg] // explicit call template args `add<int>(1, 2)`
+    captures      List[LambdaCapture]
+    default_cap   Int               // 0=none, 1=by-value `[=]`, 2=by-ref `[&]`
+    lambda_params List[ParamItem]
+    is_array_op   Bool              // `new[]` / `delete[]` / left-fold
 }
 
 // =========================================================================
@@ -168,6 +230,10 @@ pub enum StmtKind {
     StaticAssert = 16
     TryCatch = 17
     IndirectGoto = 18
+    RangeFor = 19
+    StructBind = 20
+    IfConstexpr = 21
+    UsingDir = 22
 }
 
 pub record LocalVarItem {
@@ -194,8 +260,12 @@ pub record StmtNode {
     stmt_b        Int         // else / catch body
     stmts         List[Int]   // Block children
     decls         List[LocalVarItem]
-    label_name    Text        // goto / label / static_assert msg / catch var
+    label_name    Text        // goto / label / static_assert msg / catch var / range-for var
     catch_type_id Int
+    catches       List[CatchClause]
+    bind_names    List[Text]  // structured bindings `auto [a, b]` / using namespace path
+    is_ref_bind   Bool
+    is_const_bind Bool
 }
 
 // =========================================================================
@@ -210,11 +280,15 @@ pub enum DeclKind {
     Enum = 3
     Typedef = 4
     StaticAssert = 5
+    UsingDir = 6
+    UsingAlias = 7
 }
 
 pub record ParamItem {
-    name    Text
-    type_id Int
+    name         Text
+    type_id      Int
+    default_expr Int
+    is_pack      Bool
 }
 
 pub record FieldItem {
@@ -223,6 +297,10 @@ pub record FieldItem {
     is_bitfield    Bool
     bit_width_expr Int    // Expr ID (-1 if not bitfield)
     align_expr     Int    // Expr ID (-1 if none)
+    access         Int    // 0=public, 1=protected, 2=private
+    is_static      Bool
+    is_mutable     Bool
+    init_expr      Int    // C++11 in-class default member initializer `int x = 5;`
 }
 
 pub record EnumeratorItem {
@@ -268,9 +346,30 @@ pub record DeclNode {
     init_expr      Int        // Expr ID for GlobalVar / StaticAssert cond
     align_expr     Int        // Expr ID (-1 if none)
     pack_align     Int        // active `#pragma pack(N)` (0 = default, 1..16 = packed)
-    fields         List[FieldItem]
-    enumerators    List[EnumeratorItem]
-    msg            Text       // StaticAssert message
+    fields          List[FieldItem]
+    enumerators     List[EnumeratorItem]
+    msg             Text       // StaticAssert message
+    // M2 C++98-C++17 fields (templates, inheritance, virtual/override/final, special members, namespaces)
+    template_params List[TemplateParam]
+    spec_targs      List[TemplateArg]
+    is_template_spec Bool
+    bases           List[BaseSpec]
+    member_inits    List[MemberInit]
+    is_final_class  Bool
+    is_virtual      Bool
+    is_override     Bool
+    is_final_fn     Bool
+    is_pure_virtual Bool
+    is_defaulted    Bool
+    is_deleted      Bool
+    is_noexcept     Bool
+    noexcept_expr   Int
+    access          Int
+    is_scoped_enum  Bool
+    is_friend       Bool
+    using_ns        List[Text]
+    method_decls    List[Int]  // child method Decl IDs attached to a template RecordDecl
+    friend_names    List[Text]
 }
 
 pub record AstUnit {
@@ -324,6 +423,8 @@ pub pure fn make_simple_type(k AstTypeKind) AstType {
         is_unsigned = false,
         is_unqual = false,
         tag_name = "",
+        scopes = [],
+        template_args = [],
         decl_id = -1,
         align_override = 0,
     }
@@ -352,6 +453,11 @@ pub pure fn make_empty_expr(k ExprKind, file Text, line Int, col Int) ExprNode {
         init_elems = [],
         gen_assocs = [],
         desigs = [],
+        template_args = [],
+        captures = [],
+        default_cap = 0,
+        lambda_params = [],
+        is_array_op = false,
     }
 }
 
@@ -370,6 +476,10 @@ pub pure fn make_empty_stmt(k StmtKind, file Text, line Int, col Int) StmtNode {
         decls = [],
         label_name = "",
         catch_type_id = -1,
+        catches = [],
+        bind_names = [],
+        is_ref_bind = false,
+        is_const_bind = false,
     }
 }
 
@@ -415,5 +525,25 @@ pub pure fn make_empty_decl(k DeclKind, file Text, line Int, col Int) DeclNode {
         fields = [],
         enumerators = [],
         msg = "",
+        template_params = [],
+        spec_targs = [],
+        is_template_spec = false,
+        bases = [],
+        member_inits = [],
+        is_final_class = false,
+        is_virtual = false,
+        is_override = false,
+        is_final_fn = false,
+        is_pure_virtual = false,
+        is_defaulted = false,
+        is_deleted = false,
+        is_noexcept = false,
+        noexcept_expr = -1,
+        access = 0,
+        is_scoped_enum = false,
+        is_friend = false,
+        using_ns = [],
+        method_decls = [],
+        friend_names = [],
     }
 }

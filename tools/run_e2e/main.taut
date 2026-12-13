@@ -359,6 +359,103 @@ impl Runner {
         io.println(f"PASS {name} ({dt_ms:.1f}ms){diff_tag} {anvil_out}")
         self.passed += 1
     }
+
+    fn run_cxx_eh_or_kir(
+        inout self,
+        name Text,
+        flags List[Text],
+        src_path Text,
+        expect_stdout_sub Text
+    ) {
+        if exe_suffix().is_empty() {
+            self.run_positive(name, true, flags, src_path, expect_stdout_sub)
+            return
+        }
+        // On Windows x86_64 (Win64 SEH host), verify full C++ Itanium EH KIR emission + verifier + object codegen.
+        let t0 = time.monotonic_ns()
+        let kir_out = f"{self.out_dir}/{name}.kir"
+        var argv_s List[Text] = ["-S", "--verify"]
+        var i = 0
+        while i < len(flags) {
+            argv_s.push(flags[i])
+            i += 1
+        }
+        argv_s.push(src_path); argv_s.push("-o"); argv_s.push(kir_out)
+        let rs = process.Process.spawn_capture(self.anvilxx_bin, argv_s)
+        if !rs.is_ok() || !fs.is_file(kir_out) {
+            io.eprintln(f"FAIL [EH-KIR] {name}:\n{rs.stderr}\n{rs.stdout}")
+            self.failed += 1
+            return
+        }
+        let kir_txt = fs.read(kir_out).unwrap_or("")
+        if !kir_txt.contains("invoke") || !kir_txt.contains("landingpad") {
+            io.eprintln(f"FAIL [EH-KIR-OPS] {name}: missing invoke/landingpad in {kir_out}")
+            self.failed += 1
+            return
+        }
+        let obj_out = f"{self.out_dir}/{name}{obj_suffix()}"
+        var argv_c List[Text] = ["-c"]
+        i = 0
+        while i < len(flags) {
+            argv_c.push(flags[i])
+            i += 1
+        }
+        argv_c.push(src_path); argv_c.push("-o"); argv_c.push(obj_out)
+        let rc = process.Process.spawn_capture(self.anvilxx_bin, argv_c)
+        let dt_ms = ((time.monotonic_ns() - t0) as Float) / 1000000.0
+        if !rc.is_ok() || !fs.is_file(obj_out) {
+            io.eprintln(f"FAIL [EH-OBJ] {name}:\n{rc.stderr}\n{rc.stdout}")
+            self.failed += 1
+            return
+        }
+        io.println(f"PASS {name} ({dt_ms:.1f}ms) [Win64 EH KIR+OBJ verified]")
+        self.passed += 1
+    }
+
+    fn run_cxx_realworld_diff(
+        inout self,
+        name Text,
+        src_path Text,
+        expect_stdout_sub Text
+    ) {
+        let t0 = time.monotonic_ns()
+        let out_exe = f"{self.out_dir}/{name}{exe_suffix()}"
+        let cres = process.Process.spawn_capture(self.anvilxx_bin, ["-std=c++17", "-O2", src_path, "-o", out_exe])
+        if !cres.is_ok() {
+            io.eprintln(f"FAIL [RW-CXX-COMPILE] {name} (code={cres.exit_code}):\n{cres.stderr}\n{cres.stdout}")
+            self.failed += 1
+            return
+        }
+        let rres = process.Process.spawn_capture(out_exe, [])
+        if !rres.is_ok() {
+            io.eprintln(f"FAIL [RW-CXX-RUN] {name} (exit={rres.exit_code}):\n{rres.stdout}\n{rres.stderr}")
+            self.failed += 1
+            return
+        }
+        let anvil_out = rres.stdout.trim()
+        if !anvil_out.contains(expect_stdout_sub) {
+            io.eprintln(f"FAIL [RW-CXX-STDOUT] {name}: expected `{expect_stdout_sub}`, got `{anvil_out}`")
+            self.failed += 1
+            return
+        }
+        var diff_tag = ""
+        if exe_suffix().is_empty() {
+            let ref_exe = f"{self.out_dir}/{name}_cxx_ref"
+            let cc_res = process.Process.spawn_capture("c++", ["-std=c++17", "-O2", src_path, "-o", ref_exe])
+            if cc_res.is_ok() {
+                let ref_run = process.Process.spawn_capture(ref_exe, [])
+                if !ref_run.is_ok() || ref_run.stdout.trim() != anvil_out {
+                    io.eprintln(f"FAIL [RW-CXX-DIFF] {name}: anvil=`{anvil_out}` vs c++=`{ref_run.stdout.trim()}`")
+                    self.failed += 1
+                    return
+                }
+                diff_tag = " [== c++ -O2]"
+            }
+        }
+        let dt_ms = ((time.monotonic_ns() - t0) as Float) / 1000000.0
+        io.println(f"PASS {name} ({dt_ms:.1f}ms){diff_tag} {anvil_out}")
+        self.passed += 1
+    }
 }
 
 pub fn main() Int {
@@ -810,6 +907,216 @@ pub fn main() Int {
         "rw03_crypto_sha256_chacha20",
         "tests/c_realworld/rw03_crypto_sha256_chacha20.c",
         "rw03_crypto:sha1=1,sha2=1,cc_vec=1,cc_rt=1,poly=1,tag=a8061dc1305136c6c22b8baf0c0127a9"
+    )
+
+    // === 29 M2 ISO C++98–C++17 Conformance, Itanium ABI, Templates, RTTI, EH & Flag Tests ===
+    r.run_positive(
+        "cxx05_classes_ctors_access",
+        true,
+        ["-std=c++17", "-O2"],
+        "tests/cxx_conformance/05_cxx_classes_ctors_access.cpp",
+        "cls:14,2,20,2,60,24"
+    )
+    r.run_positive(
+        "cxx06_raii_lifo_dtors",
+        true,
+        ["-std=c++17", "-O2"],
+        "tests/cxx_conformance/06_cxx_raii_lifo_dtors.cpp",
+        "raii:15;1,2,3,-3,-2,-1,40,-40,41,-41,10,20,30,-200,-30,-20,-100,-10"
+    )
+    r.run_positive(
+        "cxx07_single_inherit_virtual",
+        true,
+        ["-std=c++17", "-O2"],
+        "tests/cxx_conformance/07_cxx_single_inherit_virtual.cpp",
+        "virt:12,29,46,112"
+    )
+    r.run_positive(
+        "cxx08_multiple_inherit_thunks",
+        true,
+        ["-std=c++17", "-O2"],
+        "tests/cxx_conformance/08_cxx_multiple_inherit_thunks.cpp",
+        "mi:35,45,1,10"
+    )
+    r.run_positive(
+        "cxx09_new_delete_placement",
+        true,
+        ["-std=c++17", "-O2"],
+        "tests/cxx_conformance/09_cxx_new_delete_placement.cpp",
+        "newdel:9,123,7,93217"
+    )
+    r.run_positive(
+        "cxx10_refs_move_copy",
+        true,
+        ["-std=c++17", "-O2"],
+        "tests/cxx_conformance/10_cxx_refs_move_copy.cpp",
+        "refmv:15,115,307,315;-1,-2,42,42,2,2"
+    )
+    r.run_positive(
+        "cxx11_overload_operators",
+        true,
+        ["-std=c++17", "-O2"],
+        "tests/cxx_conformance/11_cxx_overload_operators.cpp",
+        "ovop:8,25,107,12;99,8,1,214,99,1,0"
+    )
+    r.run_positive(
+        "cxx12_namespaces_enum_class",
+        true,
+        ["-std=c++17", "-O2"],
+        "tests/cxx_conformance/12_cxx_namespaces_enum_class.cpp",
+        "ns:31,5,1,13,27"
+    )
+    r.run_positive(
+        "cxx13_func_class_templates",
+        true,
+        ["-std=c++17", "-O2"],
+        "tests/cxx_conformance/13_cxx_func_class_templates.cpp",
+        "tpl:1009,4.25,25;4,10,30,25.0,77"
+    )
+    r.run_positive(
+        "cxx14_variadic_fold_exprs",
+        true,
+        ["-std=c++17", "-O2"],
+        "tests/cxx_conformance/14_cxx_variadic_fold_exprs.cpp",
+        "vfold:15,60,8,118,4,0"
+    )
+    r.run_positive(
+        "cxx15_constexpr_if_decltype",
+        true,
+        ["-std=c++17", "-O2"],
+        "tests/cxx_conformance/15_cxx_constexpr_if_decltype.cpp",
+        "ce:120,55,8,105,405,805,1,0"
+    )
+    r.run_positive(
+        "cxx16_lambdas_generic",
+        true,
+        ["-std=c++17", "-O2"],
+        "tests/cxx_conformance/16_cxx_lambdas_generic.cpp",
+        "lam:36,15,5,25,25,15,3.75"
+    )
+    r.run_positive(
+        "cxx17_range_for_struct_bind",
+        true,
+        ["-std=c++17", "-O2"],
+        "tests/cxx_conformance/17_cxx_range_for_struct_bind.cpp",
+        "rfsb:100,45;7,14,21;106"
+    )
+    r.run_positive(
+        "cxx18_rtti_typeid_dyncast",
+        true,
+        ["-std=c++17", "-O2"],
+        "tests/cxx_conformance/18_cxx_rtti_typeid_dyncast.cpp",
+        "rtti:1,1,1;5,0,25,1"
+    )
+    r.run_cxx_eh_or_kir(
+        "cxx19_eh_basic_multicatch",
+        ["-std=c++17", "-O2"],
+        "tests/cxx_conformance/19_cxx_eh_basic_multicatch.cpp",
+        "eh:0,142,273,999,773"
+    )
+    r.run_cxx_eh_or_kir(
+        "cxx20_eh_raii_unwind",
+        ["-std=c++17", "-O2"],
+        "tests/cxx_conformance/20_cxx_eh_raii_unwind.cpp",
+        "unwind:77;1,10,2,3,-3,-2,-10,-1"
+    )
+    r.run_positive(
+        "cxx21_cxx98_compat",
+        true,
+        ["-std=c++98", "-O2"],
+        "tests/cxx_conformance/21_cxx98_compat.cpp",
+        "cxx98:1,4,42"
+    )
+    r.run_negative_compile(
+        "cxx22_neg_cxx98_lambda",
+        true,
+        ["-std=c++98"],
+        "tests/cxx_conformance/22_neg_cxx98_lambda.cpp",
+        "E_CXX11_LAMBDA"
+    )
+    r.run_negative_compile(
+        "cxx23_neg_cxx98_nullptr",
+        true,
+        ["-std=c++98"],
+        "tests/cxx_conformance/23_neg_cxx98_nullptr.cpp",
+        "E_SEMA_UNDEF"
+    )
+    r.run_negative_compile(
+        "cxx24_neg_cxx98_override",
+        true,
+        ["-std=c++98"],
+        "tests/cxx_conformance/24_neg_cxx98_override.cpp",
+        "E_CXX11_OVERRIDE_FINAL"
+    )
+    r.run_negative_compile(
+        "cxx25_neg_cxx98_auto",
+        true,
+        ["-std=c++98"],
+        "tests/cxx_conformance/25_neg_cxx98_auto.cpp",
+        "E_CXX11_AUTO"
+    )
+    r.run_negative_compile(
+        "cxx26_neg_cxx98_rvalue_ref",
+        true,
+        ["-std=c++98"],
+        "tests/cxx_conformance/26_neg_cxx98_rvalue_ref.cpp",
+        "E_CXX11_RVALUE_REF"
+    )
+    r.run_negative_compile(
+        "cxx27_neg_cxx11_if_constexpr",
+        true,
+        ["-std=c++11"],
+        "tests/cxx_conformance/27_neg_cxx11_if_constexpr.cpp",
+        "E_CXX17_IF_CONSTEXPR"
+    )
+    r.run_negative_compile(
+        "cxx28_neg_cxx11_struct_bind",
+        true,
+        ["-std=c++11"],
+        "tests/cxx_conformance/28_neg_cxx11_struct_bind.cpp",
+        "E_CXX17_STRUCT_BIND"
+    )
+    r.run_negative_compile(
+        "cxx29_neg_cxx11_fold_expr",
+        true,
+        ["-std=c++11"],
+        "tests/cxx_conformance/29_neg_cxx11_fold_expr.cpp",
+        "E_CXX17_FOLD_EXPR"
+    )
+    r.run_negative_compile(
+        "cxx30_neg_cxx_override_mismatch",
+        true,
+        ["-std=c++17"],
+        "tests/cxx_conformance/30_neg_cxx_override_mismatch.cpp",
+        "E_CXX_OVERRIDE"
+    )
+    r.run_negative_compile(
+        "cxx31_neg_cxx_final_override",
+        true,
+        ["-std=c++17"],
+        "tests/cxx_conformance/31_neg_cxx_final_override.cpp",
+        "E_CXX_FINAL_OVERRIDE"
+    )
+    r.run_negative_compile(
+        "cxx32_neg_cxx_abstract_inst",
+        true,
+        ["-std=c++17"],
+        "tests/cxx_conformance/32_neg_cxx_abstract_inst.cpp",
+        "E_CXX_ABSTRACT"
+    )
+    r.run_negative_compile(
+        "cxx33_neg_cxx_deleted_fn",
+        true,
+        ["-std=c++17"],
+        "tests/cxx_conformance/33_neg_cxx_deleted_fn.cpp",
+        "E_CXX_DELETED_FN"
+    )
+
+    // === Real-World C++17 Workload (Bit-Exact vs Host `c++ -std=c++17 -O2`!) ===
+    r.run_cxx_realworld_diff(
+        "rw04_cxx17_ecs_expr_eval",
+        "tests/cxx_realworld/rw04_cxx17_ecs_expr_eval.cpp",
+        "rw04:v=98,99;w=16,24;d=4,6;rtti=13,168;ecs=859;mix=7821,1106;eh=4043,0,0;dtor=38"
     )
 
     let total_ms = ((time.monotonic_ns() - t_start) as Float) / 1000000.0

@@ -14,7 +14,10 @@ pub pure fn infer_expr_type_quick(inout cu CheckedUnit, expr_id Int) Int {
         front.ExprKind.StrLit => cu.make_array(cu.ty_char, e.text_val.len() + 1)
         front.ExprKind.BoolLit => if cu.opts.bool_keyword { cu.ty_bool } else { cu.ty_int }
         front.ExprKind.NullPtr => cu.ty_nullptr
-        front.ExprKind.Cast => resolve_ast_type(cu, e.type_id)
+        front.ExprKind.Cast | front.ExprKind.DynamicCast => resolve_ast_type(cu, e.type_id)
+        front.ExprKind.NewExpr => cu.make_ptr(resolve_ast_type(cu, e.type_id))
+        front.ExprKind.NoexceptExpr => cu.ty_bool
+        front.ExprKind.SizeofPack => size_t_sema_type(cu)
         front.ExprKind.CompoundLit => {
             let ct = resolve_ast_type(cu, e.type_id)
             deduce_array_or_auto_type(cu, e.type_id, ct, e.a, cu.ty_int)
@@ -109,8 +112,140 @@ pub pure fn resolve_generic_selection(inout cu CheckedUnit, expr_id Int) Int {
     chosen
 }
 
+pub pure fn is_lvalue_expr(cu CheckedUnit, eid Int) Bool {
+    if eid < 0 || eid >= len(cu.unit.exprs) { return false }
+    let e = cu.unit.exprs[eid]
+    match e.kind {
+        front.ExprKind.Ident | front.ExprKind.ScopedIdent | front.ExprKind.Member | front.ExprKind.Index => true
+        front.ExprKind.Unary => e.op == "*" || e.op == "++pre" || e.op == "--pre"
+        front.ExprKind.Call => cu.type_of(cu.expr_types[eid]).kind == SemaTypeKind.Ref
+        front.ExprKind.Cast | front.ExprKind.DynamicCast => cu.type_of(cu.expr_types[eid]).kind == SemaTypeKind.Ref
+        front.ExprKind.Cond => is_lvalue_expr(cu, e.b) && is_lvalue_expr(cu, e.c)
+        _ => false
+    }
+}
+
+pub pure fn is_xvalue_expr(cu CheckedUnit, eid Int) Bool {
+    if eid < 0 || eid >= len(cu.unit.exprs) { return false }
+    if cu.expr_is_xvalue.get(eid).unwrap_or(false) { return true }
+    cu.type_of(cu.expr_types[eid]).kind == SemaTypeKind.RValueRef
+}
+
+pure fn collect_visible_fn_cands(cu CheckedUnit, ctx CheckCtx, name Text) List[(Int, Int)] {
+    var out List[(Int, Int)] = []
+    var seen = collections.Set[Int].new()
+    // 1. Current namespace scopes
+    if len(ctx.fn_scopes) > 0 {
+        let ql = join_scopes(ctx.fn_scopes, name)
+        match cu.fn_overloads.get(ql) {
+            Some(lst) => {
+                var i = 0
+                while i < len(lst) {
+                    if !seen.contains(lst[i]) {
+                        seen.insert(lst[i])
+                        out.push((lst[i], 0))
+                    }
+                    i += 1
+                }
+            }
+            None => {}
+        }
+    }
+    // 2. Implicit `this->method(...)` inside class methods
+    if ctx.cur_rec_id >= 0 {
+        let mcands = collect_method_candidates(cu, ctx.cur_rec_id, name)
+        var mi = 0
+        while mi < len(mcands) {
+            let (mfid, madj) = mcands[mi]
+            if !seen.contains(mfid) {
+                seen.insert(mfid)
+                out.push((mfid, madj))
+            }
+            mi += 1
+        }
+    }
+    // 3. Global scope
+    match cu.fn_overloads.get(name) {
+        Some(lst) => {
+            var i = 0
+            while i < len(lst) {
+                if !seen.contains(lst[i]) {
+                    seen.insert(lst[i])
+                    out.push((lst[i], 0))
+                }
+                i += 1
+            }
+        }
+        None => {}
+    }
+    // 4. `using namespace` scopes
+    var ui = 0
+    while ui < len(ctx.using_ns) {
+        let qn = join_scopes(ctx.using_ns[ui], name)
+        match cu.fn_overloads.get(qn) {
+            Some(lst) => {
+                var i = 0
+                while i < len(lst) {
+                    if !seen.contains(lst[i]) {
+                        seen.insert(lst[i])
+                        out.push((lst[i], 0))
+                    }
+                    i += 1
+                }
+            }
+            None => {}
+        }
+        ui += 1
+    }
+    out
+}
+
+pure fn collect_visible_tpl_fns(cu CheckedUnit, ctx CheckCtx, name Text) List[Int] {
+    var out List[Int] = []
+    if len(ctx.fn_scopes) > 0 {
+        let ql = join_scopes(ctx.fn_scopes, name)
+        match cu.template_funcs.get(ql) {
+            Some(lst) => {
+                var i = 0
+                while i < len(lst) {
+                    out.push(lst[i])
+                    i += 1
+                }
+            }
+            None => {}
+        }
+    }
+    match cu.template_funcs.get(name) {
+        Some(lst) => {
+            var i = 0
+            while i < len(lst) {
+                out.push(lst[i])
+                i += 1
+            }
+        }
+        None => {}
+    }
+    var ui = 0
+    while ui < len(ctx.using_ns) {
+        let qn = join_scopes(ctx.using_ns[ui], name)
+        match cu.template_funcs.get(qn) {
+            Some(lst) => {
+                var i = 0
+                while i < len(lst) {
+                    out.push(lst[i])
+                    i += 1
+                }
+            }
+            None => {}
+        }
+        ui += 1
+    }
+    out
+}
+
 pure fn check_expr(inout cu CheckedUnit, inout ctx CheckCtx, expr_id Int) Int {
     if expr_id < 0 || expr_id >= len(cu.unit.exprs) { return cu.ty_int }
+    cu.sync_expr_arrays()
     let e = cu.unit.exprs[expr_id]
     let ty = match e.kind {
         front.ExprKind.IntLit => int_lit_type(cu, e)
@@ -136,14 +271,22 @@ pure fn check_expr(inout cu CheckedUnit, inout ctx CheckCtx, expr_id Int) Int {
         }
         front.ExprKind.Ident => {
             match ctx_lookup_mark_used(ctx, e.text_val) {
-                Some(lv) => lv.type_id
+                Some(lv) => cu.strip_ref(lv.type_id)
                 None => {
-                    // Implicit `this->field` inside C++ member functions!
+                    // Implicit `this->field` or static field inside C++ member functions!
                     var found_mem = -1
                     if ctx.cur_rec_id >= 0 {
                         match cu.find_field(ctx.cur_rec_id, e.text_val) {
-                            Some(f) => { found_mem = f.type_id }
+                            Some(f) => { found_mem = cu.strip_ref(f.type_id) }
                             None => {}
+                        }
+                        if found_mem < 0 {
+                            let sr = cu.records[ctx.cur_rec_id]
+                            let sqn = join_scopes(append_text(sr.scopes, sr.name), e.text_val)
+                            match cu.global_by_name.get(sqn) {
+                                Some(gid) => { found_mem = cu.strip_ref(cu.globals[gid].type_id) }
+                                None => {}
+                            }
                         }
                     }
                     if found_mem >= 0 {
@@ -151,49 +294,61 @@ pure fn check_expr(inout cu CheckedUnit, inout ctx CheckCtx, expr_id Int) Int {
                     } else if cu.enumerator_vals.get(e.text_val).is_some() {
                         cu.ty_int
                     } else {
-                        // Look up scoped global / function first, then top-level
+                        var found_ty = -1
                         let q_local = join_scopes(ctx.fn_scopes, e.text_val)
                         match cu.global_by_name.get(q_local) {
-                            Some(gid) => cu.globals[gid].type_id
+                            Some(gid) => { found_ty = cu.strip_ref(cu.globals[gid].type_id) }
                             None => match cu.global_by_name.get(e.text_val) {
-                                Some(gid) => cu.globals[gid].type_id
+                                Some(gid) => { found_ty = cu.strip_ref(cu.globals[gid].type_id) }
                                 None => match cu.fn_by_name.get(q_local) {
-                                    Some(fid) => func_sema_type(cu, fid)
+                                    Some(fid) => { found_ty = func_sema_type(cu, fid) }
                                     None => match cu.fn_by_name.get(e.text_val) {
-                                        Some(fid) => func_sema_type(cu, fid)
-                                        None => {
-                                            cu.diags.error(
-                                                "E_SEMA_UNDEF",
-                                                e.file,
-                                                e.line,
-                                                e.col,
-                                                f"use of undeclared identifier `{e.text_val}`"
-                                            )
-                                            cu.ty_int
-                                        }
+                                        Some(fid) => { found_ty = func_sema_type(cu, fid) }
+                                        None => {}
                                     }
                                 }
                             }
                         }
-                    }
-                }
-            }
-        }
-        front.ExprKind.ScopedIdent => {
-            let qn = join_scopes(e.scopes, e.text_val)
-            match cu.enumerator_vals.get(qn) {
-                Some(_) => cu.ty_int
-                None => match cu.global_by_name.get(qn) {
-                    Some(gid) => cu.globals[gid].type_id
-                    None => match cu.fn_by_name.get(qn) {
-                        Some(fid) => func_sema_type(cu, fid)
-                        None => {
+                        // Search `using namespace` scopes!
+                        if found_ty < 0 {
+                            var ui = 0
+                            while ui < len(ctx.using_ns) {
+                                let qu = join_scopes(ctx.using_ns[ui], e.text_val)
+                                match cu.enumerator_vals.get(qu) {
+                                    Some(_) => {
+                                        found_ty = cu.ty_int
+                                        break
+                                    }
+                                    None => {}
+                                }
+                                match cu.global_by_name.get(qu) {
+                                    Some(gid) => {
+                                        found_ty = cu.strip_ref(cu.globals[gid].type_id)
+                                        break
+                                    }
+                                    None => {}
+                                }
+                                match cu.fn_by_name.get(qu) {
+                                    Some(fid) => {
+                                        found_ty = func_sema_type(cu, fid)
+                                        break
+                                    }
+                                    None => {}
+                                }
+                                ui += 1
+                            }
+                        }
+                        if found_ty >= 0 {
+                            found_ty
+                        } else if len(collect_visible_tpl_fns(cu, ctx, e.text_val)) > 0 {
+                            cu.ty_int
+                        } else {
                             cu.diags.error(
                                 "E_SEMA_UNDEF",
                                 e.file,
                                 e.line,
                                 e.col,
-                                f"use of undeclared scoped identifier `{qn}`"
+                                f"use of undeclared identifier `{e.text_val}`"
                             )
                             cu.ty_int
                         }
@@ -201,8 +356,131 @@ pure fn check_expr(inout cu CheckedUnit, inout ctx CheckCtx, expr_id Int) Int {
                 }
             }
         }
+        front.ExprKind.ScopedIdent => {
+            var eff_scopes = e.scopes
+            if len(e.template_args) > 0 && len(e.scopes) == 1 {
+                let ts_ty = instantiate_template_spec_type(cu, e.scopes[0], e.template_args, e.file, e.line, e.col)
+                let trid = cu.type_of(ts_ty).rec_id
+                if trid >= 0 && trid < len(cu.records) {
+                    eff_scopes = [cu.records[trid].name]
+                }
+            }
+            // Build candidate scope prefixes: direct, current namespace stack, and active `using namespace`s.
+            var cand_scopes List[List[Text]] = [eff_scopes]
+            if len(ctx.fn_scopes) > 0 {
+                var sc_cur List[Text] = []
+                var ni = 0
+                while ni < len(ctx.fn_scopes) {
+                    sc_cur.push(ctx.fn_scopes[ni])
+                    ni += 1
+                }
+                ni = 0
+                while ni < len(eff_scopes) {
+                    sc_cur.push(eff_scopes[ni])
+                    ni += 1
+                }
+                cand_scopes.push(sc_cur)
+            }
+            var ui = 0
+            while ui < len(ctx.using_ns) {
+                var sc_u List[Text] = []
+                var ki = 0
+                while ki < len(ctx.using_ns[ui]) {
+                    sc_u.push(ctx.using_ns[ui][ki])
+                    ki += 1
+                }
+                ki = 0
+                while ki < len(eff_scopes) {
+                    sc_u.push(eff_scopes[ki])
+                    ki += 1
+                }
+                cand_scopes.push(sc_u)
+                ui += 1
+            }
+            var found_ty = -1
+            var found_scopes = eff_scopes
+            var ci = 0
+            while ci < len(cand_scopes) && found_ty < 0 {
+                let qn = join_scopes(cand_scopes[ci], e.text_val)
+                match cu.enumerator_vals.get(qn) {
+                    Some(_) => {
+                        found_ty = cu.ty_int
+                        found_scopes = cand_scopes[ci]
+                    }
+                    None => match cu.global_by_name.get(qn) {
+                        Some(gid) => {
+                            found_ty = cu.strip_ref(cu.globals[gid].type_id)
+                            found_scopes = cand_scopes[ci]
+                        }
+                        None => match cu.fn_by_name.get(qn) {
+                            Some(fid) => {
+                                found_ty = func_sema_type(cu, fid)
+                                found_scopes = cand_scopes[ci]
+                            }
+                            None => {
+                                if cu.template_funcs.contains_key(qn) {
+                                    found_ty = cu.ty_int
+                                    found_scopes = cand_scopes[ci]
+                                }
+                            }
+                        }
+                    }
+                }
+                ci += 1
+            }
+            if found_ty >= 0 {
+                cu.unit.exprs[expr_id].scopes = found_scopes
+                found_ty
+            } else {
+                let qn = join_scopes(eff_scopes, e.text_val)
+                cu.diags.error(
+                    "E_SEMA_UNDEF",
+                    e.file,
+                    e.line,
+                    e.col,
+                    f"use of undeclared scoped identifier `{qn}`"
+                )
+                cu.ty_int
+            }
+        }
         front.ExprKind.Unary => {
-            let sub = check_expr(cu, ctx, e.a)
+            let sub_raw = check_expr(cu, ctx, e.a)
+            let sub = cu.strip_ref(sub_raw)
+            if cu.opts.is_cxx && cu.is_aggregate(sub) && e.op != "&" {
+                let op_nm = if e.op == "++pre" || e.op == "++post" {
+                    "operator++"
+                } else if e.op == "--pre" || e.op == "--post" {
+                    "operator--"
+                } else {
+                    f"operator{e.op}"
+                }
+                let (op_fid, is_mem) = resolve_operator_overload(
+                    cu,
+                    op_nm,
+                    sub,
+                    cu.ty_int,
+                    is_lvalue_expr(cu, e.a),
+                    false,
+                    false,
+                    true,
+                )
+                if op_fid >= 0 {
+                    if cu.funcs[op_fid].is_deleted {
+                        cu.diags.error(
+                            "E_CXX_DELETED_FN",
+                            e.file,
+                            e.line,
+                            e.col,
+                            f"attempt to use deleted operator `{op_nm}`"
+                        )
+                    }
+                    cu.call_target_fn[expr_id] = op_fid
+                    cu.expr_is_member_op.set(expr_id, is_mem)
+                    let rty = cu.funcs[op_fid].ret_type
+                    cu.expr_types[expr_id] = rty
+                    return rty
+                }
+            }
             if e.op == "&" {
                 cu.make_ptr(sub)
             } else if e.op == "*" {
@@ -217,8 +495,37 @@ pure fn check_expr(inout cu CheckedUnit, inout ctx CheckCtx, expr_id Int) Int {
             }
         }
         front.ExprKind.Binary => {
-            let lt_raw = check_expr(cu, ctx, e.a)
-            let rt_raw = check_expr(cu, ctx, e.b)
+            let lt_raw = cu.strip_ref(check_expr(cu, ctx, e.a))
+            let rt_raw = cu.strip_ref(check_expr(cu, ctx, e.b))
+            if cu.opts.is_cxx && (cu.is_aggregate(lt_raw) || cu.is_aggregate(rt_raw)) {
+                let op_nm = f"operator{e.op}"
+                let (op_fid, is_mem) = resolve_operator_overload(
+                    cu,
+                    op_nm,
+                    lt_raw,
+                    rt_raw,
+                    is_lvalue_expr(cu, e.a),
+                    is_lvalue_expr(cu, e.b),
+                    is_xvalue_expr(cu, e.b),
+                    false,
+                )
+                if op_fid >= 0 {
+                    if cu.funcs[op_fid].is_deleted {
+                        cu.diags.error(
+                            "E_CXX_DELETED_FN",
+                            e.file,
+                            e.line,
+                            e.col,
+                            f"attempt to use deleted operator `{op_nm}`"
+                        )
+                    }
+                    cu.call_target_fn[expr_id] = op_fid
+                    cu.expr_is_member_op.set(expr_id, is_mem)
+                    let rty = cu.funcs[op_fid].ret_type
+                    cu.expr_types[expr_id] = rty
+                    return rty
+                }
+            }
             let lt = cu.decay_type(lt_raw)
             let rt = cu.decay_type(rt_raw)
             if e.op == "==" || e.op == "!=" || e.op == "<" || e.op == "<="
@@ -244,8 +551,31 @@ pure fn check_expr(inout cu CheckedUnit, inout ctx CheckCtx, expr_id Int) Int {
             }
         }
         front.ExprKind.Assign => {
-            let lt = check_expr(cu, ctx, e.a)
-            discard check_expr(cu, ctx, e.b)
+            let lt = cu.strip_ref(check_expr(cu, ctx, e.a))
+            let rt = check_expr(cu, ctx, e.b)
+            if cu.opts.is_cxx && cu.is_aggregate(lt) {
+                let op_nm = f"operator{e.op}"
+                let (op_fid, is_mem) = resolve_operator_overload(
+                    cu,
+                    op_nm,
+                    lt,
+                    rt,
+                    true,
+                    is_lvalue_expr(cu, e.b),
+                    is_xvalue_expr(cu, e.b),
+                    false,
+                )
+                if op_fid >= 0 {
+                    if cu.funcs[op_fid].is_deleted {
+                        cu.diags.error("E_CXX_DELETED_FN", e.file, e.line, e.col, f"attempt to use deleted `{op_nm}`")
+                    }
+                    cu.call_target_fn[expr_id] = op_fid
+                    cu.expr_is_member_op.set(expr_id, is_mem)
+                    let rty = cu.funcs[op_fid].ret_type
+                    cu.expr_types[expr_id] = rty
+                    return rty
+                }
+            }
             lt
         }
         front.ExprKind.Cond => {
@@ -269,8 +599,29 @@ pure fn check_expr(inout cu CheckedUnit, inout ctx CheckCtx, expr_id Int) Int {
             check_expr(cu, ctx, e.b)
         }
         front.ExprKind.Index => {
-            let bt = cu.decay_type(check_expr(cu, ctx, e.a))
-            let it = cu.decay_type(check_expr(cu, ctx, e.b))
+            let bt_raw = cu.strip_ref(check_expr(cu, ctx, e.a))
+            let it_raw = cu.strip_ref(check_expr(cu, ctx, e.b))
+            if cu.opts.is_cxx && cu.is_aggregate(bt_raw) {
+                let (op_fid, is_mem) = resolve_operator_overload(
+                    cu,
+                    "operator[]",
+                    bt_raw,
+                    it_raw,
+                    is_lvalue_expr(cu, e.a),
+                    is_lvalue_expr(cu, e.b),
+                    is_xvalue_expr(cu, e.b),
+                    false,
+                )
+                if op_fid >= 0 {
+                    cu.call_target_fn[expr_id] = op_fid
+                    cu.expr_is_member_op.set(expr_id, is_mem)
+                    let rty = cu.funcs[op_fid].ret_type
+                    cu.expr_types[expr_id] = rty
+                    return rty
+                }
+            }
+            let bt = cu.decay_type(bt_raw)
+            let it = cu.decay_type(it_raw)
             if cu.type_of(bt).kind == SemaTypeKind.Ptr && cu.type_of(bt).inner >= 0 {
                 cu.type_of(bt).inner
             } else if cu.type_of(it).kind == SemaTypeKind.Ptr && cu.type_of(it).inner >= 0 {
@@ -280,8 +631,17 @@ pure fn check_expr(inout cu CheckedUnit, inout ctx CheckCtx, expr_id Int) Int {
             }
         }
         front.ExprKind.Member => {
-            let bt = check_expr(cu, ctx, e.a)
-            let base_t = cu.type_of(bt)
+            let bt = cu.strip_ref(check_expr(cu, ctx, e.a))
+            var base_t = cu.type_of(bt)
+            // Smart-pointer `operator->` support (`p->field`)!
+            if cu.opts.is_cxx && e.op == "->" && base_t.rec_id >= 0 {
+                let (op_fid, _) = resolve_operator_overload(cu, "operator->", bt, cu.ty_int, true, false, false, true)
+                if op_fid >= 0 {
+                    cu.call_target_fn[expr_id] = op_fid
+                    cu.expr_is_member_op.set(expr_id, true)
+                    base_t = cu.type_of(cu.funcs[op_fid].ret_type)
+                }
+            }
             let rec_t = if e.op == "->" && base_t.kind == SemaTypeKind.Ptr {
                 cu.type_of(base_t.inner)
             } else {
@@ -289,21 +649,27 @@ pure fn check_expr(inout cu CheckedUnit, inout ctx CheckCtx, expr_id Int) Int {
             }
             if rec_t.rec_id >= 0 {
                 match cu.find_field(rec_t.rec_id, e.text_val) {
-                    Some(f) => f.type_id
+                    Some(f) => cu.strip_ref(f.type_id)
                     None => {
-                        // C++ member function access `obj.method`
-                        let mkey = f"{rec_t.rec_id}:{e.text_val}"
-                        match cu.method_map.get(mkey) {
-                            Some(fid) => func_sema_type(cu, fid)
-                            None => {
-                                cu.diags.error(
-                                    "E_SEMA_MEMBER",
-                                    e.file,
-                                    e.line,
-                                    e.col,
-                                    f"no member named `{e.text_val}`"
-                                )
-                                cu.ty_int
+                        let cands = collect_method_candidates(cu, rec_t.rec_id, e.text_val)
+                        if len(cands) > 0 {
+                            let (fid0, _) = cands[0]
+                            func_sema_type(cu, fid0)
+                        } else {
+                            let sr = cu.records[rec_t.rec_id]
+                            let sqn = join_scopes(append_text(sr.scopes, sr.name), e.text_val)
+                            match cu.global_by_name.get(sqn) {
+                                Some(gid) => cu.strip_ref(cu.globals[gid].type_id)
+                                None => {
+                                    cu.diags.error(
+                                        "E_SEMA_MEMBER",
+                                        e.file,
+                                        e.line,
+                                        e.col,
+                                        f"no member named `{e.text_val}`"
+                                    )
+                                    cu.ty_int
+                                }
                             }
                         }
                     }
@@ -313,78 +679,293 @@ pure fn check_expr(inout cu CheckedUnit, inout ctx CheckCtx, expr_id Int) Int {
             }
         }
         front.ExprKind.Call => {
+            var arg_tys List[Int] = []
+            var arg_lvals List[Bool] = []
+            var arg_xvals List[Bool] = []
             var ai = 0
             while ai < len(e.args) {
-                discard check_expr(cu, ctx, e.args[ai])
+                let aty = check_expr(cu, ctx, e.args[ai])
+                arg_tys.push(aty)
+                arg_lvals.push(is_lvalue_expr(cu, e.args[ai]))
+                arg_xvals.push(is_xvalue_expr(cu, e.args[ai]))
                 ai += 1
             }
-            // Check direct call, scoped call, or C++ member method call
             let ce = cu.unit.exprs[e.a]
             if ce.kind == front.ExprKind.Member {
-                let bt = check_expr(cu, ctx, ce.a)
-                let base_t = cu.type_of(bt)
+                let bt_raw = check_expr(cu, ctx, ce.a)
+                var obj_is_ref_var = false
+                if ce.a >= 0 && ce.a < len(cu.unit.exprs) && cu.unit.exprs[ce.a].kind == front.ExprKind.Ident {
+                    match ctx_lookup_mark_used(ctx, cu.unit.exprs[ce.a].text_val) {
+                        Some(lv) if cu.is_ref(lv.type_id) => { obj_is_ref_var = true }
+                        _ => {}
+                    }
+                }
+                let bt_is_ref_or_ptr = obj_is_ref_var || cu.is_ref(bt_raw) || ce.op == "->"
+                    || (cu.unit.exprs[ce.a].kind == front.ExprKind.Unary && cu.unit.exprs[ce.a].op == "*")
+                let bt = cu.strip_ref(bt_raw)
+                var base_t = cu.type_of(bt)
+                if cu.opts.is_cxx && ce.op == "->" && base_t.rec_id >= 0 {
+                    let (op_fid, _) = resolve_operator_overload(cu, "operator->", bt, cu.ty_int, true, false, false, true)
+                    if op_fid >= 0 {
+                        cu.call_target_fn[e.a] = op_fid
+                        cu.expr_is_member_op.set(e.a, true)
+                        base_t = cu.type_of(cu.funcs[op_fid].ret_type)
+                    }
+                }
                 let rec_t = if ce.op == "->" && base_t.kind == SemaTypeKind.Ptr {
                     cu.type_of(base_t.inner)
                 } else {
                     base_t
                 }
                 if rec_t.rec_id >= 0 {
-                    let mkey = f"{rec_t.rec_id}:{ce.text_val}"
-                    match cu.method_map.get(mkey) {
-                        Some(fid) => {
-                            cu.call_target_fn[expr_id] = fid
-                            cu.expr_types[expr_id] = cu.funcs[fid].ret_type
-                            return cu.funcs[fid].ret_type
+                    let mname = if ce.text_val.starts_with("~") { "<dtor>" } else { ce.text_val }
+                    var resolved_fid = -1
+                    var resolved_adj = 0
+                    // Explicit base qualification `obj.Base::foo()`
+                    var target_rid = rec_t.rec_id
+                    if len(ce.scopes) > 0 {
+                        let qbase = ce.scopes[len(ce.scopes) - 1]
+                        match cu.rec_by_name.get(qbase) {
+                            Some(brid) => {
+                                let (ok, boff) = is_derived_from(cu, rec_t.rec_id, brid)
+                                if ok {
+                                    target_rid = brid
+                                    resolved_adj = boff
+                                }
+                            }
+                            None => {}
                         }
-                        None => {}
+                    }
+                    // Try member function template first if explicit template args given
+                    let tm_key = f"{target_rid}:{mname}"
+                    if len(e.template_args) > 0 && cu.template_methods.contains_key(tm_key) {
+                        resolved_fid = instantiate_func_template(
+                            cu,
+                            cu.template_methods.get(tm_key).unwrap_or([]),
+                            target_rid,
+                            e.template_args,
+                            arg_tys,
+                            e.file,
+                            e.line,
+                            e.col,
+                        )
+                    }
+                    if resolved_fid < 0 {
+                        let mcands = collect_method_candidates(cu, target_rid, mname)
+                        let (bfid, badj) = resolve_overload(cu, mcands, arg_tys, arg_lvals, arg_xvals, rec_t.is_const)
+                        resolved_fid = bfid
+                        resolved_adj += badj
+                    }
+                    if resolved_fid < 0 && cu.template_methods.contains_key(tm_key) {
+                        resolved_fid = instantiate_func_template(
+                            cu,
+                            cu.template_methods.get(tm_key).unwrap_or([]),
+                            target_rid,
+                            e.template_args,
+                            arg_tys,
+                            e.file,
+                            e.line,
+                            e.col,
+                        )
+                    }
+                    if resolved_fid >= 0 {
+                        let rf = cu.funcs[resolved_fid]
+                        if rf.is_deleted {
+                            cu.diags.error(
+                                "E_CXX_DELETED_FN",
+                                e.file,
+                                e.line,
+                                e.col,
+                                f"call to deleted member function `{mname}`"
+                            )
+                        }
+                        cu.call_target_fn[expr_id] = resolved_fid
+                        if resolved_adj != 0 {
+                            cu.expr_call_this_adj.set(expr_id, resolved_adj)
+                        }
+                        if rf.is_virtual && rf.vtable_slot >= 0 && len(ce.scopes) == 0 && bt_is_ref_or_ptr {
+                            cu.expr_call_vslot.set(expr_id, rf.vtable_slot)
+                        }
+                        if cu.type_of(rf.ret_type).kind == SemaTypeKind.RValueRef {
+                            cu.expr_is_xvalue.set(expr_id, true)
+                        }
+                        cu.expr_types[expr_id] = rf.ret_type
+                        return rf.ret_type
                     }
                 }
             }
             if ce.kind == front.ExprKind.Ident {
-                // Builtin C11 atomics & GNU/Clang compiler intrinsics
                 let bty = check_builtin_call_type(cu, ce.text_val, e.args)
                 if bty >= 0 {
                     cu.expr_types[expr_id] = bty
                     return bty
                 }
-                // Check if local variable (function pointer!) shadows a function
-                let is_local = ctx_lookup_mark_used(ctx, ce.text_val).is_some()
-                if !is_local {
-                    let ql = join_scopes(ctx.fn_scopes, ce.text_val)
-                    let resolved_f = match cu.fn_by_name.get(ql) {
-                        Some(fid) => fid
-                        None => match cu.fn_by_name.get(ce.text_val) {
-                            Some(fid) => fid
-                            None => {
-                                // Implicit `this->method(...)` call inside a C++ member function
-                                if ctx.cur_rec_id >= 0 {
-                                    cu.method_map.get(f"{ctx.cur_rec_id}:{ce.text_val}").unwrap_or(-1)
-                                } else {
-                                    -1
-                                }
-                            }
-                        }
+                let local_opt = ctx_lookup_mark_used(ctx, ce.text_val)
+                if local_opt.is_none() {
+                    var resolved_f = -1
+                    var resolved_adj = 0
+                    let tpl_cands = collect_visible_tpl_fns(cu, ctx, ce.text_val)
+                    if len(e.template_args) > 0 && len(tpl_cands) > 0 {
+                        resolved_f = instantiate_func_template(
+                            cu,
+                            tpl_cands,
+                            -1,
+                            e.template_args,
+                            arg_tys,
+                            e.file,
+                            e.line,
+                            e.col,
+                        )
+                    }
+                    if resolved_f < 0 {
+                        let fcands = collect_visible_fn_cands(cu, ctx, ce.text_val)
+                        let (bfid, badj) = resolve_overload(cu, fcands, arg_tys, arg_lvals, arg_xvals, false)
+                        resolved_f = bfid
+                        resolved_adj = badj
+                    }
+                    if resolved_f < 0 && len(tpl_cands) > 0 {
+                        resolved_f = instantiate_func_template(
+                            cu,
+                            tpl_cands,
+                            -1,
+                            e.template_args,
+                            arg_tys,
+                            e.file,
+                            e.line,
+                            e.col,
+                        )
                     }
                     if resolved_f >= 0 {
+                        let rf = cu.funcs[resolved_f]
+                        if rf.is_deleted {
+                            cu.diags.error(
+                                "E_CXX_DELETED_FN",
+                                e.file,
+                                e.line,
+                                e.col,
+                                f"call to deleted function `{ce.text_val}`"
+                            )
+                        }
                         cu.call_target_fn[expr_id] = resolved_f
-                        cu.expr_types[expr_id] = cu.funcs[resolved_f].ret_type
-                        return cu.funcs[resolved_f].ret_type
+                        if resolved_adj != 0 {
+                            cu.expr_call_this_adj.set(expr_id, resolved_adj)
+                        }
+                        if rf.is_method && rf.is_virtual && rf.vtable_slot >= 0 {
+                            cu.expr_call_vslot.set(expr_id, rf.vtable_slot)
+                        }
+                        if cu.type_of(rf.ret_type).kind == SemaTypeKind.RValueRef {
+                            cu.expr_is_xvalue.set(expr_id, true)
+                        }
+                        cu.expr_types[expr_id] = rf.ret_type
+                        return rf.ret_type
                     }
                 }
             }
             if ce.kind == front.ExprKind.ScopedIdent {
                 let qn = join_scopes(ce.scopes, ce.text_val)
-                match cu.fn_by_name.get(qn) {
-                    Some(fid) => {
-                        cu.call_target_fn[expr_id] = fid
-                        cu.expr_types[expr_id] = cu.funcs[fid].ret_type
-                        return cu.funcs[fid].ret_type
+                var resolved_f = -1
+                // Special fast-path for `std::move(x)` -> always returns `T&&` xvalue!
+                if ce.text_val == "move" && len(ce.scopes) == 1 && ce.scopes[0] == "std" && len(arg_tys) == 1 {
+                    let rref_ty = cu.make_ref(cu.strip_ref(arg_tys[0]), true)
+                    cu.expr_is_xvalue.set(expr_id, true)
+                    cu.expr_types[expr_id] = rref_ty
+                    return rref_ty
+                }
+                if len(e.template_args) > 0 && cu.template_funcs.contains_key(qn) {
+                    resolved_f = instantiate_func_template(
+                        cu,
+                        cu.template_funcs.get(qn).unwrap_or([]),
+                        -1,
+                        e.template_args,
+                        arg_tys,
+                        e.file,
+                        e.line,
+                        e.col,
+                    )
+                }
+                if resolved_f < 0 {
+                    match cu.fn_overloads.get(qn) {
+                        Some(flst) => {
+                            var scands List[(Int, Int)] = []
+                            var si = 0
+                            while si < len(flst) {
+                                scands.push((flst[si], 0))
+                                si += 1
+                            }
+                            let (bfid, _) = resolve_overload(cu, scands, arg_tys, arg_lvals, arg_xvals, false)
+                            resolved_f = bfid
+                        }
+                        None => {}
                     }
-                    None => {}
+                }
+                if resolved_f < 0 && cu.template_funcs.contains_key(qn) {
+                    resolved_f = instantiate_func_template(
+                        cu,
+                        cu.template_funcs.get(qn).unwrap_or([]),
+                        -1,
+                        e.template_args,
+                        arg_tys,
+                        e.file,
+                        e.line,
+                        e.col,
+                    )
+                }
+                // Check static member method `ClassName::method(...)`
+                if resolved_f < 0 && len(ce.scopes) == 1 {
+                    match cu.rec_by_name.get(ce.scopes[0]) {
+                        Some(rrid) => {
+                            let mcands = collect_method_candidates(cu, rrid, ce.text_val)
+                            let (bfid, _) = resolve_overload(cu, mcands, arg_tys, arg_lvals, arg_xvals, false)
+                            resolved_f = bfid
+                        }
+                        None => {}
+                    }
+                }
+                if resolved_f >= 0 {
+                    let rf = cu.funcs[resolved_f]
+                    if rf.is_deleted {
+                        cu.diags.error("E_CXX_DELETED_FN", e.file, e.line, e.col, f"call to deleted function `{qn}`")
+                    }
+                    cu.call_target_fn[expr_id] = resolved_f
+                    if cu.type_of(rf.ret_type).kind == SemaTypeKind.RValueRef {
+                        cu.expr_is_xvalue.set(expr_id, true)
+                    }
+                    cu.expr_types[expr_id] = rf.ret_type
+                    return rf.ret_type
                 }
             }
-            // Indirect call through function pointer
-            let callee_ty = cu.type_of(check_expr(cu, ctx, e.a))
+            // Functor / Lambda closure `operator()` or indirect call through function pointer
+            let callee_ty_id = cu.strip_ref(check_expr(cu, ctx, e.a))
+            let callee_ty = cu.type_of(callee_ty_id)
+            if cu.opts.is_cxx && callee_ty.rec_id >= 0 {
+                let rid = callee_ty.rec_id
+                let mcands = collect_method_candidates(cu, rid, "operator()")
+                var op_fid = -1
+                if len(mcands) > 0 {
+                    let (bfid, _) = resolve_overload(cu, mcands, arg_tys, arg_lvals, arg_xvals, callee_ty.is_const)
+                    op_fid = bfid
+                }
+                let tm_key = f"{rid}:operator()"
+                if op_fid < 0 && cu.template_methods.contains_key(tm_key) {
+                    op_fid = instantiate_func_template(
+                        cu,
+                        cu.template_methods.get(tm_key).unwrap_or([]),
+                        rid,
+                        e.template_args,
+                        arg_tys,
+                        e.file,
+                        e.line,
+                        e.col,
+                    )
+                }
+                if op_fid >= 0 {
+                    cu.call_target_fn[expr_id] = op_fid
+                    cu.expr_is_member_op.set(expr_id, true)
+                    let rty = cu.funcs[op_fid].ret_type
+                    cu.expr_types[expr_id] = rty
+                    return rty
+                }
+            }
             let ft = if callee_ty.kind == SemaTypeKind.Ptr {
                 cu.type_of(callee_ty.inner)
             } else {
@@ -394,12 +975,63 @@ pure fn check_expr(inout cu CheckedUnit, inout ctx CheckCtx, expr_id Int) Int {
         }
         front.ExprKind.Cast => {
             discard check_expr(cu, ctx, e.a)
-            resolve_ast_type(cu, e.type_id)
+            let target_ty = resolve_ast_type(cu, e.type_id)
+            if cu.type_of(target_ty).kind == SemaTypeKind.RValueRef {
+                cu.expr_is_xvalue.set(expr_id, true)
+            }
+            target_ty
         }
         front.ExprKind.CompoundLit => {
             let ct = resolve_ast_type(cu, e.type_id)
             let it = check_expr(cu, ctx, e.a)
-            deduce_array_or_auto_type(cu, e.type_id, ct, e.a, it)
+            let final_ct = deduce_array_or_auto_type(cu, e.type_id, ct, e.a, it)
+            let fct = cu.type_of(final_ct)
+            if cu.opts.is_cxx && fct.rec_id >= 0 && fct.rec_id < len(cu.records) {
+                let rec = cu.records[fct.rec_id]
+                if rec.is_abstract {
+                    cu.diags.error(
+                        "E_CXX_ABSTRACT",
+                        e.file,
+                        e.line,
+                        e.col,
+                        f"cannot instantiate abstract class `{rec.name}`"
+                    )
+                }
+                if e.op == "ctor" && e.a >= 0 && len(rec.ctor_ids) > 0 {
+                    let il = cu.unit.exprs[e.a]
+                    var catys List[Int] = []
+                    var calvs List[Bool] = []
+                    var caxvs List[Bool] = []
+                    var k = 0
+                    while k < len(il.init_elems) {
+                        let ev = il.init_elems[k].value
+                        catys.push(cu.expr_types[ev])
+                        calvs.push(is_lvalue_expr(cu, ev))
+                        caxvs.push(is_xvalue_expr(cu, ev))
+                        k += 1
+                    }
+                    var ccands List[(Int, Int)] = []
+                    k = 0
+                    while k < len(rec.ctor_ids) {
+                        ccands.push((rec.ctor_ids[k], 0))
+                        k += 1
+                    }
+                    let (cfid, _) = resolve_overload(cu, ccands, catys, calvs, caxvs, false)
+                    if cfid >= 0 {
+                        if cu.funcs[cfid].is_deleted {
+                            cu.diags.error(
+                                "E_CXX_DELETED_FN",
+                                e.file,
+                                e.line,
+                                e.col,
+                                f"call to deleted constructor of `{rec.name}`"
+                            )
+                        }
+                        cu.expr_ctor_target.set(expr_id, cfid)
+                    }
+                }
+            }
+            final_ct
         }
         front.ExprKind.InitList => {
             var ii = 0
@@ -447,13 +1079,79 @@ pure fn check_expr(inout cu CheckedUnit, inout ctx CheckCtx, expr_id Int) Int {
             resolve_ast_type(cu, e.type_id)
         }
         front.ExprKind.Throw => {
+            cu.uses_exceptions = true
             if e.a >= 0 { discard check_expr(cu, ctx, e.a) }
             cu.ty_void
         }
-        front.ExprKind.TypeidType | front.ExprKind.TypeidExpr => {
+        front.ExprKind.TypeidType | front.ExprKind.TypeidExpr => check_cxx_typeid(cu, ctx, expr_id)
+        front.ExprKind.DynamicCast => check_cxx_dynamic_cast(cu, ctx, expr_id)
+        front.ExprKind.NewExpr => {
+            let elem_ty = resolve_ast_type(cu, e.type_id)
             if e.a >= 0 { discard check_expr(cu, ctx, e.a) }
-            cu.ty_void_ptr
+            if e.b >= 0 { discard check_expr(cu, ctx, e.b) }
+            var arg_tys List[Int] = []
+            var arg_lvals List[Bool] = []
+            var arg_xvals List[Bool] = []
+            var ai = 0
+            while ai < len(e.args) {
+                arg_tys.push(check_expr(cu, ctx, e.args[ai]))
+                arg_lvals.push(is_lvalue_expr(cu, e.args[ai]))
+                arg_xvals.push(is_xvalue_expr(cu, e.args[ai]))
+                ai += 1
+            }
+            let et = cu.type_of(elem_ty)
+            if et.rec_id >= 0 && et.rec_id < len(cu.records) {
+                let rec = cu.records[et.rec_id]
+                if rec.is_abstract {
+                    cu.diags.error(
+                        "E_CXX_ABSTRACT",
+                        e.file,
+                        e.line,
+                        e.col,
+                        f"cannot allocate abstract class `{rec.name}` with `new`"
+                    )
+                }
+                if len(rec.ctor_ids) > 0 {
+                    var ccands List[(Int, Int)] = []
+                    var k = 0
+                    while k < len(rec.ctor_ids) {
+                        ccands.push((rec.ctor_ids[k], 0))
+                        k += 1
+                    }
+                    let (cfid, _) = resolve_overload(cu, ccands, arg_tys, arg_lvals, arg_xvals, false)
+                    if cfid >= 0 {
+                        if cu.funcs[cfid].is_deleted {
+                            cu.diags.error(
+                                "E_CXX_DELETED_FN",
+                                e.file,
+                                e.line,
+                                e.col,
+                                f"call to deleted constructor of `{rec.name}`"
+                            )
+                        }
+                        cu.expr_new_ctor.set(expr_id, cfid)
+                    }
+                }
+            }
+            cu.make_ptr(elem_ty)
         }
+        front.ExprKind.DeleteExpr => {
+            let pt = cu.type_of(cu.strip_ref(check_expr(cu, ctx, e.a)))
+            if pt.kind == SemaTypeKind.Ptr && pt.inner >= 0 {
+                let et = cu.type_of(pt.inner)
+                if et.rec_id >= 0 && et.rec_id < len(cu.records) && cu.records[et.rec_id].dtor_fn_id >= 0 {
+                    cu.expr_del_dtor.set(expr_id, cu.records[et.rec_id].dtor_fn_id)
+                }
+            }
+            cu.ty_void
+        }
+        front.ExprKind.LambdaExpr => check_cxx_lambda(cu, ctx, expr_id)
+        front.ExprKind.NoexceptExpr => {
+            if e.a >= 0 { discard check_expr(cu, ctx, e.a) }
+            cu.ty_bool
+        }
+        front.ExprKind.SizeofPack => size_t_sema_type(cu)
+        front.ExprKind.FoldExpr | front.ExprKind.PackExpand => cu.ty_int
         front.ExprKind.AddrOfLabel => cu.ty_void_ptr
         front.ExprKind.Offsetof => {
             discard resolve_ast_type(cu, e.type_id)

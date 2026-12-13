@@ -350,3 +350,97 @@ fn test_m1_gnu_msvc_flags_and_forward_typedef() {
     let mkir = kova.emit_kir_module(ir.lower_unit(mchk, false))
     assert mkir.contains("cc(stdcall)")
 }
+
+@test
+fn test_m2_itanium_abi_vtables_and_cxx_std_lattice() {
+    // 1. Itanium C++ ABI operator, template, ref/rvalue, thunk, vtable & RTTI mangling
+    assert abi.mangle_operator_code("+").unwrap_or("") == "pl"
+    assert abi.mangle_operator_code("[]").unwrap_or("") == "ix"
+    assert abi.mangle_operator_code("()").unwrap_or("") == "cl"
+    assert abi.mangle_operator_code("->").unwrap_or("") == "pt"
+    assert abi.mangle_operator_code("bool").unwrap_or("") == "cvb"
+    assert abi.mangle_unqual_name("operator+") == "pl"
+    assert abi.mangle_unqual_name("<dtor>") == "D1"
+    assert abi.mangle_ref_type("i", false, true) == "RKi"
+    assert abi.mangle_ref_type("i", true, false) == "Oi"
+    assert abi.mangle_template_args(["i", abi.mangle_nontype_int_arg(4)]) == "IiLi4EE"
+    assert abi.mangle_nonvirtual_thunk(-16, "_ZN3Der3fooEv") == "_ZThn16_N3Der3fooEv"
+    assert abi.mangle_vtable_sym(["ns", "Base"]) == "_ZTVN2ns4BaseE"
+    assert abi.mangle_typeinfo_sym(["ns", "Base"]) == "_ZTIN2ns4BaseE"
+    assert abi.mangle_typeinfo_name_sym(["ns", "Base"]) == "_ZTSN2ns4BaseE"
+    assert abi.mangle_prim_typeinfo_sym(abi.MangledPrim.Int) == "_ZTIi"
+
+    // 2. Formally verified Itanium vtable & RTTI layout specs
+    assert abi.itanium_vtable_words(3) == 5
+    assert abi.vtable_slot_from_sym_bytes(0, 8) == 16
+    assert abi.vtable_slot_from_sym_bytes(2, 8) == 32
+    assert abi.vptr_slot_bytes(2, 8) == 16
+    assert abi.vtable_addr_point_bytes(5, 8) == 56
+    assert abi.vmi_base_offset_flags(16, 1) == (16 << 8) + 2
+    assert abi.itanium_rtti_bytes(0, 8) == 16
+    assert abi.itanium_rtti_bytes(1, 8) == 24
+    assert abi.itanium_rtti_bytes(2, 8) == 56
+
+    // 3. Monotonic C++98 -> C++11 -> C++14 -> C++17 -> C++20 feature lattice
+    let c98 = must_opts("anvil++", ["-std=c++98", "x.cpp"])
+    let c11 = must_opts("anvil++", ["-std=c++11", "x.cpp"])
+    let c14 = must_opts("anvil++", ["-std=c++14", "x.cpp"])
+    let c17 = must_opts("anvil++", ["-std=c++17", "x.cpp"])
+    assert !c98.cxx_rvalue_refs && !c98.cxx_auto_deduct && !c98.cxx_override_final && !c98.cxx_lambdas
+    assert c11.cxx_rvalue_refs && c11.cxx_auto_deduct && c11.cxx_override_final && c11.cxx_lambdas
+    assert c11.cxx_noexcept && c11.cxx_decltype && c11.cxx_range_for && c11.cxx_enum_class
+    assert !c11.cxx_generic_lambdas && !c11.cxx_if_constexpr && !c11.cxx_structured_bindings && !c11.cxx_fold_exprs
+    assert c14.cxx_generic_lambdas && !c14.cxx_if_constexpr && !c14.cxx_fold_exprs
+    assert c17.cxx_generic_lambdas && c17.cxx_if_constexpr && c17.cxx_structured_bindings
+    assert c17.cxx_fold_exprs && c17.cxx_nested_ns && c17.static_assert_kw
+}
+
+@test
+fn test_m2_cxx_templates_rtti_eh_kir() {
+    // 1. Itanium C++ EH emits Kova Wave 10 `personality`, `invoke`, `landingpad`, `resume` on Unix!
+    let cxx_mac = options.LangOptions.for_std(
+        options.LangStd.Cxx17,
+        layout.TargetSpec.for_target(layout.TargetId.DarwinArm64),
+    )
+    let eh_src = "struct Err { int c; Err(int v) : c(v) {} };\n"
+        ++ "int boom(int x) { if (x < 0) throw Err(9); return x; }\n"
+        ++ "int main() { try { return boom(-1); } catch (const Err& e) { return e.c; } catch (...) { return 1; } }\n"
+    let epp = preproc.preprocess_source("eh.cpp", eh_src, cxx_mac)
+    assert !epp.diags.has_errors()
+    var edg = epp.diags
+    let etoks = front.lex_c_tokens(epp.output, "eh.cpp", cxx_mac, edg)
+    let (east, epd) = front.parse_translation_unit("eh.cpp", etoks, cxx_mac, edg)
+    let echk = sema.check_unit(east, cxx_mac, epd)
+    assert !echk.diags.has_errors()
+    let ekir = kova.emit_kir_module(ir.lower_unit(echk, false))
+    assert ekir.contains("personality @__gxx_personality_v0")
+    assert ekir.contains("invoke.")
+    assert ekir.contains("landingpad")
+    assert ekir.contains("resume")
+    assert ekir.contains("@__cxa_throw")
+    assert ekir.contains("@__cxa_begin_catch")
+    assert ekir.contains("@__cxa_end_catch")
+
+    // 2. Portable C++17 RTTI + MI + templates on Windows x86_64 emit ZERO Unix `__cxxabiv1` symbols!
+    let cxx_win = options.LangOptions.for_std(
+        options.LangStd.Cxx17,
+        layout.TargetSpec.for_target(layout.TargetId.WindowsAmd64),
+    )
+    let mi_src = "struct A { int a; virtual int f() const { return a; } };\n"
+        ++ "struct B { int b; virtual int g() const { return b; } };\n"
+        ++ "struct D : public A, public B { int f() const override { return a + 1; } int g() const override { return b + 2; } };\n"
+        ++ "template<typename... Ts> int add_all(Ts... xs) { return (0 + ... + xs); }\n"
+        ++ "int main() { D d; d.a = 3; d.b = 4; A* p = &d; B* q = dynamic_cast<B*>(p); return (q ? q->g() : 0) + add_all(1, 2, 3); }\n"
+    let mpp = preproc.preprocess_source("mi.cpp", mi_src, cxx_win)
+    assert !mpp.diags.has_errors()
+    var mdg = mpp.diags
+    let mtoks = front.lex_c_tokens(mpp.output, "mi.cpp", cxx_win, mdg)
+    let (mast, mpd) = front.parse_translation_unit("mi.cpp", mtoks, cxx_win, mdg)
+    let mchk = sema.check_unit(mast, cxx_win, mpd)
+    assert !mchk.diags.has_errors()
+    let mkir = kova.emit_kir_module(ir.lower_unit(mchk, false))
+    assert mkir.contains("_ZTV1D")
+    assert mkir.contains("_ZThn")
+    assert mkir.contains("__anvil_dyn_cast_lookup")
+    assert !mkir.contains("__cxxabiv1")
+}

@@ -452,3 +452,139 @@ impl StateMachine for AtomicCasProtoState {
         }
     }
 }
+
+// =========================================================================
+// 5. C++ RAII Exception-Unwinding Scope Destruction & LIFO Order (`RaiiUnwindState`)
+//    Models deterministic LIFO destructor invocation across normal block exits AND
+//    Itanium C++ exception unwinding up to a `try` frame watermark (`try_mark`):
+//      - `live_depth`: number of currently constructed live RAII objects (0..=3)
+//      - `try_mark`: saved `live_depth` at active `try {` entry (-1 = no active try)
+//      - `unwinding`: true while exception is unwinding stack frames toward `try_mark`
+//      - `lifo_broken`: true if a destructor is skipped or destroyed out-of-order
+//    Fault control `FaultSkipDtorOnUnwind` proves the invariant catches leaked RAII objects!
+// =========================================================================
+pub enum RaiiEvent {
+    ConstructObj
+    EnterTry
+    NormalDestroyTop
+    ThrowException
+    UnwindDestroyTop
+    CatchAtTryMark
+    FaultSkipDtorOnUnwind
+}
+
+pub record RaiiUnwindState {
+    live_depth  Int  // active RAII objects on stack (0..=3)
+    try_mark    Int  // live_depth at `try` entry (-1 = outside try, 0..=2)
+    unwinding   Bool // exception currently propagating
+    lifo_broken Bool // fault flag if any RAII destructor was skipped/reordered
+    where 0 <= self.live_depth && self.live_depth <= 3
+    where -1 <= self.try_mark && self.try_mark <= 2
+}
+
+pub pure fn init_raii_unwind() RaiiUnwindState {
+    RaiiUnwindState { live_depth = 0, try_mark = -1, unwinding = false, lifo_broken = false }
+}
+
+pub pure fn raii_unwind_safe_events(s RaiiUnwindState) List[RaiiEvent] {
+    [ConstructObj, EnterTry, NormalDestroyTop, ThrowException, UnwindDestroyTop, CatchAtTryMark]
+}
+
+pub pure fn raii_unwind_fault_events(s RaiiUnwindState) List[RaiiEvent] {
+    [
+        ConstructObj,
+        EnterTry,
+        NormalDestroyTop,
+        ThrowException,
+        UnwindDestroyTop,
+        CatchAtTryMark,
+        FaultSkipDtorOnUnwind,
+    ]
+}
+
+pub pure fn inv_raii_unwind_lifo(s RaiiUnwindState) Bool {
+    !s.lifo_broken
+        && s.live_depth >= 0
+        && s.live_depth <= 3
+        && (s.try_mark < 0 || s.live_depth >= s.try_mark)
+        && (!s.unwinding || s.try_mark >= 0)
+}
+
+@verify.model_check(
+    name = "raii_eh_unwind_lifo_safe",
+    init = init_raii_unwind,
+    events = raii_unwind_safe_events,
+    invariants = [inv_raii_unwind_lifo],
+    max_states = 256
+)
+@verify.model_check(
+    name = "raii_eh_unwind_fault_skip_dtor",
+    baseline = raii_eh_unwind_lifo_safe,
+    fault_action = FaultSkipDtorOnUnwind,
+    init = init_raii_unwind,
+    events = raii_unwind_fault_events,
+    invariants = [inv_raii_unwind_lifo],
+    expect_violation = "inv_raii_unwind_lifo",
+    max_states = 256
+)
+impl StateMachine for RaiiUnwindState {
+    type Event = RaiiEvent
+    type Rejection = ProtoReject
+
+    pub pure fn step(self, ev RaiiEvent) Result[RaiiUnwindState, ProtoReject] {
+        match ev {
+            ConstructObj => {
+                if !self.unwinding && self.live_depth < 3 {
+                    Ok(RaiiUnwindState { ..self, live_depth = self.live_depth + 1 })
+                } else {
+                    Err(Disabled)
+                }
+            }
+            EnterTry => {
+                if !self.unwinding && self.try_mark < 0 && self.live_depth <= 2 {
+                    Ok(RaiiUnwindState { ..self, try_mark = self.live_depth })
+                } else {
+                    Err(Disabled)
+                }
+            }
+            NormalDestroyTop => {
+                if !self.unwinding && self.live_depth > 0
+                    && (self.try_mark < 0 || self.live_depth > self.try_mark)
+                {
+                    Ok(RaiiUnwindState { ..self, live_depth = self.live_depth - 1 })
+                } else {
+                    Err(Disabled)
+                }
+            }
+            ThrowException => {
+                if !self.unwinding && self.try_mark >= 0 {
+                    Ok(RaiiUnwindState { ..self, unwinding = true })
+                } else {
+                    Err(Disabled)
+                }
+            }
+            UnwindDestroyTop => {
+                if self.unwinding && self.live_depth > self.try_mark && self.live_depth > 0 {
+                    Ok(RaiiUnwindState { ..self, live_depth = self.live_depth - 1 })
+                } else {
+                    Err(Disabled)
+                }
+            }
+            CatchAtTryMark => {
+                if self.unwinding && self.try_mark >= 0 && self.live_depth == self.try_mark {
+                    Ok(RaiiUnwindState { ..self, try_mark = -1, unwinding = false })
+                } else {
+                    Err(Disabled)
+                }
+            }
+            FaultSkipDtorOnUnwind => {
+                if self.unwinding && self.try_mark >= 0 && self.live_depth > self.try_mark {
+                    // Fault: jump straight into `catch` skipping inner RAII destructors!
+                    Ok(RaiiUnwindState { ..self, try_mark = -1, unwinding = false, lifo_broken = true })
+                } else {
+                    Err(Disabled)
+                }
+            }
+        }
+    }
+}

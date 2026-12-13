@@ -12,11 +12,19 @@ pure fn deduce_array_or_auto_type(
     init_expr Int,
     init_ty Int
 ) Int {
-    if raw_ast_ty >= 0 && raw_ast_ty < len(cu.unit.types)
-        && cu.unit.types[raw_ast_ty].kind == front.AstTypeKind.Auto
-        && init_expr >= 0
-    {
-        return cu.decay_type(init_ty)
+    if raw_ast_ty >= 0 && raw_ast_ty < len(cu.unit.types) && init_expr >= 0 {
+        let rat = cu.unit.types[raw_ast_ty]
+        if rat.kind == front.AstTypeKind.Auto {
+            return cu.decay_type(cu.strip_ref(init_ty))
+        }
+        if (rat.kind == front.AstTypeKind.Ref || rat.kind == front.AstTypeKind.RValueRef)
+            && rat.inner >= 0 && rat.inner < len(cu.unit.types)
+            && cu.unit.types[rat.inner].kind == front.AstTypeKind.Auto
+        {
+            let base = cu.strip_ref(init_ty)
+            let is_rv = rat.kind == front.AstTypeKind.RValueRef && !is_lvalue_expr(cu, init_expr)
+            return cu.make_ref(base, is_rv)
+        }
     }
     let rt = cu.type_of(resolved_ty)
     if rt.kind == SemaTypeKind.Array && rt.array_len < 0 && init_expr >= 0 {
@@ -68,18 +76,32 @@ pure fn check_stmt(inout cu CheckedUnit, inout ctx CheckCtx, stmt_id Int) {
         }
         front.StmtKind.Block => {
             ctx_push(ctx)
+            let saved_uns_len = len(ctx.using_ns)
             var i = 0
             while i < len(s.stmts) {
                 check_stmt(cu, ctx, s.stmts[i])
                 i += 1
             }
+            while len(ctx.using_ns) > saved_uns_len {
+                discard ctx.using_ns.pop()
+            }
             ctx_pop(ctx, cu)
+        }
+        front.StmtKind.UsingDir => {
+            ctx.using_ns.push(s.bind_names)
         }
         front.StmtKind.VarDecl => {
             var di = 0
             while di < len(s.decls) {
                 let d = s.decls[di]
-                var vty = resolve_ast_type(cu, d.type_id)
+                // Resolve `decltype(expr)` in local scope so local variables are visible!
+                var vty = if d.type_id >= 0 && d.type_id < len(cu.unit.types)
+                    && cu.unit.types[d.type_id].kind == front.AstTypeKind.DecltypeExpr
+                {
+                    check_expr(cu, ctx, cu.unit.types[d.type_id].expr_id)
+                } else {
+                    resolve_ast_type(cu, d.type_id)
+                }
                 let vt_check = cu.type_of(vty)
                 if vt_check.vla_len_expr >= 0 {
                     if !cu.opts.vla {
@@ -100,6 +122,83 @@ pure fn check_stmt(inout cu CheckedUnit, inout ctx CheckCtx, stmt_id Int) {
                 }
                 vty = deduce_array_or_auto_type(cu, d.type_id, vty, d.init_expr, init_ty)
                 cu.local_var_types.set(f"{stmt_id}:{di}", vty)
+
+                // C++ abstract class check + constructor overload resolution!
+                let vt_fin = cu.type_of(vty)
+                if cu.opts.is_cxx && (vt_fin.kind == SemaTypeKind.Struct || vt_fin.kind == SemaTypeKind.Union)
+                    && vt_fin.rec_id >= 0 && vt_fin.rec_id < len(cu.records)
+                {
+                    let rec = cu.records[vt_fin.rec_id]
+                    if rec.is_abstract {
+                        cu.diags.error(
+                            "E_CXX_ABSTRACT",
+                            s.file,
+                            s.line,
+                            s.col,
+                            f"cannot declare variable `{d.name}` of abstract class `{rec.name}`",
+                        )
+                    }
+                    if len(rec.ctor_ids) > 0 {
+                        var catys List[Int] = []
+                        var calvs List[Bool] = []
+                        var caxvs List[Bool] = []
+                        var try_ctor = true
+                        if d.init_expr >= 0 {
+                            let ie = cu.unit.exprs[d.init_expr]
+                            if ie.kind == front.ExprKind.InitList && ie.op == "ctor" {
+                                var k = 0
+                                while k < len(ie.init_elems) {
+                                    let ev = ie.init_elems[k].value
+                                    catys.push(cu.expr_types[ev])
+                                    calvs.push(is_lvalue_expr(cu, ev))
+                                    caxvs.push(is_xvalue_expr(cu, ev))
+                                    k += 1
+                                }
+                            } else if ie.kind == front.ExprKind.InitList {
+                                // Brace aggregate init `{1, 2}`: only use ctor if one matches exact arg list
+                                var k = 0
+                                while k < len(ie.init_elems) {
+                                    let ev = ie.init_elems[k].value
+                                    catys.push(cu.expr_types[ev])
+                                    calvs.push(is_lvalue_expr(cu, ev))
+                                    caxvs.push(is_xvalue_expr(cu, ev))
+                                    k += 1
+                                }
+                            } else if ie.kind == front.ExprKind.CompoundLit && ie.op == "ctor"
+                                && cu.type_of(cu.strip_ref(init_ty)).rec_id == vt_fin.rec_id
+                            {
+                                // Copy elision: `T x = T(args);` — CompoundLit already invokes ctor!
+                                try_ctor = false
+                            } else {
+                                catys.push(init_ty)
+                                calvs.push(is_lvalue_expr(cu, d.init_expr))
+                                caxvs.push(is_xvalue_expr(cu, d.init_expr))
+                            }
+                        }
+                        if try_ctor {
+                            var ccands List[(Int, Int)] = []
+                            var k = 0
+                            while k < len(rec.ctor_ids) {
+                                ccands.push((rec.ctor_ids[k], 0))
+                                k += 1
+                            }
+                            let (cfid, _) = resolve_overload(cu, ccands, catys, calvs, caxvs, false)
+                            if cfid >= 0 {
+                                if cu.funcs[cfid].is_deleted {
+                                    cu.diags.error(
+                                        "E_CXX_DELETED_FN",
+                                        s.file,
+                                        s.line,
+                                        s.col,
+                                        f"call to deleted constructor of `{rec.name}`",
+                                    )
+                                }
+                                cu.stmt_var_ctor.set(f"{stmt_id}:{di}", cfid)
+                            }
+                        }
+                    }
+                }
+
                 var has_cv = false
                 var cv = 0
                 if (d.is_const || d.is_constexpr) && d.init_expr >= 0 {
@@ -127,6 +226,131 @@ pure fn check_stmt(inout cu CheckedUnit, inout ctx CheckCtx, stmt_id Int) {
                     },
                 )
                 di += 1
+            }
+        }
+        front.StmtKind.IfConstexpr => {
+            let taken = match eval_const_int(cu, s.expr_a, ctx_local_consts(ctx)) {
+                Some(v) => if v != 0 { 1 } else { 0 }
+                None => 0
+            }
+            cu.if_constexpr_taken.set(stmt_id, taken)
+            if taken != 0 {
+                check_stmt(cu, ctx, s.stmt_a)
+            } else if s.stmt_b >= 0 {
+                check_stmt(cu, ctx, s.stmt_b)
+            }
+        }
+        front.StmtKind.RangeFor => {
+            ctx_push(ctx)
+            let range_ty = cu.strip_ref(check_expr(cu, ctx, s.expr_a))
+            let rt = cu.type_of(range_ty)
+            var elem_ty = cu.ty_int
+            var begin_fid = -1
+            var end_fid = -1
+            if rt.kind == SemaTypeKind.Array && rt.inner >= 0 {
+                elem_ty = rt.inner
+            } else if rt.rec_id >= 0 {
+                let bcands = collect_method_candidates(cu, rt.rec_id, "begin")
+                let ecands = collect_method_candidates(cu, rt.rec_id, "end")
+                let (bf, _) = resolve_overload(cu, bcands, [], [], [], rt.is_const)
+                let (ef, _) = resolve_overload(cu, ecands, [], [], [], rt.is_const)
+                begin_fid = bf
+                end_fid = ef
+                if bf >= 0 {
+                    let b_ret = cu.type_of(cu.funcs[bf].ret_type)
+                    if b_ret.kind == SemaTypeKind.Ptr && b_ret.inner >= 0 {
+                        elem_ty = b_ret.inner
+                    }
+                }
+            }
+            cu.range_for_elem_ty.set(stmt_id, elem_ty)
+            cu.range_for_begin_fn.set(stmt_id, begin_fid)
+            cu.range_for_end_fn.set(stmt_id, end_fid)
+
+            if len(s.decls) > 0 {
+                let lv = s.decls[0]
+                var vty = resolve_ast_type(cu, lv.type_id)
+                if lv.type_id >= 0 && lv.type_id < len(cu.unit.types) {
+                    let lat = cu.unit.types[lv.type_id]
+                    if lat.kind == front.AstTypeKind.Auto {
+                        vty = elem_ty
+                    } else if (lat.kind == front.AstTypeKind.Ref || lat.kind == front.AstTypeKind.RValueRef)
+                        && lat.inner >= 0 && lat.inner < len(cu.unit.types)
+                        && cu.unit.types[lat.inner].kind == front.AstTypeKind.Auto
+                    {
+                        vty = cu.make_ref(elem_ty, false)
+                    }
+                }
+                cu.local_var_types.set(f"{stmt_id}:0", vty)
+                ctx_define(
+                    ctx,
+                    lv.name,
+                    LocalVarInfo {
+                        type_id = vty,
+                        is_const = lv.is_const,
+                        has_cval = false,
+                        cval = 0,
+                        used = true,
+                        name = lv.name,
+                        file = s.file,
+                        line = s.line,
+                        col = s.col,
+                    },
+                )
+            }
+            check_stmt(cu, ctx, s.stmt_a)
+            ctx_pop(ctx, cu)
+        }
+        front.StmtKind.StructBind => {
+            let init_ty = cu.strip_ref(check_expr(cu, ctx, s.expr_a))
+            let it = cu.type_of(init_ty)
+            var btys List[Int] = []
+            var boffs List[Int] = []
+            if it.kind == SemaTypeKind.Array && it.inner >= 0 {
+                let esz = cu.type_of(it.inner).size
+                var bi = 0
+                while bi < len(s.bind_names) {
+                    btys.push(it.inner)
+                    boffs.push(bi * esz)
+                    bi += 1
+                }
+            } else if it.rec_id >= 0 && it.rec_id < len(cu.records) {
+                let rec = cu.records[it.rec_id]
+                var fi = 0
+                while fi < len(rec.fields) && len(btys) < len(s.bind_names) {
+                    let fl = rec.fields[fi]
+                    if fl.name != "__vptr" && !fl.name.is_empty() {
+                        btys.push(fl.type_id)
+                        boffs.push(fl.byte_offset)
+                    }
+                    fi += 1
+                }
+            }
+            while len(btys) < len(s.bind_names) {
+                btys.push(cu.ty_int)
+                boffs.push(0)
+            }
+            cu.struct_bind_tys.set(stmt_id, btys)
+            cu.struct_bind_offs.set(stmt_id, boffs)
+            var bi = 0
+            while bi < len(s.bind_names) {
+                let bty = if s.is_ref_bind { cu.make_ref(btys[bi], false) } else { btys[bi] }
+                ctx_define(
+                    ctx,
+                    s.bind_names[bi],
+                    LocalVarInfo {
+                        type_id = bty,
+                        is_const = s.is_const_bind,
+                        has_cval = false,
+                        cval = 0,
+                        used = true,
+                        name = s.bind_names[bi],
+                        file = s.file,
+                        line = s.line,
+                        col = s.col,
+                    },
+                )
+                bi += 1
             }
         }
         front.StmtKind.If => {
@@ -157,7 +381,10 @@ pure fn check_stmt(inout cu CheckedUnit, inout ctx CheckCtx, stmt_id Int) {
         }
         front.StmtKind.Return => {
             if s.expr_a >= 0 {
-                discard check_expr(cu, ctx, s.expr_a)
+                let rty = check_expr(cu, ctx, s.expr_a)
+                if ctx.deduced_ret_ty < 0 {
+                    ctx.deduced_ret_ty = cu.strip_ref(rty)
+                }
             }
         }
         front.StmtKind.StaticAssert => {
@@ -180,8 +407,38 @@ pure fn check_stmt(inout cu CheckedUnit, inout ctx CheckCtx, stmt_id Int) {
             }
         }
         front.StmtKind.TryCatch => {
+            cu.uses_exceptions = true
             check_stmt(cu, ctx, s.stmt_a)
-            if s.stmt_b >= 0 {
+            if len(s.catches) > 0 {
+                var ci = 0
+                while ci < len(s.catches) {
+                    let cc = s.catches[ci]
+                    ctx_push(ctx)
+                    if !cc.is_catch_all && !cc.var_name.is_empty() {
+                        let cty = if cc.type_id >= 0 { resolve_ast_type(cu, cc.type_id) } else { cu.ty_int }
+                        ctx_define(
+                            ctx,
+                            cc.var_name,
+                            LocalVarInfo {
+                                type_id = cty,
+                                is_const = false,
+                                has_cval = false,
+                                cval = 0,
+                                used = true,
+                                name = cc.var_name,
+                                file = s.file,
+                                line = s.line,
+                                col = s.col,
+                            },
+                        )
+                    }
+                    if cc.body_stmt >= 0 {
+                        check_stmt(cu, ctx, cc.body_stmt)
+                    }
+                    ctx_pop(ctx, cu)
+                    ci += 1
+                }
+            } else if s.stmt_b >= 0 {
                 ctx_push(ctx)
                 if !s.label_name.is_empty() {
                     let cty = if s.catch_type_id >= 0 { resolve_ast_type(cu, s.catch_type_id) } else { cu.ty_int }

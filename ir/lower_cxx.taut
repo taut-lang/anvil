@@ -1,0 +1,1082 @@
+// ir/lower_cxx.taut — C++98–C++17 IR Lowering (Ctors/Dtors, Thunks, `new`/`delete`, Lambdas, Range-For, Structured Bindings, Virtual/Operator Calls)
+
+import std.collections
+import layout
+import front
+import sema
+
+// =========================================================================
+// 1. Constructor Prologue, Destructor Epilogue & `this`-Adjustment Thunks
+// =========================================================================
+/// Resolves and lowers a call to constructor `ctor_fid` on object address `obj_addr` with `arg_exprs`.
+pub pure fn lower_call_ctor(
+    inout lc LowerCtx,
+    obj_addr Int,
+    ctor_fid Int,
+    arg_exprs List[Int]
+) {
+    if ctor_fid < 0 || ctor_fid >= len(lc.cu.funcs) { return }
+    let cf = lc.cu.funcs[ctor_fid]
+    let cabi = lc.fn_abis[ctor_fid]
+    var cargs List[Int] = [obj_addr]
+    var catys List[IrTy] = [IrTy.Ptr]
+
+    let n_user_params = len(cf.param_types) - 1
+    var ai = 0
+    while ai < n_user_params {
+        let pty = cf.param_types[ai + 1]
+        let pa = cabi.param_abis[ai + 1]
+        let expr_id = if ai < len(arg_exprs) {
+            arg_exprs[ai]
+        } else if ai < len(cf.param_defaults) {
+            cf.param_defaults[ai]
+        } else {
+            -1
+        }
+        if expr_id >= 0 {
+            lower_pass_single_arg(lc, expr_id, pty, pa, cargs, catys)
+        } else {
+            cargs.push(lc_const_i64(lc, 0))
+            catys.push(IrTy.I64)
+        }
+        ai += 1
+    }
+    discard emit_call_or_invoke(lc, cf.mangled_name, cargs, catys, [], false, cf.is_noexcept)
+}
+
+/// Helper to pass a single C++ argument (handling `T&`/`T&&` references, derived->base ptr adj, aggregates, scalars).
+pub pure fn lower_pass_single_arg(
+    inout lc LowerCtx,
+    arg_expr Int,
+    param_ty Int,
+    pa layout.ClassifiedValue,
+    inout cargs List[Int],
+    inout catys List[IrTy]
+) {
+    let pt = lc.cu.type_of(param_ty)
+    // Reference parameter `T&`, `const T&`, `T&&`: pass address of lvalue (or temp slot for prvalue)!
+    if pt.kind == sema.SemaTypeKind.Ref || pt.kind == sema.SemaTypeKind.RValueRef {
+        let inner_ty = pt.inner
+        let inner_t = lc.cu.type_of(inner_ty)
+        let arg_raw_ty = lc.cu.strip_ref(lc.cu.expr_types[arg_expr])
+        let arg_t = lc.cu.type_of(arg_raw_ty)
+        var ref_addr = if sema.is_xvalue_expr(lc.cu, arg_expr) {
+            let (av, _) = lower_expr(lc, arg_expr)
+            av
+        } else if sema.is_lvalue_expr(lc.cu, arg_expr) {
+            lower_lval_addr(lc, arg_expr)
+        } else if lc.cu.is_aggregate(arg_raw_ty) {
+            let (av, _) = lower_expr(lc, arg_expr)
+            av
+        } else {
+            let (av, aty) = lower_expr(lc, arg_expr)
+            let sz = if inner_t.size > 0 { inner_t.size } else { 8 }
+            let al = if inner_t.align > 0 { inner_t.align } else { 8 }
+            let tmp = lc_alloca(lc, sz, al)
+            lc_store_ty(lc, tmp, av, aty, inner_ty)
+            tmp
+        }
+        // Derived& -> Base& pointer offset adjustment!
+        if inner_t.rec_id >= 0 && arg_t.rec_id >= 0 && inner_t.rec_id != arg_t.rec_id {
+            let (ok, boff) = sema.is_derived_from(lc.cu, arg_t.rec_id, inner_t.rec_id)
+            if ok && boff != 0 {
+                ref_addr = lc_ptr_add_imm(lc, ref_addr, boff)
+            }
+        }
+        cargs.push(ref_addr)
+        catys.push(IrTy.Ptr)
+        return
+    }
+
+    let (av, aty) = lower_expr(lc, arg_expr)
+    let raw_aty = lc.cu.strip_ref(aty)
+    let at = lc.cu.type_of(raw_aty)
+
+    // Captureless lambda -> function pointer decay!
+    if pt.kind == sema.SemaTypeKind.Ptr && lc.cu.type_of(pt.inner).kind == sema.SemaTypeKind.Func
+        && at.rec_id >= 0 && at.rec_id < len(lc.cu.records) && lc.cu.records[at.rec_id].lambda_fn_ptr_fid >= 0
+    {
+        let fp_fid = lc.cu.records[at.rec_id].lambda_fn_ptr_fid
+        let fpsym = lc.cu.funcs[fp_fid].mangled_name
+        cargs.push(lc_sym_addr(lc, fpsym))
+        catys.push(IrTy.Ptr)
+        return
+    }
+
+    // Derived* -> Base* pointer offset adjustment!
+    var adj_av = av
+    if pt.kind == sema.SemaTypeKind.Ptr && at.kind == sema.SemaTypeKind.Ptr {
+        let p_in = lc.cu.type_of(pt.inner)
+        let a_in = lc.cu.type_of(at.inner)
+        if p_in.rec_id >= 0 && a_in.rec_id >= 0 && p_in.rec_id != a_in.rec_id {
+            let (ok, boff) = sema.is_derived_from(lc.cu, a_in.rec_id, p_in.rec_id)
+            if ok && boff != 0 {
+                adj_av = adjust_nullable_ptr(lc, av, boff)
+            }
+        }
+    }
+
+    if pa.class == layout.AbiClass.Indirect {
+        let sz = if pt.size > 0 { pt.size } else { 8 }
+        let al = if pt.align > 0 { pt.align } else { 8 }
+        let copy = lc_alloca(lc, sz, al)
+        var mc = make_ir_inst(0, IrOp.Memcpy, IrTy.Void)
+        mc.a0 = copy; mc.a1 = adj_av; mc.int_val = sz
+        discard lc_emit(lc, mc)
+        cargs.push(copy)
+        catys.push(IrTy.Ptr)
+    } else if pa.class == layout.AbiClass.DirectPairInt {
+        var ld0 = make_ir_inst(0, IrOp.Load, IrTy.I64)
+        ld0.a0 = adj_av; ld0.aux = 8
+        cargs.push(lc_emit(lc, ld0)); catys.push(IrTy.I64)
+        let p1 = lc_ptr_add_imm(lc, adj_av, 8)
+        var ld1 = make_ir_inst(0, IrOp.Load, IrTy.I64)
+        ld1.a0 = p1; ld1.aux = 8
+        cargs.push(lc_emit(lc, ld1)); catys.push(IrTy.I64)
+    } else if pa.class == layout.AbiClass.DirectHfa {
+        let lb = pa.lane_bytes
+        var k = 0
+        while k < pa.reg_slots {
+            let pk = lc_ptr_add_imm(lc, adj_av, k * lb)
+            var ld = make_ir_inst(0, IrOp.Load, if lb == 4 { IrTy.F32 } else { IrTy.F64 })
+            ld.a0 = pk; ld.aux = lb
+            cargs.push(lc_emit(lc, ld))
+            catys.push(if lb == 4 { IrTy.F32 } else { IrTy.F64 })
+            k += 1
+        }
+    } else if pa.class == layout.AbiClass.DirectFp {
+        let cv = lower_coerce(lc, adj_av, raw_aty, param_ty)
+        if pa.lane_bytes == 4 {
+            var tr = make_ir_inst(0, IrOp.Ftrunc, IrTy.F32)
+            tr.a0 = cv
+            cargs.push(lc_emit(lc, tr)); catys.push(IrTy.F32)
+        } else {
+            cargs.push(cv); catys.push(IrTy.F64)
+        }
+    } else if pa.class == layout.AbiClass.DirectInt {
+        if lc.cu.is_aggregate(param_ty) {
+            let sz = pt.size
+            let lw = if sz == 1 || sz == 2 || sz == 4 || sz == 8 { sz } else { 8 }
+            var ld = make_ir_inst(0, IrOp.Load, IrTy.I64)
+            ld.a0 = adj_av; ld.aux = lw; ld.int_val = 0
+            cargs.push(lc_emit(lc, ld)); catys.push(IrTy.I64)
+        } else {
+            cargs.push(lower_coerce(lc, adj_av, raw_aty, param_ty))
+            catys.push(scalar_ir_ty(lc.cu, param_ty))
+        }
+    }
+}
+
+/// Adjusts a pointer `p` by `off` bytes only if `p != nullptr` (preserves `nullptr` across base casts!).
+pub pure fn adjust_nullable_ptr(inout lc LowerCtx, p Int, off Int) Int {
+    if off == 0 { return p }
+    let res_slot = lc_alloca(lc, 8, 8)
+    let z = lc_const_i64(lc, 0)
+    var st0 = make_ir_inst(0, IrOp.Store, IrTy.Void)
+    st0.a0 = res_slot; st0.a1 = z; st0.aux = 8
+    discard lc_emit(lc, st0)
+
+    var ne = make_ir_inst(0, IrOp.CmpNe, IrTy.I64)
+    ne.a0 = p; ne.a1 = z
+    let non_null = lc_emit(lc, ne)
+    let adj_bb = lc.cur_f.add_block()
+    let done_bb = lc.cur_f.add_block()
+    lc_br(lc, non_null, adj_bb, done_bb)
+
+    lc.cur_bb = adj_bb
+    let adj = lc_ptr_add_imm(lc, p, off)
+    var st1 = make_ir_inst(0, IrOp.Store, IrTy.Void)
+    st1.a0 = res_slot; st1.a1 = adj; st1.aux = 8
+    discard lc_emit(lc, st1)
+    lc_jmp(lc, done_bb)
+
+    lc.cur_bb = done_bb
+    var ld = make_ir_inst(0, IrOp.Load, IrTy.I64)
+    ld.a0 = res_slot; ld.aux = 8
+    lc_emit(lc, ld)
+}
+
+/// Emits C++ constructor prologue: delegating ctor OR (base ctors -> vptr stores -> member initializers)!
+pub pure fn lower_cxx_ctor_prologue(inout lc LowerCtx, sf sema.SemaFunc) {
+    let rid = sf.owner_rec_id
+    if rid < 0 || rid >= len(lc.cu.records) { return }
+    let rec = lc.cu.records[rid]
+    let this_ptr = match lc_lookup_local(lc, "this") {
+        Some(ts) => lc_load_ty(lc, ts.addr_val, ts.type_id)
+        None => { return }
+    }
+    let psz = lc.cu.opts.target.ptr_size
+
+    // 1. Check delegating constructor (`Cls(a) : Cls(a, 0) {}`)
+    if len(sf.member_inits) == 1 && sf.member_inits[0].name == rec.name {
+        let dinit = sf.member_inits[0]
+        var catys List[Int] = []
+        var calvs List[Bool] = []
+        var caxvs List[Bool] = []
+        var k = 0
+        while k < len(dinit.args) {
+            catys.push(lc.cu.expr_types[dinit.args[k]])
+            calvs.push(sema.is_lvalue_expr(lc.cu, dinit.args[k]))
+            caxvs.push(sema.is_xvalue_expr(lc.cu, dinit.args[k]))
+            k += 1
+        }
+        var ccands List[(Int, Int)] = []
+        k = 0
+        while k < len(rec.ctor_ids) {
+            ccands.push((rec.ctor_ids[k], 0))
+            k += 1
+        }
+        let (target_cfid, _) = sema.resolve_overload(lc.cu, ccands, catys, calvs, caxvs, false)
+        if target_cfid >= 0 {
+            lower_call_ctor(lc, this_ptr, target_cfid, dinit.args)
+        }
+        return
+    }
+
+    // 2. Construct direct base subobjects in declaration order
+    var bi = 0
+    while bi < len(rec.bases) {
+        let b = rec.bases[bi]
+        if b.base_rec_id >= 0 && b.base_rec_id < len(lc.cu.records) {
+            let brec = lc.cu.records[b.base_rec_id]
+            let b_addr = lc_ptr_add_imm(lc, this_ptr, b.byte_offset)
+            var b_args List[Int] = []
+            var mi = 0
+            while mi < len(sf.member_inits) {
+                if sf.member_inits[mi].name == brec.name {
+                    b_args = sf.member_inits[mi].args
+                    break
+                }
+                mi += 1
+            }
+            if len(brec.ctor_ids) > 0 {
+                var catys List[Int] = []
+                var calvs List[Bool] = []
+                var caxvs List[Bool] = []
+                var k = 0
+                while k < len(b_args) {
+                    catys.push(lc.cu.expr_types[b_args[k]])
+                    calvs.push(sema.is_lvalue_expr(lc.cu, b_args[k]))
+                    caxvs.push(sema.is_xvalue_expr(lc.cu, b_args[k]))
+                    k += 1
+                }
+                var ccands List[(Int, Int)] = []
+                k = 0
+                while k < len(brec.ctor_ids) {
+                    ccands.push((brec.ctor_ids[k], 0))
+                    k += 1
+                }
+                let (bfid, _) = sema.resolve_overload(lc.cu, ccands, catys, calvs, caxvs, false)
+                if bfid >= 0 {
+                    lower_call_ctor(lc, b_addr, bfid, b_args)
+                }
+            }
+        }
+        bi += 1
+    }
+
+    // 3. Install primary & secondary Itanium vptrs (`&_ZTV<rec> + (word_off + 2) * ptr_size`)!
+    if rec.is_polymorphic && !rec.vtable_sym.is_empty() {
+        let vt_base = lc_sym_addr(lc, rec.vtable_sym)
+        let prim_vptr = lc_ptr_add_imm(lc, vt_base, 2 * psz)
+        var st0 = make_ir_inst(0, IrOp.Store, IrTy.Void)
+        st0.a0 = this_ptr; st0.a1 = prim_vptr; st0.aux = psz
+        discard lc_emit(lc, st0)
+
+        var svi = 0
+        while svi < len(rec.vtable_plan.secondary_tables) {
+            let sv = rec.vtable_plan.secondary_tables[svi]
+            let sec_vptr = lc_ptr_add_imm(lc, vt_base, (sv.vtable_word_off + 2) * psz)
+            let sec_slot = lc_ptr_add_imm(lc, this_ptr, sv.base_offset)
+            var sts = make_ir_inst(0, IrOp.Store, IrTy.Void)
+            sts.a0 = sec_slot; sts.a1 = sec_vptr; sts.aux = psz
+            discard lc_emit(lc, sts)
+            svi += 1
+        }
+    }
+
+    // 4. Initialize own non-static fields (explicit member_init -> in-class default init -> field default ctor)
+    var fi = 0
+    while fi < len(rec.fields) {
+        let fl = rec.fields[fi]
+        if fl.owner_rec_id != rid || fl.name == "__vptr" || fl.name.is_empty() {
+            fi += 1
+            continue
+        }
+        let f_addr = lc_ptr_add_imm(lc, this_ptr, fl.byte_offset)
+        var found_mi = -1
+        var mi = 0
+        while mi < len(sf.member_inits) {
+            if sf.member_inits[mi].name == fl.name {
+                found_mi = mi
+                break
+            }
+            mi += 1
+        }
+        let ft = lc.cu.type_of(fl.type_id)
+        if found_mi >= 0 {
+            let m_args = sf.member_inits[found_mi].args
+            if (ft.kind == sema.SemaTypeKind.Ref || ft.kind == sema.SemaTypeKind.RValueRef) && len(m_args) > 0 {
+                let r_addr = lower_lval_addr(lc, m_args[0])
+                var sr = make_ir_inst(0, IrOp.Store, IrTy.Void)
+                sr.a0 = f_addr; sr.a1 = r_addr; sr.aux = psz
+                discard lc_emit(lc, sr)
+            } else if ft.rec_id >= 0 && ft.rec_id < len(lc.cu.records) && len(lc.cu.records[ft.rec_id].ctor_ids) > 0 {
+                let frec = lc.cu.records[ft.rec_id]
+                var catys List[Int] = []
+                var calvs List[Bool] = []
+                var caxvs List[Bool] = []
+                var k = 0
+                while k < len(m_args) {
+                    catys.push(lc.cu.expr_types[m_args[k]])
+                    calvs.push(sema.is_lvalue_expr(lc.cu, m_args[k]))
+                    caxvs.push(sema.is_xvalue_expr(lc.cu, m_args[k]))
+                    k += 1
+                }
+                var ccands List[(Int, Int)] = []
+                k = 0
+                while k < len(frec.ctor_ids) {
+                    ccands.push((frec.ctor_ids[k], 0))
+                    k += 1
+                }
+                let (ffid, _) = sema.resolve_overload(lc.cu, ccands, catys, calvs, caxvs, false)
+                if ffid >= 0 {
+                    lower_call_ctor(lc, f_addr, ffid, m_args)
+                } else if len(m_args) == 1 {
+                    let (v, vt) = lower_expr(lc, m_args[0])
+                    lc_store_ty(lc, f_addr, v, vt, fl.type_id)
+                }
+            } else if len(m_args) > 0 {
+                let (v, vt) = lower_expr(lc, m_args[0])
+                lc_store_ty(lc, f_addr, v, vt, fl.type_id)
+            }
+        } else if fl.init_expr >= 0 {
+            lower_local_init(lc, f_addr, fl.type_id, fl.init_expr)
+        } else if ft.rec_id >= 0 && ft.rec_id < len(lc.cu.records) && len(lc.cu.records[ft.rec_id].ctor_ids) > 0 {
+            let frec = lc.cu.records[ft.rec_id]
+            var ccands List[(Int, Int)] = []
+            var k = 0
+            while k < len(frec.ctor_ids) {
+                ccands.push((frec.ctor_ids[k], 0))
+                k += 1
+            }
+            let (ffid, _) = sema.resolve_overload(lc.cu, ccands, [], [], [], false)
+            if ffid >= 0 {
+                lower_call_ctor(lc, f_addr, ffid, [])
+            }
+        }
+        fi += 1
+    }
+}
+
+/// Emits C++ destructor epilogue: own class fields in reverse order -> base subobjects in reverse order!
+pub pure fn lower_cxx_dtor_epilogue(inout lc LowerCtx, sf sema.SemaFunc) {
+    let rid = sf.owner_rec_id
+    if rid < 0 || rid >= len(lc.cu.records) { return }
+    let rec = lc.cu.records[rid]
+    let this_ptr = match lc_lookup_local(lc, "this") {
+        Some(ts) => lc_load_ty(lc, ts.addr_val, ts.type_id)
+        None => { return }
+    }
+
+    // 1. Destroy own class fields in REVERSE declaration order
+    var fi = len(rec.fields) - 1
+    while fi >= 0 {
+        let fl = rec.fields[fi]
+        if fl.owner_rec_id == rid && fl.name != "__vptr" {
+            let ft = lc.cu.type_of(fl.type_id)
+            if ft.rec_id >= 0 && ft.rec_id < len(lc.cu.records) && lc.cu.records[ft.rec_id].dtor_fn_id >= 0 {
+                let df = lc.cu.funcs[lc.cu.records[ft.rec_id].dtor_fn_id]
+                let f_addr = lc_ptr_add_imm(lc, this_ptr, fl.byte_offset)
+                var dc = make_ir_inst(0, IrOp.Call, IrTy.Void)
+                dc.sym_name = df.mangled_name
+                dc.args = [f_addr]
+                dc.arg_tys = [IrTy.Ptr]
+                discard lc_emit(lc, dc)
+            }
+        }
+        fi -= 1
+    }
+
+    // 2. Destroy direct bases in REVERSE declaration order
+    var bi = len(rec.bases) - 1
+    while bi >= 0 {
+        let b = rec.bases[bi]
+        if b.base_rec_id >= 0 && b.base_rec_id < len(lc.cu.records) && lc.cu.records[b.base_rec_id].dtor_fn_id >= 0 {
+            let df = lc.cu.funcs[lc.cu.records[b.base_rec_id].dtor_fn_id]
+            let b_addr = lc_ptr_add_imm(lc, this_ptr, b.byte_offset)
+            var dc = make_ir_inst(0, IrOp.Call, IrTy.Void)
+            dc.sym_name = df.mangled_name
+            dc.args = [b_addr]
+            dc.arg_tys = [IrTy.Ptr]
+            discard lc_emit(lc, dc)
+        }
+        bi -= 1
+    }
+}
+
+/// Lowers a multiple-inheritance non-virtual `this`-adjusting thunk (`_ZThn<off>_...`).
+pub pure fn lower_cxx_thunk_func(inout lc LowerCtx, sf sema.SemaFunc, fabi FnSigAbi) IrFunc {
+    let tf = lc.cu.funcs[sf.thunk_target_id]
+    var f = IrFunc.new_def(sf.mangled_name, fabi.param_tys, fabi.ret_tys)
+    f.is_local = false
+    var args List[Int] = []
+    var pi = 0
+    while pi < len(fabi.param_tys) {
+        let pt = fabi.param_tys[pi]
+        let rty = if pt == IrTy.F64 { IrTy.F64 } else if pt == IrTy.F32 { IrTy.F32 } else { IrTy.I64 }
+        var p = make_ir_inst(0, IrOp.Param, rty)
+        p.int_val = pi
+        let pid = f.emit_in(0, p)
+        if (pi == 0 && !fabi.has_sret) || (pi == 1 && fabi.has_sret) {
+            var pa = make_ir_inst(0, IrOp.PtrAddImm, IrTy.I64)
+            pa.a0 = pid; pa.int_val = sf.thunk_this_adj
+            args.push(f.emit_in(0, pa))
+        } else {
+            args.push(pid)
+        }
+        pi += 1
+    }
+    let res_ty = if len(fabi.ret_tys) == 0 {
+        IrTy.Void
+    } else if fabi.ret_tys[0] == IrTy.F64 {
+        IrTy.F64
+    } else if fabi.ret_tys[0] == IrTy.F32 {
+        IrTy.F32
+    } else {
+        IrTy.I64
+    }
+    var ci = make_ir_inst(0, IrOp.Call, res_ty)
+    ci.sym_name = tf.mangled_name
+    ci.args = args
+    ci.arg_tys = fabi.param_tys
+    ci.ret_tys = fabi.ret_tys
+    ci.aux = if lc.cu.type_of(tf.ret_type).is_signed { 1 } else { 0 }
+    let cid = f.emit_in(0, ci)
+
+    var ret_i = make_ir_inst(0, IrOp.Ret, IrTy.Void)
+    if len(fabi.ret_tys) == 1 {
+        ret_i.args = [cid]
+    } else if len(fabi.ret_tys) > 1 {
+        var rargs List[Int] = []
+        var rk = 0
+        while rk < len(fabi.ret_tys) {
+            var rv = make_ir_inst(0, IrOp.RetVal, fabi.ret_tys[rk])
+            rv.a0 = cid; rv.int_val = rk
+            rargs.push(f.emit_in(0, rv))
+            rk += 1
+        }
+        ret_i.args = rargs
+    }
+    discard f.emit_in(0, ret_i)
+    f
+}
+
+// =========================================================================
+// 3. `new` / `new[]` / Placement `new` / `delete` / `delete[]`
+// =========================================================================
+pub pure fn lower_cxx_new(inout lc LowerCtx, expr_id Int) (Int, Int) {
+    let e = lc.cu.unit.exprs[expr_id]
+    let res_ty = lc.cu.expr_types[expr_id]
+    let elem_ty = lc.cu.type_of(res_ty).inner
+    let et = lc.cu.type_of(elem_ty)
+    let esz = if et.size > 0 { et.size } else { 1 }
+    let ctor_fid = lc.cu.expr_new_ctor.get(expr_id).unwrap_or(-1)
+    let has_dtor = et.rec_id >= 0 && et.rec_id < len(lc.cu.records) && lc.cu.records[et.rec_id].dtor_fn_id >= 0
+
+    // Placement new: `new (buf) T(args)`
+    if e.b >= 0 {
+        let (ptr, _) = lower_expr(lc, e.b)
+        if ctor_fid >= 0 {
+            lower_call_ctor(lc, ptr, ctor_fid, e.args)
+        } else if len(e.args) == 1 {
+            let (v, vt) = lower_expr(lc, e.args[0])
+            lc_store_ty(lc, ptr, v, vt, elem_ty)
+        }
+        return (ptr, res_ty)
+    }
+
+    ensure_eh_extern(lc, "malloc", [IrTy.I64], [IrTy.Ptr])
+
+    if e.is_array_op {
+        let (n_raw, n_ty) = lower_expr(lc, e.a)
+        let n_val = lower_coerce(lc, n_raw, n_ty, lc.cu.ty_llong)
+        let esz_v = lc_const_i64(lc, esz)
+        var mul = make_ir_inst(0, IrOp.Mul, IrTy.I64)
+        mul.a0 = n_val; mul.a1 = esz_v
+        let data_bytes = lc_emit(lc, mul)
+        let need_cookie = has_dtor
+        let alloc_bytes = if need_cookie {
+            lc_ptr_add_imm(lc, data_bytes, 8)
+        } else {
+            data_bytes
+        }
+        var mc = make_ir_inst(0, IrOp.Call, IrTy.I64)
+        mc.sym_name = "malloc"
+        mc.args = [alloc_bytes]
+        mc.arg_tys = [IrTy.I64]
+        mc.ret_tys = [IrTy.Ptr]
+        let raw_ptr = lc_emit(lc, mc)
+        let base_ptr = if need_cookie {
+            var st_n = make_ir_inst(0, IrOp.Store, IrTy.Void)
+            st_n.a0 = raw_ptr; st_n.a1 = n_val; st_n.aux = 8
+            discard lc_emit(lc, st_n)
+            lc_ptr_add_imm(lc, raw_ptr, 8)
+        } else {
+            raw_ptr
+        }
+        if ctor_fid >= 0 {
+            // Run default constructor on elements `0..n_val-1`
+            let idx_slot = lc_alloca(lc, 8, 8)
+            var s0 = make_ir_inst(0, IrOp.Store, IrTy.Void)
+            s0.a0 = idx_slot; s0.a1 = lc_const_i64(lc, 0); s0.aux = 8
+            discard lc_emit(lc, s0)
+            let cond_bb = lc.cur_f.add_block()
+            let body_bb = lc.cur_f.add_block()
+            let done_bb = lc.cur_f.add_block()
+            lc_jmp(lc, cond_bb)
+
+            lc.cur_bb = cond_bb
+            var ldi = make_ir_inst(0, IrOp.Load, IrTy.I64); ldi.a0 = idx_slot; ldi.aux = 8
+            let iv = lc_emit(lc, ldi)
+            var cmp = make_ir_inst(0, IrOp.CmpSlt, IrTy.I64); cmp.a0 = iv; cmp.a1 = n_val
+            lc_br(lc, lc_emit(lc, cmp), body_bb, done_bb)
+
+            lc.cur_bb = body_bb
+            var mo = make_ir_inst(0, IrOp.Mul, IrTy.I64); mo.a0 = iv; mo.a1 = esz_v
+            var pa = make_ir_inst(0, IrOp.PtrAdd, IrTy.I64); pa.a0 = base_ptr; pa.a1 = lc_emit(lc, mo)
+            lower_call_ctor(lc, lc_emit(lc, pa), ctor_fid, [])
+            let next_i = lc_ptr_add_imm(lc, iv, 1)
+            var s1 = make_ir_inst(0, IrOp.Store, IrTy.Void)
+            s1.a0 = idx_slot; s1.a1 = next_i; s1.aux = 8
+            discard lc_emit(lc, s1)
+            lc_jmp(lc, cond_bb)
+
+            lc.cur_bb = done_bb
+        }
+        return (base_ptr, res_ty)
+    }
+
+    // Single `new T(args)`
+    var mc = make_ir_inst(0, IrOp.Call, IrTy.I64)
+    mc.sym_name = "malloc"
+    mc.args = [lc_const_i64(lc, esz)]
+    mc.arg_tys = [IrTy.I64]
+    mc.ret_tys = [IrTy.Ptr]
+    let ptr = lc_emit(lc, mc)
+    if ctor_fid >= 0 {
+        lower_call_ctor(lc, ptr, ctor_fid, e.args)
+    } else if len(e.args) == 1 {
+        let (v, vt) = lower_expr(lc, e.args[0])
+        lc_store_ty(lc, ptr, v, vt, elem_ty)
+    } else if len(e.args) == 0 && lc.cu.is_aggregate(elem_ty) {
+        var ms = make_ir_inst(0, IrOp.Memset, IrTy.Void)
+        ms.a0 = ptr; ms.a1 = lc_const_i64(lc, 0); ms.int_val = esz
+        discard lc_emit(lc, ms)
+    }
+    (ptr, res_ty)
+}
+
+pub pure fn lower_cxx_delete(inout lc LowerCtx, expr_id Int) (Int, Int) {
+    let e = lc.cu.unit.exprs[expr_id]
+    let (ptr, pty) = lower_expr(lc, e.a)
+    let pt = lc.cu.type_of(lc.cu.strip_ref(pty))
+    let elem_ty = if pt.kind == sema.SemaTypeKind.Ptr && pt.inner >= 0 { pt.inner } else { lc.cu.ty_int }
+    let et = lc.cu.type_of(elem_ty)
+    let esz = if et.size > 0 { et.size } else { 1 }
+    let dtor_fid = lc.cu.expr_del_dtor.get(expr_id).unwrap_or(-1)
+    let psz = lc.cu.opts.target.ptr_size
+
+    ensure_eh_extern(lc, "free", [IrTy.Ptr], [])
+
+    let z = lc_const_i64(lc, 0)
+    var ne = make_ir_inst(0, IrOp.CmpNe, IrTy.I64); ne.a0 = ptr; ne.a1 = z
+    let del_bb = lc.cur_f.add_block()
+    let done_bb = lc.cur_f.add_block()
+    lc_br(lc, lc_emit(lc, ne), del_bb, done_bb)
+
+    lc.cur_bb = del_bb
+    if e.is_array_op && dtor_fid >= 0 {
+        // Read 8B count cookie at `ptr - 8`, destroy elements in reverse order, free `ptr - 8`!
+        let raw_ptr = lc_ptr_add_imm(lc, ptr, -8)
+        var ldn = make_ir_inst(0, IrOp.Load, IrTy.I64); ldn.a0 = raw_ptr; ldn.aux = 8
+        let n_val = lc_emit(lc, ldn)
+        let idx_slot = lc_alloca(lc, 8, 8)
+        var st_init = make_ir_inst(0, IrOp.Store, IrTy.Void)
+        st_init.a0 = idx_slot; st_init.a1 = lc_ptr_add_imm(lc, n_val, -1); st_init.aux = 8
+        discard lc_emit(lc, st_init)
+
+        let cond_bb = lc.cur_f.add_block()
+        let body_bb = lc.cur_f.add_block()
+        let free_bb = lc.cur_f.add_block()
+        lc_jmp(lc, cond_bb)
+
+        lc.cur_bb = cond_bb
+        var ldi = make_ir_inst(0, IrOp.Load, IrTy.I64); ldi.a0 = idx_slot; ldi.aux = 8
+        let iv = lc_emit(lc, ldi)
+        var cmp = make_ir_inst(0, IrOp.CmpSge, IrTy.I64); cmp.a0 = iv; cmp.a1 = lc_const_i64(lc, 0)
+        lc_br(lc, lc_emit(lc, cmp), body_bb, free_bb)
+
+        lc.cur_bb = body_bb
+        var mo = make_ir_inst(0, IrOp.Mul, IrTy.I64); mo.a0 = iv; mo.a1 = lc_const_i64(lc, esz)
+        var pa = make_ir_inst(0, IrOp.PtrAdd, IrTy.I64); pa.a0 = ptr; pa.a1 = lc_emit(lc, mo)
+        let df = lc.cu.funcs[dtor_fid]
+        var dc = make_ir_inst(0, IrOp.Call, IrTy.Void)
+        dc.sym_name = df.mangled_name; dc.args = [lc_emit(lc, pa)]; dc.arg_tys = [IrTy.Ptr]
+        discard lc_emit(lc, dc)
+        var st_dec = make_ir_inst(0, IrOp.Store, IrTy.Void)
+        st_dec.a0 = idx_slot; st_dec.a1 = lc_ptr_add_imm(lc, iv, -1); st_dec.aux = 8
+        discard lc_emit(lc, st_dec)
+        lc_jmp(lc, cond_bb)
+
+        lc.cur_bb = free_bb
+        var fc = make_ir_inst(0, IrOp.Call, IrTy.Void)
+        fc.sym_name = "free"; fc.args = [raw_ptr]; fc.arg_tys = [IrTy.Ptr]
+        discard lc_emit(lc, fc)
+    } else {
+        var free_ptr = ptr
+        if dtor_fid >= 0 {
+            let df = lc.cu.funcs[dtor_fid]
+            if df.is_virtual && df.vtable_slot >= 0 {
+                // Virtual destructor dispatch + adjust `free_ptr` by `offset-to-top` (`vptr[-2]`)!
+                var ldv = make_ir_inst(0, IrOp.Load, IrTy.I64); ldv.a0 = ptr; ldv.aux = psz
+                let vptr = lc_emit(lc, ldv)
+                var ldoff = make_ir_inst(0, IrOp.Load, IrTy.I64)
+                ldoff.a0 = lc_ptr_add_imm(lc, vptr, 0 - 2 * psz); ldoff.aux = psz; ldoff.int_val = 1
+                let ott = lc_emit(lc, ldoff)
+                var top_pa = make_ir_inst(0, IrOp.PtrAdd, IrTy.I64); top_pa.a0 = ptr; top_pa.a1 = ott
+                free_ptr = lc_emit(lc, top_pa)
+
+                var ldfn = make_ir_inst(0, IrOp.Load, IrTy.I64)
+                ldfn.a0 = lc_ptr_add_imm(lc, vptr, df.vtable_slot * psz); ldfn.aux = psz
+                let fn_ptr = lc_emit(lc, ldfn)
+                var dc = make_ir_inst(0, IrOp.CallIndirect, IrTy.Void)
+                dc.a0 = fn_ptr; dc.args = [ptr]; dc.arg_tys = [IrTy.Ptr]
+                discard lc_emit(lc, dc)
+            } else {
+                var dc = make_ir_inst(0, IrOp.Call, IrTy.Void)
+                dc.sym_name = df.mangled_name; dc.args = [ptr]; dc.arg_tys = [IrTy.Ptr]
+                discard lc_emit(lc, dc)
+            }
+        }
+        var fc = make_ir_inst(0, IrOp.Call, IrTy.Void)
+        fc.sym_name = "free"; fc.args = [free_ptr]; fc.arg_tys = [IrTy.Ptr]
+        discard lc_emit(lc, fc)
+    }
+    lc_jmp(lc, done_bb)
+    lc.cur_bb = done_bb
+    (lc_const_i64(lc, 0), lc.cu.ty_void)
+}
+
+// =========================================================================
+// 4. Lambdas, RTTI (`typeid`, `dynamic_cast`), Range-For & Structured Bindings
+// =========================================================================
+pub pure fn lower_cxx_lambda(inout lc LowerCtx, expr_id Int) (Int, Int) {
+    let res_ty = lc.cu.expr_types[expr_id]
+    match lc.cu.lambda_infos.get(expr_id) {
+        Some(linfo) => {
+            let rec = lc.cu.records[linfo.rec_id]
+            let sz = if rec.size > 0 { rec.size } else { 8 }
+            let al = if rec.align > 0 { rec.align } else { 8 }
+            let slot = lc_alloca(lc, sz, al)
+            let psz = lc.cu.opts.target.ptr_size
+            var ci = 0
+            while ci < len(linfo.captures) {
+                let cap = linfo.captures[ci]
+                match lc.cu.find_field(linfo.rec_id, cap.name) {
+                    Some(fl) => {
+                        let dst = lc_ptr_add_imm(lc, slot, fl.byte_offset)
+                        match lc_lookup_local(lc, cap.name) {
+                            Some(sl) => {
+                                let var_addr = if sl.is_static {
+                                    lc_sym_addr(lc, sl.sym_name)
+                                } else if lc.cu.is_ref(sl.type_id) {
+                                    lc_load_ty(lc, sl.addr_val, lc.cu.ty_void_ptr)
+                                } else {
+                                    sl.addr_val
+                                }
+                                if cap.by_ref {
+                                    var sr = make_ir_inst(0, IrOp.Store, IrTy.Void)
+                                    sr.a0 = dst; sr.a1 = var_addr; sr.aux = psz
+                                    discard lc_emit(lc, sr)
+                                } else {
+                                    let val_ty = lc.cu.strip_ref(sl.type_id)
+                                    if lc.cu.is_aggregate(val_ty) {
+                                        var mc = make_ir_inst(0, IrOp.Memcpy, IrTy.Void)
+                                        mc.a0 = dst; mc.a1 = var_addr; mc.int_val = lc.cu.type_of(val_ty).size
+                                        discard lc_emit(lc, mc)
+                                    } else {
+                                        let v = lc_load_ty(lc, var_addr, val_ty)
+                                        lc_store_ty(lc, dst, v, val_ty, val_ty)
+                                    }
+                                }
+                            }
+                            None => {}
+                        }
+                    }
+                    None => {}
+                }
+                ci += 1
+            }
+            (slot, res_ty)
+        }
+        None => (lc_alloca(lc, 8, 8), res_ty)
+    }
+}
+
+pub pure fn lower_cxx_range_for(inout lc LowerCtx, stmt_id Int) {
+    let s = lc.cu.unit.stmts[stmt_id]
+    let elem_ty = lc.cu.range_for_elem_ty.get(stmt_id).unwrap_or(lc.cu.ty_int)
+    let begin_fid = lc.cu.range_for_begin_fn.get(stmt_id).unwrap_or(-1)
+    let end_fid = lc.cu.range_for_end_fn.get(stmt_id).unwrap_or(-1)
+    let vty = lc.cu.local_var_types.get(f"{stmt_id}:0").unwrap_or(elem_ty)
+    let esz = lc.cu.type_of(elem_ty).size
+    let stride = if esz > 0 { esz } else { 1 }
+
+    lc_push_scope(lc)
+    let (begin_ptr, end_ptr) = if begin_fid >= 0 && end_fid >= 0 {
+        let obj_addr = lower_lval_addr(lc, s.expr_a)
+        let bf = lc.cu.funcs[begin_fid]
+        let ef = lc.cu.funcs[end_fid]
+        let b_p = emit_call_or_invoke(lc, bf.mangled_name, [obj_addr], [IrTy.Ptr], [IrTy.Ptr], false, bf.is_noexcept)
+        let e_p = emit_call_or_invoke(lc, ef.mangled_name, [obj_addr], [IrTy.Ptr], [IrTy.Ptr], false, ef.is_noexcept)
+        (b_p, e_p)
+    } else {
+        let rty = lc.cu.strip_ref(lc.cu.expr_types[s.expr_a])
+        let arr_len = lc.cu.type_of(rty).array_len
+        let base = lower_lval_addr(lc, s.expr_a)
+        let end_p = lc_ptr_add_imm(lc, base, if arr_len > 0 { arr_len * stride } else { 0 })
+        (base, end_p)
+    }
+
+    let it_slot = lc_alloca(lc, 8, 8)
+    var st0 = make_ir_inst(0, IrOp.Store, IrTy.Void)
+    st0.a0 = it_slot; st0.a1 = begin_ptr; st0.aux = 8
+    discard lc_emit(lc, st0)
+
+    let cond_bb = lc.cur_f.add_block()
+    let body_bb = lc.cur_f.add_block()
+    let step_bb = lc.cur_f.add_block()
+    let end_bb = lc.cur_f.add_block()
+    lc_jmp(lc, cond_bb)
+
+    lc.cur_bb = cond_bb
+    var ldit = make_ir_inst(0, IrOp.Load, IrTy.I64); ldit.a0 = it_slot; ldit.aux = 8
+    let cur_it = lc_emit(lc, ldit)
+    var ne = make_ir_inst(0, IrOp.CmpNe, IrTy.I64); ne.a0 = cur_it; ne.a1 = end_ptr
+    lc_br(lc, lc_emit(lc, ne), body_bb, end_bb)
+
+    lc.break_stack.push(end_bb)
+    lc.break_scope_depths.push(len(lc.raii_scopes))
+    lc.cont_stack.push(step_bb)
+    lc.cont_scope_depths.push(len(lc.raii_scopes))
+    lc.cur_bb = body_bb
+    lc_push_scope(lc)
+    if len(s.decls) > 0 {
+        let lv = s.decls[0]
+        if lc.cu.is_ref(vty) {
+            let rslot = lc_alloca(lc, 8, 8)
+            var sr = make_ir_inst(0, IrOp.Store, IrTy.Void)
+            sr.a0 = rslot; sr.a1 = cur_it; sr.aux = 8
+            discard lc_emit(lc, sr)
+            lc_define_local(
+                lc,
+                lv.name,
+                LocalSlot {
+                    addr_val = rslot,
+                    type_id = vty,
+                    is_static = false,
+                    is_vla = false,
+                    vla_size_val = -1,
+                    sym_name = "",
+                },
+            )
+        } else {
+            let vt = lc.cu.type_of(vty)
+            let vsz = if vt.size > 0 { vt.size } else { 8 }
+            let val = if vt.align > 0 { vt.align } else { 8 }
+            let vslot = lc_alloca(lc, vsz, val)
+            if lc.cu.is_aggregate(vty) {
+                var mc = make_ir_inst(0, IrOp.Memcpy, IrTy.Void)
+                mc.a0 = vslot; mc.a1 = cur_it; mc.int_val = vsz
+                discard lc_emit(lc, mc)
+            } else {
+                let loaded = lc_load_ty(lc, cur_it, elem_ty)
+                lc_store_ty(lc, vslot, loaded, elem_ty, vty)
+            }
+            lc_define_local(
+                lc,
+                lv.name,
+                LocalSlot {
+                    addr_val = vslot,
+                    type_id = vty,
+                    is_static = false,
+                    is_vla = false,
+                    vla_size_val = -1,
+                    sym_name = "",
+                },
+            )
+            register_local_raii(lc, vslot, vty)
+        }
+    }
+    lower_stmt(lc, s.stmt_a)
+    lc_pop_scope(lc)
+    lc_jmp(lc, step_bb)
+    discard lc.break_stack.pop()
+    discard lc.break_scope_depths.pop()
+    discard lc.cont_stack.pop()
+    discard lc.cont_scope_depths.pop()
+
+    lc.cur_bb = step_bb
+    var ldit2 = make_ir_inst(0, IrOp.Load, IrTy.I64); ldit2.a0 = it_slot; ldit2.aux = 8
+    let next_it = lc_ptr_add_imm(lc, lc_emit(lc, ldit2), stride)
+    var st1 = make_ir_inst(0, IrOp.Store, IrTy.Void)
+    st1.a0 = it_slot; st1.a1 = next_it; st1.aux = 8
+    discard lc_emit(lc, st1)
+    lc_jmp(lc, cond_bb)
+
+    lc.cur_bb = end_bb
+    lc_pop_scope(lc)
+}
+
+pub pure fn lower_cxx_struct_bind(inout lc LowerCtx, stmt_id Int) {
+    let s = lc.cu.unit.stmts[stmt_id]
+    let btys = lc.cu.struct_bind_tys.get(stmt_id).unwrap_or([])
+    let boffs = lc.cu.struct_bind_offs.get(stmt_id).unwrap_or([])
+    let init_ty = lc.cu.strip_ref(lc.cu.expr_types[s.expr_a])
+
+    let base_addr = if s.is_ref_bind {
+        lower_lval_addr(lc, s.expr_a)
+    } else {
+        let it = lc.cu.type_of(init_ty)
+        let sz = if it.size > 0 { it.size } else { 8 }
+        let al = if it.align > 0 { it.align } else { 8 }
+        let tmp = lc_alloca(lc, sz, al)
+        let (v, _) = lower_expr(lc, s.expr_a)
+        var mc = make_ir_inst(0, IrOp.Memcpy, IrTy.Void)
+        mc.a0 = tmp; mc.a1 = v; mc.int_val = sz
+        discard lc_emit(lc, mc)
+        register_local_raii(lc, tmp, init_ty)
+        tmp
+    }
+
+    var i = 0
+    while i < len(s.bind_names) && i < len(btys) && i < len(boffs) {
+        let f_addr = lc_ptr_add_imm(lc, base_addr, boffs[i])
+        let bty = btys[i]
+        if s.is_ref_bind {
+            let rty = lc.cu.make_ref(bty, false)
+            let rslot = lc_alloca(lc, 8, 8)
+            var sr = make_ir_inst(0, IrOp.Store, IrTy.Void)
+            sr.a0 = rslot; sr.a1 = f_addr; sr.aux = 8
+            discard lc_emit(lc, sr)
+            lc_define_local(
+                lc,
+                s.bind_names[i],
+                LocalSlot {
+                    addr_val = rslot,
+                    type_id = rty,
+                    is_static = false,
+                    is_vla = false,
+                    vla_size_val = -1,
+                    sym_name = "",
+                },
+            )
+        } else {
+            let bt = lc.cu.type_of(bty)
+            let sz = if bt.size > 0 { bt.size } else { 8 }
+            let al = if bt.align > 0 { bt.align } else { 8 }
+            let vslot = lc_alloca(lc, sz, al)
+            if lc.cu.is_aggregate(bty) {
+                var mc = make_ir_inst(0, IrOp.Memcpy, IrTy.Void)
+                mc.a0 = vslot; mc.a1 = f_addr; mc.int_val = sz
+                discard lc_emit(lc, mc)
+            } else {
+                let loaded = lc_load_ty(lc, f_addr, bty)
+                lc_store_ty(lc, vslot, loaded, bty, bty)
+            }
+            lc_define_local(
+                lc,
+                s.bind_names[i],
+                LocalSlot {
+                    addr_val = vslot,
+                    type_id = bty,
+                    is_static = false,
+                    is_vla = false,
+                    vla_size_val = -1,
+                    sym_name = "",
+                },
+            )
+        }
+        i += 1
+    }
+}
+
+/// Registers a local object slot for deterministic LIFO RAII destruction if its class has a destructor.
+pub pure fn register_local_raii(inout lc LowerCtx, slot Int, ty_id Int) {
+    if !lc.cu.opts.is_cxx || len(lc.raii_scopes) == 0 { return }
+    let t = lc.cu.type_of(ty_id)
+    if (t.kind == sema.SemaTypeKind.Struct || t.kind == sema.SemaTypeKind.Union)
+        && t.rec_id >= 0 && t.rec_id < len(lc.cu.records)
+    {
+        let dfid = lc.cu.records[t.rec_id].dtor_fn_id
+        if dfid >= 0 {
+            let top = len(lc.raii_scopes) - 1
+            var ent = lc.raii_scopes[top]
+            ent.push(RaiiEntry {
+                    addr_val = slot,
+                    rec_id = t.rec_id,
+                    dtor_fid = dfid,
+                    is_virtual = false,
+            })
+            lc.raii_scopes[top] = ent
+        }
+    }
+}
+
+/// Lowers a C++ overloaded operator expression (`+`, `-`, `==`, `[]`, `=`, `+=`, unary) resolved in `call_target_fn`.
+pub pure fn lower_cxx_operator_expr(
+    inout lc LowerCtx,
+    expr_id Int,
+    fid Int,
+    lhs_expr Int,
+    rhs_expr Int
+) (Int, Int) {
+    let is_mem = lc.cu.expr_is_member_op.get(expr_id).unwrap_or(false)
+    if is_mem {
+        let this_ptr = if sema.is_lvalue_expr(lc.cu, lhs_expr) {
+            lower_lval_addr(lc, lhs_expr)
+        } else {
+            let (v, _) = lower_expr(lc, lhs_expr)
+            v
+        }
+        let args = if rhs_expr >= 0 { [rhs_expr] } else { [] }
+        return lower_direct_fn_call(lc, fid, this_ptr, args)
+    }
+    let args = if rhs_expr >= 0 { [lhs_expr, rhs_expr] } else { [lhs_expr] }
+    lower_direct_fn_call(lc, fid, -1, args)
+}
+
+/// Lowers a C++ `Cast` expression (handling `Derived* <-> Base*`, `static_cast<T&&>`, lambda -> fn-ptr).
+pub pure fn lower_cxx_cast_expr(inout lc LowerCtx, e front.ExprNode, ty_id Int) (Int, Int) {
+    let dt = lc.cu.type_of(ty_id)
+    if dt.kind == sema.SemaTypeKind.RValueRef || dt.kind == sema.SemaTypeKind.Ref {
+        let addr = if sema.is_lvalue_expr(lc.cu, e.a) {
+            lower_lval_addr(lc, e.a)
+        } else {
+            let (v, _) = lower_expr(lc, e.a)
+            v
+        }
+        let inner_t = lc.cu.type_of(dt.inner)
+        let arg_t = lc.cu.type_of(lc.cu.strip_ref(lc.cu.expr_types[e.a]))
+        if inner_t.rec_id >= 0 && arg_t.rec_id >= 0 && inner_t.rec_id != arg_t.rec_id {
+            let (up_ok, up_off) = sema.is_derived_from(lc.cu, arg_t.rec_id, inner_t.rec_id)
+            if up_ok && up_off != 0 { return (lc_ptr_add_imm(lc, addr, up_off), ty_id) }
+            let (dn_ok, dn_off) = sema.is_derived_from(lc.cu, inner_t.rec_id, arg_t.rec_id)
+            if dn_ok && dn_off != 0 { return (lc_ptr_add_imm(lc, addr, 0 - dn_off), ty_id) }
+        }
+        return (addr, ty_id)
+    }
+    let (v, vt) = lower_expr(lc, e.a)
+    let st = lc.cu.type_of(lc.cu.strip_ref(vt))
+    if dt.kind == sema.SemaTypeKind.Ptr && st.kind == sema.SemaTypeKind.Ptr {
+        let d_in = lc.cu.type_of(dt.inner)
+        let s_in = lc.cu.type_of(st.inner)
+        if d_in.rec_id >= 0 && s_in.rec_id >= 0 && d_in.rec_id != s_in.rec_id {
+            let (up_ok, up_off) = sema.is_derived_from(lc.cu, s_in.rec_id, d_in.rec_id)
+            if up_ok && up_off != 0 { return (adjust_nullable_ptr(lc, v, up_off), ty_id) }
+            let (dn_ok, dn_off) = sema.is_derived_from(lc.cu, d_in.rec_id, s_in.rec_id)
+            if dn_ok && dn_off != 0 { return (adjust_nullable_ptr(lc, v, 0 - dn_off), ty_id) }
+        }
+    }
+    if dt.kind == sema.SemaTypeKind.Ptr && lc.cu.type_of(dt.inner).kind == sema.SemaTypeKind.Func
+        && st.rec_id >= 0 && st.rec_id < len(lc.cu.records) && lc.cu.records[st.rec_id].lambda_fn_ptr_fid >= 0
+    {
+        let fp_fid = lc.cu.records[st.rec_id].lambda_fn_ptr_fid
+        let fpsym = lc.cu.funcs[fp_fid].mangled_name
+        return (lc_sym_addr(lc, fpsym), ty_id)
+    }
+    (lower_coerce(lc, v, vt, ty_id), ty_id)
+}
+
+/// Lowers a polymorphic C++ virtual function call through `vptr[slot_idx]`, using `emit_indirect_call_or_invoke`
+/// so virtual calls inside `try` blocks unwind cleanly via Kova Wave 10!
+pub pure fn lower_cxx_virtual_call(
+    inout lc LowerCtx,
+    fid Int,
+    vslot Int,
+    this_ptr Int,
+    arg_exprs List[Int]
+) (Int, Int) {
+    let sf = lc.cu.funcs[fid]
+    let fabi = lc.fn_abis[fid]
+    let psz = lc.cu.opts.target.ptr_size
+
+    var ldv = make_ir_inst(0, IrOp.Load, IrTy.I64); ldv.a0 = this_ptr; ldv.aux = psz
+    let vptr = lc_emit(lc, ldv)
+    var ldfn = make_ir_inst(0, IrOp.Load, IrTy.I64)
+    ldfn.a0 = lc_ptr_add_imm(lc, vptr, vslot * psz); ldfn.aux = psz
+    let fn_ptr = lc_emit(lc, ldfn)
+
+    var kir_args List[Int] = []
+    var kir_arg_tys List[IrTy] = []
+    var sret_slot = -1
+    if fabi.has_sret {
+        let rt = lc.cu.type_of(sf.ret_type)
+        sret_slot = lc_alloca(lc, if rt.size > 0 { rt.size } else { 8 }, if rt.align > 0 { rt.align } else { 8 })
+        kir_args.push(sret_slot)
+        kir_arg_tys.push(IrTy.Ptr)
+    }
+    kir_args.push(this_ptr)
+    kir_arg_tys.push(IrTy.Ptr)
+
+    let n_fixed = len(sf.param_types) - 1
+    var ai = 0
+    while ai < n_fixed {
+        let p_idx = ai + 1
+        let pty = sf.param_types[p_idx]
+        let pa = fabi.param_abis[p_idx]
+        let aexpr = if ai < len(arg_exprs) {
+            arg_exprs[ai]
+        } else if ai < len(sf.param_defaults) {
+            sf.param_defaults[ai]
+        } else {
+            -1
+        }
+        if aexpr >= 0 {
+            lower_pass_single_arg(lc, aexpr, pty, pa, kir_args, kir_arg_tys)
+        } else {
+            kir_args.push(lc_const_i64(lc, 0))
+            kir_arg_tys.push(IrTy.I64)
+        }
+        ai += 1
+    }
+
+    let r0 = emit_indirect_call_or_invoke(
+        lc,
+        fn_ptr,
+        kir_args,
+        kir_arg_tys,
+        fabi.ret_tys,
+        lc.cu.type_of(sf.ret_type).is_signed,
+        sf.is_noexcept,
+    )
+    if fabi.has_sret {
+        return (sret_slot, sf.ret_type)
+    }
+    if fabi.ret_abi.class == layout.AbiClass.DirectInt && lc.cu.is_aggregate(sf.ret_type) {
+        let rt = lc.cu.type_of(sf.ret_type)
+        let slot = lc_alloca(lc, if rt.size > 0 { rt.size } else { 8 }, if rt.align > 0 { rt.align } else { 8 })
+        let sw = if rt.size == 1 || rt.size == 2 || rt.size == 4 || rt.size == 8 { rt.size } else { 8 }
+        var st = make_ir_inst(0, IrOp.Store, IrTy.Void)
+        st.a0 = slot; st.a1 = r0; st.aux = sw
+        discard lc_emit(lc, st)
+        return (slot, sf.ret_type)
+    }
+    if len(fabi.ret_tys) > 0 && fabi.ret_tys[0] == IrTy.F32 {
+        var ext = make_ir_inst(0, IrOp.Fext, IrTy.F64)
+        ext.a0 = r0
+        return (lc_emit(lc, ext), sf.ret_type)
+    }
+    (r0, sf.ret_type)
+}
