@@ -44,6 +44,120 @@ pub pure fn lower_call_ctor(
     discard emit_call_or_invoke(lc, cf.mangled_name, cargs, catys, [], false, cf.is_noexcept)
 }
 
+/// Finds a viable non-deleted C++ converting constructor on aggregate `dst_ty` for `expr_id`
+/// (e.g., `return std::nullopt;` -> `std::optional<T>::optional(nullopt_t)`, `return "abc";` -> `string_view(const char*)`).
+/// Returns `-1` when `expr_id` already has the same record type, is a derived class, or no converting ctor matches.
+pub pure fn find_cxx_converting_ctor(cu sema.CheckedUnit, dst_ty Int, expr_id Int) Int {
+    if !cu.opts.is_cxx || expr_id < 0 || expr_id >= len(cu.unit.exprs) { return -1 }
+    let dst_t = cu.type_of(cu.strip_ref(dst_ty))
+    if dst_t.rec_id < 0 || dst_t.rec_id >= len(cu.records) { return -1 }
+    let rec = cu.records[dst_t.rec_id]
+    if len(rec.ctor_ids) == 0 { return -1 }
+
+    let e = cu.unit.exprs[expr_id]
+    var catys List[Int] = []
+    var calvs List[Bool] = []
+    var caxvs List[Bool] = []
+    var skip_self_copy = false
+    if e.kind == front.ExprKind.InitList {
+        var k = 0
+        while k < len(e.init_elems) {
+            let ev = e.init_elems[k].value
+            if ev >= 0 && ev < len(cu.expr_types) {
+                catys.push(cu.expr_types[ev])
+                calvs.push(sema.is_lvalue_expr(cu, ev))
+                caxvs.push(sema.is_xvalue_expr(cu, ev))
+            }
+            k += 1
+        }
+    } else {
+        if expr_id >= len(cu.expr_types) { return -1 }
+        let ety = cu.expr_types[expr_id]
+        let src_t = cu.type_of(cu.strip_ref(ety))
+        if src_t.rec_id == dst_t.rec_id { return -1 }
+        if src_t.rec_id >= 0 {
+            let (is_der, _) = sema.is_derived_from(cu, src_t.rec_id, dst_t.rec_id)
+            if is_der { return -1 }
+        }
+        catys.push(ety)
+        calvs.push(sema.is_lvalue_expr(cu, expr_id))
+        caxvs.push(sema.is_xvalue_expr(cu, expr_id))
+        skip_self_copy = true
+    }
+
+    var ccands List[(Int, Int)] = []
+    var ci = 0
+    while ci < len(rec.ctor_ids) {
+        let cfid = rec.ctor_ids[ci]
+        if cfid >= 0 && cfid < len(cu.funcs) {
+            let cf = cu.funcs[cfid]
+            let is_copy_or_move = skip_self_copy && (cfid == rec.copy_ctor_id || cfid == rec.move_ctor_id)
+            if !cf.is_deleted && !is_copy_or_move {
+                ccands.push((cfid, 0))
+            }
+        }
+        ci += 1
+    }
+    if len(ccands) == 0 { return -1 }
+    let (best_fid, _) = sema.resolve_overload(cu, ccands, catys, calvs, caxvs, false)
+    if best_fid >= 0 && best_fid < len(cu.funcs) && !cu.funcs[best_fid].is_deleted {
+        return best_fid
+    }
+    -1
+}
+
+/// Zero-initializes `dst_slot` (deterministic padding) and invokes converting constructor `ctor_fid` for `expr_id`.
+pub pure fn emit_cxx_converting_ctor(
+    inout lc LowerCtx,
+    dst_slot Int,
+    dst_ty Int,
+    ctor_fid Int,
+    expr_id Int
+) {
+    let dt = lc.cu.type_of(lc.cu.strip_ref(dst_ty))
+    if dt.size > 0 {
+        let z = lc_const_i64(lc, 0)
+        var ms = make_ir_inst(0, IrOp.Memset, IrTy.Void)
+        ms.a0 = dst_slot; ms.a1 = z; ms.int_val = dt.size
+        discard lc_emit(lc, ms)
+    }
+    var cargs List[Int] = []
+    if expr_id >= 0 && expr_id < len(lc.cu.unit.exprs) {
+        let e = lc.cu.unit.exprs[expr_id]
+        if e.kind == front.ExprKind.InitList {
+            var k = 0
+            while k < len(e.init_elems) {
+                cargs.push(e.init_elems[k].value)
+                k += 1
+            }
+        } else {
+            cargs.push(expr_id)
+        }
+    }
+    lower_call_ctor(lc, dst_slot, ctor_fid, cargs)
+}
+
+/// Lowers a non-reference return expression, invoking a C++ converting constructor directly into
+/// `cur_sret_val` (when `has_sret`) or a zeroed temp slot (for register-returned aggregates).
+/// Returns `(sret_already_written, val, val_ty)`.
+pub pure fn lower_cxx_ret_expr(inout lc LowerCtx, has_sret Bool, expr_id Int) (Bool, Int, Int) {
+    let conv_ctor = find_cxx_converting_ctor(lc.cu, lc.cur_ret_ty, expr_id)
+    if conv_ctor >= 0 && has_sret {
+        emit_cxx_converting_ctor(lc, lc.cur_sret_val, lc.cur_ret_ty, conv_ctor, expr_id)
+        return (true, 0, lc.cur_ret_ty)
+    }
+    if conv_ctor >= 0 {
+        let rdt = lc.cu.type_of(lc.cur_ret_ty)
+        let sz = if rdt.size > 0 { rdt.size } else { 8 }
+        let al = if rdt.align > 0 { rdt.align } else { 8 }
+        let tmp = lc_alloca(lc, sz, al)
+        emit_cxx_converting_ctor(lc, tmp, lc.cur_ret_ty, conv_ctor, expr_id)
+        return (false, tmp, lc.cur_ret_ty)
+    }
+    let (v, vt) = lower_expr(lc, expr_id)
+    (false, v, vt)
+}
+
 /// Helper to pass a single C++ argument (handling `T&`/`T&&` references, derived->base ptr adj, aggregates, scalars).
 pub pure fn lower_pass_single_arg(
     inout lc LowerCtx,
@@ -58,6 +172,16 @@ pub pure fn lower_pass_single_arg(
     if pt.kind == sema.SemaTypeKind.Ref || pt.kind == sema.SemaTypeKind.RValueRef {
         let inner_ty = pt.inner
         let inner_t = lc.cu.type_of(inner_ty)
+        let ref_conv_ctor = find_cxx_converting_ctor(lc.cu, inner_ty, arg_expr)
+        if ref_conv_ctor >= 0 {
+            let tsz = if inner_t.size > 0 { inner_t.size } else { 8 }
+            let tal = if inner_t.align > 0 { inner_t.align } else { 8 }
+            let tmp = lc_alloca(lc, tsz, tal)
+            emit_cxx_converting_ctor(lc, tmp, inner_ty, ref_conv_ctor, arg_expr)
+            cargs.push(tmp)
+            catys.push(IrTy.Ptr)
+            return
+        }
         let arg_raw_ty = lc.cu.strip_ref(lc.cu.expr_types[arg_expr])
         let arg_t = lc.cu.type_of(arg_raw_ty)
         let arg_e = lc.cu.unit.exprs[arg_expr]
@@ -87,6 +211,17 @@ pub pure fn lower_pass_single_arg(
         }
         cargs.push(ref_addr)
         catys.push(IrTy.Ptr)
+        return
+    }
+
+    // C++ by-value aggregate parameter: implicit converting constructor (evaluated once!)
+    let val_conv_ctor = find_cxx_converting_ctor(lc.cu, param_ty, arg_expr)
+    if val_conv_ctor >= 0 {
+        let tsz = if pt.size > 0 { pt.size } else { 8 }
+        let tal = if pt.align > 0 { pt.align } else { 8 }
+        let tmp = lc_alloca(lc, tsz, tal)
+        emit_cxx_converting_ctor(lc, tmp, param_ty, val_conv_ctor, arg_expr)
+        push_abi_arg(lc, tmp, param_ty, param_ty, pa, cargs, catys)
         return
     }
 
