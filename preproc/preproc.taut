@@ -29,9 +29,15 @@ record CondFrame {
     saw_else      Bool
 }
 
+record MacroStackEntry {
+    is_defined Bool
+    mac        PpMacro
+}
+
 record PpState {
     opts          options.LangOptions
     macros        collections.Map[Text, PpMacro]
+    macro_stacks  collections.Map[Text, List[MacroStackEntry]]
     pragma_once   collections.Set[Text]
     deps_seen     collections.Set[Text]
     deps          List[Text]
@@ -42,6 +48,8 @@ record PpState {
 }
 
 /// Hide-set blue-paint macro expander (terminates unconditionally on cyclic/self-referential macros!).
+/// Uses Dave Prosser tail-splicing so macro expansions that produce a function-like macro name
+/// immediately before `(` (e.g. `CAT(A,B)(x)`) consume the following argument list properly!
 fn expand_tokens(
     toks List[PpTok],
     cur_file Text,
@@ -53,11 +61,20 @@ fn expand_tokens(
         return toks
     }
     var out List[PpTok] = []
+    var work = toks
     var i = 0
-    let n = len(toks)
+    var steps = 0
 
-    while i < n {
-        let t = toks[i]
+    while i < len(work) {
+        if steps > 4096 {
+            while i < len(work) {
+                out.push(work[i])
+                i += 1
+            }
+            break
+        }
+        let n = len(work)
+        let t = work[i]
         if t.kind != PP_IDENT {
             out.push(t)
             i += 1
@@ -130,30 +147,31 @@ fn expand_tokens(
                 repl.push(bt)
                 k += 1
             }
-            // Execute any `##` inside object-like macro body
+            // Execute any `##` inside object-like macro body, then splice in front of remaining tail
             let sub = subst_macro_body(m, [], [], [], [], st.opts)
-            repl = []
-            k = 0
+            var next_work List[PpTok] = []
+            var k = 0
             while k < len(sub) {
                 var bt = sub[k]
                 bt.hide_set = hide_set_union(bt.hide_set, new_hs)
-                repl.push(bt)
+                next_work.push(bt)
                 k += 1
             }
-            let rescanned = expand_tokens(repl, cur_file, cur_line, st, depth + 1)
-            var ri = 0
-            while ri < len(rescanned) {
-                out.push(rescanned[ri])
-                ri += 1
+            var ti = i + 1
+            while ti < len(work) {
+                next_work.push(work[ti])
+                ti += 1
             }
-            i += 1
+            work = next_work
+            i = 0
+            steps += 1
             continue
         }
 
         // Function-like macro: must be followed by `(` (ignoring whitespace)
         var j = i + 1
-        while j < n && toks[j].kind == PP_SPACE { j += 1 }
-        if j >= n || toks[j].kind != PP_PUNCT || toks[j].text != "(" {
+        while j < n && work[j].kind == PP_SPACE { j += 1 }
+        if j >= n || work[j].kind != PP_PUNCT || work[j].text != "(" {
             out.push(t)
             i += 1
             continue
@@ -167,7 +185,7 @@ fn expand_tokens(
         var rparen_hs List[Text] = []
         var closed = false
         while j < n && paren_depth > 0 {
-            let at = toks[j]
+            let at = work[j]
             if at.kind == PP_PUNCT && at.text == "(" {
                 paren_depth += 1
                 cur_arg.push(at)
@@ -235,14 +253,16 @@ fn expand_tokens(
             painted.push(bt)
             sk += 1
         }
-        // Rescan painted replacement tokens + remaining tail (for chained function-like expansions)
-        let rescanned = expand_tokens(painted, cur_file, cur_line, st, depth + 1)
-        var ri = 0
-        while ri < len(rescanned) {
-            out.push(rescanned[ri])
-            ri += 1
+        // Splice painted replacement tokens directly in front of remaining tail for Dave Prosser rescanning!
+        var next_work List[PpTok] = painted
+        var ti = j
+        while ti < len(work) {
+            next_work.push(work[ti])
+            ti += 1
         }
-        i = j
+        work = next_work
+        i = 0
+        steps += 1
     }
     out
 }
@@ -724,6 +744,35 @@ fn preprocess_source_inner(
                     out.push(f"__anvil_pragma_pack{arg}\n")
                     li += 1
                     continue
+                } else if pr.starts_with("push_macro") {
+                    let mname = extract_pragma_quoted_arg(pr)
+                    if !mname.is_empty() {
+                        var stk = st.macro_stacks.get(mname).unwrap_or([])
+                        let entry = match st.macros.get(mname) {
+                            Some(mc) => MacroStackEntry { is_defined = true, mac = mc }
+                            None => MacroStackEntry {
+                                is_defined = false,
+                                mac = PpMacro { name = mname, is_func = false, params = [], is_variadic = false, va_param = "", body = [] },
+                            }
+                        }
+                        stk.push(entry)
+                        st.macro_stacks.set(mname, stk)
+                    }
+                } else if pr.starts_with("pop_macro") {
+                    let mname = extract_pragma_quoted_arg(pr)
+                    if !mname.is_empty() {
+                        var stk = st.macro_stacks.get(mname).unwrap_or([])
+                        if len(stk) > 0 {
+                            let top = stk[len(stk) - 1]
+                            discard stk.pop()
+                            st.macro_stacks.set(mname, stk)
+                            if top.is_defined {
+                                st.macros.set(mname, top.mac)
+                            } else {
+                                discard st.macros.remove(mname)
+                            }
+                        }
+                    }
                 }
                 out.push("\n")
                 li += 1
@@ -830,11 +879,23 @@ fn preprocess_source_inner(
     }
 }
 
+pure fn extract_pragma_quoted_arg(pr Text) Text {
+    let n = pr.len()
+    var i = 0
+    while i < n && pr.byte_at(i) != 34 { i += 1 }
+    if i >= n { return "" }
+    i += 1
+    let st = i
+    while i < n && pr.byte_at(i) != 34 { i += 1 }
+    pr[st..i]
+}
+
 /// Runs the complete 8-phase preprocessor on `(filename, src)` under `opts`.
 pub fn preprocess_source(filename Text, src Text, opts options.LangOptions) PreprocResult {
     var st = PpState {
         opts,
         macros = collections.Map[Text, PpMacro].new(),
+        macro_stacks = collections.Map[Text, List[MacroStackEntry]].new(),
         pragma_once = collections.Set[Text].new(),
         deps_seen = collections.Set[Text].new(),
         deps = [],

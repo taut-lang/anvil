@@ -555,7 +555,11 @@ pub pure fn instantiate_template_spec_type(
         di += 1
     }
     let prim = cu.unit.decls[prim_id]
-    let (sm, key_codes) = bind_explicit_template_args(cu, prim.template_params, targs)
+    let (sm, key_codes, arg_is_ty, arg_sema_tys, arg_vals) = bind_explicit_template_args_rich(
+        cu,
+        prim.template_params,
+        targs,
+    )
     let inst_key = f"{name}::{abi.mangle_template_args(key_codes)}"
 
     match cu.instantiated_records.get(inst_key) {
@@ -573,13 +577,14 @@ pub pure fn instantiate_template_spec_type(
         return cu.ty_int
     }
 
-    // Check explicit specializations `template<> struct Box<int>`
+    // 1. Check full explicit specializations `template<> struct Box<int>` (highest priority!)
     var chosen_id = prim_id
     var use_sm = sm
+    var found_full_spec = false
     di = 0
     while di < len(decl_ids) {
         let cand = cu.unit.decls[decl_ids[di]]
-        if cand.is_template_spec && len(cand.spec_targs) == len(key_codes) {
+        if cand.is_template_spec && len(cand.template_params) == 0 && len(cand.spec_targs) == len(key_codes) {
             var match_all = true
             var k = 0
             while k < len(cand.spec_targs) {
@@ -600,10 +605,28 @@ pub pure fn instantiate_template_spec_type(
             if match_all {
                 chosen_id = decl_ids[di]
                 use_sm = make_empty_subst()
+                found_full_spec = true
                 break
             }
         }
         di += 1
+    }
+    // 2. Check partial specializations `template<typename T> struct Box<T*>`, picking highest specificity!
+    if !found_full_spec {
+        var best_ps_score = -1
+        di = 0
+        while di < len(decl_ids) {
+            let cand = cu.unit.decls[decl_ids[di]]
+            if cand.is_template_spec && len(cand.template_params) > 0 && len(cand.spec_targs) == len(arg_is_ty) {
+                let (ok, sc, ps_sm) = match_class_partial_spec(cu, cand, arg_is_ty, arg_sema_tys, arg_vals)
+                if ok && sc > best_ps_score {
+                    best_ps_score = sc
+                    chosen_id = decl_ids[di]
+                    use_sm = ps_sm
+                }
+            }
+            di += 1
+        }
     }
 
     cu.template_depth += 1
@@ -661,6 +684,18 @@ pub pure fn instantiate_template_spec_type(
         bi += 1
     }
     nr.bases = nbases
+    // Substitute member typedefs (`using type = T;` inside `enable_if`/`remove_reference`/`conditional`!)
+    var n_mtds List[front.MemberTypedefItem] = []
+    var mti = 0
+    while mti < len(chosen.member_typedefs) {
+        let mtd = chosen.member_typedefs[mti]
+        n_mtds.push(front.MemberTypedefItem {
+                name = mtd.name,
+                type_id = subst_ast_type(cu, mtd.type_id, use_sm),
+        })
+        mti += 1
+    }
+    nr.member_typedefs = n_mtds
 
     // Clone methods BEFORE finalizing so `record_decl_is_polymorphic` sees virtual methods!
     var conc_mdecl_ids List[Int] = []
@@ -714,13 +749,16 @@ pub pure fn instantiate_template_spec_type(
     make_record_sema_type(cu, rid)
 }
 
-pure fn bind_explicit_template_args(
+pure fn bind_explicit_template_args_rich(
     inout cu CheckedUnit,
     tparams List[front.TemplateParam],
     targs List[front.TemplateArg]
-) (SubstMap, List[Text]) {
+) (SubstMap, List[Text], List[Bool], List[Int], List[Int]) {
     var sm = make_empty_subst()
     var codes List[Text] = []
+    var arg_is_ty List[Bool] = []
+    var arg_sema_tys List[Int] = []
+    var arg_vals List[Int] = []
     let empty_c = collections.Map[Text, Int].new()
     var i = 0
     while i < len(tparams) {
@@ -749,7 +787,11 @@ pure fn bind_explicit_template_args(
             let st = resolve_ast_type(cu, ast_tid)
             let conc_ast = sema_type_to_ast_type(cu, st)
             sm.type_map.set(tp.name, conc_ast)
-            codes.push(cu.mangle_type(st))
+            let mc = cu.mangle_type(st)
+            codes.push(if cu.type_of(st).is_const { f"K{mc}" } else { mc })
+            arg_is_ty.push(true)
+            arg_sema_tys.push(st)
+            arg_vals.push(0)
         } else {
             let expr_id = if i < len(targs) && !targs[i].is_type {
                 targs[i].expr_id
@@ -759,9 +801,21 @@ pure fn bind_explicit_template_args(
             let cv = eval_const_int(cu, expr_id, empty_c).unwrap_or(0)
             sm.val_map.set(tp.name, cv)
             codes.push(abi.mangle_nontype_int_arg(cv))
+            arg_is_ty.push(false)
+            arg_sema_tys.push(-1)
+            arg_vals.push(cv)
         }
         i += 1
     }
+    (sm, codes, arg_is_ty, arg_sema_tys, arg_vals)
+}
+
+pure fn bind_explicit_template_args(
+    inout cu CheckedUnit,
+    tparams List[front.TemplateParam],
+    targs List[front.TemplateArg]
+) (SubstMap, List[Text]) {
+    let (sm, codes, _, _, _) = bind_explicit_template_args_rich(cu, tparams, targs)
     (sm, codes)
 }
 
@@ -802,7 +856,7 @@ pure fn deduce_type_param_from_arg(
     }
 }
 
-/// Deduces and instantiates the best matching function template from `decl_ids`.
+/// Deduces and instantiates the best SFINAE-viable function template from `decl_ids`.
 /// Returns concrete `SemaFunc` ID (`-1` if none match).
 pub pure fn instantiate_func_template(
     inout cu CheckedUnit,
@@ -810,6 +864,8 @@ pub pure fn instantiate_func_template(
     owner_rec_id Int,
     explicit_targs List[front.TemplateArg],
     arg_tys List[Int],
+    arg_lvals List[Bool],
+    arg_xvals List[Bool],
     file Text,
     line Int,
     col Int
@@ -826,28 +882,28 @@ pub pure fn instantiate_func_template(
         return -1
     }
 
-    // Score & pick best matching template overload (prefer exact arity over variadic pack!)
+    // Probe ALL non-specialization template overloads under SFINAE & pick lowest-score viable match!
     var best_did = -1
     var best_score = 999999
+    var sm = make_empty_subst()
+    var key_codes List[Text] = []
     var di = 0
     while di < len(decl_ids) {
-        let d = cu.unit.decls[decl_ids[di]]
-        if !d.is_template_spec {
-            var has_pack = false
-            var fixed_params = 0
-            var pi = 0
-            while pi < len(d.params) {
-                if d.params[pi].is_pack { has_pack = true }
-                else { fixed_params += 1 }
-                pi += 1
-            }
-            let n_args = len(arg_tys)
-            if (!has_pack && n_args == fixed_params) || (has_pack && n_args >= fixed_params) {
-                let score = if has_pack { 10 + (n_args - fixed_params) } else { 0 }
-                if score < best_score {
-                    best_score = score
-                    best_did = decl_ids[di]
-                }
+        let cand = cu.unit.decls[decl_ids[di]]
+        if !cand.is_template_spec {
+            let (ok, sc, cand_sm, cand_codes) = probe_func_template_sfinae(
+                cu,
+                cand,
+                explicit_targs,
+                arg_tys,
+                arg_lvals,
+                arg_xvals,
+            )
+            if ok && sc < best_score {
+                best_score = sc
+                best_did = decl_ids[di]
+                sm = cand_sm
+                key_codes = cand_codes
             }
         }
         di += 1
@@ -855,89 +911,8 @@ pub pure fn instantiate_func_template(
     if best_did < 0 { return -1 }
 
     let prim = cu.unit.decls[best_did]
-    var tp_names = collections.Set[Text].new()
-    var pack_tp_name = ""
-    var tpi = 0
-    while tpi < len(prim.template_params) {
-        let tp = prim.template_params[tpi]
-        if tp.is_type {
-            if tp.is_pack { pack_tp_name = tp.name }
-            else { tp_names.insert(tp.name) }
-        }
-        tpi += 1
-    }
-
-    // 1. Bind explicit template arguments first
-    var deduced_tys = collections.Map[Text, Int].new()
-    var sm = make_empty_subst()
-    let empty_c = collections.Map[Text, Int].new()
-    var ei = 0
-    while ei < len(explicit_targs) && ei < len(prim.template_params) {
-        let tp = prim.template_params[ei]
-        if tp.is_pack { break }
-        if tp.is_type && explicit_targs[ei].is_type {
-            deduced_tys.set(tp.name, resolve_ast_type(cu, explicit_targs[ei].type_id))
-        } else if !tp.is_type && !explicit_targs[ei].is_type {
-            let cv = eval_const_int(cu, explicit_targs[ei].expr_id, empty_c).unwrap_or(0)
-            sm.val_map.set(tp.name, cv)
-        }
-        ei += 1
-    }
-
-    // 2. Deduce remaining type params & variadic pack from concrete call arguments
-    var pack_sema_tys List[Int] = []
-    var pi = 0
-    while pi < len(prim.params) {
-        let pr = prim.params[pi]
-        if pr.is_pack {
-            var ai = pi
-            while ai < len(arg_tys) {
-                pack_sema_tys.push(cu.strip_ref(arg_tys[ai]))
-                ai += 1
-            }
-            break
-        }
-        if pi < len(arg_tys) {
-            deduce_type_param_from_arg(cu, pr.type_id, arg_tys[pi], tp_names, deduced_tys)
-        }
-        pi += 1
-    }
-
-    // Build SubstMap & canonical key codes
-    var key_codes List[Text] = []
-    tpi = 0
-    while tpi < len(prim.template_params) {
-        let tp = prim.template_params[tpi]
-        if tp.is_pack {
-            sm.pack_ty_name = tp.name
-            var pk_asts List[Int] = []
-            var k = 0
-            while k < len(pack_sema_tys) {
-                pk_asts.push(sema_type_to_ast_type(cu, pack_sema_tys[k]))
-                key_codes.push(cu.mangle_type(pack_sema_tys[k]))
-                k += 1
-            }
-            sm.pack_ast_tys = pk_asts
-        } else if tp.is_type {
-            let st = match deduced_tys.get(tp.name) {
-                Some(v) => v
-                None => if tp.default_ty >= 0 { resolve_ast_type(cu, tp.default_ty) } else { cu.ty_int }
-            }
-            sm.type_map.set(tp.name, sema_type_to_ast_type(cu, st))
-            key_codes.push(cu.mangle_type(st))
-        } else {
-            let cv = match sm.val_map.get(tp.name) {
-                Some(v) => v
-                None => eval_const_int(cu, tp.default_expr, empty_c).unwrap_or(0)
-            }
-            sm.val_map.set(tp.name, cv)
-            key_codes.push(abi.mangle_nontype_int_arg(cv))
-        }
-        tpi += 1
-    }
-
     let targ_mangle = abi.mangle_template_args(key_codes)
-    let inst_key = f"{owner_rec_id}:{join_scopes(prim.scopes, prim.name)}:{targ_mangle}"
+    let inst_key = f"{owner_rec_id}:{best_did}:{join_scopes(prim.scopes, prim.name)}:{targ_mangle}"
     match cu.instantiated_funcs.get(inst_key) {
         Some(fid) => { return fid }
         None => {}

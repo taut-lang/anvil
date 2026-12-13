@@ -40,6 +40,7 @@ pub enum SemaTypeKind {
     NullPtr = 23
     Ref = 24
     RValueRef = 25
+    MemberPtr = 26
 }
 
 pub record SemaType {
@@ -70,8 +71,10 @@ pub record SemaField {
     is_signed    Bool
     access       Int    // 0=public, 1=protected, 2=private
     is_mutable   Bool
-    init_expr    Int    // in-class default member initializer (-1 if none)
-    owner_rec_id Int    // originating record (for inherited fields)
+    init_expr       Int    // in-class default member initializer (-1 if none)
+    owner_rec_id    Int    // originating record (for inherited fields)
+    vbase_idx       Int    // -1 if static offset; >= 0 index into owning record's `vbases` for dynamic vptr lookup
+    vbase_field_off Int    // byte offset inside the virtual base subobject
 }
 
 pub record BaseSubobj {
@@ -79,7 +82,17 @@ pub record BaseSubobj {
     byte_offset      Int
     access           Int
     is_primary       Bool
+    is_virtual       Bool
     secondary_vt_idx Int
+}
+
+pub record MemberPtrInit {
+    is_func         Bool
+    is_virtual      Bool
+    rec_id          Int
+    offset_or_vslot Int
+    fn_id           Int
+    this_adj        Int
 }
 
 pub record SemaRecord {
@@ -91,11 +104,13 @@ pub record SemaRecord {
     is_final             Bool
     is_abstract          Bool
     size                 Int
+    non_vbase_size       Int
     align                Int
     has_flex_array       Bool
     is_transparent_union Bool
     fields               List[SemaField]
     bases                List[BaseSubobj]
+    vbases               List[BaseSubobj]
     is_polymorphic       Bool
     vptr_offset          Int
     vtable_plan          abi.ClassVtablePlan
@@ -120,6 +135,7 @@ pub record SemaRecord {
 
 pub record SemaEnum {
     name      Text
+    scopes    List[Text]
     size      Int
     align     Int
     is_signed Bool
@@ -263,6 +279,11 @@ pub record CheckedUnit {
     uses_rtti            Bool
     uses_exceptions      Bool
     type_info_rec_id     Int
+    // M3 C++ core completeness tables (member typedefs, SFINAE probe, member pointers)
+    member_typedefs      collections.Map[Text, Int] // key: "{rec_id}:{alias_name}" -> SemaType ID
+    expr_mptr_init       collections.Map[Int, MemberPtrInit]
+    in_sfinae_probe      Bool
+    sfinae_failed        Bool
     // Pre-interned canonical primitive type IDs
     ty_void          Int
     ty_bool          Int
@@ -345,6 +366,8 @@ impl CheckedUnit {
             i += 1
         }
 
+        var init_td = collections.Map[Text, Int].new()
+        init_td.set("__builtin_va_list", ty_void_ptr)
         CheckedUnit {
             unit,
             opts,
@@ -357,7 +380,7 @@ impl CheckedUnit {
             rec_by_name = collections.Map[Text, Int].new(),
             enum_by_name = collections.Map[Text, Int].new(),
             enumerator_vals = collections.Map[Text, Int].new(),
-            typedef_map = collections.Map[Text, Int].new(),
+            typedef_map = init_td,
             fn_by_name = collections.Map[Text, Int].new(),
             method_map = collections.Map[Text, Int].new(),
             global_by_name = collections.Map[Text, Int].new(),
@@ -396,6 +419,10 @@ impl CheckedUnit {
             uses_rtti = false,
             uses_exceptions = false,
             type_info_rec_id = -1,
+            member_typedefs = collections.Map[Text, Int].new(),
+            expr_mptr_init = collections.Map[Int, MemberPtrInit].new(),
+            in_sfinae_probe = false,
+            sfinae_failed = false,
             ty_void,
             ty_bool,
             ty_char,
@@ -440,6 +467,19 @@ impl CheckedUnit {
     }
 
     pub pure fn make_ref(inout self, referent Int, is_rvalue Bool) Int {
+        // Exact C++11 [dcl.ref]/6 reference collapsing:
+        //   T&  &  -> T&   |  T&  && -> T&
+        //   T&& &  -> T&   |  T&& && -> T&&
+        let inner_t = self.type_of(referent)
+        if inner_t.kind == SemaTypeKind.Ref {
+            return referent
+        }
+        if inner_t.kind == SemaTypeKind.RValueRef {
+            if !is_rvalue {
+                return self.make_ref(inner_t.inner, false)
+            }
+            return referent
+        }
         let psz = self.opts.target.ptr_size
         var rt = make_sema_type(
             if is_rvalue { SemaTypeKind.RValueRef } else { SemaTypeKind.Ref },
@@ -449,6 +489,20 @@ impl CheckedUnit {
         )
         rt.inner = referent
         self.add_type(rt)
+    }
+
+    pub pure fn make_member_ptr(inout self, rec_id Int, inner Int) Int {
+        let psz = self.opts.target.ptr_size
+        let is_fn = self.type_of(inner).kind == SemaTypeKind.Func
+        var mp = make_sema_type(SemaTypeKind.MemberPtr, if is_fn { psz * 2 } else { psz }, psz, !is_fn)
+        mp.inner = inner
+        mp.rec_id = rec_id
+        self.add_type(mp)
+    }
+
+    pub pure fn is_memptr_func(self, id Int) Bool {
+        let t = self.type_of(id)
+        t.kind == SemaTypeKind.MemberPtr && self.type_of(t.inner).kind == SemaTypeKind.Func
     }
 
     pub pure fn is_ref(self, id Int) Bool {
@@ -504,7 +558,7 @@ impl CheckedUnit {
 
     pub pure fn is_aggregate(self, id Int) Bool {
         let k = self.type_of(id).kind
-        k == SemaTypeKind.Struct || k == SemaTypeKind.Union
+        k == SemaTypeKind.Struct || k == SemaTypeKind.Union || self.is_memptr_func(id)
     }
 
     /// Array-to-pointer and function-to-pointer decay.
@@ -594,11 +648,27 @@ impl CheckedUnit {
         let tb = self.type_of(b)
         if ta.kind != tb.kind { return false }
         match ta.kind {
-            SemaTypeKind.Ptr => self.types_equal_unqual(ta.inner, tb.inner)
+            SemaTypeKind.Ptr => {
+                let tai = self.type_of(ta.inner)
+                let tbi = self.type_of(tb.inner)
+                tai.is_const == tbi.is_const && self.types_equal_unqual(ta.inner, tb.inner)
+            }
             SemaTypeKind.Array => ta.array_len == tb.array_len && self.types_equal_unqual(ta.inner, tb.inner)
             SemaTypeKind.Struct | SemaTypeKind.Union => ta.rec_id == tb.rec_id
             SemaTypeKind.Enum => ta.enum_id == tb.enum_id
             SemaTypeKind.BitInt => ta.bit_width == tb.bit_width && ta.is_signed == tb.is_signed
+            SemaTypeKind.MemberPtr => ta.rec_id == tb.rec_id && self.types_equal_unqual(ta.inner, tb.inner)
+            SemaTypeKind.Func => {
+                if !self.types_equal_unqual(ta.inner, tb.inner) || len(ta.param_tys) != len(tb.param_tys) {
+                    return false
+                }
+                var k = 0
+                while k < len(ta.param_tys) {
+                    if !self.types_equal_unqual(ta.param_tys[k], tb.param_tys[k]) { return false }
+                    k += 1
+                }
+                true
+            }
             _ => true
         }
     }
@@ -652,6 +722,30 @@ impl CheckedUnit {
                 } else {
                     "i"
                 }
+            }
+            SemaTypeKind.MemberPtr => {
+                let cls_m = if t.rec_id >= 0 && t.rec_id < len(self.records) {
+                    let r = self.records[t.rec_id]
+                    var parts = r.scopes
+                    parts.push(r.name)
+                    abi.mangle_record_type(parts)
+                } else {
+                    "v"
+                }
+                f"M{cls_m}{self.mangle_type(t.inner)}"
+            }
+            SemaTypeKind.Func => {
+                var out = f"F{self.mangle_type(t.inner)}"
+                if len(t.param_tys) == 0 {
+                    out = f"{out}v"
+                } else {
+                    var pi = 0
+                    while pi < len(t.param_tys) {
+                        out = f"{out}{self.mangle_type(t.param_tys[pi])}"
+                        pi += 1
+                    }
+                }
+                f"{out}E"
             }
             _ => "i"
         }

@@ -18,6 +18,7 @@ import abi
 import front
 import sema
 import ir
+import verify_c
 import backend.kova
 
 fn must_opts(argv0 Text, args List[Text]) options.LangOptions {
@@ -443,4 +444,67 @@ fn test_m2_cxx_templates_rtti_eh_kir() {
     assert mkir.contains("_ZThn")
     assert mkir.contains("__anvil_dyn_cast_lookup")
     assert !mkir.contains("__cxxabiv1")
+}
+
+@test
+fn test_m3_vbase_memptr_and_verify_c_preopt_encoding() {
+    // 1. Formally verified M3 Itanium virtual-base negative offsets & §2.3 member-pointer LSB tags
+    assert abi.vbase_offset_from_vptr_bytes(0, 8) == -24
+    assert abi.vbase_offset_from_vptr_bytes(1, 8) == -32
+    assert abi.vbase_offset_from_vptr_bytes(0, 4) == -12
+    assert abi.memptr_vfunc_tag(0, 8) == 1
+    assert abi.memptr_vfunc_tag(3, 8) == 25
+    assert (abi.memptr_vfunc_tag(7, 8) & 1) == 1
+
+    // 2. CLI parsing for `--verify-c`, `--fn`, `--contract`, `--json`
+    let vc_opts = must_opts("anvil", [
+            "--verify-c",
+            "-std=c17",
+            "-fwrapv",
+            "--fn",
+            "pick",
+            "--contract",
+            "result <= a",
+            "--json",
+            "pick.c",
+    ])
+    assert vc_opts.verify_c_mode
+    assert vc_opts.wrapv
+    assert vc_opts.verify_c_fn == "pick"
+    assert vc_opts.verify_c_contract == "result <= a"
+    assert vc_opts.verify_c_json
+
+    // 3. Pre-optimization QF_BV encoding: ISO C flags `a + 1` signed-overflow UB, `-fwrapv` does NOT
+    let pick_src = "int pick(int a, int b) { return a + 1 > a ? (a <= b ? a : b) : a; }\n"
+    let iso_opts = options.LangOptions.for_std(
+        options.LangStd.C17,
+        layout.TargetSpec.for_target(layout.TargetId.DarwinArm64),
+    )
+    let pp1 = preproc.preprocess_source("pick.c", pick_src, iso_opts)
+    var dg1 = pp1.diags
+    let tk1 = front.lex_c_tokens(pp1.output, "pick.c", iso_opts, dg1)
+    let (ast1, pd1) = front.parse_translation_unit("pick.c", tk1, iso_opts, dg1)
+    let chk1 = sema.check_unit(ast1, iso_opts, pd1)
+    assert !chk1.diags.has_errors()
+    assert len(chk1.funcs) == 1
+    let enc_iso = verify_c.encode_c_function(chk1, chk1.funcs[0])
+    assert enc_iso.supported
+    assert len(enc_iso.ub_obligations) >= 1
+    assert enc_iso.ub_obligations[0].kind == "ub_signed_overflow"
+
+    var wrap_opts = iso_opts
+    wrap_opts.wrapv = true
+    let pp2 = preproc.preprocess_source("pick.c", pick_src, wrap_opts)
+    var dg2 = pp2.diags
+    let tk2 = front.lex_c_tokens(pp2.output, "pick.c", wrap_opts, dg2)
+    let (ast2, pd2) = front.parse_translation_unit("pick.c", tk2, wrap_opts, dg2)
+    let chk2 = sema.check_unit(ast2, wrap_opts, pd2)
+    let enc_wrap = verify_c.encode_c_function(chk2, chk2.funcs[0])
+    assert enc_wrap.supported
+    assert len(enc_wrap.ub_obligations) == 0
+
+    // 4. Exact two's-complement bitvector constant encoding
+    assert verify_c.bv_const(0, 32) == "(_ bv0 32)"
+    assert verify_c.bv_const(42, 32) == "(_ bv42 32)"
+    assert verify_c.bv_const(-1, 32) == "(_ bv4294967295 32)"
 }

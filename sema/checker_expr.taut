@@ -37,6 +37,33 @@ pub pure fn infer_expr_type_quick(inout cu CheckedUnit, expr_id Int) Int {
                 None => cu.expr_types[expr_id]
             }
         }
+        front.ExprKind.Member => {
+            let cur_t = cu.expr_types[expr_id]
+            if cur_t >= 0 && cur_t != cu.ty_int { return cur_t }
+            let base = cu.strip_ref(infer_expr_type_quick(cu, e.a))
+            let bt = cu.type_of(base)
+            let rec_t = if e.op == "->" && (bt.kind == SemaTypeKind.Ptr || bt.kind == SemaTypeKind.Array) {
+                cu.type_of(bt.inner)
+            } else {
+                bt
+            }
+            if rec_t.rec_id >= 0 {
+                match cu.find_field(rec_t.rec_id, e.text_val) {
+                    Some(f) => f.type_id
+                    None => cu.ty_int
+                }
+            } else {
+                cu.ty_int
+            }
+        }
+        front.ExprKind.Index => {
+            let bt = cu.type_of(cu.strip_ref(infer_expr_type_quick(cu, e.a)))
+            if (bt.kind == SemaTypeKind.Array || bt.kind == SemaTypeKind.Ptr) && bt.inner >= 0 {
+                bt.inner
+            } else {
+                cu.expr_types[expr_id]
+            }
+        }
         front.ExprKind.Binary => {
             let lt = infer_expr_type_quick(cu, e.a)
             let rt = infer_expr_type_quick(cu, e.b)
@@ -44,6 +71,8 @@ pub pure fn infer_expr_type_quick(inout cu CheckedUnit, expr_id Int) Int {
                 || e.op == ">" || e.op == ">=" || e.op == "&&" || e.op == "||"
             {
                 if cu.opts.is_cxx { cu.ty_bool } else { cu.ty_int }
+            } else if e.op == "<<" || e.op == ">>" {
+                cu.promote_integer(lt)
             } else if cu.is_pointer_like(lt) {
                 cu.decay_type(lt)
             } else {
@@ -74,7 +103,23 @@ pure fn int_lit_type(cu CheckedUnit, e front.ExprNode) Int {
     if e.is_unsigned {
         if e.int_val > 4294967295 || e.int_val < 0 { cu.ty_ullong } else { cu.ty_uint }
     } else {
-        if e.int_val > 2147483647 || e.int_val < -2147483648 { cu.ty_llong } else { cu.ty_int }
+        // ISO C 6.4.4.1: unsuffixed hex/octal/binary constants may take unsigned int / unsigned long long!
+        let is_non_dec = e.text_val.starts_with("0x") || e.text_val.starts_with("0X")
+            || e.text_val.starts_with("0b") || e.text_val.starts_with("0B")
+            || (e.text_val.len() > 1 && e.text_val.starts_with("0"))
+        if is_non_dec {
+            if e.int_val < 0 {
+                cu.ty_ullong
+            } else if e.int_val > 4294967295 {
+                if cu.opts.target.long_size == 8 { cu.ty_long } else { cu.ty_llong }
+            } else if e.int_val > 2147483647 {
+                cu.ty_uint
+            } else {
+                cu.ty_int
+            }
+        } else {
+            if e.int_val > 2147483647 || e.int_val < -2147483648 { cu.ty_llong } else { cu.ty_int }
+        }
     }
 }
 
@@ -117,6 +162,8 @@ pub pure fn is_lvalue_expr(cu CheckedUnit, eid Int) Bool {
     let e = cu.unit.exprs[eid]
     match e.kind {
         front.ExprKind.Ident | front.ExprKind.ScopedIdent | front.ExprKind.Member | front.ExprKind.Index => true
+        front.ExprKind.Binary => (e.op == ".*" || e.op == "->*")
+            && cu.type_of(cu.expr_types[eid]).kind != SemaTypeKind.Func
         front.ExprKind.Unary => e.op == "*" || e.op == "++pre" || e.op == "--pre"
         front.ExprKind.Call => cu.type_of(cu.expr_types[eid]).kind == SemaTypeKind.Ref
         front.ExprKind.Cast | front.ExprKind.DynamicCast => cu.type_of(cu.expr_types[eid]).kind == SemaTypeKind.Ref
@@ -358,11 +405,13 @@ pure fn check_expr(inout cu CheckedUnit, inout ctx CheckCtx, expr_id Int) Int {
         }
         front.ExprKind.ScopedIdent => {
             var eff_scopes = e.scopes
-            if len(e.template_args) > 0 && len(e.scopes) == 1 {
-                let ts_ty = instantiate_template_spec_type(cu, e.scopes[0], e.template_args, e.file, e.line, e.col)
+            if len(e.template_args) > 0 && len(e.scopes) >= 1 {
+                let tpl_name = e.scopes[len(e.scopes) - 1]
+                let ts_ty = instantiate_template_spec_type(cu, tpl_name, e.template_args, e.file, e.line, e.col)
                 let trid = cu.type_of(ts_ty).rec_id
                 if trid >= 0 && trid < len(cu.records) {
-                    eff_scopes = [cu.records[trid].name]
+                    let r = cu.records[trid]
+                    eff_scopes = append_text(r.scopes, r.name)
                 }
             }
             // Build candidate scope prefixes: direct, current namespace stack, and active `using namespace`s.
@@ -444,6 +493,14 @@ pure fn check_expr(inout cu CheckedUnit, inout ctx CheckCtx, expr_id Int) Int {
             }
         }
         front.ExprKind.Unary => {
+            if e.op == "&" && e.a >= 0 && e.a < len(cu.unit.exprs) {
+                let sub_e = cu.unit.exprs[e.a]
+                let mptr_ty = try_resolve_member_ptr_addr(cu, expr_id, sub_e)
+                if mptr_ty >= 0 {
+                    cu.expr_types[expr_id] = mptr_ty
+                    return mptr_ty
+                }
+            }
             let sub_raw = check_expr(cu, ctx, e.a)
             let sub = cu.strip_ref(sub_raw)
             if cu.opts.is_cxx && cu.is_aggregate(sub) && e.op != "&" {
@@ -497,6 +554,11 @@ pure fn check_expr(inout cu CheckedUnit, inout ctx CheckCtx, expr_id Int) Int {
         front.ExprKind.Binary => {
             let lt_raw = cu.strip_ref(check_expr(cu, ctx, e.a))
             let rt_raw = cu.strip_ref(check_expr(cu, ctx, e.b))
+            if cu.opts.is_cxx && (e.op == ".*" || e.op == "->*") {
+                let mty = check_mptr_deref(cu, rt_raw, e.file, e.line, e.col)
+                cu.expr_types[expr_id] = mty
+                return mty
+            }
             if cu.opts.is_cxx && (cu.is_aggregate(lt_raw) || cu.is_aggregate(rt_raw)) {
                 let op_nm = f"operator{e.op}"
                 let (op_fid, is_mem) = resolve_operator_overload(
@@ -642,7 +704,7 @@ pure fn check_expr(inout cu CheckedUnit, inout ctx CheckCtx, expr_id Int) Int {
                     base_t = cu.type_of(cu.funcs[op_fid].ret_type)
                 }
             }
-            let rec_t = if e.op == "->" && base_t.kind == SemaTypeKind.Ptr {
+            let rec_t = if e.op == "->" && (base_t.kind == SemaTypeKind.Ptr || base_t.kind == SemaTypeKind.Array) {
                 cu.type_of(base_t.inner)
             } else {
                 base_t
@@ -745,6 +807,8 @@ pure fn check_expr(inout cu CheckedUnit, inout ctx CheckCtx, expr_id Int) Int {
                             target_rid,
                             e.template_args,
                             arg_tys,
+                            arg_lvals,
+                            arg_xvals,
                             e.file,
                             e.line,
                             e.col,
@@ -763,6 +827,8 @@ pure fn check_expr(inout cu CheckedUnit, inout ctx CheckCtx, expr_id Int) Int {
                             target_rid,
                             e.template_args,
                             arg_tys,
+                            arg_lvals,
+                            arg_xvals,
                             e.file,
                             e.line,
                             e.col,
@@ -804,7 +870,10 @@ pure fn check_expr(inout cu CheckedUnit, inout ctx CheckCtx, expr_id Int) Int {
                 if local_opt.is_none() {
                     var resolved_f = -1
                     var resolved_adj = 0
-                    let tpl_cands = collect_visible_tpl_fns(cu, ctx, ce.text_val)
+                    var tpl_cands = collect_visible_tpl_fns(cu, ctx, ce.text_val)
+                    if cu.opts.is_cxx {
+                        append_adl_tpl_fns(cu, ce.text_val, arg_tys, tpl_cands)
+                    }
                     if len(e.template_args) > 0 && len(tpl_cands) > 0 {
                         resolved_f = instantiate_func_template(
                             cu,
@@ -812,13 +881,25 @@ pure fn check_expr(inout cu CheckedUnit, inout ctx CheckCtx, expr_id Int) Int {
                             -1,
                             e.template_args,
                             arg_tys,
+                            arg_lvals,
+                            arg_xvals,
                             e.file,
                             e.line,
                             e.col,
                         )
                     }
                     if resolved_f < 0 {
-                        let fcands = collect_visible_fn_cands(cu, ctx, ce.text_val)
+                        var fcands = collect_visible_fn_cands(cu, ctx, ce.text_val)
+                        if cu.opts.is_cxx {
+                            var adl_seen = collections.Set[Int].new()
+                            var si = 0
+                            while si < len(fcands) {
+                                let (cfid, _) = fcands[si]
+                                adl_seen.insert(cfid)
+                                si += 1
+                            }
+                            append_adl_fn_cands(cu, ce.text_val, arg_tys, adl_seen, fcands)
+                        }
                         let (bfid, badj) = resolve_overload(cu, fcands, arg_tys, arg_lvals, arg_xvals, false)
                         resolved_f = bfid
                         resolved_adj = badj
@@ -830,6 +911,8 @@ pure fn check_expr(inout cu CheckedUnit, inout ctx CheckCtx, expr_id Int) Int {
                             -1,
                             e.template_args,
                             arg_tys,
+                            arg_lvals,
+                            arg_xvals,
                             e.file,
                             e.line,
                             e.col,
@@ -878,6 +961,8 @@ pure fn check_expr(inout cu CheckedUnit, inout ctx CheckCtx, expr_id Int) Int {
                         -1,
                         e.template_args,
                         arg_tys,
+                        arg_lvals,
+                        arg_xvals,
                         e.file,
                         e.line,
                         e.col,
@@ -905,6 +990,8 @@ pure fn check_expr(inout cu CheckedUnit, inout ctx CheckCtx, expr_id Int) Int {
                         -1,
                         e.template_args,
                         arg_tys,
+                        arg_lvals,
+                        arg_xvals,
                         e.file,
                         e.line,
                         e.col,
@@ -953,6 +1040,8 @@ pure fn check_expr(inout cu CheckedUnit, inout ctx CheckCtx, expr_id Int) Int {
                         rid,
                         e.template_args,
                         arg_tys,
+                        arg_lvals,
+                        arg_xvals,
                         e.file,
                         e.line,
                         e.col,

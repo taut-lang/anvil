@@ -8,9 +8,9 @@ on:
 
 jobs:
   macos-arm64:
-    name: macOS ARM64 (Fmt, Verify, ModelCheck, Unit Tests, Cross-Target, 94 Native E2E)
+    name: macOS ARM64 (Fmt, Verify, Pins, Unit Tests, 106 E2E, c-testsuite, CFuzz)
     runs-on: macos-15
-    timeout-minutes: 25
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
 
@@ -26,13 +26,13 @@ jobs:
       - name: Policy Gate (Zero .c/.cpp/.py Outside tests/ & Every .taut <= 1500 LOC)
         run: |
           set -euo pipefail
-          BAD=$(find . -maxdepth 4 \( -name '*.c' -o -name '*.cpp' -o -name '*.py' \) ! -path './tests/*' ! -path './.git/*')
+          BAD=$(find . -maxdepth 4 \( -name '*.c' -o -name '*.cpp' -o -name '*.py' \) ! -path './tests/*' ! -path './.git/*' ! -path './build/*')
           if [ -n "$BAD" ]; then
             echo "ERROR: non-Taut compiler/tooling files found outside tests/:"
             echo "$BAD"
             exit 1
           fi
-          for f in $(find layout options preproc abi front sema ir backend cmd proofs tests tools -name '*.taut'); do
+          for f in $(find layout options preproc abi front sema ir verify_c backend cmd proofs tests tools -name '*.taut'); do
             lines=$(wc -l < "$f")
             if [ "$lines" -gt 1500 ]; then
               echo "ERROR: $f exceeds 1500 LOC ($lines lines)"
@@ -42,7 +42,7 @@ jobs:
           echo "POLICY GATE PASS: 100% Pure Taut, all .taut files <= 1500 LOC"
 
       - name: Check Taut Formatting
-        run: taut fmt --check layout options preproc abi front sema ir backend cmd proofs tests tools
+        run: taut fmt --check layout options preproc abi front sema ir verify_c backend cmd proofs tests tools
 
       - name: Tier-1 Formal Verification (L0Fast + L1-Z3 + --strict-overflow + 5-Target Check)
         run: |
@@ -54,10 +54,15 @@ jobs:
           taut check front
           taut check sema
           taut check ir
+          taut check verify_c
           taut check backend/kova
           taut check cmd/anvil
           taut check tools/verify_lean4/main.taut
           taut check tools/run_e2e/main.taut
+          taut check tools/run_c_testsuite/main.taut
+          taut check tools/run_cfuzz/main.taut
+          taut check tools/bench/main.taut
+          taut check tools/check_pins/main.taut
           for tgt in macos-arm64 linux-x86_64 linux-arm64 windows-x86_64 windows-arm64; do
             taut check --target "$tgt" cmd/anvil/main.taut >/dev/null
             echo "CROSS-TARGET CHECK PASS: $tgt"
@@ -66,12 +71,19 @@ jobs:
       - name: Tier-2 Compiler Protocol Model Checking (5 Protocols / 10 Models, @verify.model_check)
         run: taut modelcheck proofs/protocols.taut
 
+      - name: Marmot-Style Production-to-Proof Token-Hash Pins (25 Pins + Drift Self-Test)
+        run: |
+          mkdir -p build
+          taut build tools/check_pins/main.taut --backend kova --opt O2 -o build/check_pins
+          ./build/check_pins
+          ./build/check_pins --self-test
+
       - name: Pure-Taut Unit Tests (Kova + LLVM AOT Perceus live=0)
         run: |
           taut test tests/unit_test.taut --backend kova
           taut test tests/unit_test.taut --backend aot
 
-      - name: Build Standalone `anvil` & `anvil++` (Kova -O2, Zero LLVM)
+      - name: Build Standalone `anvil`, `anvil++` & Pure-Taut Runners (Kova -O2, Zero LLVM)
         run: |
           mkdir -p build
           taut build cmd/anvil/main.taut --backend kova --opt O2 -o anvil
@@ -79,10 +91,14 @@ jobs:
           ./anvil --version
           ./anvil++ --version
           taut build tools/run_e2e/main.taut --backend kova --opt O2 -o build/run_e2e
+          taut build tools/run_c_testsuite/main.taut --backend kova --opt O2 -o build/run_c_testsuite
+          taut build tools/run_cfuzz/main.taut --backend kova --opt O2 -o build/run_cfuzz
 
-      - name: Run All 94 Native Mach-O ARM64 C/C++ E2E + Real-World Workloads + 4-Arch Cross-Compile
+      - name: Run 106 Native E2E + c-testsuite (220 Official ISO C) + 60-Seed CFuzz + 4-Arch Cross-Compile
         run: |
           ./build/run_e2e
+          ./build/run_c_testsuite --min-pass 210
+          ./build/run_cfuzz
           for tgt in darwin-arm64 linux-x86_64 linux-arm64 windows-x86_64; do
             ext="o"; [ "$tgt" = "windows-x86_64" ] && ext="obj"
             ./anvil -c -O2 --target "$tgt" tests/c_conformance/07_cabi_structs.c -o "build/e2e_out/xcompile_cabi_${tgt}.${ext}"
@@ -90,14 +106,16 @@ jobs:
             ./anvil -c -O2 -std=c17 --target "$tgt" tests/c_realworld/rw03_crypto_sha256_chacha20.c -o "build/e2e_out/xcompile_rw03_${tgt}.${ext}"
             ./anvil++ -c -O2 -std=c++17 --target "$tgt" tests/cxx_conformance/08_cxx_multiple_inherit_thunks.cpp -o "build/e2e_out/xcompile_mi_${tgt}.${ext}"
             ./anvil++ -c -O2 -std=c++17 --target "$tgt" tests/cxx_conformance/19_cxx_eh_basic_multicatch.cpp -o "build/e2e_out/xcompile_eh_${tgt}.${ext}"
+            ./anvil++ -c -O2 -std=c++17 --target "$tgt" tests/cxx_conformance/34_cxx_virtual_inherit_diamond.cpp -o "build/e2e_out/xcompile_vi_${tgt}.${ext}"
+            ./anvil++ -c -O2 -std=c++17 --target "$tgt" tests/cxx_conformance/36_cxx_member_pointers.cpp -o "build/e2e_out/xcompile_mp_${tgt}.${ext}"
             ./anvil++ -c -O2 -std=c++17 --target "$tgt" tests/cxx_realworld/rw04_cxx17_ecs_expr_eval.cpp -o "build/e2e_out/xcompile_rw04_${tgt}.${ext}"
             ls -lh "build/e2e_out/xcompile_rw04_${tgt}.${ext}"
           done
 
   linux-x86_64:
-    name: Linux x86_64 (ELF64 Native 94 E2E + 98 Tier-3 Lean 4 Proofs)
+    name: Linux x86_64 (106 E2E + c-testsuite + CFuzz + 120 Lean 4 Proofs + Pins)
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
 
@@ -112,29 +130,38 @@ jobs:
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
           "$HOME/.elan/bin/lean" --version
 
-      - name: Tier-1 + Tier-2 Verification & Unit Tests
+      - name: Tier-1 + Tier-2 Verification, Source Pins & Unit Tests
         run: |
           taut check layout --strict-overflow
           taut check options --strict-overflow
           taut check proofs/anvil_lean_core.taut --strict-overflow
+          taut check verify_c
           taut check cmd/anvil
           taut modelcheck proofs/protocols.taut
           taut test tests/unit_test.taut --backend kova
+          mkdir -p build
+          taut build tools/check_pins/main.taut --backend kova --opt O2 -o build/check_pins
+          ./build/check_pins
+          ./build/check_pins --self-test
 
-      - name: Tier-3 Lean 4 Formal Proof Audit (Pure-Taut, 98 Proofs, 0 sorry)
+      - name: Tier-3 Lean 4 Formal Proof Audit (Pure-Taut, 120 Proofs, 0 sorry)
         run: taut run tools/verify_lean4/main.taut --backend kova
 
-      - name: Build `anvil` + `anvil++` & Run All 94 Native ELF64 x86_64 C/C++ E2E + Real-World Tests
+      - name: Build `anvil` + `anvil++` & Run 106 ELF64 E2E + c-testsuite + 60-Seed CFuzz
         run: |
           mkdir -p build
           taut build cmd/anvil/main.taut --backend kova --opt O2 -o anvil
           ln -sf anvil anvil++
           ./anvil --version
           taut build tools/run_e2e/main.taut --backend kova --opt O2 -o build/run_e2e
+          taut build tools/run_c_testsuite/main.taut --backend kova --opt O2 -o build/run_c_testsuite
+          taut build tools/run_cfuzz/main.taut --backend kova --opt O2 -o build/run_cfuzz
           timeout 240 ./build/run_e2e
+          timeout 240 ./build/run_c_testsuite --min-pass 210
+          timeout 240 ./build/run_cfuzz
 
   linux-arm64:
-    name: Linux AArch64 (ELF64 ARM64 Native 94 E2E + Unit Tests)
+    name: Linux AArch64 (106 ELF64 ARM64 E2E + c-testsuite + CFuzz + Pins)
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 40
     steps:
@@ -148,31 +175,39 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq z3 clang lld g++
 
-      - name: Verify, Unit Test & Run All 94 Native ELF64 AArch64 C/C++ E2E + Real-World Tests
+      - name: Verify, Pins, Unit Tests, 106 E2E + c-testsuite + 60-Seed CFuzz
         run: |
           taut check layout --strict-overflow
           taut check options --strict-overflow
+          taut check verify_c
           taut check cmd/anvil
           taut modelcheck proofs/protocols.taut
           taut test tests/unit_test.taut --backend kova
           mkdir -p build
+          taut build tools/check_pins/main.taut --backend kova --opt O2 -o build/check_pins
+          ./build/check_pins
+          ./build/check_pins --self-test
           taut build cmd/anvil/main.taut --backend kova --opt O2 -o anvil
           ln -sf anvil anvil++
           ./anvil --version
           taut build tools/run_e2e/main.taut --backend kova --opt O2 -o build/run_e2e
+          taut build tools/run_c_testsuite/main.taut --backend kova --opt O2 -o build/run_c_testsuite
+          taut build tools/run_cfuzz/main.taut --backend kova --opt O2 -o build/run_cfuzz
           timeout 300 ./build/run_e2e
+          timeout 300 ./build/run_c_testsuite --min-pass 210
+          timeout 300 ./build/run_cfuzz
 
   windows-x86_64:
-    name: Windows x86_64 (PE-COFF + Native 94 E2E Suite)
+    name: Windows x86_64 (PE-COFF + Native E2E + c-testsuite + CFuzz + Pins)
     runs-on: windows-2025
-    timeout-minutes: 25
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
 
       - name: Setup Taut & Kova Toolchain (cached)
         uses: ./.github/actions/setup-taut-kova
 
-      - name: Verify, Build `anvil.exe` & Run All 94 Windows x86_64 PE-COFF E2E + Real-World Tests
+      - name: Verify, Pins, Build `anvil.exe` & Run Native Windows x86_64 Suites
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -181,15 +216,23 @@ jobs:
           }
           taut check layout --strict-overflow; Check-Exit "check layout"
           taut check options --strict-overflow; Check-Exit "check options"
+          taut check verify_c; Check-Exit "check verify_c"
           taut check cmd/anvil/main.taut; Check-Exit "check cmd/anvil"
           taut modelcheck proofs/protocols.taut; Check-Exit "modelcheck protocols"
           taut test tests/unit_test.taut --backend kova; Check-Exit "unit tests"
           New-Item -ItemType Directory -Force -Path build | Out-Null
+          taut build tools/check_pins/main.taut --target windows-x86_64 --backend kova --opt O2 -o build/check_pins.exe; Check-Exit "build check_pins.exe"
+          ./build/check_pins.exe; Check-Exit "check_pins"
+          ./build/check_pins.exe --self-test; Check-Exit "check_pins self-test"
           taut build cmd/anvil/main.taut --target windows-x86_64 --backend kova --opt O2 -o anvil.exe; Check-Exit "build anvil.exe"
           Copy-Item anvil.exe anvil++.exe -Force
           ./anvil.exe --version; Check-Exit "anvil version"
           ./anvil++.exe --version; Check-Exit "anvil++ version"
           taut build tools/run_e2e/main.taut --target windows-x86_64 --backend kova --opt O2 -o build/run_e2e.exe; Check-Exit "build run_e2e.exe"
           ./build/run_e2e.exe; Check-Exit "run_e2e"
-          Write-Host "ALL 94 WINDOWS X86_64 PE-COFF C/C++ E2E + REAL-WORLD TESTS PASSED"
+          taut build tools/run_c_testsuite/main.taut --target windows-x86_64 --backend kova --opt O2 -o build/run_c_testsuite.exe; Check-Exit "build run_c_testsuite.exe"
+          ./build/run_c_testsuite.exe --min-pass 205; Check-Exit "run_c_testsuite"
+          taut build tools/run_cfuzz/main.taut --target windows-x86_64 --backend kova --opt O2 -o build/run_cfuzz.exe; Check-Exit "build run_cfuzz.exe"
+          ./build/run_cfuzz.exe; Check-Exit "run_cfuzz"
+          Write-Host "ALL WINDOWS X86_64 PE-COFF SUITES PASSED"
           exit 0

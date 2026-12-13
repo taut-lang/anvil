@@ -1,0 +1,824 @@
+// verify_c/smt_encode.taut — Pre-Optimization Pure-C Typed AST/Sema -> Exact QF_BV SMT-LIB2 Encoder
+//
+// Operates strictly BEFORE any optimization pass so UB-erasing optimizations (like folding `a + 1 > a`
+// to `1` under ISO C signed overflow UB) can NEVER hide bugs!
+// Preserves exact `(LangOptions, TargetSpec)` semantics:
+//   - Target bit-widths (LP64 vs LLP64 `long`, `int`=32, `short`=16, `char`=8 signed/unsigned)
+//   - `-fwrapv` (two's-complement wraparound) vs ISO C default (signed overflow is UB!)
+//   - Exact C source `file:line:col` on every UB obligation!
+
+import std.collections
+import std.text
+import options
+import front
+import sema
+
+pub record BvVal {
+    term      Text
+    width     Int
+    is_signed Bool
+}
+
+pub record UbObligation {
+    kind      Text   // "ub_signed_overflow" | "ub_div_zero" | "ub_shift_range" | "ub_signed_shift"
+    op        Text
+    path_cond Text
+    ub_cond   Text
+    file      Text
+    line      Int
+    col       Int
+    desc      Text
+}
+
+pub record EncodedFn {
+    name             Text
+    supported        Bool
+    unsupported_why  Text
+    param_names      List[Text]
+    param_smt_names  List[Text]
+    param_widths     List[Int]
+    param_signed     List[Bool]
+    ret_width        Int
+    ret_signed       Bool
+    decls            List[Text]
+    ub_obligations   List[UbObligation]
+    ret_term         Text
+    ret_flag         Text
+}
+
+record EncCtx {
+    cu              sema.CheckedUnit
+    wrapv           Bool
+    sym_counter     Int
+    decls           List[Text]
+    ub_obligations  List[UbObligation]
+    env             collections.Map[Text, BvVal]
+    ret_flag        Text
+    ret_val         BvVal
+    ret_width       Int
+    ret_signed      Bool
+    supported       Bool
+    unsupported_why Text
+}
+
+pub pure fn bv_const(val Int, width Int) Text {
+    let w = if width > 0 { width } else { 32 }
+    if w == 64 {
+        if val >= 0 {
+            return f"(_ bv{val} 64)"
+        }
+        // Handle INT64_MIN safely without signed overflow!
+        if val < -9223372036854775807 {
+            return "#x8000000000000000"
+        }
+        return f"(bvneg (_ bv{0 - val} 64))"
+    }
+    let mask = (1 << w) - 1
+    let u = val & mask
+    f"(_ bv{u} {w})"
+}
+
+pure fn bv_min_signed(width Int) Text {
+    let w = if width > 0 { width } else { 32 }
+    f"(bvshl (_ bv1 {w}) (_ bv{w - 1} {w}))"
+}
+
+pure fn type_bv_spec(cu sema.CheckedUnit, ty_id Int) (Bool, Int, Bool) {
+    let t = cu.type_of(ty_id)
+    match t.kind {
+        sema.SemaTypeKind.Bool => (true, 32, false)
+        sema.SemaTypeKind.Char => (true, 8, cu.opts.signed_char)
+        sema.SemaTypeKind.SChar => (true, 8, true)
+        sema.SemaTypeKind.UChar => (true, 8, false)
+        sema.SemaTypeKind.Short => (true, 16, true)
+        sema.SemaTypeKind.UShort => (true, 16, false)
+        sema.SemaTypeKind.Int => (true, 32, true)
+        sema.SemaTypeKind.UInt => (true, 32, false)
+        sema.SemaTypeKind.Long => (true, t.size * 8, true)
+        sema.SemaTypeKind.ULong => (true, t.size * 8, false)
+        sema.SemaTypeKind.LLong => (true, 64, true)
+        sema.SemaTypeKind.ULLong => (true, 64, false)
+        sema.SemaTypeKind.Enum => (true, t.size * 8, t.is_signed)
+        sema.SemaTypeKind.BitInt => (true, if t.bit_width > 0 { t.bit_width } else { 32 }, t.is_signed)
+        _ => (false, 32, true)
+    }
+}
+
+pure fn enc_fail(inout ec EncCtx, why Text) {
+    if ec.supported {
+        ec.supported = false
+        ec.unsupported_why = why
+    }
+}
+
+pure fn enc_fresh(inout ec EncCtx, prefix Text, width Int, rhs Text) Text {
+    let nm = f"{prefix}_{ec.sym_counter}"
+    ec.sym_counter += 1
+    ec.decls.push(f"(define-fun {nm} () (_ BitVec {width}) {rhs})")
+    nm
+}
+
+pure fn enc_fresh_bool(inout ec EncCtx, prefix Text, rhs Text) Text {
+    let nm = f"{prefix}_{ec.sym_counter}"
+    ec.sym_counter += 1
+    ec.decls.push(f"(define-fun {nm} () Bool {rhs})")
+    nm
+}
+
+pure fn bv_cast(inout ec EncCtx, v BvVal, dst_w Int, dst_signed Bool) BvVal {
+    if v.width == dst_w {
+        return BvVal { term = v.term, width = dst_w, is_signed = dst_signed }
+    }
+    let expr = if dst_w > v.width {
+        let diff = dst_w - v.width
+        if v.is_signed {
+            f"((_ sign_extend {diff}) {v.term})"
+        } else {
+            f"((_ zero_extend {diff}) {v.term})"
+        }
+    } else {
+        f"((_ extract {dst_w - 1} 0) {v.term})"
+    }
+    let t = enc_fresh(ec, "cv", dst_w, expr)
+    BvVal { term = t, width = dst_w, is_signed = dst_signed }
+}
+
+pure fn bv_promote_int(inout ec EncCtx, v BvVal) BvVal {
+    if v.width < 32 {
+        return bv_cast(ec, v, 32, true)
+    }
+    v
+}
+
+pure fn bv_usual_arith(inout ec EncCtx, a BvVal, b BvVal) (BvVal, BvVal, Int, Bool) {
+    let pa = bv_promote_int(ec, a)
+    let pb = bv_promote_int(ec, b)
+    let w = if pa.width >= pb.width { pa.width } else { pb.width }
+    let s = if pa.width > pb.width {
+        pa.is_signed
+    } else if pb.width > pa.width {
+        pb.is_signed
+    } else {
+        pa.is_signed && pb.is_signed
+    }
+    let ca = bv_cast(ec, pa, w, s)
+    let cb = bv_cast(ec, pb, w, s)
+    (ca, cb, w, s)
+}
+
+pure fn bv_to_bool(v BvVal) Text {
+    f"(not (= {v.term} {bv_const(0, v.width)}))"
+}
+
+pure fn bool_to_bv32(inout ec EncCtx, b_term Text) BvVal {
+    let nm = enc_fresh(ec, "b2i", 32, f"(ite {b_term} (_ bv1 32) (_ bv0 32))")
+    BvVal { term = nm, width = 32, is_signed = true }
+}
+
+pure fn and_cond(a Text, b Text) Text {
+    if a == "true" { return b }
+    if b == "true" { return a }
+    f"(and {a} {b})"
+}
+
+pure fn add_ub(
+    inout ec EncCtx,
+    kind Text,
+    op Text,
+    path_cond Text,
+    ub_cond Text,
+    file Text,
+    line Int,
+    col Int,
+    desc Text
+) {
+    let active_path = and_cond(path_cond, f"(not {ec.ret_flag})")
+    ec.ub_obligations.push(UbObligation {
+            kind,
+            op,
+            path_cond = active_path,
+            ub_cond,
+            file,
+            line,
+            col,
+            desc,
+    })
+}
+
+pure fn encode_expr_u(
+    inout ec EncCtx,
+    u front.AstUnit,
+    eid Int,
+    path_cond Text,
+    is_contract Bool
+) BvVal {
+    if !ec.supported || eid < 0 || eid >= len(u.exprs) {
+        return BvVal { term = bv_const(0, 32), width = 32, is_signed = true }
+    }
+    let e = u.exprs[eid]
+    match e.kind {
+        front.ExprKind.IntLit => {
+            let w = if e.int_suf == front.INT_SUF_LLONG {
+                64
+            } else if e.int_suf == front.INT_SUF_LONG {
+                ec.cu.opts.target.long_size * 8
+            } else if !e.is_unsigned && (e.int_val > 2147483647 || e.int_val < -2147483648) {
+                64
+            } else if e.is_unsigned && (e.int_val > 4294967295 || e.int_val < 0) {
+                64
+            } else {
+                32
+            }
+            let signed = !e.is_unsigned
+            BvVal { term = bv_const(e.int_val, w), width = w, is_signed = signed }
+        }
+        front.ExprKind.BoolLit => BvVal { term = bv_const(e.int_val, 32), width = 32, is_signed = true }
+        front.ExprKind.Ident => {
+            match ec.env.get(e.text_val) {
+                Some(v) => v
+                None => {
+                    match ec.cu.enumerator_vals.get(e.text_val) {
+                        Some(ev) => BvVal { term = bv_const(ev, 32), width = 32, is_signed = true }
+                        None => {
+                            enc_fail(ec, f"unsupported identifier `{e.text_val}` (globals/pointers outside pure-int subset)")
+                            BvVal { term = bv_const(0, 32), width = 32, is_signed = true }
+                        }
+                    }
+                }
+            }
+        }
+        front.ExprKind.SizeofType => {
+            let sz = if !is_contract {
+                sema.eval_const_int(ec.cu, eid, collections.Map[Text, Int].new()).unwrap_or(4)
+            } else {
+                4
+            }
+            BvVal { term = bv_const(sz, 64), width = 64, is_signed = false }
+        }
+        front.ExprKind.Cast => {
+            let sub = encode_expr_u(ec, u, e.a, path_cond, is_contract)
+            if is_contract {
+                // Simple cast width detection for standalone contract AST
+                let at = u.types[e.type_id]
+                let (dw, ds) = match at.kind {
+                    front.AstTypeKind.UChar => (8, false)
+                    front.AstTypeKind.SChar => (8, true)
+                    front.AstTypeKind.Char => (8, ec.cu.opts.signed_char)
+                    front.AstTypeKind.Short => (16, true)
+                    front.AstTypeKind.UShort => (16, false)
+                    front.AstTypeKind.Int => (32, true)
+                    front.AstTypeKind.UInt => (32, false)
+                    front.AstTypeKind.Long => (ec.cu.opts.target.long_size * 8, true)
+                    front.AstTypeKind.ULong => (ec.cu.opts.target.long_size * 8, false)
+                    front.AstTypeKind.LLong => (64, true)
+                    front.AstTypeKind.ULLong => (64, false)
+                    front.AstTypeKind.Bool => (32, false)
+                    _ => (32, true)
+                }
+                if at.kind == front.AstTypeKind.Bool {
+                    return bool_to_bv32(ec, bv_to_bool(sub))
+                }
+                return bv_cast(ec, sub, dw, ds)
+            }
+            let target_ty = sema.resolve_ast_type(ec.cu, e.type_id)
+            let (ok, dw, ds) = type_bv_spec(ec.cu, target_ty)
+            if !ok {
+                enc_fail(ec, "unsupported cast to non-integer type")
+                return sub
+            }
+            if ec.cu.type_of(target_ty).kind == sema.SemaTypeKind.Bool {
+                return bool_to_bv32(ec, bv_to_bool(sub))
+            }
+            bv_cast(ec, sub, dw, ds)
+        }
+        front.ExprKind.Unary => {
+            if e.op == "++pre" || e.op == "--pre" || e.op == "++post" || e.op == "--post" {
+                if e.a < 0 || u.exprs[e.a].kind != front.ExprKind.Ident {
+                    enc_fail(ec, "unsupported `++`/`--` on non-variable lvalue")
+                    return BvVal { term = bv_const(0, 32), width = 32, is_signed = true }
+                }
+                let vname = u.exprs[e.a].text_val
+                let old_v = encode_expr_u(ec, u, e.a, path_cond, is_contract)
+                let one = bv_const(1, old_v.width)
+                let is_inc = e.op == "++pre" || e.op == "++post"
+                let bop = if is_inc { "bvadd" } else { "bvsub" }
+                if !is_contract && !ec.wrapv && old_v.is_signed {
+                    let ext_op = f"({bop} ((_ sign_extend 1) {old_v.term}) ((_ sign_extend 1) {one}))"
+                    let nar_op = f"((_ sign_extend 1) ({bop} {old_v.term} {one}))"
+                    add_ub(
+                        ec,
+                        "ub_signed_overflow",
+                        e.op,
+                        path_cond,
+                        f"(not (= {ext_op} {nar_op}))",
+                        e.file,
+                        e.line,
+                        e.col,
+                        f"pre-optimization signed {old_v.width}-bit overflow in `{e.op}`",
+                    )
+                }
+                let next_t = enc_fresh(ec, "inc", old_v.width, f"({bop} {old_v.term} {one})")
+                let next_v = BvVal { term = next_t, width = old_v.width, is_signed = old_v.is_signed }
+                ec.env.set(vname, next_v)
+                return if e.op == "++post" || e.op == "--post" { old_v } else { next_v }
+            }
+            let sub = encode_expr_u(ec, u, e.a, path_cond, is_contract)
+            match e.op {
+                "+" => bv_promote_int(ec, sub)
+                "-" => {
+                    let p = bv_promote_int(ec, sub)
+                    if !is_contract && !ec.wrapv && p.is_signed {
+                        add_ub(
+                            ec,
+                            "ub_signed_overflow",
+                            "-",
+                            path_cond,
+                            f"(= {p.term} {bv_min_signed(p.width)})",
+                            e.file,
+                            e.line,
+                            e.col,
+                            f"pre-optimization signed {p.width}-bit overflow in unary `-` (INT_MIN negation)",
+                        )
+                    }
+                    let nt = enc_fresh(ec, "neg", p.width, f"(bvneg {p.term})")
+                    BvVal { term = nt, width = p.width, is_signed = p.is_signed }
+                }
+                "~" => {
+                    let p = bv_promote_int(ec, sub)
+                    let nt = enc_fresh(ec, "not", p.width, f"(bvnot {p.term})")
+                    BvVal { term = nt, width = p.width, is_signed = p.is_signed }
+                }
+                "!" => bool_to_bv32(ec, f"(= {sub.term} {bv_const(0, sub.width)})")
+                _ => {
+                    enc_fail(ec, f"unsupported unary operator `{e.op}` in pure-int verifier")
+                    BvVal { term = bv_const(0, 32), width = 32, is_signed = true }
+                }
+            }
+        }
+        front.ExprKind.Binary => {
+            if e.op == "&&" {
+                let lv = encode_expr_u(ec, u, e.a, path_cond, is_contract)
+                let lb = enc_fresh_bool(ec, "andl", bv_to_bool(lv))
+                let rv = encode_expr_u(ec, u, e.b, and_cond(path_cond, lb), is_contract)
+                return bool_to_bv32(ec, f"(and {lb} {bv_to_bool(rv)})")
+            }
+            if e.op == "||" {
+                let lv = encode_expr_u(ec, u, e.a, path_cond, is_contract)
+                let lb = enc_fresh_bool(ec, "orl", bv_to_bool(lv))
+                let rv = encode_expr_u(ec, u, e.b, and_cond(path_cond, f"(not {lb})"), is_contract)
+                return bool_to_bv32(ec, f"(or {lb} {bv_to_bool(rv)})")
+            }
+            let lv_raw = encode_expr_u(ec, u, e.a, path_cond, is_contract)
+            let rv_raw = encode_expr_u(ec, u, e.b, path_cond, is_contract)
+
+            // Shifts (`<<`, `>>`): result type is promoted LHS; check shift count & signed overflow!
+            if e.op == "<<" || e.op == ">>" {
+                let lp = bv_promote_int(ec, lv_raw)
+                let rp = bv_cast(ec, bv_promote_int(ec, rv_raw), lp.width, rv_raw.is_signed)
+                if !is_contract {
+                    let bad_cnt = if rp.is_signed {
+                        f"(or (bvslt {rp.term} {bv_const(0, lp.width)}) (bvsge {rp.term} {bv_const(lp.width, lp.width)}))"
+                    } else {
+                        f"(bvuge {rp.term} {bv_const(lp.width, lp.width)})"
+                    }
+                    add_ub(
+                        ec,
+                        "ub_shift_range",
+                        e.op,
+                        path_cond,
+                        bad_cnt,
+                        e.file,
+                        e.line,
+                        e.col,
+                        f"pre-optimization out-of-range shift count (>= {lp.width} or < 0) in `{e.op}`",
+                    )
+                    if e.op == "<<" && !ec.wrapv && lp.is_signed {
+                        let ok_cnt = f"(and (bvsge {rp.term} {bv_const(0, lp.width)}) (bvslt {rp.term} {bv_const(lp.width, lp.width)}))"
+                        let s_ovf = f"(and {ok_cnt} (or (bvslt {lp.term} {bv_const(0, lp.width)}) (not (= (bvashr (bvshl {lp.term} {rp.term}) {rp.term}) {lp.term}))))"
+                        add_ub(
+                            ec,
+                            "ub_signed_shift",
+                            "<<",
+                            path_cond,
+                            s_ovf,
+                            e.file,
+                            e.line,
+                            e.col,
+                            f"pre-optimization signed {lp.width}-bit left-shift overflow/negative LHS in `<<`",
+                        )
+                    }
+                }
+                let sop = if e.op == "<<" {
+                    "bvshl"
+                } else if lp.is_signed {
+                    "bvashr"
+                } else {
+                    "bvlshr"
+                }
+                let nt = enc_fresh(ec, "sh", lp.width, f"({sop} {lp.term} {rp.term})")
+                return BvVal { term = nt, width = lp.width, is_signed = lp.is_signed }
+            }
+
+            let (la, ra, w, is_s) = bv_usual_arith(ec, lv_raw, rv_raw)
+            // Comparisons
+            if e.op == "==" || e.op == "!=" || e.op == "<" || e.op == "<=" || e.op == ">" || e.op == ">=" {
+                let cmp = match e.op {
+                    "==" => f"(= {la.term} {ra.term})"
+                    "!=" => f"(not (= {la.term} {ra.term}))"
+                    "<" => if is_s { f"(bvslt {la.term} {ra.term})" } else { f"(bvult {la.term} {ra.term})" }
+                    "<=" => if is_s { f"(bvsle {la.term} {ra.term})" } else { f"(bvule {la.term} {ra.term})" }
+                    ">" => if is_s { f"(bvsgt {la.term} {ra.term})" } else { f"(bvugt {la.term} {ra.term})" }
+                    _ => if is_s { f"(bvsge {la.term} {ra.term})" } else { f"(bvuge {la.term} {ra.term})" }
+                }
+                return bool_to_bv32(ec, cmp)
+            }
+            // Bitwise ops
+            if e.op == "&" || e.op == "|" || e.op == "^" {
+                let bop = match e.op {
+                    "&" => "bvand"
+                    "|" => "bvor"
+                    _ => "bvxor"
+                }
+                let nt = enc_fresh(ec, "bit", w, f"({bop} {la.term} {ra.term})")
+                return BvVal { term = nt, width = w, is_signed = is_s }
+            }
+            // Arithmetic ops (`+`, `-`, `*`, `/`, `%`) with pre-optimization UB obligations!
+            if e.op == "+" || e.op == "-" || e.op == "*" {
+                let bop = match e.op {
+                    "+" => "bvadd"
+                    "-" => "bvsub"
+                    _ => "bvmul"
+                }
+                if !is_contract && !ec.wrapv && is_s {
+                    let ext_w = if e.op == "*" { w } else { 1 }
+                    let wide = f"({bop} ((_ sign_extend {ext_w}) {la.term}) ((_ sign_extend {ext_w}) {ra.term}))"
+                    let narrow = f"((_ sign_extend {ext_w}) ({bop} {la.term} {ra.term}))"
+                    add_ub(
+                        ec,
+                        "ub_signed_overflow",
+                        e.op,
+                        path_cond,
+                        f"(not (= {wide} {narrow}))",
+                        e.file,
+                        e.line,
+                        e.col,
+                        f"pre-optimization signed {w}-bit overflow in `{e.op}`",
+                    )
+                }
+                let nt = enc_fresh(ec, "ar", w, f"({bop} {la.term} {ra.term})")
+                return BvVal { term = nt, width = w, is_signed = is_s }
+            }
+            if e.op == "/" || e.op == "%" {
+                if !is_contract {
+                    let div0 = f"(= {ra.term} {bv_const(0, w)})"
+                    let ub = if is_s {
+                        f"(or {div0} (and (= {la.term} {bv_min_signed(w)}) (= {ra.term} {bv_const(-1, w)})))"
+                    } else {
+                        div0
+                    }
+                    add_ub(
+                        ec,
+                        "ub_div_zero",
+                        e.op,
+                        path_cond,
+                        ub,
+                        e.file,
+                        e.line,
+                        e.col,
+                        f"pre-optimization division by zero or INT_MIN / -1 overflow in `{e.op}`",
+                    )
+                }
+                let dop = if e.op == "/" {
+                    if is_s { "bvsdiv" } else { "bvudiv" }
+                } else {
+                    if is_s { "bvsrem" } else { "bvurem" }
+                }
+                let nt = enc_fresh(ec, "dv", w, f"({dop} {la.term} {ra.term})")
+                return BvVal { term = nt, width = w, is_signed = is_s }
+            }
+            enc_fail(ec, f"unsupported binary operator `{e.op}`")
+            BvVal { term = bv_const(0, 32), width = 32, is_signed = true }
+        }
+        front.ExprKind.Cond => {
+            let cv = encode_expr_u(ec, u, e.a, path_cond, is_contract)
+            let cb = enc_fresh_bool(ec, "cond", bv_to_bool(cv))
+            let tv = encode_expr_u(ec, u, if e.b < 0 { e.a } else { e.b }, and_cond(path_cond, cb), is_contract)
+            let fv = encode_expr_u(ec, u, e.c, and_cond(path_cond, f"(not {cb})"), is_contract)
+            let (ta, fa, w, is_s) = bv_usual_arith(ec, tv, fv)
+            let nt = enc_fresh(ec, "ite", w, f"(ite {cb} {ta.term} {fa.term})")
+            BvVal { term = nt, width = w, is_signed = is_s }
+        }
+        front.ExprKind.Assign => {
+            if is_contract || e.a < 0 || u.exprs[e.a].kind != front.ExprKind.Ident {
+                enc_fail(ec, "unsupported assignment target in pure-int verifier")
+                return BvVal { term = bv_const(0, 32), width = 32, is_signed = true }
+            }
+            let vname = u.exprs[e.a].text_val
+            let lhs_cur = match ec.env.get(vname) {
+                Some(v) => v
+                None => {
+                    enc_fail(ec, f"assignment to non-local variable `{vname}`")
+                    return BvVal { term = bv_const(0, 32), width = 32, is_signed = true }
+                }
+            }
+            let rhs_v = encode_expr_u(ec, u, e.b, path_cond, is_contract)
+            let res_v = if e.op == "=" {
+                bv_cast(ec, rhs_v, lhs_cur.width, lhs_cur.is_signed)
+            } else {
+                // Compound assignment `+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`, `<<=`, `>>=`
+                let base_op = e.op[0..e.op.len() - 1]
+                let (la, ra, w, is_s) = bv_usual_arith(ec, lhs_cur, rhs_v)
+                let computed = if base_op == "+" || base_op == "-" || base_op == "*" {
+                    let bop = if base_op == "+" { "bvadd" } else if base_op == "-" { "bvsub" } else { "bvmul" }
+                    if !ec.wrapv && is_s {
+                        let ew = if base_op == "*" { w } else { 1 }
+                        let wide = f"({bop} ((_ sign_extend {ew}) {la.term}) ((_ sign_extend {ew}) {ra.term}))"
+                        let nar = f"((_ sign_extend {ew}) ({bop} {la.term} {ra.term}))"
+                        add_ub(
+                            ec,
+                            "ub_signed_overflow",
+                            e.op,
+                            path_cond,
+                            f"(not (= {wide} {nar}))",
+                            e.file,
+                            e.line,
+                            e.col,
+                            f"pre-optimization signed {w}-bit overflow in `{e.op}`",
+                        )
+                    }
+                    BvVal { term = enc_fresh(ec, "ca", w, f"({bop} {la.term} {ra.term})"), width = w, is_signed = is_s }
+                } else if base_op == "&" || base_op == "|" || base_op == "^" {
+                    let bop = if base_op == "&" { "bvand" } else if base_op == "|" { "bvor" } else { "bvxor" }
+                    BvVal { term = enc_fresh(ec, "cb", w, f"({bop} {la.term} {ra.term})"), width = w, is_signed = is_s }
+                } else if base_op == "<<" || base_op == ">>" {
+                    let sop = if base_op == "<<" { "bvshl" } else if is_s { "bvashr" } else { "bvlshr" }
+                    BvVal { term = enc_fresh(ec, "cs", w, f"({sop} {la.term} {ra.term})"), width = w, is_signed = is_s }
+                } else {
+                    enc_fail(ec, f"unsupported compound assignment `{e.op}`")
+                    lhs_cur
+                }
+                bv_cast(ec, computed, lhs_cur.width, lhs_cur.is_signed)
+            }
+            // Respect already-returned paths (`ite ret_flag old new`)
+            let merged = if ec.ret_flag == "false" {
+                res_v
+            } else {
+                let mt = enc_fresh(ec, "asgn", lhs_cur.width, f"(ite {ec.ret_flag} {lhs_cur.term} {res_v.term})")
+                BvVal { term = mt, width = lhs_cur.width, is_signed = lhs_cur.is_signed }
+            }
+            ec.env.set(vname, merged)
+            merged
+        }
+        front.ExprKind.Comma => {
+            discard encode_expr_u(ec, u, e.a, path_cond, is_contract)
+            encode_expr_u(ec, u, e.b, path_cond, is_contract)
+        }
+        _ => {
+            enc_fail(ec, f"unsupported expression `{e.kind.name()}` (calls/pointers/floats/aggregates outside pure-int subset)")
+            BvVal { term = bv_const(0, 32), width = 32, is_signed = true }
+        }
+    }
+}
+
+pure fn clone_env(m collections.Map[Text, BvVal]) collections.Map[Text, BvVal] {
+    var out = collections.Map[Text, BvVal].new()
+    let ks = m.keys()
+    var i = 0
+    while i < len(ks) {
+        let k = ks[i]
+        match m.get(k) {
+            Some(v) => { out.set(k, v) }
+            None => {}
+        }
+        i += 1
+    }
+    out
+}
+
+pure fn encode_stmt(inout ec EncCtx, sid Int, path_cond Text) {
+    if !ec.supported || sid < 0 || sid >= len(ec.cu.unit.stmts) { return }
+    let s = ec.cu.unit.stmts[sid]
+    let u = ec.cu.unit
+    match s.kind {
+        front.StmtKind.Empty | front.StmtKind.StaticAssert => {}
+        front.StmtKind.Expr => {
+            discard encode_expr_u(ec, u, s.expr_a, path_cond, false)
+        }
+        front.StmtKind.Block => {
+            var i = 0
+            while i < len(s.stmts) && ec.supported {
+                encode_stmt(ec, s.stmts[i], path_cond)
+                i += 1
+            }
+        }
+        front.StmtKind.VarDecl => {
+            var di = 0
+            while di < len(s.decls) && ec.supported {
+                let d = s.decls[di]
+                if d.is_static || d.is_thread_local {
+                    enc_fail(ec, "unsupported `static`/`_Thread_local` local variable in pure-int verifier")
+                    return
+                }
+                let vty = ec.cu.local_var_types.get(f"{sid}:{di}").unwrap_or(ec.cu.ty_int)
+                let (ok, w, is_s) = type_bv_spec(ec.cu, vty)
+                if !ok {
+                    enc_fail(ec, f"unsupported non-integer local variable `{d.name}`")
+                    return
+                }
+                let iv = if d.init_expr >= 0 {
+                    let raw = encode_expr_u(ec, u, d.init_expr, path_cond, false)
+                    bv_cast(ec, raw, w, is_s)
+                } else {
+                    BvVal { term = bv_const(0, w), width = w, is_signed = is_s }
+                }
+                ec.env.set(d.name, iv)
+                di += 1
+            }
+        }
+        front.StmtKind.Return => {
+            if s.expr_a >= 0 {
+                let rv_raw = encode_expr_u(ec, u, s.expr_a, path_cond, false)
+                let rv = bv_cast(ec, rv_raw, ec.ret_width, ec.ret_signed)
+                let new_rval = if ec.ret_flag == "false" {
+                    rv.term
+                } else {
+                    enc_fresh(ec, "retv", ec.ret_width, f"(ite {ec.ret_flag} {ec.ret_val.term} {rv.term})")
+                }
+                ec.ret_val = BvVal { term = new_rval, width = ec.ret_width, is_signed = ec.ret_signed }
+                ec.ret_flag = "true"
+            }
+        }
+        front.StmtKind.If => {
+            let cv = encode_expr_u(ec, u, s.expr_a, path_cond, false)
+            let cb = enc_fresh_bool(ec, "ifc", bv_to_bool(cv))
+
+            let base_env = clone_env(ec.env)
+            let base_rf = ec.ret_flag
+            let base_rv = ec.ret_val
+
+            // Then branch
+            encode_stmt(ec, s.stmt_a, and_cond(path_cond, cb))
+            let then_env = clone_env(ec.env)
+            let then_rf = ec.ret_flag
+            let then_rv = ec.ret_val
+
+            // Else branch (reset to pre-`if` state!)
+            ec.env = clone_env(base_env)
+            ec.ret_flag = base_rf
+            ec.ret_val = base_rv
+            if s.stmt_b >= 0 {
+                encode_stmt(ec, s.stmt_b, and_cond(path_cond, f"(not {cb})"))
+            }
+            let else_env = clone_env(ec.env)
+            let else_rf = ec.ret_flag
+            let else_rv = ec.ret_val
+
+            // Merge modified pre-existing variables + return state with exact `ite`!
+            var merged_env = collections.Map[Text, BvVal].new()
+            let bkeys = base_env.keys()
+            var ki = 0
+            while ki < len(bkeys) {
+                let k = bkeys[ki]
+                let bv0 = base_env.get(k).unwrap_or(BvVal { term = bv_const(0, 32), width = 32, is_signed = true })
+                let tv = then_env.get(k).unwrap_or(bv0)
+                let ev = else_env.get(k).unwrap_or(bv0)
+                if tv.term == ev.term {
+                    merged_env.set(k, tv)
+                } else {
+                    let mt = enc_fresh(ec, f"m_{k}", bv0.width, f"(ite {cb} {tv.term} {ev.term})")
+                    merged_env.set(k, BvVal { term = mt, width = bv0.width, is_signed = bv0.is_signed })
+                }
+                ki += 1
+            }
+            ec.env = merged_env
+            ec.ret_flag = if then_rf == else_rf {
+                then_rf
+            } else {
+                enc_fresh_bool(ec, "rf", f"(ite {cb} {then_rf} {else_rf})")
+            }
+            ec.ret_val = if then_rv.term == else_rv.term {
+                then_rv
+            } else {
+                let mrv = enc_fresh(ec, "rv", ec.ret_width, f"(ite {cb} {then_rv.term} {else_rv.term})")
+                BvVal { term = mrv, width = ec.ret_width, is_signed = ec.ret_signed }
+            }
+        }
+        _ => {
+            enc_fail(ec, f"unsupported statement `{s.kind.name()}` (loops/switch/goto outside bounded pure-int pilot)")
+        }
+    }
+}
+
+/// Encodes a single checked C function `sf` into pre-optimization `QF_BV` SMT declarations + UB obligations!
+pub pure fn encode_c_function(cu sema.CheckedUnit, sf sema.SemaFunc) EncodedFn {
+    var p_names List[Text] = []
+    var p_smt List[Text] = []
+    var p_w List[Int] = []
+    var p_s List[Bool] = []
+    let (r_ok, r_w, r_s) = type_bv_spec(cu, sf.ret_type)
+
+    var ec = EncCtx {
+        cu,
+        wrapv = cu.opts.wrapv,
+        sym_counter = 0,
+        decls = [],
+        ub_obligations = [],
+        env = collections.Map[Text, BvVal].new(),
+        ret_flag = "false",
+        ret_val = BvVal { term = bv_const(0, r_w), width = r_w, is_signed = r_s },
+        ret_width = r_w,
+        ret_signed = r_s,
+        supported = true,
+        unsupported_why = "",
+    }
+    if !r_ok {
+        enc_fail(ec, "return type is not a pure scalar integer/bool type")
+    }
+    if sf.is_variadic {
+        enc_fail(ec, "variadic functions are outside the pure-int verifier subset")
+    }
+    var pi = 0
+    while pi < len(sf.param_types) && ec.supported {
+        let (ok, w, is_s) = type_bv_spec(cu, sf.param_types[pi])
+        if !ok {
+            enc_fail(ec, f"parameter `{sf.param_names[pi]}` is not a pure scalar integer/bool type")
+            break
+        }
+        let pname = if sf.param_names[pi].is_empty() { f"arg{pi}" } else { sf.param_names[pi] }
+        let sname = f"p_{pname}"
+        ec.decls.push(f"(declare-const {sname} (_ BitVec {w}))")
+        ec.env.set(pname, BvVal { term = sname, width = w, is_signed = is_s })
+        p_names.push(pname)
+        p_smt.push(sname)
+        p_w.push(w)
+        p_s.push(is_s)
+        pi += 1
+    }
+
+    if ec.supported {
+        encode_stmt(ec, sf.body_stmt, "true")
+    }
+    if ec.supported {
+        ec.decls.push(f"(define-fun p_result () (_ BitVec {r_w}) {ec.ret_val.term})")
+    }
+
+    EncodedFn {
+        name = sf.name,
+        supported = ec.supported,
+        unsupported_why = ec.unsupported_why,
+        param_names = p_names,
+        param_smt_names = p_smt,
+        param_widths = p_w,
+        param_signed = p_s,
+        ret_width = r_w,
+        ret_signed = r_s,
+        decls = ec.decls,
+        ub_obligations = ec.ub_obligations,
+        ret_term = "p_result",
+        ret_flag = ec.ret_flag,
+    }
+}
+
+/// Encodes a user `--contract "<c-expr>"` over `(params..., result)` into a `QF_BV` Bool predicate + helper decls!
+pub pure fn encode_contract_expr(
+    cu sema.CheckedUnit,
+    ef EncodedFn,
+    contract_src Text
+) Result[(List[Text], Text), Text] {
+    let (c_unit, root_eid, c_diags) = front.parse_standalone_expr(contract_src, cu.opts)
+    if c_diags.has_errors() {
+        return Err(f"failed to parse --contract `{contract_src}`:\n{c_diags.format_all()}")
+    }
+    var ec = EncCtx {
+        cu,
+        wrapv = true, // contracts evaluate mathematical bitvector semantics without generating UB alerts
+        sym_counter = 9000,
+        decls = [],
+        ub_obligations = [],
+        env = collections.Map[Text, BvVal].new(),
+        ret_flag = "false",
+        ret_val = BvVal { term = "p_result", width = ef.ret_width, is_signed = ef.ret_signed },
+        ret_width = ef.ret_width,
+        ret_signed = ef.ret_signed,
+        supported = true,
+        unsupported_why = "",
+    }
+    var pi = 0
+    while pi < len(ef.param_names) {
+        ec.env.set(
+            ef.param_names[pi],
+            BvVal {
+                term = ef.param_smt_names[pi],
+                width = ef.param_widths[pi],
+                is_signed = ef.param_signed[pi],
+            },
+        )
+        pi += 1
+    }
+    ec.env.set("result", BvVal { term = "p_result", width = ef.ret_width, is_signed = ef.ret_signed })
+    let v = encode_expr_u(ec, c_unit, root_eid, "true", true)
+    if !ec.supported {
+        return Err(f"unsupported contract expression: {ec.unsupported_why}")
+    }
+    Ok((ec.decls, bv_to_bool(v)))
+}

@@ -236,6 +236,9 @@ pure fn lc_const_f32(inout lc LowerCtx, bits Int) Int {
 }
 
 pure fn lc_sym_addr(inout lc LowerCtx, sym Text) Int {
+    if !is_defined_local_sym(lc, sym) && !sym.starts_with(".") && !sym.starts_with("__anvil_") {
+        return lc_load_extern_sym(lc, sym)
+    }
     var ins = make_ir_inst(0, IrOp.SymAddr, IrTy.I64)
     ins.sym_name = sym
     lc_emit(lc, ins)
@@ -281,8 +284,8 @@ pure fn lc_load_ty(inout lc LowerCtx, addr Int, ty_id Int) Int {
 
 pure fn lc_store_ty(inout lc LowerCtx, addr Int, val Int, val_ty Int, dst_ty Int) {
     let dt = lc.cu.type_of(dst_ty)
-    if dt.kind == sema.SemaTypeKind.Struct || dt.kind == sema.SemaTypeKind.Union {
-        // Aggregate value is represented by its address in `val`
+    if lc.cu.is_aggregate(dst_ty) {
+        // Aggregate value (struct, union, or 16B member-function pointer) is represented by its address in `val`
         var mc = make_ir_inst(0, IrOp.Memcpy, IrTy.Void)
         mc.a0 = addr
         mc.a1 = val
@@ -328,12 +331,34 @@ pure fn lc_br(inout lc LowerCtx, cond Int, t_bb Int, f_bb Int) {
     discard lc_emit(lc, ins)
 }
 
+pure fn is_defined_local_sym(lc LowerCtx, sym Text) Bool {
+    var i = 0
+    while i < len(lc.mod.globals) {
+        if lc.mod.globals[i].name == sym { return true }
+        i += 1
+    }
+    i = 0
+    while i < len(lc.cu.funcs) {
+        if lc.cu.funcs[i].mangled_name == sym && lc.cu.funcs[i].has_body { return true }
+        i += 1
+    }
+    i = 0
+    while i < len(lc.mod.funcs) {
+        if lc.mod.funcs[i].name == sym { return true }
+        i += 1
+    }
+    false
+}
+
 pure fn lc_global_addr(inout lc LowerCtx, sym Text) Int {
     if lc.win_extern_globals.contains(sym) {
         var call = make_ir_inst(0, IrOp.Call, IrTy.I64)
         call.sym_name = f"__anvil_addr_{sym}"
         call.ret_tys = [IrTy.Ptr]
         return lc_emit(lc, call)
+    }
+    if !is_defined_local_sym(lc, sym) {
+        return lc_load_extern_sym(lc, sym)
     }
     lc_sym_addr(lc, sym)
 }
@@ -389,9 +414,36 @@ pure fn lc_lookup_local(lc LowerCtx, name Text) Option[LocalSlot] {
 // =========================================================================
 // Statement & Control-Flow Lowering (incl. Switch / Duff's Device & Goto)
 // =========================================================================
+pure fn prescan_labels_in_expr(inout lc LowerCtx, expr_id Int) {
+    if expr_id < 0 || expr_id >= len(lc.cu.unit.exprs) { return }
+    let e = lc.cu.unit.exprs[expr_id]
+    if e.kind == front.ExprKind.StmtExpr {
+        prescan_labels(lc, e.stmt_id)
+        return
+    }
+    if e.a >= 0 { prescan_labels_in_expr(lc, e.a) }
+    if e.b >= 0 { prescan_labels_in_expr(lc, e.b) }
+    if e.c >= 0 { prescan_labels_in_expr(lc, e.c) }
+    var ai = 0
+    while ai < len(e.args) {
+        prescan_labels_in_expr(lc, e.args[ai])
+        ai += 1
+    }
+}
+
 pure fn prescan_labels(inout lc LowerCtx, stmt_id Int) {
     if stmt_id < 0 || stmt_id >= len(lc.cu.unit.stmts) { return }
     let s = lc.cu.unit.stmts[stmt_id]
+    if s.expr_a >= 0 { prescan_labels_in_expr(lc, s.expr_a) }
+    if s.expr_b >= 0 { prescan_labels_in_expr(lc, s.expr_b) }
+    if s.expr_c >= 0 { prescan_labels_in_expr(lc, s.expr_c) }
+    if s.kind == front.StmtKind.VarDecl {
+        var di = 0
+        while di < len(s.decls) {
+            if s.decls[di].init_expr >= 0 { prescan_labels_in_expr(lc, s.decls[di].init_expr) }
+            di += 1
+        }
+    }
     match s.kind {
         front.StmtKind.Block => {
             var i = 0
@@ -532,7 +584,15 @@ pure fn lower_stmt(inout lc LowerCtx, stmt_id Int) {
                 let d = s.decls[di]
                 let vty = lc.cu.local_var_types.get(f"{stmt_id}:{di}").unwrap_or(lc.cu.ty_int)
                 let vt = lc.cu.type_of(vty)
+                if vt.kind == sema.SemaTypeKind.Func {
+                    di += 1
+                    continue
+                }
                 if d.is_static || d.is_thread_local {
+                    if try_lower_cxx_guarded_static_local(lc, stmt_id, di, d, vty) {
+                        di += 1
+                        continue
+                    }
                     // Local `static` / `_Thread_local` variable lives in `.data` / `.bss` / `.tls`!
                     let sym = f"__anvil_static_{lc.cur_f.name}_{d.name}_{lc.static_counter}"
                     lc.static_counter += 1
@@ -654,10 +714,7 @@ pure fn lower_stmt(inout lc LowerCtx, stmt_id Int) {
                             tmp
                         }
                         if inner_t.rec_id >= 0 && arg_t.rec_id >= 0 && inner_t.rec_id != arg_t.rec_id {
-                            let (ok, boff) = sema.is_derived_from(lc.cu, arg_t.rec_id, inner_t.rec_id)
-                            if ok && boff != 0 {
-                                r_addr = lc_ptr_add_imm(lc, r_addr, boff)
-                            }
+                            r_addr = lower_adjust_derived_to_base_ptr(lc, r_addr, arg_t.rec_id, inner_t.rec_id, false)
                         }
                         var sr = make_ir_inst(0, IrOp.Store, IrTy.Void)
                         sr.a0 = slot; sr.a1 = r_addr; sr.aux = lc.cu.opts.target.ptr_size
@@ -1121,6 +1178,12 @@ pub pure fn lower_unit(cu sema.CheckedUnit, emit_data_reloc Bool) IrModule {
                     lc.extern_set.insert(helper)
                     lc.mod.externs.push(IrFunc.new_extern(helper, [], [IrTy.Ptr], -1))
                 }
+            } else if g.mangled_name == "__stdinp" || g.mangled_name == "__stdoutp"
+                || g.mangled_name == "__stderrp" || g.mangled_name == "stdin"
+                || g.mangled_name == "stdout" || g.mangled_name == "stderr"
+            {
+                // Standard libc stream globals live in host libc/libSystem dylib: resolve via GOT/data reloc!
+                ensure_ext_data_sym(lc, g.mangled_name)
             } else {
                 // Unix (Mach-O / ELF64): emit `weak bss` so linker coalesces with strong definition in other `.o`!
                 let gt = lc.cu.type_of(g.type_id)
@@ -1370,6 +1433,9 @@ pub pure fn lower_unit(cu sema.CheckedUnit, emit_data_reloc Bool) IrModule {
         }
         lc_pop_scope(lc)
         lc.mod.funcs.push(lc.cur_f)
+        if sf.is_ctor || sf.is_dtor {
+            emit_cxx_vbase_subobj_variant(lc, sf, abi, fi)
+        }
         fi += 1
     }
 

@@ -1,0 +1,418 @@
+// tools/bench/main.taut — Pure-Taut Anvil vs Host C/C++ Compiler Benchmark Suite (Zero Python!)
+//
+// Compares Anvil (-O2 and -O3) against host Clang/GCC (`cc`/`c++` -O2 and -O3) across 5 workloads:
+//   1. rw01_deflate   (tests/c_realworld/rw01_deflate_lz77_huffman.c)
+//   2. rw02_json      (tests/c_realworld/rw02_json_parser_ast.c)
+//   3. rw03_crypto    (tests/c_realworld/rw03_crypto_sha256_chacha20.c)
+//   4. rw04_cxx17_ecs (tests/cxx_realworld/rw04_cxx17_ecs_expr_eval.cpp)
+//   5. bench_gemm     (tests/bench/bench_core_gemm.c)
+//
+// Enforces 100% bit-for-bit stdout checksum parity on every workload and reports:
+//   1. Compile time (ms, median of 3 builds)
+//   2. Runtime median of 5 runs (ms) at -O2 and -O3
+//   3. Native binary size (KB)
+//   4. Compiler peak RSS (MiB)
+
+import std.os.fs
+import std.os.io
+import std.os.process
+import std.text
+import std.time
+
+@target(os = "windows")
+fn exe_suffix() Text { ".exe" }
+
+@target(os = "macos")
+fn exe_suffix() Text { "" }
+
+@target(os = "linux")
+fn exe_suffix() Text { "" }
+
+@target(os = "macos")
+fn host_os_kind() Int { 1 }
+
+@target(os = "linux")
+fn host_os_kind() Int { 2 }
+
+@target(os = "windows")
+fn host_os_kind() Int { 3 }
+
+record Workload {
+    name     Text
+    src_path Text
+    is_cxx   Bool
+    std_flag Text
+}
+
+record MeasResult {
+    ok          Bool
+    err_msg     Text
+    compile_ms  Float
+    run_med_ms  Float
+    bin_kb      Float
+    rss_mib     Float
+    stdout_text Text
+}
+
+fn sort_floats(inout xs List[Float]) {
+    var i = 1
+    while i < len(xs) {
+        let key = xs[i]
+        var j = i - 1
+        while j >= 0 && xs[j] > key {
+            xs[j + 1] = xs[j]
+            j -= 1
+        }
+        xs[j + 1] = key
+        i += 1
+    }
+}
+
+fn median_float(xs_in List[Float]) Float {
+    var xs List[Float] = []
+    var i = 0
+    while i < len(xs_in) {
+        xs.push(xs_in[i])
+        i += 1
+    }
+    if len(xs) == 0 {
+        return 0.0
+    }
+    sort_floats(xs)
+    return xs[len(xs) / 2]
+}
+
+fn file_size_kb(path Text) Float {
+    match fs.read_bytes(path) {
+        Ok(bs) => (bs.len() as Float) / 1024.0
+        Err(_) => 0.0
+    }
+}
+
+fn parse_first_uint(s Text) Int {
+    let n = s.len()
+    var i = 0
+    while i < n {
+        let b = s.byte_at(i)
+        if b >= 48 && b <= 57 {
+            var acc = 0
+            while i < n {
+                let d = s.byte_at(i)
+                if d >= 48 && d <= 57 {
+                    acc = acc * 10 + (d - 48)
+                    i += 1
+                } else {
+                    break
+                }
+            }
+            return acc
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn parse_rss_mib_macos(stderr_text Text) Float {
+    let lines = stderr_text.split("\n")
+    var i = 0
+    while i < len(lines) {
+        let ln = lines[i].trim()
+        if ln.contains("maximum resident set size") {
+            let bytes = parse_first_uint(ln)
+            if bytes > 0 {
+                return (bytes as Float) / 1048576.0
+            }
+        }
+        i += 1
+    }
+    return -1.0
+}
+
+fn find_colon(s Text) Int {
+    let n = s.len()
+    var i = 0
+    while i < n {
+        if s.byte_at(i) == 58 {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn parse_rss_mib_linux(stderr_text Text) Float {
+    let lines = stderr_text.split("\n")
+    var i = 0
+    while i < len(lines) {
+        let ln = lines[i].trim()
+        if ln.contains("Maximum resident set size") {
+            let ci = find_colon(ln)
+            let rhs = if ci >= 0 && ci + 1 < ln.len() { ln[ci + 1..ln.len()] } else { ln }
+            let kb = parse_first_uint(rhs)
+            if kb > 0 {
+                return (kb as Float) / 1024.0
+            }
+        }
+        i += 1
+    }
+    return -1.0
+}
+
+fn measure_compiler_rss_mib(compiler_bin Text, args List[Text]) Float {
+    let osk = host_os_kind()
+    if osk == 1 {
+        // macOS: /usr/bin/time -l <compiler> <args...>
+        var argv List[Text] = ["-l", compiler_bin]
+        var i = 0
+        while i < len(args) {
+            argv.push(args[i])
+            i += 1
+        }
+        let r = process.Process.spawn_capture("/usr/bin/time", argv)
+        if r.is_ok() {
+            return parse_rss_mib_macos(r.stderr)
+        }
+        return -1.0
+    }
+    if osk == 2 {
+        // Linux: /usr/bin/time -v <compiler> <args...>
+        var argv List[Text] = ["-v", compiler_bin]
+        var i = 0
+        while i < len(args) {
+            argv.push(args[i])
+            i += 1
+        }
+        let r = process.Process.spawn_capture("/usr/bin/time", argv)
+        if r.is_ok() {
+            return parse_rss_mib_linux(r.stderr)
+        }
+        return -1.0
+    }
+    return -1.0
+}
+
+fn run_single_config(
+    compiler_bin Text,
+    std_flag Text,
+    opt_flag Text,
+    src_path Text,
+    out_exe Text,
+    compile_reps Int,
+    run_reps Int
+) MeasResult {
+    let args List[Text] = [std_flag, opt_flag, src_path, "-o", out_exe]
+
+    // Measure compile time across compile_reps builds (median)
+    var c_times List[Float] = []
+    var ci = 0
+    while ci < compile_reps {
+        let t0 = time.monotonic_ns()
+        let cr = process.Process.spawn_capture(compiler_bin, args)
+        let dt_ms = ((time.monotonic_ns() - t0) as Float) / 1000000.0
+        if !cr.is_ok() {
+            return MeasResult {
+                ok = false,
+                err_msg = f"compile failed ({compiler_bin} {opt_flag} {src_path}, exit={cr.exit_code}): {cr.stderr}",
+                compile_ms = 0.0,
+                run_med_ms = 0.0,
+                bin_kb = 0.0,
+                rss_mib = -1.0,
+                stdout_text = "",
+            }
+        }
+        c_times.push(dt_ms)
+        ci += 1
+    }
+
+    let rss_mib = measure_compiler_rss_mib(compiler_bin, args)
+    let bin_kb = file_size_kb(out_exe)
+
+    // Warmup run + capture canonical stdout
+    let warm = process.Process.spawn_capture(out_exe, [])
+    if !warm.is_ok() {
+        return MeasResult {
+            ok = false,
+            err_msg = f"runtime failed ({out_exe}, exit={warm.exit_code}): {warm.stderr}",
+            compile_ms = median_float(c_times),
+            run_med_ms = 0.0,
+            bin_kb = bin_kb,
+            rss_mib = rss_mib,
+            stdout_text = "",
+        }
+    }
+    let canon_out = warm.stdout.trim()
+
+    // Measure runtime across run_reps runs (median)
+    var r_times List[Float] = []
+    var ri = 0
+    while ri < run_reps {
+        let t0 = time.monotonic_ns()
+        let rr = process.Process.spawn_capture(out_exe, [])
+        let dt_ms = ((time.monotonic_ns() - t0) as Float) / 1000000.0
+        if !rr.is_ok() {
+            return MeasResult {
+                ok = false,
+                err_msg = f"timed run failed ({out_exe}, exit={rr.exit_code})",
+                compile_ms = median_float(c_times),
+                run_med_ms = 0.0,
+                bin_kb = bin_kb,
+                rss_mib = rss_mib,
+                stdout_text = canon_out,
+            }
+        }
+        if rr.stdout.trim() != canon_out {
+            return MeasResult {
+                ok = false,
+                err_msg = f"non-deterministic stdout on {out_exe}",
+                compile_ms = median_float(c_times),
+                run_med_ms = 0.0,
+                bin_kb = bin_kb,
+                rss_mib = rss_mib,
+                stdout_text = canon_out,
+            }
+        }
+        r_times.push(dt_ms)
+        ri += 1
+    }
+
+    return MeasResult {
+        ok = true,
+        err_msg = "",
+        compile_ms = median_float(c_times),
+        run_med_ms = median_float(r_times),
+        bin_kb = bin_kb,
+        rss_mib = rss_mib,
+        stdout_text = canon_out,
+    }
+}
+
+fn fmt_rss(v Float) Text {
+    if v < 0.0 {
+        return "N/A"
+    }
+    return f"{v:.1f}"
+}
+
+fn detect_host_cc_version(bin Text) Text {
+    let r = process.Process.spawn_capture(bin, ["--version"])
+    if !r.is_ok() {
+        return bin
+    }
+    let lines = r.stdout.split("\n")
+    if len(lines) > 0 {
+        return lines[0].trim()
+    }
+    return bin
+}
+
+fn main() Int {
+    let anvil_c = f"./anvil{exe_suffix()}"
+    let anvil_cxx = f"./anvil++{exe_suffix()}"
+    let out_dir = "build/bench_out"
+    discard fs.mkdir_all(out_dir)
+
+    if !fs.exists(anvil_c) {
+        io.eprintln(f"error: `{anvil_c}` not found — build Anvil first (`taut build cmd/anvil -o anvil --backend kova --opt O2`)")
+        return 2
+    }
+    let cxx_driver = if fs.exists(anvil_cxx) { anvil_cxx } else { anvil_c }
+
+    let host_c_ver = detect_host_cc_version("cc")
+    let host_cxx_ver = detect_host_cc_version("c++")
+    let anvil_ver_r = process.Process.spawn_capture(anvil_c, ["--version"])
+    let anvil_ver = if anvil_ver_r.is_ok() { anvil_ver_r.stdout.trim() } else { "anvil" }
+
+    io.println("============================================================================")
+    io.println("  Anvil vs Host Compiler Benchmark Suite (Pure Taut, 5-Run Median)")
+    io.println("============================================================================")
+    io.println(f"Anvil    : {anvil_ver}")
+    io.println(f"Host CC  : {host_c_ver}")
+    io.println(f"Host C++ : {host_cxx_ver}")
+    io.println("")
+
+    let workloads List[Workload] = [
+        Workload {
+            name = "rw01_deflate",
+            src_path = "tests/c_realworld/rw01_deflate_lz77_huffman.c",
+            is_cxx = false,
+            std_flag = "-std=c17",
+        },
+        Workload {
+            name = "rw02_json",
+            src_path = "tests/c_realworld/rw02_json_parser_ast.c",
+            is_cxx = false,
+            std_flag = "-std=c17",
+        },
+        Workload {
+            name = "rw03_crypto",
+            src_path = "tests/c_realworld/rw03_crypto_sha256_chacha20.c",
+            is_cxx = false,
+            std_flag = "-std=c17",
+        },
+        Workload {
+            name = "rw04_cxx17_ecs",
+            src_path = "tests/cxx_realworld/rw04_cxx17_ecs_expr_eval.cpp",
+            is_cxx = true,
+            std_flag = "-std=c++17",
+        },
+        Workload {
+            name = "bench_gemm",
+            src_path = "tests/bench/bench_core_gemm.c",
+            is_cxx = false,
+            std_flag = "-std=c17",
+        },
+    ]
+
+    let opt_levels List[Text] = ["-O2", "-O3"]
+    var failures = 0
+    var parity_ok = 0
+
+    var oi = 0
+    while oi < len(opt_levels) {
+        let opt = opt_levels[oi]
+        let tag = if opt == "-O2" { "o2" } else { "o3" }
+        io.println(f"### Optimization Level: `{opt}`")
+        io.println("")
+        io.println("| Workload | Anvil Compile (ms) | Host Compile (ms) | Compile Speedup | Anvil Run Med (ms) | Host Run Med (ms) | Runtime Ratio | Anvil Size (KB) | Host Size (KB) | Anvil RSS (MiB) | Host RSS (MiB) | Checksum |")
+        io.println("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|")
+
+        var wi = 0
+        while wi < len(workloads) {
+            let w = workloads[wi]
+            let a_bin = if w.is_cxx { cxx_driver } else { anvil_c }
+            let h_bin = if w.is_cxx { "c++" } else { "cc" }
+            let a_exe = f"{out_dir}/{w.name}_anvil_{tag}{exe_suffix()}"
+            let h_exe = f"{out_dir}/{w.name}_host_{tag}{exe_suffix()}"
+
+            let ma = run_single_config(a_bin, w.std_flag, opt, w.src_path, a_exe, 3, 5)
+            let mh = run_single_config(h_bin, w.std_flag, opt, w.src_path, h_exe, 3, 5)
+
+            if !ma.ok {
+                io.eprintln(f"FAIL [ANVIL] {w.name} {opt}: {ma.err_msg}")
+                failures += 1
+            } else if !mh.ok {
+                io.eprintln(f"FAIL [HOST] {w.name} {opt}: {mh.err_msg}")
+                failures += 1
+            } else if ma.stdout_text != mh.stdout_text {
+                io.eprintln(f"FAIL [PARITY] {w.name} {opt}:\n  anvil=`{ma.stdout_text}`\n  host =`{mh.stdout_text}`")
+                failures += 1
+            } else {
+                let c_speedup = if ma.compile_ms > 0.001 { mh.compile_ms / ma.compile_ms } else { 0.0 }
+                let r_ratio = if mh.run_med_ms > 0.001 { ma.run_med_ms / mh.run_med_ms } else { 0.0 }
+                io.println(
+                    f"| `{w.name}` | {ma.compile_ms:.1f} | {mh.compile_ms:.1f} | **{c_speedup:.2f}x** | {ma.run_med_ms:.2f} | {mh.run_med_ms:.2f} | {r_ratio:.2f}x | {ma.bin_kb:.1f} | {mh.bin_kb:.1f} | {fmt_rss(ma.rss_mib)} | {fmt_rss(mh.rss_mib)} | BIT-EXACT |"
+                )
+                parity_ok += 1
+            }
+            wi += 1
+        }
+        io.println("")
+        oi += 1
+    }
+
+    io.println(f"Summary: {parity_ok}/{len(workloads) * len(opt_levels)} bit-exact comparisons passed, {failures} failures.")
+    if failures > 0 {
+        return 1
+    }
+    return 0
+}

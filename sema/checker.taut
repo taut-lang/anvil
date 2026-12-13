@@ -176,6 +176,31 @@ pub pure fn resolve_ast_type(inout cu CheckedUnit, ast_ty_id Int) Int {
             infer_expr_type_quick(cu, at.expr_id)
         }
         front.AstTypeKind.TemplateParamRef | front.AstTypeKind.PackExpansion => cu.ty_int
+        front.AstTypeKind.MemberPtr => {
+            let inner = resolve_ast_type(cu, at.inner)
+            let rid = cu.rec_by_name.get(at.tag_name).unwrap_or(-1)
+            cu.make_member_ptr(rid, inner)
+        }
+        front.AstTypeKind.DependentMemberType => {
+            let base_ty = resolve_ast_type(cu, at.inner)
+            let bt = cu.type_of(cu.strip_ref(base_ty))
+            if bt.rec_id >= 0 {
+                match cu.member_typedefs.get(f"{bt.rec_id}:{at.tag_name}") {
+                    Some(tid) => tid
+                    None => {
+                        if cu.in_sfinae_probe {
+                            cu.sfinae_failed = true
+                        }
+                        cu.ty_int
+                    }
+                }
+            } else {
+                if cu.in_sfinae_probe {
+                    cu.sfinae_failed = true
+                }
+                cu.ty_int
+            }
+        }
         front.AstTypeKind.Array => {
             let elem = resolve_ast_type(cu, at.inner)
             if at.expr_id >= 0 {
@@ -379,9 +404,11 @@ pure fn finalize_record_decl(inout cu CheckedUnit, d front.DeclNode, decl_id Int
         init_expr = -1,
     }
 
-    // 1. Resolve C++ base classes & check `final` base violation
-    var base_rids List[Int] = []
-    var base_accs List[Int] = []
+    // 1. Resolve C++ base classes (distinguishing direct non-virtual bases vs unique transitive virtual bases!)
+    var direct_bases List[(Int, Int, Bool)] = []
+    var nonvirt_rids List[Int] = []
+    var nonvirt_accs List[Int] = []
+    var all_base_rids List[Int] = []
     var primary_base_idx = -1
     var bi = 0
     while bi < len(d.bases) {
@@ -403,19 +430,24 @@ pure fn finalize_record_decl(inout cu CheckedUnit, d front.DeclNode, decl_id Int
                     f"cannot derive from `final` class `{cu.records[brid].name}`",
                 )
             }
-            if primary_base_idx < 0 && cu.records[brid].is_polymorphic {
-                primary_base_idx = len(base_rids)
+            direct_bases.push((brid, bs.access, bs.is_virtual))
+            all_base_rids.push(brid)
+            if !bs.is_virtual {
+                if primary_base_idx < 0 && cu.records[brid].is_polymorphic {
+                    primary_base_idx = len(nonvirt_rids)
+                }
+                nonvirt_rids.push(brid)
+                nonvirt_accs.push(bs.access)
             }
-            base_rids.push(brid)
-            base_accs.push(bs.access)
         }
         bi += 1
     }
-
-    let is_poly = cu.opts.is_cxx && !d.is_union && record_decl_is_polymorphic(cu, d, base_rids)
+    let unique_vbases = collect_unique_vbases(cu, direct_bases)
+    let is_poly = cu.opts.is_cxx && !d.is_union
+        && (len(unique_vbases) > 0 || record_decl_is_polymorphic(cu, d, all_base_rids))
     let psz = cu.opts.target.ptr_size
 
-    // 2. If polymorphic and NO polymorphic base, prepend hidden `__vptr` at offset 0!
+    // 2. If polymorphic and NO non-virtual polymorphic primary base, prepend hidden `__vptr` at offset 0!
     if is_poly && primary_base_idx < 0 {
         inputs.push(layout.StructFieldInput {
                 size = psz,
@@ -435,11 +467,12 @@ pure fn finalize_record_decl(inout cu CheckedUnit, d front.DeclNode, decl_id Int
         entry_base_prim.push(false)
     }
 
-    // 3. Place primary polymorphic base first (so its vptr is at offset 0), then remaining bases!
+    // 3. Place primary polymorphic non-virtual base first (using `non_vbase_size`!), then remaining non-virtual bases!
     if primary_base_idx >= 0 {
-        let pbrid = base_rids[primary_base_idx]
+        let pbrid = nonvirt_rids[primary_base_idx]
         let brec = cu.records[pbrid]
-        let bsz = if brec.size > 0 && brec.size <= layout.MAX_LAYOUT_SIZE { brec.size } else { 1 }
+        let raw_bsz = if brec.non_vbase_size > 0 { brec.non_vbase_size } else { brec.size }
+        let bsz = if raw_bsz > 0 && raw_bsz <= layout.MAX_LAYOUT_SIZE { raw_bsz } else { 1 }
         let bal = layout.normalize_pow2_align(if brec.align > 0 { brec.align } else { 1 })
         inputs.push(layout.StructFieldInput {
                 size = bsz,
@@ -455,15 +488,16 @@ pure fn finalize_record_decl(inout cu CheckedUnit, d front.DeclNode, decl_id Int
         raw_meta.push(dummy_fi)
         entry_kind.push(2)
         entry_base_rid.push(pbrid)
-        entry_base_acc.push(base_accs[primary_base_idx])
+        entry_base_acc.push(nonvirt_accs[primary_base_idx])
         entry_base_prim.push(true)
     }
     bi = 0
-    while bi < len(base_rids) {
+    while bi < len(nonvirt_rids) {
         if bi != primary_base_idx {
-            let brid = base_rids[bi]
+            let brid = nonvirt_rids[bi]
             let brec = cu.records[brid]
-            let bsz = if brec.size > 0 && brec.size <= layout.MAX_LAYOUT_SIZE { brec.size } else { 1 }
+            let raw_bsz = if brec.non_vbase_size > 0 { brec.non_vbase_size } else { brec.size }
+            let bsz = if raw_bsz > 0 && raw_bsz <= layout.MAX_LAYOUT_SIZE { raw_bsz } else { 1 }
             let bal = layout.normalize_pow2_align(if brec.align > 0 { brec.align } else { 1 })
             inputs.push(layout.StructFieldInput {
                     size = bsz,
@@ -479,7 +513,7 @@ pure fn finalize_record_decl(inout cu CheckedUnit, d front.DeclNode, decl_id Int
             raw_meta.push(dummy_fi)
             entry_kind.push(2)
             entry_base_rid.push(brid)
-            entry_base_acc.push(base_accs[bi])
+            entry_base_acc.push(nonvirt_accs[bi])
             entry_base_prim.push(false)
         }
         bi += 1
@@ -583,12 +617,55 @@ pure fn finalize_record_decl(inout cu CheckedUnit, d front.DeclNode, decl_id Int
         fi += 1
     }
 
+    let n_non_vbase_entries = len(inputs)
+    // 4.5 Append unique transitive virtual bases ONCE at the tail of the complete object!
+    var vbi = 0
+    while vbi < len(unique_vbases) {
+        let (vbrid, vbacc) = unique_vbases[vbi]
+        let vbrec = cu.records[vbrid]
+        let raw_vsz = if vbrec.non_vbase_size > 0 { vbrec.non_vbase_size } else { vbrec.size }
+        let vsz = if raw_vsz > 0 && raw_vsz <= layout.MAX_LAYOUT_SIZE { raw_vsz } else { 1 }
+        let val = layout.normalize_pow2_align(if vbrec.align > 0 { vbrec.align } else { 1 })
+        inputs.push(layout.StructFieldInput {
+                size = vsz,
+                align = val,
+                explicit_align = 0,
+                is_bitfield = false,
+                bit_width = 0,
+                is_signed = false,
+                is_flex_array = false,
+        })
+        raw_types.push(make_record_sema_type(cu, vbrid))
+        raw_names.push(f"__vbase_{vbrec.name}")
+        raw_meta.push(dummy_fi)
+        entry_kind.push(3)
+        entry_base_rid.push(vbrid)
+        entry_base_acc.push(vbacc)
+        entry_base_prim.push(false)
+        vbi += 1
+    }
+
     let pk = if d.pack_align >= 0 && d.pack_align <= 128 { d.pack_align } else { 0 }
     var rec_al = 0
     if d.align_expr >= 0 {
         match eval_const_int(cu, d.align_expr, empty_c) {
             Some(v) => { if v >= 1 && v <= 128 { rec_al = v } }
             None => {}
+        }
+    }
+
+    // Compute `non_vbase_size` before virtual base subobjects!
+    var nv_size = 0
+    if len(unique_vbases) > 0 && !d.is_union {
+        var nv_inputs List[layout.StructFieldInput] = []
+        var nvi = 0
+        while nvi < n_non_vbase_entries {
+            nv_inputs.push(inputs[nvi])
+            nvi += 1
+        }
+        match layout.compute_struct_layout(nv_inputs, pk, rec_al) {
+            Ok(nv_lay) => { nv_size = if nv_lay.size == 0 { 1 } else { nv_lay.size } }
+            Err(_) => {}
         }
     }
 
@@ -602,6 +679,7 @@ pure fn finalize_record_decl(inout cu CheckedUnit, d front.DeclNode, decl_id Int
         Ok(rlay) => {
             var sfields List[SemaField] = []
             var sub_bases List[BaseSubobj] = []
+            var sub_vbases List[BaseSubobj] = []
             var own_names = collections.Set[Text].new()
             var ek0 = 0
             while ek0 < len(entry_kind) {
@@ -633,18 +711,57 @@ pure fn finalize_record_decl(inout cu CheckedUnit, d front.DeclNode, decl_id Int
                             is_mutable = false,
                             init_expr = -1,
                             owner_rec_id = rid,
+                            vbase_idx = -1,
+                            vbase_field_off = 0,
                     })
                 } else if entry_kind[k] == 2 {
-                    // Base class subobject: record BaseSubobj and flatten unshadowed base fields!
+                    // Non-virtual base class subobject: flatten non-vbase fields!
                     let brid = entry_base_rid[k]
                     sub_bases.push(BaseSubobj {
                             base_rec_id = brid,
                             byte_offset = fo.byte_offset,
                             access = entry_base_acc[k],
                             is_primary = entry_base_prim[k],
+                            is_virtual = false,
                             secondary_vt_idx = -1,
                     })
                     let bfs = cu.records[brid].fields
+                    var bfi = 0
+                    while bfi < len(bfs) {
+                        let bf = bfs[bfi]
+                        if bf.name != "__vptr" && bf.vbase_idx < 0 && !own_names.contains(bf.name) {
+                            sfields.push(SemaField {
+                                    name = bf.name,
+                                    type_id = bf.type_id,
+                                    byte_offset = fo.byte_offset + bf.byte_offset,
+                                    bit_offset = bf.bit_offset,
+                                    bit_width = bf.bit_width,
+                                    storage_size = bf.storage_size,
+                                    is_bitfield = bf.is_bitfield,
+                                    is_signed = bf.is_signed,
+                                    access = bf.access,
+                                    is_mutable = bf.is_mutable,
+                                    init_expr = -1,
+                                    owner_rec_id = bf.owner_rec_id,
+                                    vbase_idx = -1,
+                                    vbase_field_off = 0,
+                            })
+                        }
+                        bfi += 1
+                    }
+                } else if entry_kind[k] == 3 {
+                    // Virtual base subobject placed ONCE at tail: flatten fields with dynamic `vbase_idx`!
+                    let vbrid = entry_base_rid[k]
+                    let vb_slot_idx = len(sub_vbases)
+                    sub_vbases.push(BaseSubobj {
+                            base_rec_id = vbrid,
+                            byte_offset = fo.byte_offset,
+                            access = entry_base_acc[k],
+                            is_primary = false,
+                            is_virtual = true,
+                            secondary_vt_idx = -1,
+                    })
+                    let bfs = cu.records[vbrid].fields
                     var bfi = 0
                     while bfi < len(bfs) {
                         let bf = bfs[bfi]
@@ -662,6 +779,8 @@ pure fn finalize_record_decl(inout cu CheckedUnit, d front.DeclNode, decl_id Int
                                     is_mutable = bf.is_mutable,
                                     init_expr = -1,
                                     owner_rec_id = bf.owner_rec_id,
+                                    vbase_idx = vb_slot_idx,
+                                    vbase_field_off = bf.byte_offset,
                             })
                         }
                         bfi += 1
@@ -699,6 +818,8 @@ pure fn finalize_record_decl(inout cu CheckedUnit, d front.DeclNode, decl_id Int
                                 is_mutable = inf.is_mutable,
                                 init_expr = -1,
                                 owner_rec_id = rid,
+                                vbase_idx = -1,
+                                vbase_field_off = 0,
                         })
                         ik += 1
                     }
@@ -716,11 +837,13 @@ pure fn finalize_record_decl(inout cu CheckedUnit, d front.DeclNode, decl_id Int
                             is_mutable = meta.is_mutable,
                             init_expr = meta.init_expr,
                             owner_rec_id = rid,
+                            vbase_idx = -1,
+                            vbase_field_off = 0,
                     })
                 }
                 k += 1
             }
-            let (is_hfa, hfa_lanes, hfa_lb) = if is_poly || len(sub_bases) > 0 {
+            let (is_hfa, hfa_lanes, hfa_lb) = if is_poly || len(sub_bases) > 0 || len(sub_vbases) > 0 {
                 (false, 0, 0)
             } else {
                 detect_hfa(cu, sfields, d.is_union)
@@ -734,11 +857,13 @@ pure fn finalize_record_decl(inout cu CheckedUnit, d front.DeclNode, decl_id Int
             rec.is_complete = true
             rec.is_final = d.is_final_class
             rec.size = final_sz
+            rec.non_vbase_size = if nv_size > 0 { nv_size } else { final_sz }
             rec.align = rlay.align
             rec.has_flex_array = rlay.has_flex_array
             rec.is_transparent_union = d.is_transparent_union
             rec.fields = sfields
             rec.bases = sub_bases
+            rec.vbases = sub_vbases
             rec.is_polymorphic = is_poly
             rec.vptr_offset = if is_poly { 0 } else { -1 }
             rec.is_hfa = is_hfa
@@ -748,6 +873,14 @@ pure fn finalize_record_decl(inout cu CheckedUnit, d front.DeclNode, decl_id Int
             rec.static_field_gids = static_gids
             rec.decl_id = decl_id
             cu.records[rid] = rec
+            // Resolve member `using Alias = T;` / `typedef T Alias;` into `cu.member_typedefs`
+            var mti = 0
+            while mti < len(d.member_typedefs) {
+                let mtd = d.member_typedefs[mti]
+                let rty = resolve_ast_type(cu, mtd.type_id)
+                cu.member_typedefs.set(f"{rid}:{mtd.name}", rty)
+                mti += 1
+            }
             var ti = 0
             while ti < len(cu.types) {
                 let ct = cu.types[ti]
@@ -855,6 +988,7 @@ pure fn finalize_enum_decl(inout cu CheckedUnit, d front.DeclNode) {
     let eid = len(cu.enums)
     cu.enums.push(SemaEnum {
             name = d.name,
+            scopes = d.scopes,
             size = elay.size,
             align = elay.align,
             is_signed = elay.is_signed,

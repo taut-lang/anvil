@@ -9,6 +9,7 @@ const PP_STR    Int = 3
 const PP_CHAR   Int = 4
 const PP_PUNCT  Int = 5
 const PP_SPACE  Int = 6
+const PP_PLACE  Int = 7
 
 pub record PpTok {
     kind     Int
@@ -327,8 +328,11 @@ pub pure fn lex_pp_tokens(line_src Text, opts options.LangOptions) List[PpTok] {
     var i = 0
     while i < n {
         let b = line_src.byte_at(i)
-        if b == 32 || b == 9 {
-            while i < n && (line_src.byte_at(i) == 32 || line_src.byte_at(i) == 9) {
+        if b == 32 || b == 9 || b == 11 || b == 12 {
+            while i < n
+                && (line_src.byte_at(i) == 32 || line_src.byte_at(i) == 9
+                || line_src.byte_at(i) == 11 || line_src.byte_at(i) == 12)
+            {
                 i += 1
             }
             out.push(PpTok { kind = PP_SPACE, text = " ", hide_set = [] })
@@ -437,7 +441,10 @@ pub pure fn lex_pp_tokens(line_src Text, opts options.LangOptions) List[PpTok] {
         // Multi-char punctuators (`...`, `##`, `<<=`, `>>=`, `<=>`, `->`, `::`, `==`, `!=`, `<=`, `>=`, `&&`, `||`, etc.)
         if i + 2 < n {
             let tri = line_src[i..i + 3]
-            if tri == "..." || tri == "<<=" || tri == ">>=" || (opts.cxx_spaceship && tri == "<=>") {
+            if tri == "..." || tri == "<<=" || tri == ">>="
+                || (opts.cxx_spaceship && tri == "<=>")
+                || (opts.is_cxx && tri == "->*")
+            {
                 out.push(PpTok { kind = PP_PUNCT, text = tri, hide_set = [] })
                 i += 3
                 continue
@@ -450,6 +457,7 @@ pub pure fn lex_pp_tokens(line_src Text, opts options.LangOptions) List[PpTok] {
                 || two == "==" || two == "!=" || two == "&&" || two == "||"
                 || two == "+=" || two == "-=" || two == "*=" || two == "/="
                 || two == "%=" || two == "&=" || two == "|=" || two == "^="
+                || (opts.is_cxx && two == ".*")
             {
                 out.push(PpTok { kind = PP_PUNCT, text = two, hide_set = [] })
                 i += 2
@@ -464,9 +472,27 @@ pub pure fn lex_pp_tokens(line_src Text, opts options.LangOptions) List[PpTok] {
 
 pure fn pp_tokens_to_text(toks List[PpTok]) Text {
     let tb = text.TextBuilder.new()
+    var prev_kind = 0
+    var prev_text = ""
     var i = 0
     while i < len(toks) {
-        tb.push(toks[i].text)
+        let t = toks[i]
+        if t.kind == PP_PLACE {
+            i += 1
+            continue
+        }
+        // Prevent accidental token pasting when emitting adjacent macro tokens (e.g. `0xe` + `+1`)
+        if prev_kind != 0 && prev_kind != PP_SPACE && t.kind != PP_SPACE {
+            let need_sp = ((prev_kind == PP_IDENT || prev_kind == PP_NUM) && (t.kind == PP_IDENT || t.kind == PP_NUM))
+                || (prev_kind == PP_NUM && t.kind == PP_PUNCT && (t.text == "+" || t.text == "-"))
+                || (prev_kind == PP_PUNCT && t.kind == PP_PUNCT && (prev_text == "+" && t.text == "+" || prev_text == "-" && t.text == "-"))
+            if need_sp {
+                tb.push(" ")
+            }
+        }
+        tb.push(t.text)
+        prev_kind = t.kind
+        prev_text = t.text
         i += 1
     }
     tb.finish()
@@ -649,10 +675,14 @@ pure fn subst_macro_body(
 
             if m.is_variadic && t.text == m.va_param {
                 let chosen = if adj_paste { va_raw } else { va_exp }
-                var k = 0
-                while k < len(chosen) {
-                    out.push(chosen[k])
-                    k += 1
+                if adj_paste && len(chosen) == 0 {
+                    out.push(PpTok { kind = PP_PLACE, text = "", hide_set = [] })
+                } else {
+                    var k = 0
+                    while k < len(chosen) {
+                        out.push(chosen[k])
+                        k += 1
+                    }
                 }
                 i += 1
                 continue
@@ -660,10 +690,14 @@ pure fn subst_macro_body(
             let pidx = find_param_idx(m.params, t.text)
             if pidx >= 0 && pidx < len(exp_args) {
                 let chosen = if adj_paste { raw_args[pidx] } else { exp_args[pidx] }
-                var k = 0
-                while k < len(chosen) {
-                    out.push(chosen[k])
-                    k += 1
+                if adj_paste && len(chosen) == 0 {
+                    out.push(PpTok { kind = PP_PLACE, text = "", hide_set = [] })
+                } else {
+                    var k = 0
+                    while k < len(chosen) {
+                        out.push(chosen[k])
+                        k += 1
+                    }
                 }
                 i += 1
                 continue
@@ -673,7 +707,7 @@ pure fn subst_macro_body(
         i += 1
     }
 
-    // Pass 2: Execute `##` token pasting cleanly
+    // Pass 2: Execute `##` token pasting cleanly (handling ISO C99 placemakers!)
     var pasted List[PpTok] = []
     var pi = 0
     let pn = len(out)
@@ -691,15 +725,23 @@ pure fn subst_macro_body(
                 let lhs = pasted[len(pasted) - 1]
                 discard pasted.pop()
                 let rhs = out[pi]
-                let combined_text = f"{lhs.text}{rhs.text}"
-                let relexed = lex_pp_tokens(combined_text, opts)
-                let merged_hs = hide_set_intersect(lhs.hide_set, rhs.hide_set)
-                var ri = 0
-                while ri < len(relexed) {
-                    var nt = relexed[ri]
-                    nt.hide_set = merged_hs
-                    pasted.push(nt)
-                    ri += 1
+                if lhs.kind == PP_PLACE && rhs.kind == PP_PLACE {
+                    pasted.push(PpTok { kind = PP_PLACE, text = "", hide_set = [] })
+                } else if lhs.kind == PP_PLACE {
+                    pasted.push(rhs)
+                } else if rhs.kind == PP_PLACE {
+                    pasted.push(lhs)
+                } else {
+                    let combined_text = f"{lhs.text}{rhs.text}"
+                    let relexed = lex_pp_tokens(combined_text, opts)
+                    let merged_hs = hide_set_intersect(lhs.hide_set, rhs.hide_set)
+                    var ri = 0
+                    while ri < len(relexed) {
+                        var nt = relexed[ri]
+                        nt.hide_set = merged_hs
+                        pasted.push(nt)
+                        ri += 1
+                    }
                 }
                 pi += 1
                 continue
@@ -709,5 +751,13 @@ pure fn subst_macro_body(
         pasted.push(out[pi])
         pi += 1
     }
-    pasted
+    var final_out List[PpTok] = []
+    var fi = 0
+    while fi < len(pasted) {
+        if pasted[fi].kind != PP_PLACE {
+            final_out.push(pasted[fi])
+        }
+        fi += 1
+    }
+    final_out
 }

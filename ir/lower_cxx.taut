@@ -76,12 +76,9 @@ pub pure fn lower_pass_single_arg(
             lc_store_ty(lc, tmp, av, aty, inner_ty)
             tmp
         }
-        // Derived& -> Base& pointer offset adjustment!
+        // Derived& -> Base& pointer offset adjustment (static or virtual base)!
         if inner_t.rec_id >= 0 && arg_t.rec_id >= 0 && inner_t.rec_id != arg_t.rec_id {
-            let (ok, boff) = sema.is_derived_from(lc.cu, arg_t.rec_id, inner_t.rec_id)
-            if ok && boff != 0 {
-                ref_addr = lc_ptr_add_imm(lc, ref_addr, boff)
-            }
+            ref_addr = lower_adjust_derived_to_base_ptr(lc, ref_addr, arg_t.rec_id, inner_t.rec_id, false)
         }
         cargs.push(ref_addr)
         catys.push(IrTy.Ptr)
@@ -103,16 +100,13 @@ pub pure fn lower_pass_single_arg(
         return
     }
 
-    // Derived* -> Base* pointer offset adjustment!
+    // Derived* -> Base* pointer offset adjustment (static or virtual base)!
     var adj_av = av
     if pt.kind == sema.SemaTypeKind.Ptr && at.kind == sema.SemaTypeKind.Ptr {
         let p_in = lc.cu.type_of(pt.inner)
         let a_in = lc.cu.type_of(at.inner)
         if p_in.rec_id >= 0 && a_in.rec_id >= 0 && p_in.rec_id != a_in.rec_id {
-            let (ok, boff) = sema.is_derived_from(lc.cu, a_in.rec_id, p_in.rec_id)
-            if ok && boff != 0 {
-                adj_av = adjust_nullable_ptr(lc, av, boff)
-            }
+            adj_av = lower_adjust_derived_to_base_ptr(lc, av, a_in.rec_id, p_in.rec_id, true)
         }
     }
 
@@ -233,69 +227,19 @@ pub pure fn lower_cxx_ctor_prologue(inout lc LowerCtx, sf sema.SemaFunc) {
         return
     }
 
-    // 2. Construct direct base subobjects in declaration order
-    var bi = 0
-    while bi < len(rec.bases) {
-        let b = rec.bases[bi]
-        if b.base_rec_id >= 0 && b.base_rec_id < len(lc.cu.records) {
-            let brec = lc.cu.records[b.base_rec_id]
-            let b_addr = lc_ptr_add_imm(lc, this_ptr, b.byte_offset)
-            var b_args List[Int] = []
-            var mi = 0
-            while mi < len(sf.member_inits) {
-                if sf.member_inits[mi].name == brec.name {
-                    b_args = sf.member_inits[mi].args
-                    break
-                }
-                mi += 1
-            }
-            if len(brec.ctor_ids) > 0 {
-                var catys List[Int] = []
-                var calvs List[Bool] = []
-                var caxvs List[Bool] = []
-                var k = 0
-                while k < len(b_args) {
-                    catys.push(lc.cu.expr_types[b_args[k]])
-                    calvs.push(sema.is_lvalue_expr(lc.cu, b_args[k]))
-                    caxvs.push(sema.is_xvalue_expr(lc.cu, b_args[k]))
-                    k += 1
-                }
-                var ccands List[(Int, Int)] = []
-                k = 0
-                while k < len(brec.ctor_ids) {
-                    ccands.push((brec.ctor_ids[k], 0))
-                    k += 1
-                }
-                let (bfid, _) = sema.resolve_overload(lc.cu, ccands, catys, calvs, caxvs, false)
-                if bfid >= 0 {
-                    lower_call_ctor(lc, b_addr, bfid, b_args)
-                }
-            }
-        }
-        bi += 1
-    }
+    // 2-4. Delegate virtual/non-virtual bases, vptrs, and own fields to M3 C1/C2 prologue!
+    lower_cxx_ctor_prologue_vbase(lc, sf, false, -1)
+}
 
-    // 3. Install primary & secondary Itanium vptrs (`&_ZTV<rec> + (word_off + 2) * ptr_size`)!
-    if rec.is_polymorphic && !rec.vtable_sym.is_empty() {
-        let vt_base = lc_sym_addr(lc, rec.vtable_sym)
-        let prim_vptr = lc_ptr_add_imm(lc, vt_base, 2 * psz)
-        var st0 = make_ir_inst(0, IrOp.Store, IrTy.Void)
-        st0.a0 = this_ptr; st0.a1 = prim_vptr; st0.aux = psz
-        discard lc_emit(lc, st0)
-
-        var svi = 0
-        while svi < len(rec.vtable_plan.secondary_tables) {
-            let sv = rec.vtable_plan.secondary_tables[svi]
-            let sec_vptr = lc_ptr_add_imm(lc, vt_base, (sv.vtable_word_off + 2) * psz)
-            let sec_slot = lc_ptr_add_imm(lc, this_ptr, sv.base_offset)
-            var sts = make_ir_inst(0, IrOp.Store, IrTy.Void)
-            sts.a0 = sec_slot; sts.a1 = sec_vptr; sts.aux = psz
-            discard lc_emit(lc, sts)
-            svi += 1
-        }
-    }
-
-    // 4. Initialize own non-static fields (explicit member_init -> in-class default init -> field default ctor)
+/// Helper: initializes own non-static fields of `rec` during C1 or C2 construction.
+pub pure fn lower_cxx_own_fields_init(
+    inout lc LowerCtx,
+    sf sema.SemaFunc,
+    rec sema.SemaRecord,
+    this_ptr Int
+) {
+    let rid = sf.owner_rec_id
+    let psz = lc.cu.opts.target.ptr_size
     var fi = 0
     while fi < len(rec.fields) {
         let fl = rec.fields[fi]
@@ -369,50 +313,9 @@ pub pure fn lower_cxx_ctor_prologue(inout lc LowerCtx, sf sema.SemaFunc) {
     }
 }
 
-/// Emits C++ destructor epilogue: own class fields in reverse order -> base subobjects in reverse order!
+/// Emits C++ destructor epilogue: own fields -> non-virtual bases (`D2`) -> virtual bases (`D1`)!
 pub pure fn lower_cxx_dtor_epilogue(inout lc LowerCtx, sf sema.SemaFunc) {
-    let rid = sf.owner_rec_id
-    if rid < 0 || rid >= len(lc.cu.records) { return }
-    let rec = lc.cu.records[rid]
-    let this_ptr = match lc_lookup_local(lc, "this") {
-        Some(ts) => lc_load_ty(lc, ts.addr_val, ts.type_id)
-        None => { return }
-    }
-
-    // 1. Destroy own class fields in REVERSE declaration order
-    var fi = len(rec.fields) - 1
-    while fi >= 0 {
-        let fl = rec.fields[fi]
-        if fl.owner_rec_id == rid && fl.name != "__vptr" {
-            let ft = lc.cu.type_of(fl.type_id)
-            if ft.rec_id >= 0 && ft.rec_id < len(lc.cu.records) && lc.cu.records[ft.rec_id].dtor_fn_id >= 0 {
-                let df = lc.cu.funcs[lc.cu.records[ft.rec_id].dtor_fn_id]
-                let f_addr = lc_ptr_add_imm(lc, this_ptr, fl.byte_offset)
-                var dc = make_ir_inst(0, IrOp.Call, IrTy.Void)
-                dc.sym_name = df.mangled_name
-                dc.args = [f_addr]
-                dc.arg_tys = [IrTy.Ptr]
-                discard lc_emit(lc, dc)
-            }
-        }
-        fi -= 1
-    }
-
-    // 2. Destroy direct bases in REVERSE declaration order
-    var bi = len(rec.bases) - 1
-    while bi >= 0 {
-        let b = rec.bases[bi]
-        if b.base_rec_id >= 0 && b.base_rec_id < len(lc.cu.records) && lc.cu.records[b.base_rec_id].dtor_fn_id >= 0 {
-            let df = lc.cu.funcs[lc.cu.records[b.base_rec_id].dtor_fn_id]
-            let b_addr = lc_ptr_add_imm(lc, this_ptr, b.byte_offset)
-            var dc = make_ir_inst(0, IrOp.Call, IrTy.Void)
-            dc.sym_name = df.mangled_name
-            dc.args = [b_addr]
-            dc.arg_tys = [IrTy.Ptr]
-            discard lc_emit(lc, dc)
-        }
-        bi -= 1
-    }
+    lower_cxx_dtor_epilogue_vbase(lc, sf, false)
 }
 
 /// Lowers a multiple-inheritance non-virtual `this`-adjusting thunk (`_ZThn<off>_...`).
@@ -970,8 +873,8 @@ pub pure fn lower_cxx_cast_expr(inout lc LowerCtx, e front.ExprNode, ty_id Int) 
         let inner_t = lc.cu.type_of(dt.inner)
         let arg_t = lc.cu.type_of(lc.cu.strip_ref(lc.cu.expr_types[e.a]))
         if inner_t.rec_id >= 0 && arg_t.rec_id >= 0 && inner_t.rec_id != arg_t.rec_id {
-            let (up_ok, up_off) = sema.is_derived_from(lc.cu, arg_t.rec_id, inner_t.rec_id)
-            if up_ok && up_off != 0 { return (lc_ptr_add_imm(lc, addr, up_off), ty_id) }
+            let (up_ok, _) = sema.is_derived_from(lc.cu, arg_t.rec_id, inner_t.rec_id)
+            if up_ok { return (lower_adjust_derived_to_base_ptr(lc, addr, arg_t.rec_id, inner_t.rec_id, false), ty_id) }
             let (dn_ok, dn_off) = sema.is_derived_from(lc.cu, inner_t.rec_id, arg_t.rec_id)
             if dn_ok && dn_off != 0 { return (lc_ptr_add_imm(lc, addr, 0 - dn_off), ty_id) }
         }
@@ -983,8 +886,8 @@ pub pure fn lower_cxx_cast_expr(inout lc LowerCtx, e front.ExprNode, ty_id Int) 
         let d_in = lc.cu.type_of(dt.inner)
         let s_in = lc.cu.type_of(st.inner)
         if d_in.rec_id >= 0 && s_in.rec_id >= 0 && d_in.rec_id != s_in.rec_id {
-            let (up_ok, up_off) = sema.is_derived_from(lc.cu, s_in.rec_id, d_in.rec_id)
-            if up_ok && up_off != 0 { return (adjust_nullable_ptr(lc, v, up_off), ty_id) }
+            let (up_ok, _) = sema.is_derived_from(lc.cu, s_in.rec_id, d_in.rec_id)
+            if up_ok { return (lower_adjust_derived_to_base_ptr(lc, v, s_in.rec_id, d_in.rec_id, true), ty_id) }
             let (dn_ok, dn_off) = sema.is_derived_from(lc.cu, d_in.rec_id, s_in.rec_id)
             if dn_ok && dn_off != 0 { return (adjust_nullable_ptr(lc, v, 0 - dn_off), ty_id) }
         }
