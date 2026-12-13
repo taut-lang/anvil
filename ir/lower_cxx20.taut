@@ -1,0 +1,343 @@
+// ir/lower_cxx20.taut — ISO C++20 IR Lowering (Three-Way Comparison `<=>`, Defaulted Memberwise
+//                       `operator<=>` & `operator==`, and Operator Rewriting)
+
+import layout
+import front
+import sema
+
+/// Extracts signed 8-bit ordering value (`-1`, `0`, `+1`, or `-128` unordered) from an ordering result.
+/// If `ord_ty` is a struct (`std::strong_ordering` / `weak_ordering` / `partial_ordering`), loads its
+/// first signed byte (`_val`); otherwise returns `val` directly.
+pure fn extract_ordering_i64(inout lc LowerCtx, val Int, ord_ty Int) Int {
+    let ot = lc.cu.type_of(lc.cu.strip_ref(ord_ty))
+    if (ot.kind == sema.SemaTypeKind.Struct || ot.kind == sema.SemaTypeKind.Union) && ot.rec_id >= 0 {
+        var ld = make_ir_inst(0, IrOp.Load, IrTy.I64)
+        ld.a0 = val
+        ld.aux = 1
+        ld.int_val = 1 // sign-extend 1 byte (-1, 0, +1, -128)
+        return lc_emit(lc, ld)
+    }
+    val
+}
+
+/// Wraps a signed ordering integer (`-1`, `0`, `+1`) into `ret_ty` (`std::strong_ordering` struct or `int`).
+pure fn wrap_ordering_result(inout lc LowerCtx, ord_i64 Int, ret_ty Int) Int {
+    let rt = lc.cu.type_of(ret_ty)
+    if (rt.kind == sema.SemaTypeKind.Struct || rt.kind == sema.SemaTypeKind.Union) && rt.rec_id >= 0 {
+        let sz = if rt.size > 0 { rt.size } else { 1 }
+        let al = if rt.align > 0 { rt.align } else { 1 }
+        let slot = lc_alloca(lc, sz, al)
+        var st = make_ir_inst(0, IrOp.Store, IrTy.Void)
+        st.a0 = slot
+        st.a1 = ord_i64
+        st.aux = 1
+        discard lc_emit(lc, st)
+        return slot
+    }
+    ord_i64
+}
+
+/// Emits scalar three-way comparison (`-1` if a < b, `+1` if a > b, `0` if equal) for two scalar SSA values.
+pure fn emit_scalar_cmp3(inout lc LowerCtx, lv Int, rv Int, elem_ty Int) Int {
+    let t = lc.cu.type_of(lc.cu.strip_ref(elem_ty))
+    let is_fp = lc.cu.is_float(lc.cu.strip_ref(elem_ty))
+    let is_unsigned = !t.is_signed && t.kind != sema.SemaTypeKind.Ptr
+
+    var c_lt = make_ir_inst(
+        0,
+        if is_fp { IrOp.FCmpLt } else if is_unsigned { IrOp.CmpUlt } else { IrOp.CmpSlt },
+        IrTy.I64,
+    )
+    c_lt.a0 = lv
+    c_lt.a1 = rv
+    let is_lt = lc_emit(lc, c_lt)
+
+    var c_gt = make_ir_inst(
+        0,
+        if is_fp { IrOp.FCmpGt } else if is_unsigned { IrOp.CmpUgt } else { IrOp.CmpSgt },
+        IrTy.I64,
+    )
+    c_gt.a0 = lv
+    c_gt.a1 = rv
+    let is_gt = lc_emit(lc, c_gt)
+
+    // result = is_gt - is_lt  ∈ {-1, 0, +1}!
+    var sub = make_ir_inst(0, IrOp.Sub, IrTy.I64)
+    sub.a0 = is_gt
+    sub.a1 = is_lt
+    lc_emit(lc, sub)
+}
+
+/// Emits scalar equality comparison (`1` if a == b, `0` otherwise).
+pure fn emit_scalar_eq(inout lc LowerCtx, lv Int, rv Int, elem_ty Int) Int {
+    let is_fp = lc.cu.is_float(lc.cu.strip_ref(elem_ty))
+    var c_eq = make_ir_inst(0, if is_fp { IrOp.FCmpEq } else { IrOp.CmpEq }, IrTy.I64)
+    c_eq.a0 = lv
+    c_eq.a1 = rv
+    lc_emit(lc, c_eq)
+}
+
+/// Emits an early return of `val_id` matching the current function's `Ret` ABI (handles 1B struct DirectInt & scalars).
+pure fn emit_cxx20_direct_return(inout lc LowerCtx, val_id Int, ret_ty Int) {
+    let abi = lc.fn_abis[lc.cur_fn_idx]
+    let rt = lc.cu.type_of(ret_ty)
+    var rvals List[Int] = []
+    if (rt.kind == sema.SemaTypeKind.Struct || rt.kind == sema.SemaTypeKind.Union) && rt.rec_id >= 0 {
+        let slot = wrap_ordering_result(lc, val_id, ret_ty)
+        if abi.ret_abi.class == layout.AbiClass.Indirect && lc.cur_sret_val >= 0 {
+            var mc = make_ir_inst(0, IrOp.Memcpy, IrTy.Void)
+            mc.a0 = lc.cur_sret_val
+            mc.a1 = slot
+            mc.int_val = if rt.size > 0 { rt.size } else { 1 }
+            discard lc_emit(lc, mc)
+        } else {
+            var ld = make_ir_inst(0, IrOp.Load, IrTy.I64)
+            ld.a0 = slot
+            ld.aux = if rt.size == 1 || rt.size == 2 || rt.size == 4 || rt.size == 8 { rt.size } else { 1 }
+            rvals.push(lc_emit(lc, ld))
+        }
+    } else {
+        rvals.push(val_id)
+    }
+    var r = make_ir_inst(0, IrOp.Ret, IrTy.Void)
+    r.args = rvals
+    discard lc_emit(lc, r)
+}
+
+/// Compares two instances of record `rid` (at `lhs_addr` and `rhs_addr`) memberwise:
+///   - `is_spaceship == true`: branches to `done_bb` storing non-zero ordering into `res_slot` on first diff.
+///   - `is_spaceship == false`: branches to `done_bb` storing `0` into `res_slot` on first inequality.
+pure fn emit_record_memberwise_cmp(
+    inout lc LowerCtx,
+    rid Int,
+    lhs_addr Int,
+    rhs_addr Int,
+    res_slot Int,
+    done_bb Int,
+    is_spaceship Bool
+) {
+    if rid < 0 || rid >= len(lc.cu.records) { return }
+    let rec = lc.cu.records[rid]
+
+    // 1. Compare direct base subobjects in declaration order
+    var bi = 0
+    while bi < len(rec.bases) {
+        let bs = rec.bases[bi]
+        let lb = lc_ptr_add_imm(lc, lhs_addr, bs.byte_offset)
+        let rb = lc_ptr_add_imm(lc, rhs_addr, bs.byte_offset)
+        emit_record_memberwise_cmp(lc, bs.base_rec_id, lb, rb, res_slot, done_bb, is_spaceship)
+        bi += 1
+    }
+
+    // 2. Compare non-static fields in declaration order
+    var fi = 0
+    while fi < len(rec.fields) {
+        let fl = rec.fields[fi]
+        if fl.vbase_idx >= 0 {
+            fi += 1
+            continue
+        }
+        let lf_addr = lc_ptr_add_imm(lc, lhs_addr, fl.byte_offset)
+        let rf_addr = lc_ptr_add_imm(lc, rhs_addr, fl.byte_offset)
+        let ft = lc.cu.type_of(fl.type_id)
+
+        if (ft.kind == sema.SemaTypeKind.Struct || ft.kind == sema.SemaTypeKind.Union) && ft.rec_id >= 0 {
+            // Check if nested record defines `operator<=>` or `operator==`; otherwise recurse memberwise!
+            let op_nm = if is_spaceship { "operator<=>" } else { "operator==" }
+            let nested_fid = lc.cu.method_map.get(f"{ft.rec_id}:{op_nm}").unwrap_or(-1)
+            if nested_fid >= 0 {
+                let nf = lc.cu.funcs[nested_fid]
+                let nabi = lc.fn_abis[nested_fid]
+                let nret = emit_call_or_invoke(
+                    lc,
+                    nf.mangled_name,
+                    [lf_addr, rf_addr],
+                    [IrTy.Ptr, IrTy.Ptr],
+                    nabi.ret_tys,
+                    false,
+                    nf.is_noexcept,
+                )
+                let ord_v = if is_spaceship {
+                    var rv = nret
+                    if len(nabi.ret_tys) > 0 && lc.cu.is_aggregate(nf.ret_type) {
+                        let tmp_s = lc_alloca(lc, 8, 8)
+                        var st = make_ir_inst(0, IrOp.Store, IrTy.Void)
+                        st.a0 = tmp_s; st.a1 = nret; st.aux = 8
+                        discard lc_emit(lc, st)
+                        rv = extract_ordering_i64(lc, tmp_s, nf.ret_type)
+                    }
+                    rv
+                } else {
+                    nret
+                }
+                let next_bb = lc.cur_f.add_block()
+                let diff_bb = lc.cur_f.add_block()
+                var cmp = make_ir_inst(0, if is_spaceship { IrOp.CmpNe } else { IrOp.CmpEq }, IrTy.I64)
+                cmp.a0 = ord_v
+                cmp.a1 = lc_const_i64(lc, 0)
+                let is_diff = lc_emit(lc, cmp)
+                var br = make_ir_inst(0, IrOp.Branch, IrTy.Void)
+                br.a0 = is_diff; br.a1 = diff_bb; br.aux = next_bb
+                discard lc_emit(lc, br)
+                lc.cur_bb = diff_bb
+                var st_r = make_ir_inst(0, IrOp.Store, IrTy.Void)
+                st_r.a0 = res_slot; st_r.a1 = if is_spaceship { ord_v } else { lc_const_i64(lc, 0) }; st_r.aux = 8
+                discard lc_emit(lc, st_r)
+                var jmp = make_ir_inst(0, IrOp.Jump, IrTy.Void)
+                jmp.a0 = done_bb
+                discard lc_emit(lc, jmp)
+                lc.cur_bb = next_bb
+            } else {
+                emit_record_memberwise_cmp(lc, ft.rec_id, lf_addr, rf_addr, res_slot, done_bb, is_spaceship)
+            }
+        } else if ft.kind != sema.SemaTypeKind.Array {
+            let lv = lc_load_ty(lc, lf_addr, fl.type_id)
+            let rv = lc_load_ty(lc, rf_addr, fl.type_id)
+            let next_bb = lc.cur_f.add_block()
+            let diff_bb = lc.cur_f.add_block()
+            if is_spaceship {
+                let cmp3 = emit_scalar_cmp3(lc, lv, rv, fl.type_id)
+                var cne = make_ir_inst(0, IrOp.CmpNe, IrTy.I64)
+                cne.a0 = cmp3; cne.a1 = lc_const_i64(lc, 0)
+                let is_diff = lc_emit(lc, cne)
+                var br = make_ir_inst(0, IrOp.Branch, IrTy.Void)
+                br.a0 = is_diff; br.a1 = diff_bb; br.aux = next_bb
+                discard lc_emit(lc, br)
+                lc.cur_bb = diff_bb
+                var st_r = make_ir_inst(0, IrOp.Store, IrTy.Void)
+                st_r.a0 = res_slot; st_r.a1 = cmp3; st_r.aux = 8
+                discard lc_emit(lc, st_r)
+                var jmp = make_ir_inst(0, IrOp.Jump, IrTy.Void)
+                jmp.a0 = done_bb
+                discard lc_emit(lc, jmp)
+                lc.cur_bb = next_bb
+            } else {
+                let eqv = emit_scalar_eq(lc, lv, rv, fl.type_id)
+                var ceq0 = make_ir_inst(0, IrOp.CmpEq, IrTy.I64)
+                ceq0.a0 = eqv; ceq0.a1 = lc_const_i64(lc, 0)
+                let is_diff = lc_emit(lc, ceq0)
+                var br = make_ir_inst(0, IrOp.Branch, IrTy.Void)
+                br.a0 = is_diff; br.a1 = diff_bb; br.aux = next_bb
+                discard lc_emit(lc, br)
+                lc.cur_bb = diff_bb
+                var st_r = make_ir_inst(0, IrOp.Store, IrTy.Void)
+                st_r.a0 = res_slot; st_r.a1 = lc_const_i64(lc, 0); st_r.aux = 8
+                discard lc_emit(lc, st_r)
+                var jmp = make_ir_inst(0, IrOp.Jump, IrTy.Void)
+                jmp.a0 = done_bb
+                discard lc_emit(lc, jmp)
+                lc.cur_bb = next_bb
+            }
+        }
+        fi += 1
+    }
+}
+
+/// Synthesizes the complete IR body for a defaulted C++20 `operator<=> = default` (`cmp_mode == 1`)
+/// or `operator== = default` (`cmp_mode == 2`).
+pub pure fn lower_cxx20_defaulted_cmp_body(inout lc LowerCtx, sf sema.SemaFunc, cmp_mode Int) {
+    let rid = sf.owner_rec_id
+    if rid < 0 || rid >= len(lc.cu.records) { return }
+    let is_sp = cmp_mode == 1
+
+    // Load `this` (param 0) and `other` (param 1 — may be `const Self&` pointer or by-value struct slot)
+    let lhs_addr = match lc_lookup_local(lc, "this") {
+        Some(ts) => lc_load_ty(lc, ts.addr_val, ts.type_id)
+        None => lc_const_i64(lc, 0)
+    }
+    var rhs_addr = lc_const_i64(lc, 0)
+    if len(sf.param_names) >= 2 {
+        let p1_nm = sf.param_names[1]
+        let p1_ty = sf.param_types[1]
+        if !p1_nm.is_empty() {
+            match lc_lookup_local(lc, p1_nm) {
+                Some(rs) => {
+                    rhs_addr = if lc.cu.is_ref(p1_ty) {
+                        lc_load_ty(lc, rs.addr_val, rs.type_id)
+                    } else {
+                        rs.addr_val
+                    }
+                }
+                None => {}
+            }
+        } else {
+            // Unnamed parameter `operator<=>(const S&) const = default;` -> read ABI param slot 1 directly!
+            let pslot1 = lc.fn_abis[lc.cur_fn_idx].param_slot_starts[1]
+            var p1 = make_ir_inst(0, IrOp.Param, IrTy.I64)
+            p1.int_val = pslot1
+            rhs_addr = lc_emit(lc, p1)
+        }
+    }
+
+    let res_slot = lc_alloca(lc, 8, 8)
+    var st_init = make_ir_inst(0, IrOp.Store, IrTy.Void)
+    st_init.a0 = res_slot
+    st_init.a1 = lc_const_i64(lc, if is_sp { 0 } else { 1 })
+    st_init.aux = 8
+    discard lc_emit(lc, st_init)
+
+    let done_bb = lc.cur_f.add_block()
+    emit_record_memberwise_cmp(lc, rid, lhs_addr, rhs_addr, res_slot, done_bb, is_sp)
+
+    var jmp_end = make_ir_inst(0, IrOp.Jump, IrTy.Void)
+    jmp_end.a0 = done_bb
+    discard lc_emit(lc, jmp_end)
+
+    lc.cur_bb = done_bb
+    var ld_res = make_ir_inst(0, IrOp.Load, IrTy.I64)
+    ld_res.a0 = res_slot
+    ld_res.aux = 8
+    let final_v = lc_emit(lc, ld_res)
+    emit_cxx20_direct_return(lc, final_v, sf.ret_type)
+}
+
+/// Lowers C++20 rewritten comparisons & scalar `<=>`:
+///   - `rw_mode == 1`: `a != b` via `!(a == b)`
+///   - `rw_mode == 2 | 3`: `a < / <= / > / >= / == / != b` via `(a <=> b) op 0`
+///   - `rw_mode == 4`: scalar `a <=> b`
+pub pure fn lower_cxx20_spaceship_expr(
+    inout lc LowerCtx,
+    expr_id Int,
+    e front.ExprNode,
+    ty_id Int,
+    rw_mode Int
+) (Int, Int) {
+    if rw_mode == 4 {
+        let (lv_raw, lt_raw) = lower_expr(lc, e.a)
+        let (rv_raw, rt_raw) = lower_expr(lc, e.b)
+        let lt = lc.cu.decay_type(lt_raw)
+        let rt = lc.cu.decay_type(rt_raw)
+        let common = lc.cu.usual_arith_conv(lt, rt)
+        let lv = lower_coerce(lc, lv_raw, lt, common)
+        let rv = lower_coerce(lc, rv_raw, rt, common)
+        let ord_v = emit_scalar_cmp3(lc, lv, rv, common)
+        return (wrap_ordering_result(lc, ord_v, ty_id), ty_id)
+    }
+
+    let op_fid = lc.cu.call_target_fn[expr_id]
+    let (raw_res, res_ty) = lower_cxx_operator_expr(lc, expr_id, op_fid, e.a, e.b)
+
+    if rw_mode == 1 {
+        // `a != b` -> `!(a == b)`
+        var c = make_ir_inst(0, IrOp.CmpEq, IrTy.I64)
+        c.a0 = raw_res
+        c.a1 = lc_const_i64(lc, 0)
+        return (lc_emit(lc, c), lc.cu.ty_bool)
+    }
+
+    // `rw_mode == 2 | 3`: `(a <=> b) op 0`
+    let ord_v = extract_ordering_i64(lc, raw_res, res_ty)
+    let cmp_op = match e.op {
+        "<" => IrOp.CmpSlt
+        "<=" => IrOp.CmpSle
+        ">" => IrOp.CmpSgt
+        ">=" => IrOp.CmpSge
+        "==" => IrOp.CmpEq
+        "!=" => IrOp.CmpNe
+        _ => IrOp.CmpEq
+    }
+    var cmp = make_ir_inst(0, cmp_op, IrTy.I64)
+    cmp.a0 = ord_v
+    cmp.a1 = lc_const_i64(lc, 0)
+    (lc_emit(lc, cmp), lc.cu.ty_bool)
+}

@@ -45,9 +45,13 @@ pure fn parse_compound_stmt(inout p Parser) Int {
             stmts.push(p.unit.add_stmt(ss))
             continue
         }
-        // C++ `using namespace a::b;` or `using Alias = Type;` inside block
+        // C++ `using namespace a::b;`, `using enum Color;` (C++20), or `using Alias = Type;` inside block
         if p.opts.is_cxx && p_check(p, TokKind.KwUsing) {
             let ut = p_advance(p)
+            if p_match(p, TokKind.KwEnum) {
+                stmts.push(parse_cxx20_using_enum_stmt(p, ut))
+                continue
+            }
             if p_match(p, TokKind.KwNamespace) {
                 var ns_parts List[Text] = []
                 while p_check(p, TokKind.Ident) {
@@ -164,6 +168,7 @@ pure fn parse_local_decl_stmt(inout p Parser) Int {
                     is_thread_local = dspec.is_thread_local,
                     is_const = dspec.is_const,
                     is_constexpr = dspec.is_constexpr,
+                    is_constinit = dspec.is_constinit,
                     is_unused = d_attrs.is_unused,
                     align_expr = al_e,
             })
@@ -238,6 +243,7 @@ pure fn parse_stmt(inout p Parser) Int {
                         is_thread_local = dspec.is_thread_local,
                         is_const = dspec.is_const,
                         is_constexpr = dspec.is_constexpr,
+                        is_constinit = dspec.is_constinit,
                         is_unused = dspec.attrs.is_unused,
                         align_expr = dspec.align_expr,
                 }]
@@ -294,6 +300,9 @@ pure fn parse_stmt(inout p Parser) Int {
             p_push_scope(p)
             if looks_like_range_for(p) {
                 return parse_cxx_range_for(p, t)
+            }
+            if looks_like_range_for_with_init(p) {
+                return parse_cxx20_range_for_with_init(p, t)
             }
             var init_stmt = -1
             var init_expr = -1
@@ -551,9 +560,13 @@ pure fn parse_top_level_item(inout p Parser) {
         return
     }
 
-    // C++ `using Alias = Type;` or `using namespace foo::bar;`
+    // C++ `using Alias = Type;`, `using enum E;` (C++20), or `using namespace foo::bar;`
     if p.opts.is_cxx && p_check(p, TokKind.KwUsing) {
         let ut = p_advance(p)
+        if p_match(p, TokKind.KwEnum) {
+            parse_cxx20_using_enum_decl(p, ut)
+            return
+        }
         if p_match(p, TokKind.KwNamespace) {
             var ns_parts List[Text] = []
             while p_check(p, TokKind.Ident) {
@@ -637,6 +650,7 @@ pure fn parse_top_level_item(inout p Parser) {
             fd.is_extern_c = p.in_extern_c || !p.opts.is_cxx
             fd.is_inline = dspec.is_inline
             fd.is_constexpr = dspec.is_constexpr
+            fd.is_consteval = dspec.is_consteval
             fd.is_noreturn = dspec.is_noreturn || d_attrs.is_noreturn
             fd.is_weak = d_attrs.is_weak
             fd.is_unused = d_attrs.is_unused
@@ -646,6 +660,10 @@ pure fn parse_top_level_item(inout p Parser) {
             fd.is_stdcall = dspec.is_stdcall
             fd.section_name = d_attrs.section_name
             if p.opts.is_cxx {
+                try_desugar_abbreviated_fn_tpl(p, fd)
+                if len(fd.template_params) > 0 && !fd.name.is_empty() {
+                    p.template_fns.insert(fd.name)
+                }
                 parse_cxx_method_qualifiers(p, fd)
                 if p_check(p, TokKind.Assign) {
                     parse_cxx_fn_body_or_spec(p, fd)
@@ -712,6 +730,17 @@ pure fn parse_top_level_item(inout p Parser) {
         gv.section_name = d_attrs.section_name
         gv.is_const = dspec.is_const
         gv.is_constexpr = dspec.is_constexpr
+        gv.is_constinit = dspec.is_constinit
+        gv.is_inline = dspec.is_inline
+        if p.opts.is_cxx && dspec.is_inline && p.opts.std_year < 2017 {
+            p.diags.error(
+                "E_CXX17_INLINE_VAR",
+                start_tok.file,
+                start_tok.line,
+                start_tok.col,
+                "`inline` variables require C++17 (`-std=c++17`)"
+            )
+        }
         gv.init_expr = init_e
         gv.align_expr = al_e
         discard p.unit.add_decl(gv)
@@ -742,6 +771,7 @@ pub pure fn parse_translation_unit(
         template_param_scopes = [],
         template_classes = collections.Set[Text].new(),
         template_fns = collections.Set[Text].new(),
+        concept_names = collections.Set[Text].new(),
         in_template_args = false,
         pack_stack = [],
         cur_pack = 0,
@@ -750,6 +780,20 @@ pub pure fn parse_translation_unit(
         anon_counter = 0,
     }
     p_add_typedef(p, "__builtin_va_list")
+    if opts.cxx_concepts {
+        p.concept_names.insert("__anvil_same_as")
+        p.concept_names.insert("__anvil_derived_from")
+        p.concept_names.insert("__anvil_convertible_to")
+        p.concept_names.insert("__anvil_integral")
+        p.concept_names.insert("__anvil_signed_integral")
+        p.concept_names.insert("__anvil_unsigned_integral")
+        p.concept_names.insert("__anvil_floating_point")
+        p.concept_names.insert("__anvil_arithmetic")
+        p.concept_names.insert("__anvil_pointer")
+        p.concept_names.insert("__anvil_class_type")
+        p.concept_names.insert("__anvil_equality_comparable")
+        p.concept_names.insert("__anvil_totally_ordered")
+    }
     while !p_check(p, TokKind.Eof) {
         let before = p.pos
         parse_top_level_item(p)
@@ -786,6 +830,7 @@ pub pure fn parse_standalone_expr(
         template_param_scopes = [],
         template_classes = collections.Set[Text].new(),
         template_fns = collections.Set[Text].new(),
+        concept_names = collections.Set[Text].new(),
         in_template_args = false,
         pack_stack = [],
         cur_pack = 0,

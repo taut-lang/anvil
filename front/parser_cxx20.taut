@@ -1,0 +1,529 @@
+// front/parser_cxx20.taut — ISO C++20 Parser Extensions (Concepts, `requires`, `<=>`, `using enum`,
+//                           `consteval`/`constinit`, Range-For Init-Stmt & Abbreviated Templates)
+//
+// Keeps `front/parser.taut` and `front/parser_cxx.taut` compact (<= 1,450 LOC).
+
+import std.collections
+import options
+
+// =========================================================================
+// 1. C++20 Concept Name Recognition & Constrained Template Parameters
+// =========================================================================
+pure fn p_is_concept_name(p Parser, name Text) Bool {
+    p.concept_names.contains(name)
+}
+
+pure fn looks_like_constrained_tparam(p Parser) Bool {
+    if !p.opts.cxx_concepts { return false }
+    var off = 0
+    while p_peek_at(p, off).kind == TokKind.Ident && p_peek_at(p, off + 1).kind == TokKind.ColonColon {
+        off += 2
+    }
+    let id_t = p_peek_at(p, off)
+    if id_t.kind != TokKind.Ident || !p_is_concept_name(p, id_t.text) {
+        return false
+    }
+    var k = off + 1
+    if p_peek_at(p, k).kind == TokKind.Lt {
+        var ang = 1
+        k += 1
+        while ang > 0 && k < off + 96 {
+            let tk = p_peek_at(p, k).kind
+            if tk == TokKind.Eof || tk == TokKind.Semi { return false }
+            if tk == TokKind.Lt { ang += 1 }
+            else if tk == TokKind.Gt { ang -= 1 }
+            else if tk == TokKind.Shr { ang -= 2 }
+            k += 1
+        }
+    }
+    let nx = p_peek_at(p, k).kind
+    nx == TokKind.Ident || nx == TokKind.Ellipsis || nx == TokKind.Assign
+        || nx == TokKind.Comma || nx == TokKind.Gt || nx == TokKind.Shr
+}
+
+/// Parses `template<[ns::]Concept[<Args...>] [...] T [= DefaultTy]>`.
+pure fn parse_constrained_tparam(inout p Parser) TemplateParam {
+    var cscopes List[Text] = []
+    while p_check(p, TokKind.Ident) && p_peek_at(p, 1).kind == TokKind.ColonColon {
+        cscopes.push(p_advance(p).text)
+        discard p_advance(p) // '::'
+    }
+    let cname = if p_check(p, TokKind.Ident) { p_advance(p).text } else { "" }
+    var cargs List[TemplateArg] = []
+    if p_check(p, TokKind.Lt) {
+        cargs = parse_template_arg_list(p)
+    }
+    var is_pack = false
+    if p_match(p, TokKind.Ellipsis) {
+        is_pack = true
+    }
+    var pname = ""
+    if p_check(p, TokKind.Ident) {
+        pname = p_advance(p).text
+        p_add_tpl_param(p, pname)
+    }
+    var def_ty = -1
+    if p_match(p, TokKind.Assign) {
+        def_ty = parse_type_name(p)
+    }
+    TemplateParam {
+        name = pname,
+        is_type = true,
+        is_pack,
+        non_type_ty = -1,
+        default_ty = def_ty,
+        default_expr = -1,
+        concept_name = cname,
+        concept_scopes = cscopes,
+        concept_args = cargs,
+    }
+}
+
+// =========================================================================
+// 2. C++20 Concept Definition (`template<...> concept Name = constraint;`)
+// =========================================================================
+pure fn parse_cxx20_concept_decl(inout p Parser, tparams List[TemplateParam]) {
+    let ct = p_advance(p) // `concept`
+    if !p.opts.cxx_concepts {
+        p.diags.error(
+            "E_CXX20_CONCEPT",
+            ct.file,
+            ct.line,
+            ct.col,
+            "concepts require C++20 (`-std=c++20`)",
+        )
+    }
+    let cname = if p_check(p, TokKind.Ident) { p_advance(p).text } else { "" }
+    discard p_expect(p, TokKind.Assign, "`=` in concept definition")
+    let prev_in_tpl = p.in_template_args
+    p.in_template_args = false
+    let cexpr = parse_cond_expr(p)
+    p.in_template_args = prev_in_tpl
+    discard p_expect(p, TokKind.Semi, "`;` after concept definition")
+    if !cname.is_empty() {
+        p.concept_names.insert(cname)
+    }
+    var cd = make_empty_decl(DeclKind.Concept, ct.file, ct.line, ct.col)
+    cd.name = cname
+    cd.scopes = p.scopes
+    cd.template_params = tparams
+    cd.init_expr = cexpr
+    discard p.unit.add_decl(cd)
+}
+
+// =========================================================================
+// 3. C++20 `requires`-Clause (`requires ConstraintExpr`)
+// =========================================================================
+/// Parses a constraint expression in a `requires`-clause (`A && B || C`).
+pure fn parse_constraint_logical_or(inout p Parser) Int {
+    var lhs = parse_constraint_logical_and(p)
+    while p_check(p, TokKind.PipePipe) {
+        let op = p_advance(p)
+        let rhs = parse_constraint_logical_and(p)
+        var e = make_empty_expr(ExprKind.Binary, op.file, op.line, op.col)
+        e.op = "||"
+        e.a = lhs
+        e.b = rhs
+        lhs = p.unit.add_expr(e)
+    }
+    lhs
+}
+
+pure fn parse_constraint_logical_and(inout p Parser) Int {
+    var lhs = parse_constraint_atom(p)
+    while p_check(p, TokKind.AmpAmp) {
+        let op = p_advance(p)
+        let rhs = parse_constraint_atom(p)
+        var e = make_empty_expr(ExprKind.Binary, op.file, op.line, op.col)
+        e.op = "&&"
+        e.a = lhs
+        e.b = rhs
+        lhs = p.unit.add_expr(e)
+    }
+    lhs
+}
+
+pure fn parse_constraint_atom(inout p Parser) Int {
+    if p_check(p, TokKind.KwRequires) {
+        let kw = p_advance(p)
+        return parse_cxx20_requires_expr(p, kw)
+    }
+    if p_check(p, TokKind.Bang) {
+        let op = p_advance(p)
+        let sub = parse_constraint_atom(p)
+        var e = make_empty_expr(ExprKind.Unary, op.file, op.line, op.col)
+        e.op = "!"
+        e.a = sub
+        return p.unit.add_expr(e)
+    }
+    if p_check(p, TokKind.LParen) {
+        discard p_advance(p)
+        let inner = parse_cond_expr(p)
+        discard p_expect(p, TokKind.RParen, "`)` closing parenthesized constraint")
+        return inner
+    }
+    // Primary constraint expression (e.g. `Integral<T>`, `std::same_as<T, int>`, `sizeof(T) >= 4`)
+    parse_bin_expr(p, 3)
+}
+
+pure fn parse_cxx20_requires_clause(inout p Parser) Int {
+    let kw = p_advance(p) // `requires`
+    if !p.opts.cxx_concepts {
+        p.diags.error(
+            "E_CXX20_CONCEPT",
+            kw.file,
+            kw.line,
+            kw.col,
+            "`requires`-clauses require C++20 (`-std=c++20`)",
+        )
+    }
+    let prev_in_tpl = p.in_template_args
+    p.in_template_args = false
+    let ce = parse_constraint_logical_or(p)
+    p.in_template_args = prev_in_tpl
+    ce
+}
+
+// =========================================================================
+// 4. C++20 `requires`-Expression (`requires [(params)] { reqs... }`)
+// =========================================================================
+pure fn parse_cxx20_requires_expr(inout p Parser, kw Token) Int {
+    if !p.opts.cxx_concepts {
+        p.diags.error(
+            "E_CXX20_CONCEPT",
+            kw.file,
+            kw.line,
+            kw.col,
+            "`requires`-expressions require C++20 (`-std=c++20`)",
+        )
+    }
+    var rparams List[ParamItem] = []
+    if p_check(p, TokKind.LParen) {
+        let (ps, _) = parse_param_list(p)
+        rparams = ps
+    }
+    discard p_expect(p, TokKind.LBrace, "`{` opening `requires`-expression body")
+    var items List[RequiresItem] = []
+    while !p_check(p, TokKind.RBrace) && !p_check(p, TokKind.Eof) {
+        let loop_start = p.pos
+        if p_match(p, TokKind.Semi) { continue }
+
+        // 1. Nested requirement: `requires <constraint>;`
+        if p_check(p, TokKind.KwRequires) {
+            discard p_advance(p)
+            let ce = parse_cond_expr(p)
+            discard p_expect(p, TokKind.Semi, "`;` after nested requirement")
+            items.push(RequiresItem {
+                    kind = 3,
+                    expr_id = ce,
+                    type_id = -1,
+                    constraint = "",
+                    constraint_scopes = [],
+                    constraint_targs = [],
+                    is_noexcept = false,
+            })
+            continue
+        }
+
+        // 2. Type requirement: `typename T::value_type;`
+        if p_check(p, TokKind.KwTypename) {
+            let ty = parse_type_name(p)
+            discard p_expect(p, TokKind.Semi, "`;` after type requirement")
+            items.push(RequiresItem {
+                    kind = 1,
+                    expr_id = -1,
+                    type_id = ty,
+                    constraint = "",
+                    constraint_scopes = [],
+                    constraint_targs = [],
+                    is_noexcept = false,
+            })
+            continue
+        }
+
+        // 3. Compound requirement: `{ expr } [noexcept] [-> Concept<Args...>];`
+        if p_match(p, TokKind.LBrace) {
+            let ce = parse_expr(p)
+            discard p_expect(p, TokKind.RBrace, "`}` closing compound requirement")
+            var is_ne = false
+            if p_match(p, TokKind.KwNoexcept) {
+                is_ne = true
+            }
+            var cname = ""
+            var cscopes List[Text] = []
+            var ctargs List[TemplateArg] = []
+            if p_match(p, TokKind.Arrow) {
+                while p_check(p, TokKind.Ident) && p_peek_at(p, 1).kind == TokKind.ColonColon {
+                    cscopes.push(p_advance(p).text)
+                    discard p_advance(p) // '::'
+                }
+                if p_check(p, TokKind.Ident) {
+                    cname = p_advance(p).text
+                    if p_check(p, TokKind.Lt) {
+                        ctargs = parse_template_arg_list(p)
+                    }
+                }
+            }
+            discard p_expect(p, TokKind.Semi, "`;` after compound requirement")
+            items.push(RequiresItem {
+                    kind = 2,
+                    expr_id = ce,
+                    type_id = -1,
+                    constraint = cname,
+                    constraint_scopes = cscopes,
+                    constraint_targs = ctargs,
+                    is_noexcept = is_ne,
+            })
+            continue
+        }
+
+        // 4. Simple requirement: `expr;`
+        let se = parse_expr(p)
+        discard p_expect(p, TokKind.Semi, "`;` after simple requirement")
+        items.push(RequiresItem {
+                kind = 0,
+                expr_id = se,
+                type_id = -1,
+                constraint = "",
+                constraint_scopes = [],
+                constraint_targs = [],
+                is_noexcept = false,
+        })
+        if p.pos == loop_start && !p_check(p, TokKind.RBrace) && !p_check(p, TokKind.Eof) {
+            discard p_advance(p)
+        }
+    }
+    discard p_expect(p, TokKind.RBrace, "`}` closing `requires`-expression")
+    let rid = p.unit.add_req_expr(RequiresExprData { params = rparams, items })
+    var e = make_empty_expr(ExprKind.RequiresExpr, kw.file, kw.line, kw.col)
+    e.int_val = rid
+    p.unit.add_expr(e)
+}
+
+// =========================================================================
+// 5. C++20 `using enum [ns::]EnumName;` (Top-Level & Block Scope)
+// =========================================================================
+pure fn parse_using_enum_target(inout p Parser, ut Token) (List[Text], Text) {
+    if p.opts.std_year < 2020 {
+        p.diags.error(
+            "E_CXX20_USING_ENUM",
+            ut.file,
+            ut.line,
+            ut.col,
+            "`using enum` declarations require C++20 (`-std=c++20`)",
+        )
+    }
+    var scs List[Text] = []
+    while p_check(p, TokKind.Ident) && p_peek_at(p, 1).kind == TokKind.ColonColon {
+        scs.push(p_advance(p).text)
+        discard p_advance(p) // '::'
+    }
+    let ename = if p_check(p, TokKind.Ident) { p_advance(p).text } else { "" }
+    discard p_expect(p, TokKind.Semi, "`;` after `using enum`")
+    (scs, ename)
+}
+
+pure fn parse_cxx20_using_enum_decl(inout p Parser, ut Token) {
+    let (scs, ename) = parse_using_enum_target(p, ut)
+    var ud = make_empty_decl(DeclKind.UsingEnum, ut.file, ut.line, ut.col)
+    ud.name = ename
+    ud.scopes = p.scopes
+    ud.using_ns = scs
+    discard p.unit.add_decl(ud)
+}
+
+pure fn parse_cxx20_using_enum_stmt(inout p Parser, ut Token) Int {
+    let (scs, ename) = parse_using_enum_target(p, ut)
+    var us = make_empty_stmt(StmtKind.UsingEnum, ut.file, ut.line, ut.col)
+    us.label_name = ename
+    us.bind_names = scs
+    p.unit.add_stmt(us)
+}
+
+// =========================================================================
+// 6. C++20 Range-Based `for` with Init-Statement (`for (int i = 0; auto& x : v)`)
+// =========================================================================
+/// Lookahead at `(` inside `for (`: checks if after ONE `;`-terminated init statement
+/// there is a range-for `decl : range_expr )` (i.e. a single `;` before a top-level `:`).
+pure fn looks_like_range_for_with_init(p Parser) Bool {
+    if !p.opts.is_cxx { return false }
+    var off = 0
+    var paren = 0
+    var seen_semi = false
+    while off < 96 {
+        let tk = p_peek_at(p, off).kind
+        if tk == TokKind.Eof || (tk == TokKind.RParen && paren == 0) { return false }
+        if tk == TokKind.LParen { paren += 1 }
+        else if tk == TokKind.RParen { if paren > 0 { paren -= 1 } }
+        else if tk == TokKind.Semi && paren == 0 {
+            if seen_semi { return false } // normal 3-part `for (init; cond; step)` has 2 `;`!
+            seen_semi = true
+        } else if tk == TokKind.Colon && paren == 0 && seen_semi {
+            return true
+        }
+        off += 1
+    }
+    false
+}
+
+pure fn parse_cxx20_range_for_with_init(inout p Parser, ft Token) Int {
+    if p.opts.std_year < 2020 {
+        p.diags.error(
+            "E_CXX20_RANGE_FOR_INIT",
+            ft.file,
+            ft.line,
+            ft.col,
+            "range-based `for` with init-statement requires C++20 (`-std=c++20`)",
+        )
+    }
+    let init_s = if is_type_starter(p) {
+        parse_local_decl_stmt(p)
+    } else {
+        let ie = parse_expr(p)
+        discard p_expect(p, TokKind.Semi, "`;` after range-for init-statement")
+        var es = make_empty_stmt(StmtKind.Expr, ft.file, ft.line, ft.col)
+        es.expr_a = ie
+        p.unit.add_stmt(es)
+    }
+    let rf_id = parse_cxx_range_for(p, ft)
+    var rf = p.unit.stmts[rf_id]
+    rf.init_stmt = init_s
+    p.unit.stmts[rf_id] = rf
+    rf_id
+}
+
+// =========================================================================
+// 7. C++20 Abbreviated Function Templates (`auto f(Integral auto x, auto y)`)
+// =========================================================================
+pure fn try_desugar_abbreviated_fn_tpl(inout p Parser, inout fd DeclNode) {
+    if !p.opts.is_cxx || p.opts.std_year < 2020 || len(fd.template_params) > 0 {
+        return
+    }
+    var synthetic List[TemplateParam] = []
+    var new_params List[ParamItem] = []
+    var pi = 0
+    while pi < len(fd.params) {
+        var prm = fd.params[pi]
+        let replaced = desugar_auto_param_type(p, prm.type_id, synthetic)
+        prm.type_id = replaced
+        new_params.push(prm)
+        pi += 1
+    }
+    if len(synthetic) > 0 {
+        fd.template_params = synthetic
+        fd.params = new_params
+    }
+}
+
+pure fn desugar_auto_param_type(inout p Parser, ty_id Int, inout synthetic List[TemplateParam]) Int {
+    if ty_id < 0 || ty_id >= len(p.unit.types) { return ty_id }
+    let t = p.unit.types[ty_id]
+    if t.kind == AstTypeKind.Auto {
+        let tp_name = f"__auto_T{len(synthetic)}"
+        synthetic.push(TemplateParam {
+                name = tp_name,
+                is_type = true,
+                is_pack = false,
+                non_type_ty = -1,
+                default_ty = -1,
+                default_expr = -1,
+                concept_name = t.tag_name,
+                concept_scopes = t.scopes,
+                concept_args = t.template_args,
+        })
+        var rep = make_simple_type(AstTypeKind.TemplateParamRef)
+        rep.tag_name = tp_name
+        rep.is_const = t.is_const
+        rep.is_volatile = t.is_volatile
+        return p.unit.add_type(rep)
+    }
+    if t.kind == AstTypeKind.Ptr || t.kind == AstTypeKind.Ref || t.kind == AstTypeKind.RValueRef {
+        let n_in = desugar_auto_param_type(p, t.inner, synthetic)
+        if n_in != t.inner {
+            var nt = t
+            nt.inner = n_in
+            return p.unit.add_type(nt)
+        }
+    }
+    ty_id
+}
+
+// =========================================================================
+// 8. Strict `-std=c++17` Diagnostics for C++20 Contextual Keywords
+// =========================================================================
+pure fn check_cxx20_concept_kw_gate(inout p Parser) Bool {
+    // Under `-std=c++17`, `concept` / `requires` are lexed as `Ident` rather than keywords.
+    // Detect `template<...> concept Name =` or `template<...> requires ...` cleanly and diagnose!
+    if !p.opts.is_cxx || p.opts.cxx_concepts { return false }
+    let t = p_peek(p)
+    if t.kind == TokKind.Ident && t.text == "concept" && p_peek_at(p, 1).kind == TokKind.Ident
+        && p_peek_at(p, 2).kind == TokKind.Assign
+    {
+        p.diags.error(
+            "E_CXX20_CONCEPT",
+            t.file,
+            t.line,
+            t.col,
+            "C++20 `concept` declarations require `-std=c++20`",
+        )
+        return true
+    }
+    if t.kind == TokKind.Ident && t.text == "requires" {
+        p.diags.error(
+            "E_CXX20_CONCEPT",
+            t.file,
+            t.line,
+            t.col,
+            "C++20 `requires`-clauses require `-std=c++20`",
+        )
+        return true
+    }
+    false
+}
+
+/// Parses C++20 constrained `auto` placeholder (`[ns::]Concept[<Args...>] auto`). Returns type ID or `-1`.
+pure fn try_parse_cxx20_concept_auto(inout p Parser) Int {
+    if !p.opts.cxx_concepts { return -1 }
+    var off = 0
+    while p_peek_at(p, off).kind == TokKind.Ident && p_peek_at(p, off + 1).kind == TokKind.ColonColon {
+        off += 2
+    }
+    let id_t = p_peek_at(p, off)
+    if id_t.kind != TokKind.Ident || !p_is_concept_name(p, id_t.text) { return -1 }
+    var scs List[Text] = []
+    var k = 0
+    while k < off {
+        scs.push(p_advance(p).text)
+        discard p_advance(p)
+        k += 2
+    }
+    let cnm = p_advance(p).text
+    var cargs List[TemplateArg] = []
+    if p_check(p, TokKind.Lt) { cargs = parse_template_arg_list(p) }
+    if p_match(p, TokKind.KwAuto) {
+        var ca = make_simple_type(AstTypeKind.Auto)
+        ca.tag_name = cnm
+        ca.scopes = scs
+        ca.template_args = cargs
+        return p.unit.add_type(ca)
+    }
+    -1
+}
+
+/// Builds a C++17 CTAD placeholder type (`Box` without `<...>`) and checks `-std=c++17` gating.
+pure fn make_cxx17_ctad_type(inout p Parser, tok Token, scs List[Text]) Int {
+    if p.opts.std_year < 2017 {
+        p.diags.error(
+            "E_CXX17_CTAD",
+            tok.file,
+            tok.line,
+            tok.col,
+            "class template argument deduction (CTAD) requires C++17"
+        )
+    }
+    var ct = make_simple_type(AstTypeKind.TemplateSpec)
+    ct.tag_name = tok.text
+    ct.scopes = scs
+    ct.is_ctad = true
+    p.unit.add_type(ct)
+}

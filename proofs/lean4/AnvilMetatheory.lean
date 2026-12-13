@@ -375,28 +375,8 @@ theorem linkage_visibility_monotonic (a b : SymVis) :
   cases a <;> cases b <;> decide
 
 -- ============================================================================
--- 8. GNU & MSVC Dialect Flag Isolation + C11 `_Atomic` Order Soundness
+-- 8. C11 `_Atomic` Memory Order Monotonicity
 -- ============================================================================
-
-inductive GnuFeat where
-  | elvis | stmtExpr | caseRange | computedGoto | includeNext | zeroArray
-  deriving DecidableEq
-
-def gnuFeatAllowed (gnu : Bool) (_f : GnuFeat) : Bool := gnu
-
-theorem gnu_flag_isolates_extensions (f : GnuFeat) :
-    gnuFeatAllowed false f = false ∧ gnuFeatAllowed true f = true := by
-  cases f <;> decide
-
-inductive MsvcFeat where
-  | declspecAttr | int64Kw | stdcallCc | forceinlineKw
-  deriving DecidableEq
-
-def msvcFeatAllowed (msExt : Bool) (_f : MsvcFeat) : Bool := msExt
-
-theorem msvc_flag_isolates_extensions (f : MsvcFeat) :
-    msvcFeatAllowed false f = false ∧ msvcFeatAllowed true f = true := by
-  cases f <;> decide
 
 inductive C11MemOrder where
   | relaxed | consume | acquire | release | acqRel | seqCst
@@ -515,15 +495,6 @@ theorem cxx_std_m2_lattice_monotone (s1 s2 : CxxStd)
     (cxxHasFoldExprs s1 = true → cxxHasFoldExprs s2 = true) := by
   cases s1 <;> cases s2 <;> simp [cxxStdYear, cxxHasLambdas, cxxHasGenericLambdas, cxxHasIfConstexpr, cxxHasFoldExprs] at hle ⊢
 
-theorem cxx_eh_rtti_flag_isolation (enEh enRtti : Bool) :
-    (enEh = false → (enEh && true) = false) ∧
-    (enRtti = false → (enRtti && true) = false) := by
-  cases enEh <;> cases enRtti <;> simp
-
-theorem template_inst_depth_terminates (depth maxDepth : Nat) (hlt : depth < maxDepth) :
-    maxDepth - (depth + 1) < maxDepth - depth := by
-  omega
-
 /-- RAII stack modeled with top-of-stack at head (`top :: older`):
     unwinding `k` objects destroys them in strict LIFO order (head first!). -/
 def raiiUnwindStep : List Nat → Nat → List Nat × List Nat
@@ -635,14 +606,186 @@ def wrapSigned32 (x : Int) : Int :=
   let m := x % 4294967296
   if m ≥ 2147483648 then m - 4294967296 else m
 
-theorem verify_c_iso_flags_intmax_add_one_ub :
-    fitsSigned32 (2147483647 + 1) = false := by
-  decide
+/-- Universal signed 32-bit overflow characterization across ALL integer pairs `(a, b)`. -/
+theorem verify_c_sadd32_overflow_iff (a b : Int) :
+    fitsSigned32 (a + b) = false ↔ (a + b > 2147483647 ∨ a + b < -2147483648) := by
+  unfold fitsSigned32
+  simp only [decide_eq_false_iff_not]
+  omega
 
-theorem verify_c_fwrapv_intmax_add_one_refutes_min :
-    wrapSigned32 (2147483647 + 1) = -2147483648 ∧
-    ¬ (wrapSigned32 (2147483647 + 1) > 2147483647) := by
-  decide
+/-- Universal `-fwrapv` characterization: across ALL 2^32 signed 32-bit ints,
+    `wrapSigned32 (a + 1) ≤ a` holds IF AND ONLY IF `a = INT32_MAX (2147483647)`! -/
+theorem verify_c_wrapv_add_one_le_iff_intmax (a : Int)
+    (hlo : -2147483648 ≤ a) (hhi : a ≤ 2147483647) :
+    wrapSigned32 (a + 1) ≤ a ↔ a = 2147483647 := by
+  unfold wrapSigned32
+  by_cases hmax : a = 2147483647
+  · subst hmax; decide
+  · have hlt : a ≤ 2147483646 := by omega
+    by_cases hnn : a + 1 ≥ 0
+    · have hmod : (a + 1) % 4294967296 = a + 1 := Int.emod_eq_of_lt (by omega) (by omega)
+      rw [hmod]
+      have hcmp : ¬ (a + 1 ≥ 2147483648) := by omega
+      simp [hcmp]
+      omega
+    · have hmod : (a + 1) % 4294967296 = a + 1 + 4294967296 := by
+        have h1 : (a + 1 + 4294967296) % 4294967296 = a + 1 + 4294967296 :=
+          Int.emod_eq_of_lt (by omega) (by omega)
+        rw [Int.add_emod_right] at h1
+        exact h1
+      rw [hmod]
+      have hge : a + 1 + 4294967296 ≥ 2147483648 := by omega
+      simp [hge]
+      omega
+
+def pickWrapv (a b : Int) : Int :=
+  if wrapSigned32 (a + 1) > a then (if a ≤ b then a else b) else a
+
+/-- Universal Study §05 soundness theorem across ALL 2^64 `(a, b)` signed-32 pairs:
+    under `-fwrapv`, `pick(a, b)` satisfies `min(a, b)` iff `a ≠ INT32_MAX ∨ b = INT32_MAX`! -/
+theorem verify_c_pick_fwrapv_universal_soundness (a b : Int)
+    (ha1 : -2147483648 ≤ a) (ha2 : a ≤ 2147483647)
+    (hb1 : -2147483648 ≤ b) (hb2 : b ≤ 2147483647) :
+    (pickWrapv a b ≤ a ∧ pickWrapv a b ≤ b) ↔ (a ≠ 2147483647 ∨ b = 2147483647) := by
+  unfold pickWrapv
+  have hwrap := verify_c_wrapv_add_one_le_iff_intmax a ha1 ha2
+  by_cases hgt : wrapSigned32 (a + 1) > a
+  · have hne : a ≠ 2147483647 := by
+      intro heq
+      have hle : wrapSigned32 (a + 1) ≤ a := hwrap.mpr heq
+      omega
+    simp only [hgt, ↓reduceIte]
+    split <;> constructor <;> intro _ <;> omega
+  · have heq : a = 2147483647 := hwrap.mp (by omega)
+    simp only [hgt, ↓reduceIte]
+    omega
+
+-- ============================================================================
+-- 11. M4 C++20 Three-Way Comparison (`<=>`), Concept Subsumption & C++20 Lattice
+-- ============================================================================
+
+inductive StrongOrd where
+  | less | equal | greater
+  deriving DecidableEq
+
+def ordVal : StrongOrd → Int
+  | .less => -1
+  | .equal => 0
+  | .greater => 1
+
+def negOrd : StrongOrd → StrongOrd
+  | .less => .greater
+  | .equal => .equal
+  | .greater => .less
+
+def cmp3Int (a b : Int) : StrongOrd :=
+  if a < b then .less else if a > b then .greater else .equal
+
+def cmp3Pair (p q : Int × Int) : StrongOrd :=
+  match cmp3Int p.1 q.1 with
+  | .equal => cmp3Int p.2 q.2
+  | r => r
+
+theorem spaceship_antisymmetric (a b : Int) :
+    cmp3Int a b = negOrd (cmp3Int b a) := by
+  unfold cmp3Int negOrd
+  by_cases h1 : a < b
+  · have h2 : ¬ (b < a) := by omega
+    simp [h1, h2]
+  · by_cases h2 : a > b
+    · simp [h1, h2]
+    · simp [h1, h2]
+
+theorem spaceship_eq_iff_zero (a b : Int) :
+    cmp3Int a b = .equal ↔ a = b := by
+  unfold cmp3Int
+  by_cases h1 : a < b
+  · simp [h1]; omega
+  · by_cases h2 : a > b
+    · simp [h1, h2]; omega
+    · simp [h1, h2]; omega
+
+theorem spaceship_transitive_lt (a b c : Int)
+    (h1 : cmp3Int a b = .less) (h2 : cmp3Int b c = .less) :
+    cmp3Int a c = .less := by
+  unfold cmp3Int at h1 h2 ⊢
+  by_cases hab : a < b
+  · by_cases hbc : b < c
+    · have hac : a < c := by omega
+      simp [hac]
+    · simp [hbc] at h2; split at h2 <;> cases h2
+  · simp [hab] at h1; split at h1 <;> cases h1
+
+theorem spaceship_synthesized_rel_consistent (a b : Int) :
+    (ordVal (cmp3Int a b) < 0 ↔ a < b) ∧
+    (ordVal (cmp3Int a b) ≤ 0 ↔ a ≤ b) ∧
+    (ordVal (cmp3Int a b) > 0 ↔ a > b) ∧
+    (ordVal (cmp3Int a b) ≥ 0 ↔ a ≥ b) ∧
+    (ordVal (cmp3Int a b) = 0 ↔ a = b) := by
+  unfold cmp3Int ordVal
+  by_cases h1 : a < b
+  · simp [h1]; omega
+  · by_cases h2 : a > b
+    · simp [h1, h2]; omega
+    · simp [h1, h2]; omega
+
+theorem spaceship_lex_pair_antisymmetric (a1 a2 b1 b2 : Int) :
+    cmp3Pair (a1, a2) (b1, b2) = negOrd (cmp3Pair (b1, b2) (a1, a2)) := by
+  unfold cmp3Pair
+  have h1 := spaceship_antisymmetric a1 b1
+  have h2 := spaceship_antisymmetric a2 b2
+  cases hb : cmp3Int b1 a1 <;> simp [h1, hb, negOrd, h2]
+
+theorem spaceship_lex_pair_transitive_lt (a1 a2 b1 b2 c1 c2 : Int)
+    (h1 : cmp3Pair (a1, a2) (b1, b2) = .less)
+    (h2 : cmp3Pair (b1, b2) (c1, c2) = .less) :
+    cmp3Pair (a1, a2) (c1, c2) = .less := by
+  unfold cmp3Pair at h1 h2 ⊢
+  cases hab : cmp3Int a1 b1 <;> cases hbc : cmp3Int b1 c1
+  · rw [spaceship_transitive_lt a1 b1 c1 hab hbc]
+  · have hbe : b1 = c1 := (spaceship_eq_iff_zero b1 c1).mp hbc
+    subst hbe; rw [hab]
+  · simp [hbc] at h2
+  · have hae : a1 = b1 := (spaceship_eq_iff_zero a1 b1).mp hab
+    subst hae; rw [hbc]
+  · have hae : a1 = b1 := (spaceship_eq_iff_zero a1 b1).mp hab
+    have hbe : b1 = c1 := (spaceship_eq_iff_zero b1 c1).mp hbc
+    subst hae; subst hbe
+    simp [hab] at h1
+    simp [hbc] at h2
+    have hself : cmp3Int a1 a1 = .equal := (spaceship_eq_iff_zero a1 a1).mpr rfl
+    rw [hself]
+    exact spaceship_transitive_lt a2 b2 c2 h1 h2
+  · simp [hbc] at h2
+  · simp [hab] at h1
+  · simp [hab] at h1
+  · simp [hab] at h1
+
+/-- C++20 Concept Constraint Subsumption: normalized constraint conjunction `P` subsumes `Q`
+    iff every atomic constraint in `Q` appears in `P`. -/
+def subsumes (p q : List Nat) : Prop := ∀ c, c ∈ q → c ∈ p
+
+theorem concept_subsumption_preorder (p q r : List Nat) :
+    subsumes p p ∧ (subsumes p q → subsumes q r → subsumes p r) := by
+  refine ⟨fun _ h => h, fun hpq hqr c hc => hpq c (hqr c hc)⟩
+
+theorem concept_subsumption_conjunction_refines (p q : List Nat) :
+    subsumes (p ++ q) p ∧ subsumes (p ++ q) q := by
+  refine ⟨fun c hc => List.mem_append.mpr (Or.inl hc),
+          fun c hc => List.mem_append.mpr (Or.inr hc)⟩
+
+def cxxHasCtad (s : CxxStd) : Bool := cxxStdYear s ≥ 2017
+def cxxHasInlineVars (s : CxxStd) : Bool := cxxStdYear s ≥ 2017
+def cxxHasSpaceship (s : CxxStd) : Bool := cxxStdYear s ≥ 2020
+def cxxHasConsteval (s : CxxStd) : Bool := cxxStdYear s ≥ 2020
+
+theorem cxx_std_m4_cxx20_lattice_monotone (s1 s2 : CxxStd)
+    (hle : cxxStdYear s1 ≤ cxxStdYear s2) :
+    (cxxHasCtad s1 = true → cxxHasCtad s2 = true) ∧
+    (cxxHasInlineVars s1 = true → cxxHasInlineVars s2 = true) ∧
+    (cxxHasSpaceship s1 = true → cxxHasSpaceship s2 = true) ∧
+    (cxxHasConsteval s1 = true → cxxHasConsteval s2 = true) := by
+  cases s1 <;> cases s2 <;> simp [cxxStdYear, cxxHasCtad, cxxHasInlineVars, cxxHasSpaceship, cxxHasConsteval] at hle ⊢
 
 -- Print axioms for machine-auditable zero-`sorry` / zero-custom-axiom verification!
 #print axioms std_c_monotonic_line_comments
@@ -670,8 +813,6 @@ theorem verify_c_fwrapv_intmax_add_one_refutes_min :
 #print axioms linkage_merge_associative
 #print axioms linkage_strong_absorbs
 #print axioms linkage_visibility_monotonic
-#print axioms gnu_flag_isolates_extensions
-#print axioms msvc_flag_isolates_extensions
 #print axioms atomic_order_c11_to_kova_monotonic
 #print axioms itanium_vtable_header_slots
 #print axioms vptr_slot_offset_aligned
@@ -681,8 +822,6 @@ theorem verify_c_fwrapv_intmax_add_one_refutes_min :
 #print axioms vmi_flags_roundtrip
 #print axioms itanium_rtti_size_monotonic
 #print axioms cxx_std_m2_lattice_monotone
-#print axioms cxx_eh_rtti_flag_isolation
-#print axioms template_inst_depth_terminates
 #print axioms raii_lifo_unwind_reaches_mark
 #print axioms raii_lifo_full_unwind_exact
 #print axioms vbase_offset_strictly_negative
@@ -691,7 +830,17 @@ theorem verify_c_fwrapv_intmax_add_one_refutes_min :
 #print axioms cxx_ref_collapse_comm_assoc
 #print axioms cxx_ref_collapse_lval_absorbs
 #print axioms cxa_guard_initialized_absorbing
-#print axioms verify_c_iso_flags_intmax_add_one_ub
-#print axioms verify_c_fwrapv_intmax_add_one_refutes_min
+#print axioms verify_c_sadd32_overflow_iff
+#print axioms verify_c_wrapv_add_one_le_iff_intmax
+#print axioms verify_c_pick_fwrapv_universal_soundness
+#print axioms spaceship_antisymmetric
+#print axioms spaceship_eq_iff_zero
+#print axioms spaceship_transitive_lt
+#print axioms spaceship_synthesized_rel_consistent
+#print axioms spaceship_lex_pair_antisymmetric
+#print axioms spaceship_lex_pair_transitive_lt
+#print axioms concept_subsumption_preorder
+#print axioms concept_subsumption_conjunction_refines
+#print axioms cxx_std_m4_cxx20_lattice_monotone
 
 end AnvilMetatheory

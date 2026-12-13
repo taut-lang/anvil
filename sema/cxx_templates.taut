@@ -113,7 +113,9 @@ pub pure fn sema_type_to_ast_type(inout cu CheckedUnit, sema_tid Int) Int {
 pure fn subst_ast_type(inout cu CheckedUnit, tid Int, sm SubstMap) Int {
     if tid < 0 || tid >= len(cu.unit.types) { return tid }
     let t = cu.unit.types[tid]
-    if t.kind == front.AstTypeKind.TemplateParamRef || t.kind == front.AstTypeKind.TypedefRef {
+    if t.kind == front.AstTypeKind.TemplateParamRef || t.kind == front.AstTypeKind.TypedefRef
+        || (t.kind == front.AstTypeKind.TemplateSpec && t.is_ctad)
+    {
         match sm.type_map.get(t.tag_name) {
             Some(rep_id) => {
                 if t.is_const || t.is_volatile || t.is_atomic {
@@ -175,6 +177,11 @@ pure fn subst_ast_expr(inout cu CheckedUnit, eid Int, sm SubstMap) Int {
         return expand_fold_expr(cu, e, sm)
     }
 
+    // C++20 `requires`-expression substitution!
+    if e.kind == front.ExprKind.RequiresExpr {
+        return subst_requires_expr(cu, eid, sm)
+    }
+
     // Identifier substitution (non-type template param `N` or renamed pack element)
     if e.kind == front.ExprKind.Ident {
         match sm.val_map.get(e.text_val) {
@@ -205,6 +212,20 @@ pure fn subst_ast_expr(inout cu CheckedUnit, eid Int, sm SubstMap) Int {
     ne.c = subst_ast_expr(cu, e.c, sm)
     if e.type_id >= 0 { ne.type_id = subst_ast_type(cu, e.type_id, sm) }
     if e.stmt_id >= 0 { ne.stmt_id = subst_ast_stmt(cu, e.stmt_id, sm) }
+    if len(e.template_args) > 0 {
+        var ntargs List[front.TemplateArg] = []
+        var tai = 0
+        while tai < len(e.template_args) {
+            let ta = e.template_args[tai]
+            ntargs.push(front.TemplateArg {
+                    is_type = ta.is_type,
+                    type_id = if ta.is_type { subst_ast_type(cu, ta.type_id, sm) } else { -1 },
+                    expr_id = if !ta.is_type { subst_ast_expr(cu, ta.expr_id, sm) } else { -1 },
+            })
+            tai += 1
+        }
+        ne.template_args = ntargs
+    }
 
     // Call args (with variadic `PackExpand` expansion!)
     var nargs List[Int] = []
@@ -387,6 +408,7 @@ pure fn subst_ast_stmt(inout cu CheckedUnit, sid Int, sm SubstMap) Int {
     ns.expr_c = subst_ast_expr(cu, s.expr_c, sm)
     ns.stmt_a = subst_ast_stmt(cu, s.stmt_a, sm)
     ns.stmt_b = subst_ast_stmt(cu, s.stmt_b, sm)
+    if s.init_stmt >= 0 { ns.init_stmt = subst_ast_stmt(cu, s.init_stmt, sm) }
     if s.catch_type_id >= 0 { ns.catch_type_id = subst_ast_type(cu, s.catch_type_id, sm) }
 
     var nstmts List[Int] = []
@@ -409,6 +431,7 @@ pure fn subst_ast_stmt(inout cu CheckedUnit, sid Int, sm SubstMap) Int {
                 is_thread_local = lv.is_thread_local,
                 is_const = lv.is_const,
                 is_constexpr = lv.is_constexpr,
+                is_constinit = lv.is_constinit,
                 is_unused = lv.is_unused,
                 align_expr = subst_ast_expr(cu, lv.align_expr, sm),
         })
@@ -631,9 +654,35 @@ pub pure fn instantiate_template_spec_type(
 
     cu.template_depth += 1
     let chosen = cu.unit.decls[chosen_id]
+    // Enforce C++20 concepts & `requires`-clauses on instantiated class templates!
+    if !found_full_spec {
+        let (csat, _) = check_template_constraints(cu, chosen, use_sm)
+        if !csat {
+            cu.template_depth -= 1
+            if cu.in_sfinae_probe {
+                cu.sfinae_failed = true
+            } else {
+                cu.diags.error(
+                    "E_CXX20_CONCEPT_UNSAT",
+                    file,
+                    line,
+                    col,
+                    f"constraints not satisfied for class template `{name}`",
+                )
+            }
+            return cu.ty_int
+        }
+    }
     let conc_name = f"{name}__{abi.mangle_template_args(key_codes)}"
     let rid = ensure_record_slot(cu, conc_name, chosen.is_union)
     cu.instantiated_records.set(inst_key, rid)
+
+    // Register injected-class-name (`span` -> `span__IiE`) so self-references in members & ctors resolve!
+    var self_td = front.make_simple_type(front.AstTypeKind.TypedefRef)
+    self_td.tag_name = conc_name
+    self_td.scopes = chosen.scopes
+    let self_ast_id = cu.unit.add_type(self_td)
+    use_sm.type_map.set(name, self_ast_id)
 
     // Clone & substitute record fields & bases
     var nr = chosen
@@ -734,6 +783,12 @@ pub pure fn instantiate_template_spec_type(
 
     let nr_copy = cu.unit.decls[nr_id]
     finalize_record_decl(cu, nr_copy, nr_id)
+    if rid >= 0 && rid < len(cu.records) {
+        var r_tpl = cu.records[rid]
+        r_tpl.orig_tpl_name = name
+        r_tpl.orig_tpl_arg_tys = arg_sema_tys
+        cu.records[rid] = r_tpl
+    }
 
     // Register concrete methods of instantiated class
     mi = 0
@@ -823,7 +878,7 @@ pure fn bind_explicit_template_args(
 // 3. Function & Member-Function Template Type Deduction & Instantiation
 // =========================================================================
 pure fn deduce_type_param_from_arg(
-    cu CheckedUnit,
+    inout cu CheckedUnit,
     param_ast_id Int,
     arg_sema_id Int,
     tp_names collections.Set[Text],
@@ -838,7 +893,13 @@ pure fn deduce_type_param_from_arg(
         && tp_names.contains(pat.tag_name)
     {
         if !deduced.contains_key(pat.tag_name) {
-            deduced.set(pat.tag_name, raw_arg)
+            var dty = raw_arg
+            if pat.is_const && arg_t.is_const {
+                var unq = arg_t
+                unq.is_const = false
+                dty = cu.add_type(unq)
+            }
+            deduced.set(pat.tag_name, dty)
         }
         return
     }
@@ -852,6 +913,25 @@ pure fn deduce_type_param_from_arg(
     }
     if pat.kind == front.AstTypeKind.Ptr && pat.inner >= 0 && arg_t.kind == SemaTypeKind.Array && arg_t.inner >= 0 {
         deduce_type_param_from_arg(cu, pat.inner, arg_t.inner, tp_names, deduced)
+        return
+    }
+    if pat.kind == front.AstTypeKind.TemplateSpec && arg_t.rec_id >= 0 && arg_t.rec_id < len(cu.records) {
+        let arec = cu.records[arg_t.rec_id]
+        if arec.orig_tpl_name == pat.tag_name && len(pat.template_args) == len(arec.orig_tpl_arg_tys) {
+            var tk = 0
+            while tk < len(pat.template_args) {
+                if pat.template_args[tk].is_type {
+                    deduce_type_param_from_arg(
+                        cu,
+                        pat.template_args[tk].type_id,
+                        arec.orig_tpl_arg_tys[tk],
+                        tp_names,
+                        deduced
+                    )
+                }
+                tk += 1
+            }
+        }
         return
     }
 }

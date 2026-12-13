@@ -60,10 +60,15 @@ pub pure fn lower_pass_single_arg(
         let inner_t = lc.cu.type_of(inner_ty)
         let arg_raw_ty = lc.cu.strip_ref(lc.cu.expr_types[arg_expr])
         let arg_t = lc.cu.type_of(arg_raw_ty)
+        let arg_e = lc.cu.unit.exprs[arg_expr]
+        let is_enum_const = (arg_e.kind == front.ExprKind.Ident && lc_lookup_local(lc, arg_e.text_val).is_none()
+            && lc.cu.enumerator_vals.contains_key(arg_e.text_val))
+            || (arg_e.kind == front.ExprKind.ScopedIdent
+            && lc.cu.enumerator_vals.contains_key(join_scopes_ir(arg_e.scopes, arg_e.text_val)))
         var ref_addr = if sema.is_xvalue_expr(lc.cu, arg_expr) {
             let (av, _) = lower_expr(lc, arg_expr)
             av
-        } else if sema.is_lvalue_expr(lc.cu, arg_expr) {
+        } else if !is_enum_const && sema.is_lvalue_expr(lc.cu, arg_expr) {
             lower_lval_addr(lc, arg_expr)
         } else if lc.cu.is_aggregate(arg_raw_ty) {
             let (av, _) = lower_expr(lc, arg_expr)
@@ -85,9 +90,33 @@ pub pure fn lower_pass_single_arg(
         return
     }
 
-    let (av, aty) = lower_expr(lc, arg_expr)
-    let raw_aty = lc.cu.strip_ref(aty)
+    let (av0, aty0) = lower_expr(lc, arg_expr)
+    let (av, raw_aty) = if lc.cu.is_ref(aty0) { lower_deref_scalar_ref(lc, av0, aty0) } else { (av0, aty0) }
     let at = lc.cu.type_of(raw_aty)
+
+    // C++ by-value aggregate parameter: invoke move/copy constructor into temporary slot!
+    if lc.cu.opts.is_cxx && pt.rec_id >= 0 && pt.rec_id < len(lc.cu.records) && at.rec_id == pt.rec_id {
+        let prec = lc.cu.records[pt.rec_id]
+        let is_xv = sema.is_xvalue_expr(lc.cu, arg_expr) || lc.cu.type_of(aty0).kind == sema.SemaTypeKind.RValueRef
+        let ctor_id = if is_xv && prec.move_ctor_id >= 0 && !lc.cu.funcs[prec.move_ctor_id].is_deleted {
+            prec.move_ctor_id
+        } else if !is_xv && prec.copy_ctor_id >= 0 && !lc.cu.funcs[prec.copy_ctor_id].is_deleted
+            && sema.is_lvalue_expr(lc.cu, arg_expr)
+        {
+            prec.copy_ctor_id
+        } else {
+            -1
+        }
+        if ctor_id >= 0 {
+            let tsz = if pt.size > 0 { pt.size } else { 8 }
+            let tal = if pt.align > 0 { pt.align } else { 8 }
+            let tmp = lc_alloca(lc, tsz, tal)
+            let cf = lc.cu.funcs[ctor_id]
+            discard emit_call_or_invoke(lc, cf.mangled_name, [tmp, av], [IrTy.Ptr, IrTy.Ptr], [], false, cf.is_noexcept)
+            push_abi_arg(lc, tmp, raw_aty, param_ty, pa, cargs, catys)
+            return
+        }
+    }
 
     // Captureless lambda -> function pointer decay!
     if pt.kind == sema.SemaTypeKind.Ptr && lc.cu.type_of(pt.inner).kind == sema.SemaTypeKind.Func
@@ -637,6 +666,9 @@ pub pure fn lower_cxx_range_for(inout lc LowerCtx, stmt_id Int) {
     let stride = if esz > 0 { esz } else { 1 }
 
     lc_push_scope(lc)
+    if s.init_stmt >= 0 {
+        lower_stmt(lc, s.init_stmt)
+    }
     let (begin_ptr, end_ptr) = if begin_fid >= 0 && end_fid >= 0 {
         let obj_addr = lower_lval_addr(lc, s.expr_a)
         let bf = lc.cu.funcs[begin_fid]
@@ -858,6 +890,16 @@ pub pure fn lower_cxx_operator_expr(
     }
     let args = if rhs_expr >= 0 { [lhs_expr, rhs_expr] } else { [lhs_expr] }
     lower_direct_fn_call(lc, fid, -1, args)
+}
+
+/// Dereferences a C++ scalar reference (`T&` or `T&&`) value when coerced to a non-reference rvalue.
+pub pure fn lower_deref_scalar_ref(inout lc LowerCtx, val Int, src_ty Int) (Int, Int) {
+    let inner = lc.cu.strip_ref(src_ty)
+    if !lc.cu.is_aggregate(inner) && lc.cu.type_of(inner).kind != sema.SemaTypeKind.Array {
+        (lc_load_ty(lc, val, inner), inner)
+    } else {
+        (val, inner)
+    }
 }
 
 /// Lowers a C++ `Cast` expression (handling `Derived* <-> Base*`, `static_cast<T&&>`, lambda -> fn-ptr).

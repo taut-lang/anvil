@@ -321,7 +321,10 @@ pub pure fn match_class_partial_spec(
         }
         ti += 1
     }
-    (true, total_score, sm)
+    // Check C++20 concept / requires constraints on class partial specialization!
+    let (csat, cspec) = check_template_constraints(cu, cand, sm)
+    if !csat { return (false, 0, sm) }
+    (true, total_score + cspec * 15, sm)
 }
 
 // =========================================================================
@@ -459,7 +462,13 @@ pub pure fn deduce_type_param_fwd(
         && tp_names.contains(pat.tag_name)
     {
         if !deduced.contains_key(pat.tag_name) {
-            deduced.set(pat.tag_name, raw_arg)
+            var dty = raw_arg
+            if pat.is_const && arg_t.is_const {
+                var unq = arg_t
+                unq.is_const = false
+                dty = cu.add_type(unq)
+            }
+            deduced.set(pat.tag_name, dty)
         }
         return
     }
@@ -473,6 +482,27 @@ pub pure fn deduce_type_param_fwd(
     }
     if pat.kind == front.AstTypeKind.Ptr && pat.inner >= 0 && arg_t.kind == SemaTypeKind.Array && arg_t.inner >= 0 {
         deduce_type_param_fwd(cu, pat.inner, arg_t.inner, arg_is_lval, arg_is_xval, tp_names, deduced)
+        return
+    }
+    if pat.kind == front.AstTypeKind.TemplateSpec && arg_t.rec_id >= 0 && arg_t.rec_id < len(cu.records) {
+        let arec = cu.records[arg_t.rec_id]
+        if arec.orig_tpl_name == pat.tag_name && len(pat.template_args) == len(arec.orig_tpl_arg_tys) {
+            var tk = 0
+            while tk < len(pat.template_args) {
+                if pat.template_args[tk].is_type {
+                    deduce_type_param_fwd(
+                        cu,
+                        pat.template_args[tk].type_id,
+                        arec.orig_tpl_arg_tys[tk],
+                        false,
+                        false,
+                        tp_names,
+                        deduced
+                    )
+                }
+                tk += 1
+            }
+        }
         return
     }
 }
@@ -608,8 +638,19 @@ pub pure fn probe_func_template_sfinae(
         tpi += 1
     }
 
+    // 3.5. Check C++20 concepts & `requires`-clauses (fails SFINAE if unsatisfied; rewards higher specificity!)
+    var concept_bonus = 0
+    if !cu.sfinae_failed {
+        let (csat, cspec) = check_template_constraints(cu, prim, sm)
+        if !csat {
+            cu.sfinae_failed = true
+        } else {
+            concept_bonus = cspec * 50
+        }
+    }
+
     // 4. Probe return type (SFINAE `typename std::enable_if<...>::type fn(...)`) & parameter types!
-    var score = if has_pack { 100 + (n_args - fixed_params) * 5 } else { 0 }
+    var score = (if has_pack { 100 + (n_args - fixed_params) * 5 } else { 0 }) - concept_bonus
     if !cu.sfinae_failed {
         let sub_ret = subst_ast_type(cu, prim.type_id, sm)
         if sub_ret >= 0 && sub_ret < len(cu.unit.types) && cu.unit.types[sub_ret].kind != front.AstTypeKind.Auto {
