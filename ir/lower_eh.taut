@@ -1,0 +1,606 @@
+// ir/lower_eh.taut — Native Itanium C++ Zero-Cost Exception Lowering via Kova Wave 10 LSDA
+//
+// Lowers C++ `try` / multi-clause `catch (T&)` / `catch (T)` / `catch (...)` / `throw expr` / `throw;`
+// AND automatic cross-frame RAII destructor stack unwinding directly to Kova Wave 10's native
+// `personality @__gxx_personality_v0`, `invoke`, `landingpad[.cleanup] catch @sym, catch null`,
+// `landingpad_sel.i64`, and `resume %exc` — linking natively with host `libc++abi`/`libstdc++`!
+
+import std.collections
+import abi
+import front
+import sema
+
+record RaiiEntry {
+    addr_val   Int
+    rec_id     Int
+    dtor_fid   Int
+    is_virtual Bool
+}
+
+record EhTryFrame {
+    raii_depth  Int
+    catch_syms  List[Text]
+    catch_tys   List[Int]
+    catch_refs  List[Bool]
+    catch_vars  List[Text]
+    catch_stmts List[Int]
+    dispatch_bb Int
+    end_bb      Int
+    exc_slot    Int
+    sel_slot    Int
+}
+
+pure fn can_use_itanium_eh(lc LowerCtx) Bool {
+    lc.cu.opts.is_cxx && lc.cu.opts.cxx_exceptions && !lc.cu.opts.target.is_windows
+}
+
+pure fn ensure_eh_extern(inout lc LowerCtx, name Text, ptys List[IrTy], rtys List[IrTy]) {
+    if !lc.extern_set.contains(name) {
+        lc.extern_set.insert(name)
+        lc.mod.externs.push(IrFunc.new_extern(name, ptys, rtys, -1))
+    }
+}
+
+pure fn ensure_ext_data_sym(inout lc LowerCtx, sym Text) {
+    if sym.is_empty() || sym == "null" { return }
+    ensure_eh_extern(lc, sym, [], [])
+    var i = 0
+    while i < len(lc.mod.ext_data_syms) {
+        if lc.mod.ext_data_syms[i] == sym { return }
+        i += 1
+    }
+    lc.mod.ext_data_syms.push(sym)
+}
+
+pure fn lc_load_extern_sym(inout lc LowerCtx, sym Text) Int {
+    ensure_ext_data_sym(lc, sym)
+    var ins = make_ir_inst(0, IrOp.LoadExternSym, IrTy.I64)
+    ins.sym_name = sym
+    lc_emit(lc, ins)
+}
+
+pure fn lc_total_raii_count(lc LowerCtx) Int {
+    var total = 0
+    var i = 0
+    while i < len(lc.raii_scopes) {
+        total += len(lc.raii_scopes[i])
+        i += 1
+    }
+    total
+}
+
+pure fn is_nothrow_runtime_sym(sym Text) Bool {
+    match sym {
+        "malloc" | "calloc" | "realloc" | "free" | "fflush" | "printf" | "puts" | "putchar"
+            | "snprintf" | "sprintf" | "memcpy" | "memmove" | "memset" | "memcmp" | "strcmp"
+            | "strlen" | "abort" | "exit" | "_exit" | "__cxa_allocate_exception"
+            | "__cxa_begin_catch" | "__cxa_end_catch" | "__anvil_init_globals"
+            | "__anvil_dyn_cast_lookup" => true
+        _ => sym.starts_with("__anvil_atom_") || sym.starts_with("__anvil_builtin_") || sym.starts_with("__anvil_addr_")
+    }
+}
+
+pure fn lc_needs_eh_invoke(lc LowerCtx, sym Text, is_noexcept Bool) Bool {
+    if !can_use_itanium_eh(lc) || is_noexcept || is_nothrow_runtime_sym(sym) {
+        return false
+    }
+    len(lc.eh_frames) > 0 || lc_total_raii_count(lc) > 0 || lc.in_catch_depth > 0
+}
+
+/// Returns the Itanium ABI RTTI symbol (`_ZTI...`) for any concrete `SemaType`.
+pub pure fn cxx_typeinfo_sym_for_sema_ty(cu sema.CheckedUnit, ty_id Int) Text {
+    let raw = cu.strip_ref(ty_id)
+    let t = cu.type_of(raw)
+    if t.rec_id >= 0 && t.rec_id < len(cu.records) {
+        return cu.records[t.rec_id].rtti_sym
+    }
+    f"_ZTI{cu.mangle_type(raw)}"
+}
+
+pure fn is_user_defined_rtti_sym(cu sema.CheckedUnit, sym Text) Bool {
+    var i = 0
+    while i < len(cu.records) {
+        if cu.records[i].rtti_sym == sym { return true }
+        i += 1
+    }
+    false
+}
+
+/// Emits LIFO RAII destructors for scopes from top down to `target_depth` (exclusive of `target_depth`).
+/// All destructor calls during cleanup are non-throwing (`noexcept`).
+pub pure fn emit_raii_dtors_down_to(inout lc LowerCtx, target_depth Int) {
+    var si = len(lc.raii_scopes) - 1
+    while si >= target_depth && si >= 0 {
+        let entries = lc.raii_scopes[si]
+        var ei = len(entries) - 1
+        while ei >= 0 {
+            let ent = entries[ei]
+            if ent.dtor_fid >= 0 && ent.dtor_fid < len(lc.cu.funcs) {
+                let df = lc.cu.funcs[ent.dtor_fid]
+                var dc = make_ir_inst(0, IrOp.Call, IrTy.Void)
+                dc.sym_name = df.mangled_name
+                dc.args = [ent.addr_val]
+                dc.arg_tys = [IrTy.Ptr]
+                dc.ret_tys = []
+                discard lc_emit(lc, dc)
+            }
+            ei -= 1
+        }
+        si -= 1
+    }
+}
+
+/// Emits either a direct `Call` or a Kova Wave 10 `Invoke` + cleanup/catch `LandingPad` when inside
+/// an active `try` block, `catch` block, or scope with live RAII destructors.
+pub pure fn emit_call_or_invoke(
+    inout lc LowerCtx,
+    sym_name Text,
+    args List[Int],
+    arg_tys List[IrTy],
+    ret_tys List[IrTy],
+    is_signed_narrow Bool,
+    is_noexcept Bool
+) Int {
+    let res_ty = if len(ret_tys) == 0 {
+        IrTy.Void
+    } else if ret_tys[0] == IrTy.F64 {
+        IrTy.F64
+    } else if ret_tys[0] == IrTy.F32 {
+        IrTy.F32
+    } else {
+        IrTy.I64
+    }
+
+    if !lc_needs_eh_invoke(lc, sym_name, is_noexcept) {
+        var ci = make_ir_inst(0, IrOp.Call, res_ty)
+        ci.sym_name = sym_name
+        ci.args = args
+        ci.arg_tys = arg_tys
+        ci.ret_tys = ret_tys
+        ci.aux = if is_signed_narrow { 1 } else { 0 }
+        return lc_emit(lc, ci)
+    }
+
+    // Mark function & module as using Itanium C++ EH personality!
+    lc.cur_f.personality_sym = "__gxx_personality_v0"
+    lc.mod.uses_cxx_eh = true
+    ensure_eh_extern(lc, "__gxx_personality_v0", [], [])
+
+    let norm_bb = lc.cur_f.add_block()
+    let lpad_bb = lc.cur_f.add_block()
+
+    var inv = make_ir_inst(0, IrOp.Invoke, res_ty)
+    inv.sym_name = sym_name
+    inv.args = args
+    inv.arg_tys = arg_tys
+    inv.ret_tys = ret_tys
+    inv.a0 = norm_bb
+    inv.a1 = lpad_bb
+    inv.aux = if is_signed_narrow { 1 } else { 0 }
+    let inv_id = lc_emit(lc, inv)
+
+    // Collect combined catch clauses from innermost -> outermost active `try` frames!
+    var all_catches List[Text] = []
+    var fi = len(lc.eh_frames) - 1
+    while fi >= 0 {
+        let fr = lc.eh_frames[fi]
+        var ci = 0
+        while ci < len(fr.catch_syms) {
+            let cs = fr.catch_syms[ci]
+            if cs != "null" && !is_user_defined_rtti_sym(lc.cu, cs) {
+                ensure_eh_extern(lc, cs, [], [])
+            }
+            all_catches.push(cs)
+            ci += 1
+        }
+        fi -= 1
+    }
+
+    let has_try = len(lc.eh_frames) > 0
+    let stop_depth = if has_try { lc.eh_frames[len(lc.eh_frames) - 1].raii_depth } else { 0 }
+    var has_inner_raii = false
+    var si = len(lc.raii_scopes) - 1
+    while si >= stop_depth && si >= 0 {
+        if len(lc.raii_scopes[si]) > 0 {
+            has_inner_raii = true
+            break
+        }
+        si -= 1
+    }
+    let need_cleanup = has_inner_raii || len(all_catches) == 0 || (!has_try && lc.in_catch_depth > 0)
+
+    // Emit landingpad block
+    lc.cur_bb = lpad_bb
+    var lp = make_ir_inst(0, IrOp.LandingPad, IrTy.I64)
+    lp.aux = if need_cleanup { 1 } else { 0 }
+    lp.catch_syms = all_catches
+    let exc_v = lc_emit(lc, lp)
+
+    var sel_v = -1
+    if len(all_catches) > 0 {
+        let lps = make_ir_inst(0, IrOp.LandingPadSel, IrTy.I64)
+        sel_v = lc_emit(lc, lps)
+    }
+
+    // Run LIFO RAII destructors for objects created inside the current try/function scope!
+    if has_inner_raii {
+        emit_raii_dtors_down_to(lc, stop_depth)
+    }
+
+    if has_try {
+        let top = lc.eh_frames[len(lc.eh_frames) - 1]
+        var st_e = make_ir_inst(0, IrOp.Store, IrTy.Void)
+        st_e.a0 = top.exc_slot; st_e.a1 = exc_v; st_e.aux = 8
+        discard lc_emit(lc, st_e)
+        var st_s = make_ir_inst(0, IrOp.Store, IrTy.Void)
+        st_s.a0 = top.sel_slot
+        st_s.a1 = if sel_v >= 0 { sel_v } else { lc_const_i64(lc, 0) }
+        st_s.aux = 8
+        discard lc_emit(lc, st_s)
+        lc_jmp(lc, top.dispatch_bb)
+    } else {
+        if lc.in_catch_depth > 0 {
+            ensure_eh_extern(lc, "__cxa_end_catch", [], [])
+            var ec = make_ir_inst(0, IrOp.Call, IrTy.Void)
+            ec.sym_name = "__cxa_end_catch"
+            discard lc_emit(lc, ec)
+        }
+        var res = make_ir_inst(0, IrOp.Resume, IrTy.Void)
+        res.a0 = exc_v
+        discard lc_emit(lc, res)
+    }
+
+    lc.cur_bb = norm_bb
+    inv_id
+}
+
+/// Emits an indirect call (e.g. virtual method call or fn-ptr call); inside an active EH/RAII scope,
+/// routes through a tiny local direct trampoline so Kova Wave 10's `invoke` can unwind through it!
+pub pure fn emit_indirect_call_or_invoke(
+    inout lc LowerCtx,
+    fn_ptr_val Int,
+    args List[Int],
+    arg_tys List[IrTy],
+    ret_tys List[IrTy],
+    is_signed_narrow Bool,
+    is_noexcept Bool
+) Int {
+    let res_ty = if len(ret_tys) == 0 {
+        IrTy.Void
+    } else if ret_tys[0] == IrTy.F64 {
+        IrTy.F64
+    } else if ret_tys[0] == IrTy.F32 {
+        IrTy.F32
+    } else {
+        IrTy.I64
+    }
+
+    if !lc_needs_eh_invoke(lc, "__indirect__", is_noexcept) {
+        var ci = make_ir_inst(0, IrOp.CallIndirect, res_ty)
+        ci.a0 = fn_ptr_val
+        ci.args = args
+        ci.arg_tys = arg_tys
+        ci.ret_tys = ret_tys
+        ci.aux = if is_signed_narrow { 1 } else { 0 }
+        return lc_emit(lc, ci)
+    }
+
+    // Build tiny direct trampoline `@__anvil_ind_tramp_<N>(ptr, args...) -> ret_tys`
+    let tname = f"__anvil_ind_tramp_{lc.static_counter}"
+    lc.static_counter += 1
+    var t_ptys List[IrTy] = [IrTy.Ptr]
+    var i = 0
+    while i < len(arg_tys) {
+        t_ptys.push(arg_tys[i])
+        i += 1
+    }
+    var tf = IrFunc.new_def(tname, t_ptys, ret_tys)
+    tf.is_local = true
+    var fp_p = make_ir_inst(0, IrOp.Param, IrTy.I64)
+    fp_p.int_val = 0
+    let fp_id = tf.emit_in(0, fp_p)
+    var fwd_args List[Int] = []
+    i = 0
+    while i < len(arg_tys) {
+        let pt = arg_tys[i]
+        let p_res = if pt == IrTy.F64 { IrTy.F64 } else if pt == IrTy.F32 { IrTy.F32 } else { IrTy.I64 }
+        var ap = make_ir_inst(0, IrOp.Param, p_res)
+        ap.int_val = i + 1
+        fwd_args.push(tf.emit_in(0, ap))
+        i += 1
+    }
+    var ic = make_ir_inst(0, IrOp.CallIndirect, res_ty)
+    ic.a0 = fp_id
+    ic.args = fwd_args
+    ic.arg_tys = arg_tys
+    ic.ret_tys = ret_tys
+    ic.aux = if is_signed_narrow { 1 } else { 0 }
+    let call_id = tf.emit_in(0, ic)
+    var ret_i = make_ir_inst(0, IrOp.Ret, IrTy.Void)
+    if len(ret_tys) == 1 {
+        ret_i.args = [call_id]
+    } else if len(ret_tys) > 1 {
+        var rargs List[Int] = []
+        var rk = 0
+        while rk < len(ret_tys) {
+            var rv = make_ir_inst(0, IrOp.RetVal, ret_tys[rk])
+            rv.a0 = call_id
+            rv.int_val = rk
+            rargs.push(tf.emit_in(0, rv))
+            rk += 1
+        }
+        ret_i.args = rargs
+    }
+    discard tf.emit_in(0, ret_i)
+    lc.mod.funcs.push(tf)
+
+    var all_args List[Int] = [fn_ptr_val]
+    i = 0
+    while i < len(args) {
+        all_args.push(args[i])
+        i += 1
+    }
+    emit_call_or_invoke(lc, tname, all_args, t_ptys, ret_tys, is_signed_narrow, false)
+}
+
+/// Lowers C++ `throw expr;` and `throw;` (rethrow).
+pub pure fn lower_cxx_throw(inout lc LowerCtx, expr_id Int) {
+    if !can_use_itanium_eh(lc) {
+        var tr = make_ir_inst(0, IrOp.Trap, IrTy.Void)
+        tr.int_val = 7
+        discard lc_emit(lc, tr)
+        return
+    }
+    lc.mod.uses_cxx_eh = true
+
+    if expr_id < 0 {
+        // `throw;` rethrow active exception
+        ensure_eh_extern(lc, "__cxa_rethrow", [], [])
+        discard emit_call_or_invoke(lc, "__cxa_rethrow", [], [], [], false, false)
+        discard lc_emit(lc, make_ir_inst(0, IrOp.Unreachable, IrTy.Void))
+        return
+    }
+
+    let (val, raw_ty) = lower_expr(lc, expr_id)
+    let thrown_ty = lc.cu.strip_ref(raw_ty)
+    let tt = lc.cu.type_of(thrown_ty)
+    let sz = if tt.size > 0 { tt.size } else { 8 }
+
+    ensure_eh_extern(lc, "__cxa_allocate_exception", [IrTy.I64], [IrTy.Ptr])
+    ensure_eh_extern(lc, "__cxa_throw", [IrTy.Ptr, IrTy.Ptr, IrTy.Ptr], [])
+
+    let sz_v = lc_const_i64(lc, sz)
+    var ac = make_ir_inst(0, IrOp.Call, IrTy.I64)
+    ac.sym_name = "__cxa_allocate_exception"
+    ac.args = [sz_v]
+    ac.arg_tys = [IrTy.I64]
+    ac.ret_tys = [IrTy.Ptr]
+    let exc_mem = lc_emit(lc, ac)
+
+    if lc.cu.is_aggregate(thrown_ty) {
+        var mc = make_ir_inst(0, IrOp.Memcpy, IrTy.Void)
+        mc.a0 = exc_mem
+        mc.a1 = val
+        mc.int_val = sz
+        discard lc_emit(lc, mc)
+    } else {
+        lc_store_ty(lc, exc_mem, val, raw_ty, thrown_ty)
+    }
+
+    let ti_sym = cxx_typeinfo_sym_for_sema_ty(lc.cu, thrown_ty)
+    let ti_ptr = if tt.rec_id >= 0 {
+        lc_sym_addr(lc, ti_sym)
+    } else {
+        lc_load_extern_sym(lc, ti_sym)
+    }
+    let dtor_ptr = if tt.rec_id >= 0 && tt.rec_id < len(lc.cu.records) && lc.cu.records[tt.rec_id].dtor_fn_id >= 0 {
+        let dfid = lc.cu.records[tt.rec_id].dtor_fn_id
+        let dsym = lc.cu.funcs[dfid].mangled_name
+        lc_sym_addr(lc, dsym)
+    } else {
+        lc_const_i64(lc, 0)
+    }
+
+    discard emit_call_or_invoke(
+        lc,
+        "__cxa_throw",
+        [exc_mem, ti_ptr, dtor_ptr],
+        [IrTy.Ptr, IrTy.Ptr, IrTy.Ptr],
+        [],
+        false,
+        false,
+    )
+    discard lc_emit(lc, make_ir_inst(0, IrOp.Unreachable, IrTy.Void))
+}
+
+/// Lowers C++ multi-clause `try { ... } catch (T1 e1) { ... } catch (...) { ... }`.
+pub pure fn lower_cxx_try_catch(inout lc LowerCtx, stmt_id Int) {
+    let s = lc.cu.unit.stmts[stmt_id]
+    if !can_use_itanium_eh(lc) || len(s.catches) == 0 {
+        lower_stmt(lc, s.stmt_a)
+        return
+    }
+
+    lc.mod.uses_cxx_eh = true
+    let exc_slot = lc_alloca(lc, 8, 8)
+    let sel_slot = lc_alloca(lc, 8, 8)
+    let dispatch_bb = lc.cur_f.add_block()
+    let end_bb = lc.cur_f.add_block()
+
+    var c_syms List[Text] = []
+    var c_tys List[Int] = []
+    var c_refs List[Bool] = []
+    var c_vars List[Text] = []
+    var c_stmts List[Int] = []
+    var ci = 0
+    while ci < len(s.catches) {
+        let cc = s.catches[ci]
+        if cc.is_catch_all {
+            c_syms.push("null")
+            c_tys.push(-1)
+            c_refs.push(false)
+        } else {
+            let cty = sema.resolve_ast_type(lc.cu, cc.type_id)
+            c_syms.push(cxx_typeinfo_sym_for_sema_ty(lc.cu, cty))
+            c_tys.push(cty)
+            c_refs.push(cc.is_ref || lc.cu.is_ref(cty))
+        }
+        c_vars.push(cc.var_name)
+        c_stmts.push(cc.body_stmt)
+        ci += 1
+    }
+
+    let frame = EhTryFrame {
+        raii_depth = len(lc.raii_scopes),
+        catch_syms = c_syms,
+        catch_tys = c_tys,
+        catch_refs = c_refs,
+        catch_vars = c_vars,
+        catch_stmts = c_stmts,
+        dispatch_bb,
+        end_bb,
+        exc_slot,
+        sel_slot,
+    }
+    lc.eh_frames.push(frame)
+    lower_stmt(lc, s.stmt_a)
+    lc_jmp(lc, end_bb)
+    discard lc.eh_frames.pop()
+
+    // Dispatch block: switch on 1-based catch clause selector
+    lc.cur_bb = dispatch_bb
+    var ld_e = make_ir_inst(0, IrOp.Load, IrTy.I64)
+    ld_e.a0 = exc_slot; ld_e.aux = 8; ld_e.int_val = 0
+    let exc_v = lc_emit(lc, ld_e)
+
+    var ld_s = make_ir_inst(0, IrOp.Load, IrTy.I64)
+    ld_s.a0 = sel_slot; ld_s.aux = 8; ld_s.int_val = 1
+    let sel_v = lc_emit(lc, ld_s)
+
+    var catch_bbs List[Int] = []
+    var sw_vals List[Int] = []
+    ci = 0
+    while ci < len(c_syms) {
+        catch_bbs.push(lc.cur_f.add_block())
+        sw_vals.push(ci + 1)
+        ci += 1
+    }
+    let unmatched_bb = lc.cur_f.add_block()
+
+    var sw = make_ir_inst(0, IrOp.Switch, IrTy.Void)
+    sw.a0 = sel_v
+    sw.a1 = unmatched_bb
+    sw.sw_vals = sw_vals
+    sw.sw_bbs = catch_bbs
+    discard lc_emit(lc, sw)
+
+    ensure_eh_extern(lc, "__cxa_begin_catch", [IrTy.Ptr], [IrTy.Ptr])
+    ensure_eh_extern(lc, "__cxa_end_catch", [], [])
+
+    // Lower each catch handler body
+    ci = 0
+    while ci < len(c_syms) {
+        lc.cur_bb = catch_bbs[ci]
+        var bc = make_ir_inst(0, IrOp.Call, IrTy.I64)
+        bc.sym_name = "__cxa_begin_catch"
+        bc.args = [exc_v]
+        bc.arg_tys = [IrTy.Ptr]
+        bc.ret_tys = [IrTy.Ptr]
+        let caught_ptr = lc_emit(lc, bc)
+
+        lc_push_scope(lc)
+        lc.in_catch_depth += 1
+
+        if !c_vars[ci].is_empty() && c_tys[ci] >= 0 {
+            let cty = c_tys[ci]
+            let inner_ty = lc.cu.strip_ref(cty)
+            if c_refs[ci] {
+                let rslot = lc_alloca(lc, 8, 8)
+                var rs = make_ir_inst(0, IrOp.Store, IrTy.Void)
+                rs.a0 = rslot; rs.a1 = caught_ptr; rs.aux = 8
+                discard lc_emit(lc, rs)
+                lc_define_local(
+                    lc,
+                    c_vars[ci],
+                    LocalSlot {
+                        addr_val = rslot,
+                        type_id = cty,
+                        is_static = false,
+                        is_vla = false,
+                        vla_size_val = -1,
+                        sym_name = "",
+                    },
+                )
+            } else {
+                let it = lc.cu.type_of(inner_ty)
+                let sz = if it.size > 0 { it.size } else { 8 }
+                let al = if it.align > 0 { it.align } else { 8 }
+                let vslot = lc_alloca(lc, sz, al)
+                if lc.cu.is_aggregate(inner_ty) {
+                    var mc = make_ir_inst(0, IrOp.Memcpy, IrTy.Void)
+                    mc.a0 = vslot; mc.a1 = caught_ptr; mc.int_val = sz
+                    discard lc_emit(lc, mc)
+                } else {
+                    let loaded = lc_load_ty(lc, caught_ptr, inner_ty)
+                    lc_store_ty(lc, vslot, loaded, inner_ty, inner_ty)
+                }
+                lc_define_local(
+                    lc,
+                    c_vars[ci],
+                    LocalSlot {
+                        addr_val = vslot,
+                        type_id = inner_ty,
+                        is_static = false,
+                        is_vla = false,
+                        vla_size_val = -1,
+                        sym_name = "",
+                    },
+                )
+            }
+        }
+
+        if c_stmts[ci] >= 0 {
+            lower_stmt(lc, c_stmts[ci])
+        }
+        lc_pop_scope(lc)
+        lc.in_catch_depth -= 1
+
+        if !lc.cur_f.block_terminated(lc.cur_bb) {
+            var ec = make_ir_inst(0, IrOp.Call, IrTy.Void)
+            ec.sym_name = "__cxa_end_catch"
+            discard lc_emit(lc, ec)
+            lc_jmp(lc, end_bb)
+        }
+        ci += 1
+    }
+
+    // Unmatched selector: chain to outer `try` in same function or unwind to caller via `resume`!
+    lc.cur_bb = unmatched_bb
+    if len(lc.eh_frames) > 0 {
+        let outer = lc.eh_frames[len(lc.eh_frames) - 1]
+        emit_raii_dtors_down_to(lc, outer.raii_depth)
+        let n_cur = lc_const_i64(lc, len(c_syms))
+        var sub = make_ir_inst(0, IrOp.Sub, IrTy.I64)
+        sub.a0 = sel_v; sub.a1 = n_cur
+        let shifted = lc_emit(lc, sub)
+        var st_oe = make_ir_inst(0, IrOp.Store, IrTy.Void)
+        st_oe.a0 = outer.exc_slot; st_oe.a1 = exc_v; st_oe.aux = 8
+        discard lc_emit(lc, st_oe)
+        var st_os = make_ir_inst(0, IrOp.Store, IrTy.Void)
+        st_os.a0 = outer.sel_slot; st_os.a1 = shifted; st_os.aux = 8
+        discard lc_emit(lc, st_os)
+        lc_jmp(lc, outer.dispatch_bb)
+    } else {
+        emit_raii_dtors_down_to(lc, 0)
+        if lc.in_catch_depth > 0 {
+            var ec = make_ir_inst(0, IrOp.Call, IrTy.Void)
+            ec.sym_name = "__cxa_end_catch"
+            discard lc_emit(lc, ec)
+        }
+        var res = make_ir_inst(0, IrOp.Resume, IrTy.Void)
+        res.a0 = exc_v
+        discard lc_emit(lc, res)
+    }
+
+    lc.cur_bb = end_bb
+}

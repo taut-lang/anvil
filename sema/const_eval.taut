@@ -159,16 +159,22 @@ pub pure fn eval_const_int(
             Some(total_off)
         }
         front.ExprKind.SizeofType => {
-            let tid = resolve_ast_type(cu, e.type_id)
+            let tid = cu.strip_ref(resolve_ast_type(cu, e.type_id))
             let tt = cu.type_of(tid)
             if tt.vla_len_expr >= 0 { return None }
             Some(tt.size)
         }
         front.ExprKind.SizeofExpr => {
-            let tid = infer_expr_type_quick(cu, e.a)
+            let tid = cu.strip_ref(infer_expr_type_quick(cu, e.a))
             let tt = cu.type_of(tid)
             if tt.vla_len_expr >= 0 { return None }
             Some(tt.size)
+        }
+        front.ExprKind.NoexceptExpr => {
+            Some(if expr_is_noexcept(cu, e.a) { 1 } else { 0 })
+        }
+        front.ExprKind.Call => {
+            eval_constexpr_call(cu, expr_id, local_consts, 0)
         }
         front.ExprKind.AlignofType => {
             let tid = resolve_ast_type(cu, e.type_id)
@@ -250,6 +256,208 @@ pub pure fn eval_const_int(
             }
         }
         _ => None
+    }
+}
+
+/// Checks whether an expression is `noexcept` at compile time (`noexcept(expr)`).
+pub pure fn expr_is_noexcept(cu CheckedUnit, expr_id Int) Bool {
+    if expr_id < 0 || expr_id >= len(cu.unit.exprs) { return true }
+    let e = cu.unit.exprs[expr_id]
+    match e.kind {
+        front.ExprKind.Throw | front.ExprKind.DynamicCast => false
+        front.ExprKind.Call => {
+            var fid = if expr_id < len(cu.call_target_fn) { cu.call_target_fn[expr_id] } else { -1 }
+            if fid < 0 && e.a >= 0 && e.a < len(cu.unit.exprs) {
+                let ce = cu.unit.exprs[e.a]
+                if ce.kind == front.ExprKind.Ident {
+                    fid = cu.fn_by_name.get(ce.text_val).unwrap_or(-1)
+                } else if ce.kind == front.ExprKind.ScopedIdent {
+                    fid = cu.fn_by_name.get(join_scopes(ce.scopes, ce.text_val)).unwrap_or(-1)
+                }
+            }
+            if fid >= 0 && fid < len(cu.funcs) {
+                if !cu.funcs[fid].is_noexcept { return false }
+            }
+            var i = 0
+            while i < len(e.args) {
+                if !expr_is_noexcept(cu, e.args[i]) { return false }
+                i += 1
+            }
+            true
+        }
+        front.ExprKind.Binary | front.ExprKind.Comma | front.ExprKind.Assign => {
+            expr_is_noexcept(cu, e.a) && expr_is_noexcept(cu, e.b)
+        }
+        front.ExprKind.Unary | front.ExprKind.Cast => expr_is_noexcept(cu, e.a)
+        front.ExprKind.Cond => expr_is_noexcept(cu, e.a) && expr_is_noexcept(cu, e.b) && expr_is_noexcept(cu, e.c)
+        _ => true
+    }
+}
+
+/// Bounded compile-time interpreter for `constexpr` functions (`static_assert(fact(5) == 120)`).
+pure fn eval_constexpr_call(
+    inout cu CheckedUnit,
+    expr_id Int,
+    local_consts collections.Map[Text, Int],
+    depth Int
+) Option[Int] {
+    if depth >= 32 || expr_id < 0 || expr_id >= len(cu.unit.exprs) { return None }
+    let e = cu.unit.exprs[expr_id]
+    var fid = if expr_id < len(cu.call_target_fn) { cu.call_target_fn[expr_id] } else { -1 }
+    if fid < 0 && e.a >= 0 && e.a < len(cu.unit.exprs) {
+        let ce = cu.unit.exprs[e.a]
+        if ce.kind == front.ExprKind.Ident {
+            fid = cu.fn_by_name.get(ce.text_val).unwrap_or(-1)
+        } else if ce.kind == front.ExprKind.ScopedIdent {
+            fid = cu.fn_by_name.get(join_scopes(ce.scopes, ce.text_val)).unwrap_or(-1)
+        }
+    }
+    if fid < 0 || fid >= len(cu.funcs) { return None }
+    let f = cu.funcs[fid]
+    if !f.is_constexpr || !f.has_body || f.body_stmt < 0 { return None }
+    if len(e.args) != len(f.param_names) { return None }
+
+    var env = collections.Map[Text, Int].new()
+    var i = 0
+    while i < len(e.args) {
+        let av = eval_const_int_depth(cu, e.args[i], local_consts, depth + 1)?
+        env.set(f.param_names[i], av)
+        i += 1
+    }
+    var fuel = 256
+    let (has_ret, ret_val) = eval_constexpr_stmt(cu, f.body_stmt, env, depth + 1, fuel)
+    if has_ret { Some(ret_val) } else { None }
+}
+
+pure fn eval_const_int_depth(
+    inout cu CheckedUnit,
+    expr_id Int,
+    env collections.Map[Text, Int],
+    depth Int
+) Option[Int] {
+    if depth >= 32 || expr_id < 0 || expr_id >= len(cu.unit.exprs) { return None }
+    let e = cu.unit.exprs[expr_id]
+    if e.kind == front.ExprKind.Call {
+        return eval_constexpr_call(cu, expr_id, env, depth)
+    }
+    eval_const_int(cu, expr_id, env)
+}
+
+pure fn eval_constexpr_stmt(
+    inout cu CheckedUnit,
+    stmt_id Int,
+    inout env collections.Map[Text, Int],
+    depth Int,
+    inout fuel Int
+) (Bool, Int) {
+    if fuel <= 0 || stmt_id < 0 || stmt_id >= len(cu.unit.stmts) { return (false, 0) }
+    fuel -= 1
+    let s = cu.unit.stmts[stmt_id]
+    match s.kind {
+        front.StmtKind.Block => {
+            var i = 0
+            while i < len(s.stmts) && fuel > 0 {
+                let (hr, rv) = eval_constexpr_stmt(cu, s.stmts[i], env, depth, fuel)
+                if hr { return (true, rv) }
+                i += 1
+            }
+            (false, 0)
+        }
+        front.StmtKind.Return => {
+            if s.expr_a < 0 { return (true, 0) }
+            match eval_const_int_depth(cu, s.expr_a, env, depth) {
+                Some(v) => (true, v)
+                None => (false, 0)
+            }
+        }
+        front.StmtKind.VarDecl => {
+            var di = 0
+            while di < len(s.decls) {
+                let d = s.decls[di]
+                let v = if d.init_expr >= 0 {
+                    eval_const_int_depth(cu, d.init_expr, env, depth).unwrap_or(0)
+                } else {
+                    0
+                }
+                env.set(d.name, v)
+                di += 1
+            }
+            (false, 0)
+        }
+        front.StmtKind.Expr => {
+            if s.expr_a >= 0 && s.expr_a < len(cu.unit.exprs) {
+                let ex = cu.unit.exprs[s.expr_a]
+                if ex.kind == front.ExprKind.Assign && ex.a >= 0 && cu.unit.exprs[ex.a].kind == front.ExprKind.Ident {
+                    let nm = cu.unit.exprs[ex.a].text_val
+                    let rhs = eval_const_int_depth(cu, ex.b, env, depth).unwrap_or(0)
+                    let cur = env.get(nm).unwrap_or(0)
+                    let nv = match ex.op {
+                        "=" => rhs
+                        "+=" => cur.wrapping_add(rhs)
+                        "-=" => cur.wrapping_sub(rhs)
+                        "*=" => cur.wrapping_mul(rhs)
+                        _ => rhs
+                    }
+                    env.set(nm, nv)
+                } else if ex.kind == front.ExprKind.Unary && ex.a >= 0
+                    && cu.unit.exprs[ex.a].kind == front.ExprKind.Ident {
+                    let nm = cu.unit.exprs[ex.a].text_val
+                    let cur = env.get(nm).unwrap_or(0)
+                    if ex.op == "++pre" || ex.op == "++post" { env.set(nm, cur.wrapping_add(1)) }
+                    else if ex.op == "--pre" || ex.op == "--post" { env.set(nm, cur.wrapping_sub(1)) }
+                }
+            }
+            (false, 0)
+        }
+        front.StmtKind.If | front.StmtKind.IfConstexpr => {
+            let cv = eval_const_int_depth(cu, s.expr_a, env, depth).unwrap_or(0)
+            if cv != 0 {
+                eval_constexpr_stmt(cu, s.stmt_a, env, depth, fuel)
+            } else if s.stmt_b >= 0 {
+                eval_constexpr_stmt(cu, s.stmt_b, env, depth, fuel)
+            } else {
+                (false, 0)
+            }
+        }
+        front.StmtKind.While => {
+            while fuel > 0 {
+                let cv = eval_const_int_depth(cu, s.expr_a, env, depth).unwrap_or(0)
+                if cv == 0 { break }
+                let (hr, rv) = eval_constexpr_stmt(cu, s.stmt_a, env, depth, fuel)
+                if hr { return (true, rv) }
+            }
+            (false, 0)
+        }
+        front.StmtKind.For => {
+            if s.stmt_a >= 0 { discard eval_constexpr_stmt(cu, s.stmt_a, env, depth, fuel) }
+            while fuel > 0 {
+                if s.expr_b >= 0 {
+                    let cv = eval_const_int_depth(cu, s.expr_b, env, depth).unwrap_or(0)
+                    if cv == 0 { break }
+                }
+                let (hr, rv) = eval_constexpr_stmt(cu, s.stmt_b, env, depth, fuel)
+                if hr { return (true, rv) }
+                if s.expr_c >= 0 {
+                    // Evaluate step expression via synthetic Expr stmt logic
+                    let st = cu.unit.exprs[s.expr_c]
+                    if st.kind == front.ExprKind.Unary && st.a >= 0
+                        && cu.unit.exprs[st.a].kind == front.ExprKind.Ident {
+                        let nm = cu.unit.exprs[st.a].text_val
+                        let cur = env.get(nm).unwrap_or(0)
+                        if st.op == "++pre" || st.op == "++post" { env.set(nm, cur.wrapping_add(1)) }
+                        else if st.op == "--pre" || st.op == "--post" { env.set(nm, cur.wrapping_sub(1)) }
+                    } else if st.kind == front.ExprKind.Assign && st.a >= 0
+                        && cu.unit.exprs[st.a].kind == front.ExprKind.Ident {
+                        let nm = cu.unit.exprs[st.a].text_val
+                        let rhs = eval_const_int_depth(cu, st.b, env, depth).unwrap_or(0)
+                        let cur = env.get(nm).unwrap_or(0)
+                        env.set(nm, if st.op == "+=" { cur.wrapping_add(rhs) } else if st.op == "-=" { cur.wrapping_sub(rhs) } else { rhs })
+                    }
+                }
+            }
+            (false, 0)
+        }
+        _ => (false, 0)
     }
 }
 

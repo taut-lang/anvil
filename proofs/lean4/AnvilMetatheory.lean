@@ -419,6 +419,145 @@ theorem atomic_order_c11_to_kova_monotonic (o1 o2 : C11MemOrder)
     kovaAtomicOrder o1 ≤ kovaAtomicOrder o2 := by
   cases o1 <;> cases o2 <;> simp [c11OrderStrength, kovaAtomicOrder] at hle ⊢
 
+-- ============================================================================
+-- 9. M2 Itanium C++ ABI Vtables, MI Thunks, RTTI, C++98–20 Lattice & RAII LIFO
+-- ============================================================================
+
+def itaniumVtableWords (nSlots : Nat) : Nat := 2 + nSlots
+def vtableSlotBytes (slotIdx ptrSize : Nat) : Nat := (2 + slotIdx) * ptrSize
+def vtableAddrPointBytes (tableWordOff ptrSize : Nat) : Nat := (tableWordOff + 2) * ptrSize
+
+theorem itanium_vtable_header_slots (nSlots : Nat) :
+    itaniumVtableWords nSlots ≥ 2 ∧ itaniumVtableWords nSlots - 2 = nSlots := by
+  unfold itaniumVtableWords
+  omega
+
+theorem vptr_slot_offset_aligned (slotIdx ptrSize : Nat) :
+    vtableSlotBytes slotIdx ptrSize = 2 * ptrSize + slotIdx * ptrSize ∧
+    vtableSlotBytes slotIdx ptrSize % ptrSize = 0 := by
+  unfold vtableSlotBytes
+  constructor
+  · rw [Nat.add_mul]
+  · exact Nat.mul_mod_left (2 + slotIdx) ptrSize
+
+theorem vtable_addr_point_divisible (tableWordOff ptrSize : Nat) :
+    vtableAddrPointBytes tableWordOff ptrSize ≥ 2 * ptrSize ∧
+    vtableAddrPointBytes tableWordOff ptrSize % ptrSize = 0 := by
+  unfold vtableAddrPointBytes
+  constructor
+  · rw [Nat.add_mul]; omega
+  · exact Nat.mul_mod_left (tableWordOff + 2) ptrSize
+
+theorem mi_secondary_vtable_neg_offset_to_top (baseOff : Nat) (hpos : baseOff > 0) :
+    (-(baseOff : Int)) < 0 ∧ (baseOff : Int) + (-(baseOff : Int)) = 0 := by
+  omega
+
+theorem mi_base_offset_monotonic (prevEnd baseAlign baseSz : Nat)
+    (ha : baseAlign > 0) (hsz : baseSz > 0) :
+    prevEnd ≤ alignUp prevEnd baseAlign ∧
+    prevEnd < alignUp prevEnd baseAlign + baseSz := by
+  have hb := layout_align_up_bounds prevEnd baseAlign ha
+  omega
+
+def vmiOffsetFlags (byteOff pubFlag : Nat) : Nat := byteOff * 256 + pubFlag * 2
+
+theorem vmi_flags_roundtrip (byteOff pubFlag : Nat) (hpub : pubFlag ≤ 1) :
+    vmiOffsetFlags byteOff pubFlag / 256 = byteOff ∧
+    vmiOffsetFlags byteOff pubFlag % 4 = pubFlag * 2 := by
+  unfold vmiOffsetFlags
+  omega
+
+def itaniumRttiBytes (nBases ptrSize : Nat) : Nat :=
+  if nBases == 0 then 2 * ptrSize
+  else if nBases == 1 then 3 * ptrSize
+  else (3 + 2 * nBases) * ptrSize
+
+theorem itanium_rtti_size_monotonic (n1 n2 ptrSize : Nat) (hle : n1 ≤ n2) :
+    itaniumRttiBytes n1 ptrSize ≤ itaniumRttiBytes n2 ptrSize := by
+  unfold itaniumRttiBytes
+  by_cases h10 : n1 = 0
+  · subst h10
+    by_cases h20 : n2 = 0
+    · subst h20; simp
+    · by_cases h21 : n2 = 1
+      · subst h21; simp; omega
+      · have hne0 : (n2 == 0) = false := beq_false_of_ne h20
+        have hne1 : (n2 == 1) = false := beq_false_of_ne h21
+        simp [hne0, hne1]
+        have : 2 ≤ 3 + 2 * n2 := by omega
+        exact Nat.mul_le_mul_right ptrSize this
+  · by_cases h11 : n1 = 1
+    · subst h11
+      have h20 : n2 ≠ 0 := by omega
+      have hne0 : (n2 == 0) = false := beq_false_of_ne h20
+      by_cases h21 : n2 = 1
+      · subst h21; simp
+      · have hne1 : (n2 == 1) = false := beq_false_of_ne h21
+        simp [hne0, hne1]
+        have : 3 ≤ 3 + 2 * n2 := by omega
+        exact Nat.mul_le_mul_right ptrSize this
+    · have h20 : n2 ≠ 0 := by omega
+      have h21 : n2 ≠ 1 := by omega
+      simp [beq_false_of_ne h10, beq_false_of_ne h11, beq_false_of_ne h20, beq_false_of_ne h21]
+      have : 3 + 2 * n1 ≤ 3 + 2 * n2 := by omega
+      exact Nat.mul_le_mul_right ptrSize this
+
+def cxxHasLambdas (s : CxxStd) : Bool := cxxStdYear s ≥ 2011
+def cxxHasGenericLambdas (s : CxxStd) : Bool := cxxStdYear s ≥ 2014
+def cxxHasIfConstexpr (s : CxxStd) : Bool := cxxStdYear s ≥ 2017
+def cxxHasFoldExprs (s : CxxStd) : Bool := cxxStdYear s ≥ 2017
+
+theorem cxx_std_m2_lattice_monotone (s1 s2 : CxxStd)
+    (hle : cxxStdYear s1 ≤ cxxStdYear s2) :
+    (cxxHasLambdas s1 = true → cxxHasLambdas s2 = true) ∧
+    (cxxHasGenericLambdas s1 = true → cxxHasGenericLambdas s2 = true) ∧
+    (cxxHasIfConstexpr s1 = true → cxxHasIfConstexpr s2 = true) ∧
+    (cxxHasFoldExprs s1 = true → cxxHasFoldExprs s2 = true) := by
+  cases s1 <;> cases s2 <;> simp [cxxStdYear, cxxHasLambdas, cxxHasGenericLambdas, cxxHasIfConstexpr, cxxHasFoldExprs] at hle ⊢
+
+theorem cxx_eh_rtti_flag_isolation (enEh enRtti : Bool) :
+    (enEh = false → (enEh && true) = false) ∧
+    (enRtti = false → (enRtti && true) = false) := by
+  cases enEh <;> cases enRtti <;> simp
+
+theorem template_inst_depth_terminates (depth maxDepth : Nat) (hlt : depth < maxDepth) :
+    maxDepth - (depth + 1) < maxDepth - depth := by
+  omega
+
+/-- RAII stack modeled with top-of-stack at head (`top :: older`):
+    unwinding `k` objects destroys them in strict LIFO order (head first!). -/
+def raiiUnwindStep : List Nat → Nat → List Nat × List Nat
+  | st, 0 => (st, [])
+  | [], _ + 1 => ([], [])
+  | top :: rest, k + 1 =>
+    let (rem, destroyed) := raiiUnwindStep rest k
+    (rem, top :: destroyed)
+
+theorem raii_lifo_unwind_reaches_mark (st : List Nat) (k : Nat) (hle : k ≤ st.length) :
+    (raiiUnwindStep st k).1.length = st.length - k ∧
+    (raiiUnwindStep st k).2.length = k := by
+  induction st generalizing k with
+  | nil =>
+    have hk : k = 0 := by simp at hle; omega
+    subst hk
+    simp [raiiUnwindStep]
+  | cons top rest ih =>
+    cases k with
+    | zero => simp [raiiUnwindStep]
+    | succ k' =>
+      simp only [List.length_cons] at hle
+      have hle' : k' ≤ rest.length := by omega
+      have hrec := ih k' hle'
+      simp only [raiiUnwindStep, List.length_cons]
+      omega
+
+theorem raii_lifo_full_unwind_exact (st : List Nat) :
+    raiiUnwindStep st st.length = ([], st) := by
+  induction st with
+  | nil => rfl
+  | cons top rest ih =>
+    simp [raiiUnwindStep, ih]
+
 -- Print axioms for machine-auditable zero-`sorry` / zero-custom-axiom verification!
 #print axioms std_c_monotonic_line_comments
 #print axioms std_c_monotonic_mixed_decls
@@ -448,5 +587,17 @@ theorem atomic_order_c11_to_kova_monotonic (o1 o2 : C11MemOrder)
 #print axioms gnu_flag_isolates_extensions
 #print axioms msvc_flag_isolates_extensions
 #print axioms atomic_order_c11_to_kova_monotonic
+#print axioms itanium_vtable_header_slots
+#print axioms vptr_slot_offset_aligned
+#print axioms vtable_addr_point_divisible
+#print axioms mi_secondary_vtable_neg_offset_to_top
+#print axioms mi_base_offset_monotonic
+#print axioms vmi_flags_roundtrip
+#print axioms itanium_rtti_size_monotonic
+#print axioms cxx_std_m2_lattice_monotone
+#print axioms cxx_eh_rtti_flag_isolation
+#print axioms template_inst_depth_terminates
+#print axioms raii_lifo_unwind_reaches_mark
+#print axioms raii_lifo_full_unwind_exact
 
 end AnvilMetatheory

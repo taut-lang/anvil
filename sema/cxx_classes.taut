@@ -1,0 +1,1371 @@
+// sema/cxx_classes.taut — C++98–C++17 Class Hierarchy, Vtables, Overloading, Lambdas & RTTI
+//
+// Owns:
+//   - Single & multiple inheritance base offset calculation (`is_derived_from`)
+//   - Itanium C++ ABI vtable & secondary-vtable construction (`build_class_vtable`) + `this`-adjusting thunks
+//   - `override`, `final`, pure-virtual (`= 0`) abstract class & `= delete` enforcement
+//   - Implicit constructor / destructor synthesis for polymorphic / RAII classes
+//   - 3-tier C++ function / method / constructor / operator overload resolution
+//   - Lambda closure desugaring (`[]`, `[=]`, `[&]`, `[x, &y]`, generic `[](auto x)`)
+//   - RTTI (`typeid`, `dynamic_cast`) semantic validation
+
+import std.collections
+import layout
+import options
+import abi
+import front
+
+// =========================================================================
+// 1. Default Constructors for SemaRecord & SemaFunc
+// =========================================================================
+pub pure fn make_empty_sema_record(name Text, is_union Bool, is_class Bool) SemaRecord {
+    SemaRecord {
+        name,
+        scopes = [],
+        is_union,
+        is_class,
+        is_complete = false,
+        is_final = false,
+        is_abstract = false,
+        size = 0,
+        align = 1,
+        has_flex_array = false,
+        is_transparent_union = false,
+        fields = [],
+        bases = [],
+        is_polymorphic = false,
+        vptr_offset = -1,
+        vtable_plan = abi.ClassVtablePlan {
+            rec_id = -1,
+            vtable_sym = "",
+            rtti_sym = "",
+            rtti_name_sym = "",
+            rtti_name_str = name,
+            primary_slots = [],
+            secondary_tables = [],
+            total_words = 0,
+        },
+        vtable_sym = "",
+        rtti_sym = "",
+        rtti_name_sym = "",
+        rtti_id = 0,
+        is_hfa = false,
+        hfa_lanes = 0,
+        hfa_lane_bytes = 0,
+        ctor_fn_id = -1,
+        ctor_ids = [],
+        dtor_fn_id = -1,
+        copy_ctor_id = -1,
+        move_ctor_id = -1,
+        friend_names = [],
+        static_field_gids = [],
+        is_lambda = false,
+        lambda_fn_ptr_fid = -1,
+        decl_id = -1,
+    }
+}
+
+pub pure fn make_empty_sema_func(decl_id Int, name Text, mangled Text) SemaFunc {
+    SemaFunc {
+        decl_id,
+        name,
+        mangled_name = mangled,
+        scopes = [],
+        owner_rec_id = -1,
+        is_method = false,
+        is_ctor = false,
+        is_dtor = false,
+        is_const_method = false,
+        is_virtual = false,
+        vtable_slot = -1,
+        is_override = false,
+        is_final = false,
+        is_pure_virtual = false,
+        is_defaulted = false,
+        is_deleted = false,
+        is_noexcept = false,
+        is_constexpr = false,
+        access = 0,
+        is_static = false,
+        is_extern = false,
+        is_extern_c = false,
+        is_inline = false,
+        is_noreturn = false,
+        is_weak = false,
+        is_hidden = false,
+        is_stdcall = false,
+        section_name = "",
+        is_variadic = false,
+        has_body = false,
+        ret_type = 0,
+        param_types = [],
+        param_names = [],
+        param_defaults = [],
+        member_inits = [],
+        body_stmt = -1,
+        is_synthesized = false,
+        thunk_target_id = -1,
+        thunk_this_adj = 0,
+    }
+}
+
+// =========================================================================
+// 2. Inheritance Queries & Record-Type Helpers
+// =========================================================================
+/// Returns `(true, byte_offset)` if `derived_rid` is `base_rid` or inherits from `base_rid`.
+pub pure fn is_derived_from(cu CheckedUnit, derived_rid Int, base_rid Int) (Bool, Int) {
+    if derived_rid < 0 || derived_rid >= len(cu.records) || base_rid < 0 {
+        return (false, 0)
+    }
+    if derived_rid == base_rid {
+        return (true, 0)
+    }
+    let rec = cu.records[derived_rid]
+    var i = 0
+    while i < len(rec.bases) {
+        let b = rec.bases[i]
+        if b.base_rec_id == base_rid {
+            return (true, b.byte_offset)
+        }
+        let (ok, sub_off) = is_derived_from(cu, b.base_rec_id, base_rid)
+        if ok {
+            return (true, b.byte_offset + sub_off)
+        }
+        i += 1
+    }
+    (false, 0)
+}
+
+pub pure fn make_record_sema_type(inout cu CheckedUnit, rid Int) Int {
+    if rid < 0 || rid >= len(cu.records) { return cu.ty_int }
+    let r = cu.records[rid]
+    var rt = make_sema_type(
+        if r.is_union { SemaTypeKind.Union } else { SemaTypeKind.Struct },
+        r.size,
+        r.align,
+        false,
+    )
+    rt.rec_id = rid
+    cu.add_type(rt)
+}
+
+/// Checks if a record declaration (before methods are finalized) declares any virtual method or has a polymorphic base.
+pure fn record_decl_is_polymorphic(cu CheckedUnit, d front.DeclNode, resolved_bases List[Int]) Bool {
+    var bi = 0
+    while bi < len(resolved_bases) {
+        let brid = resolved_bases[bi]
+        if brid >= 0 && brid < len(cu.records) && cu.records[brid].is_polymorphic {
+            return true
+        }
+        bi += 1
+    }
+    var mi = 0
+    while mi < len(d.method_decls) {
+        let md_id = d.method_decls[mi]
+        if md_id >= 0 && md_id < len(cu.unit.decls) {
+            if cu.unit.decls[md_id].is_virtual || cu.unit.decls[md_id].is_pure_virtual {
+                return true
+            }
+        }
+        mi += 1
+    }
+    false
+}
+
+/// Ensures synthetic `std::type_info` record exists for `typeid(...)` expressions.
+pub pure fn ensure_type_info_record(inout cu CheckedUnit) Int {
+    if cu.type_info_rec_id >= 0 {
+        return cu.type_info_rec_id
+    }
+    match cu.rec_by_name.get("type_info") {
+        Some(rid) => {
+            cu.type_info_rec_id = rid
+            return rid
+        }
+        None => {}
+    }
+    let rid = ensure_record_slot(cu, "type_info", false)
+    let psz = cu.opts.target.ptr_size
+    var rec = cu.records[rid]
+    rec.scopes = ["std"]
+    rec.is_complete = true
+    rec.size = psz * 2
+    rec.align = psz
+    rec.fields = [
+        SemaField {
+            name = "__vptr",
+            type_id = cu.ty_void_ptr,
+            byte_offset = 0,
+            bit_offset = 0,
+            bit_width = 0,
+            storage_size = psz,
+            is_bitfield = false,
+            is_signed = false,
+            access = 0,
+            is_mutable = false,
+            init_expr = -1,
+            owner_rec_id = rid,
+        },
+        SemaField {
+            name = "__name",
+            type_id = cu.ty_char_ptr,
+            byte_offset = psz,
+            bit_offset = 0,
+            bit_width = 0,
+            storage_size = psz,
+            is_bitfield = false,
+            is_signed = false,
+            access = 0,
+            is_mutable = false,
+            init_expr = -1,
+            owner_rec_id = rid,
+        },
+    ]
+    cu.records[rid] = rec
+    cu.type_info_rec_id = rid
+    rid
+}
+
+// =========================================================================
+// 3. Overload Registration & 3-Tier C++ Overload Resolution
+// =========================================================================
+pub pure fn register_fn_overload(inout cu CheckedUnit, key Text, fid Int) {
+    if !cu.fn_by_name.contains_key(key) {
+        cu.fn_by_name.set(key, fid)
+    }
+    var lst = match cu.fn_overloads.get(key) {
+        Some(ex) => ex
+        None => []
+    }
+    var i = 0
+    while i < len(lst) {
+        if lst[i] == fid { return }
+        i += 1
+    }
+    lst.push(fid)
+    cu.fn_overloads.set(key, lst)
+}
+
+pub pure fn register_method_overload(inout cu CheckedUnit, rec_id Int, mname Text, fid Int) {
+    let key = f"{rec_id}:{mname}"
+    if !cu.method_map.contains_key(key) {
+        cu.method_map.set(key, fid)
+    }
+    var lst = match cu.method_overloads.get(key) {
+        Some(ex) => ex
+        None => []
+    }
+    var i = 0
+    while i < len(lst) {
+        if lst[i] == fid { return }
+        i += 1
+    }
+    lst.push(fid)
+    cu.method_overloads.set(key, lst)
+}
+
+/// Collects method overload candidates on `rec_id` and its base classes (for inherited methods).
+pub pure fn collect_method_candidates(cu CheckedUnit, rec_id Int, mname Text) List[(Int, Int)] {
+    // Returns list of `(fid, this_byte_offset_adjustment)`
+    var out List[(Int, Int)] = []
+    if rec_id < 0 || rec_id >= len(cu.records) { return out }
+    let key = f"{rec_id}:{mname}"
+    match cu.method_overloads.get(key) {
+        Some(lst) => {
+            var i = 0
+            while i < len(lst) {
+                out.push((lst[i], 0))
+                i += 1
+            }
+        }
+        None => {}
+    }
+    if len(out) > 0 { return out }
+    // Search direct/indirect bases
+    let rec = cu.records[rec_id]
+    var bi = 0
+    while bi < len(rec.bases) {
+        let b = rec.bases[bi]
+        let sub = collect_method_candidates(cu, b.base_rec_id, mname)
+        var si = 0
+        while si < len(sub) {
+            let (sfid, soff) = sub[si]
+            out.push((sfid, b.byte_offset + soff))
+            si += 1
+        }
+        bi += 1
+    }
+    out
+}
+
+/// Ranks implicit conversion from `arg_ty` (with `arg_is_lval` / `arg_is_xval`) to `param_ty`.
+/// Returns: 0 = exact, 1 = ref-const/qual adj, 2 = promotion, 3 = standard conv, 4 = vararg, -1 = incompatible.
+pub pure fn rank_arg_conversion(
+    cu CheckedUnit,
+    param_ty Int,
+    arg_ty Int,
+    arg_is_lval Bool,
+    arg_is_xval Bool
+) Int {
+    let pt = cu.type_of(param_ty)
+    let raw_at_id = cu.strip_ref(arg_ty)
+    let at = cu.type_of(raw_at_id)
+
+    // Reference parameters: `T&`, `const T&`, `T&&`
+    if pt.kind == SemaTypeKind.Ref {
+        let inner_t = cu.type_of(pt.inner)
+        if !inner_t.is_const && (!arg_is_lval || arg_is_xval) {
+            return -1 // cannot bind non-const lvalue ref to rvalue/xvalue
+        }
+        if cu.types_equal_unqual(pt.inner, raw_at_id) {
+            if inner_t.is_const && (!arg_is_lval || arg_is_xval || !at.is_const) {
+                return 1 // prefer `T&&` for rvalue/xvalue and `T&` for non-const lvalue
+            }
+            return 0
+        }
+        // Derived& -> Base&
+        if inner_t.rec_id >= 0 && at.rec_id >= 0 {
+            let (ok, _) = is_derived_from(cu, at.rec_id, inner_t.rec_id)
+            if ok { return 2 }
+        }
+        if inner_t.is_const {
+            let sub = rank_arg_conversion(cu, pt.inner, raw_at_id, arg_is_lval, arg_is_xval)
+            if sub >= 0 { return sub + 1 }
+        }
+        return -1
+    }
+    if pt.kind == SemaTypeKind.RValueRef {
+        if arg_is_lval && !arg_is_xval {
+            return -1 // cannot bind rvalue ref `T&&` to plain lvalue
+        }
+        if cu.types_equal_unqual(pt.inner, raw_at_id) {
+            return 0
+        }
+        let inner_t = cu.type_of(pt.inner)
+        if inner_t.rec_id >= 0 && at.rec_id >= 0 {
+            let (ok, _) = is_derived_from(cu, at.rec_id, inner_t.rec_id)
+            if ok { return 2 }
+        }
+        return -1
+    }
+
+    // Exact match (ignoring top-level const)
+    if cu.types_equal_unqual(param_ty, raw_at_id) {
+        return 0
+    }
+    // Array decay to pointer
+    if pt.kind == SemaTypeKind.Ptr && at.kind == SemaTypeKind.Array {
+        if cu.types_equal_unqual(pt.inner, at.inner) { return 0 }
+        if cu.type_of(pt.inner).kind == SemaTypeKind.Void { return 3 }
+    }
+    // Pointer conversions (`nullptr`, `Derived* -> Base*`, `T* -> void*`, `T* -> const T*`)
+    if pt.kind == SemaTypeKind.Ptr {
+        if at.kind == SemaTypeKind.NullPtr { return 2 }
+        if at.kind == SemaTypeKind.Ptr {
+            if cu.types_equal_unqual(pt.inner, at.inner) {
+                return if cu.type_of(pt.inner).is_const && !cu.type_of(at.inner).is_const { 1 } else { 0 }
+            }
+            if cu.type_of(pt.inner).kind == SemaTypeKind.Void { return 3 }
+            let p_in = cu.type_of(pt.inner)
+            let a_in = cu.type_of(at.inner)
+            if p_in.rec_id >= 0 && a_in.rec_id >= 0 {
+                let (ok, _) = is_derived_from(cu, a_in.rec_id, p_in.rec_id)
+                if ok { return 2 }
+            }
+        }
+        // Captureless lambda -> function pointer decay
+        if at.rec_id >= 0 && at.rec_id < len(cu.records) && cu.records[at.rec_id].lambda_fn_ptr_fid >= 0 {
+            if cu.type_of(pt.inner).kind == SemaTypeKind.Func { return 2 }
+        }
+        // Function to function pointer decay
+        if at.kind == SemaTypeKind.Func && cu.type_of(pt.inner).kind == SemaTypeKind.Func {
+            return 0
+        }
+        return -1
+    }
+    // Numeric promotions & standard conversions
+    if (cu.is_integer(param_ty) || cu.is_float(param_ty)) && (cu.is_integer(raw_at_id) || cu.is_float(raw_at_id)) {
+        if pt.kind == SemaTypeKind.Int
+            && (at.kind == SemaTypeKind.Bool || at.kind == SemaTypeKind.Char || at.kind == SemaTypeKind.SChar
+            || at.kind == SemaTypeKind.UChar || at.kind == SemaTypeKind.Short || at.kind == SemaTypeKind.UShort)
+        {
+            return 2 // integer promotion
+        }
+        if pt.kind == SemaTypeKind.Double && at.kind == SemaTypeKind.Float {
+            return 2 // float promotion
+        }
+        return 3 // standard arithmetic conversion
+    }
+    // `T*` -> `bool`
+    if pt.kind == SemaTypeKind.Bool && (at.kind == SemaTypeKind.Ptr || at.kind == SemaTypeKind.NullPtr) {
+        return 3
+    }
+    -1
+}
+
+/// Resolves the best overload from `candidates` (each `(fid, this_adj)`).
+/// Returns `(best_fid, best_this_adj)`.
+pub pure fn resolve_overload(
+    cu CheckedUnit,
+    candidates List[(Int, Int)],
+    arg_tys List[Int],
+    arg_lvals List[Bool],
+    arg_xvals List[Bool],
+    is_const_obj Bool
+) (Int, Int) {
+    if len(candidates) == 0 { return (-1, 0) }
+    var best_fid = -1
+    var best_adj = 0
+    var best_score = 999999
+
+    var ci = 0
+    while ci < len(candidates) {
+        let (fid, adj) = candidates[ci]
+        if fid >= 0 && fid < len(cu.funcs) {
+            let f = cu.funcs[fid]
+            let p_off = if f.is_method { 1 } else { 0 }
+            let n_params = len(f.param_types) - p_off
+            // Count minimum required params (excluding those with defaults)
+            var min_req = 0
+            var k = 0
+            while k < n_params {
+                let has_def = k < len(f.param_defaults) && f.param_defaults[k] >= 0
+                if !has_def { min_req = k + 1 }
+                k += 1
+            }
+            let n_args = len(arg_tys)
+            let arity_ok = n_args >= min_req && (n_args <= n_params || f.is_variadic)
+            if arity_ok {
+                var viable = true
+                var score = 0
+                if f.is_method {
+                    if is_const_obj && !f.is_const_method {
+                        // Prefer const overload for const objects; allow non-const only as fallback
+                        score += 500
+                    } else if !is_const_obj && f.is_const_method {
+                        score += 10
+                    }
+                }
+                var ai = 0
+                while ai < n_args {
+                    if ai < n_params {
+                        let pty = f.param_types[p_off + ai]
+                        let r = rank_arg_conversion(cu, pty, arg_tys[ai], arg_lvals[ai], arg_xvals[ai])
+                        if r < 0 {
+                            viable = false
+                            break
+                        }
+                        score += r * 10
+                    } else {
+                        score += 40 // variadic
+                    }
+                    ai += 1
+                }
+                if viable && score < best_score {
+                    best_score = score
+                    best_fid = fid
+                    best_adj = adj
+                }
+            }
+        }
+        ci += 1
+    }
+    // Single-candidate fallback for C compatibility (e.g. implicit pointer casts)
+    if best_fid < 0 && len(candidates) == 1 && !cu.opts.is_cxx {
+        return candidates[0]
+    }
+    (best_fid, best_adj)
+}
+
+/// Resolves an overloaded C++ operator (member first, then free function).
+/// Returns `(fid, is_member)`.
+pub pure fn resolve_operator_overload(
+    cu CheckedUnit,
+    op_name Text,
+    lhs_ty Int,
+    rhs_ty Int,
+    lhs_lval Bool,
+    rhs_lval Bool,
+    rhs_xval Bool,
+    is_unary Bool
+) (Int, Bool) {
+    let lt = cu.type_of(cu.strip_ref(lhs_ty))
+    if lt.rec_id >= 0 {
+        let mcands = collect_method_candidates(cu, lt.rec_id, op_name)
+        if len(mcands) > 0 {
+            let atys = if is_unary { [] } else { [rhs_ty] }
+            let alvs = if is_unary { [] } else { [rhs_lval] }
+            let axvs = if is_unary { [] } else { [rhs_xval] }
+            let (mfid, _) = resolve_overload(cu, mcands, atys, alvs, axvs, lt.is_const)
+            if mfid >= 0 {
+                return (mfid, true)
+            }
+        }
+    }
+    // Free operator function `operator+(lhs, rhs)`
+    match cu.fn_overloads.get(op_name) {
+        Some(flst) => {
+            var fcands List[(Int, Int)] = []
+            var i = 0
+            while i < len(flst) {
+                fcands.push((flst[i], 0))
+                i += 1
+            }
+            let atys = if is_unary { [lhs_ty] } else { [lhs_ty, rhs_ty] }
+            let alvs = if is_unary { [lhs_lval] } else { [lhs_lval, rhs_lval] }
+            let axvs = if is_unary { [false] } else { [false, rhs_xval] }
+            let (ffid, _) = resolve_overload(cu, fcands, atys, alvs, axvs, false)
+            if ffid >= 0 {
+                return (ffid, false)
+            }
+        }
+        None => {}
+    }
+    (-1, false)
+}
+
+// =========================================================================
+// 4. Itanium Vtable Builder, `override`/`final`/Abstract Checks & Special Members
+// =========================================================================
+/// Returns true if two member functions have the same virtual signature (name + param types after `this`).
+pure fn same_virtual_sig(cu CheckedUnit, a_fid Int, b_fid Int) Bool {
+    let fa = cu.funcs[a_fid]
+    let fb = cu.funcs[b_fid]
+    if fa.is_dtor && fb.is_dtor { return true }
+    if fa.name != fb.name { return false }
+    let na = len(fa.param_types)
+    let nb = len(fb.param_types)
+    if na != nb { return false }
+    var i = 1 // skip `this`
+    while i < na {
+        if !cu.types_equal_unqual(fa.param_types[i], fb.param_types[i]) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Creates a `this`-adjusting thunk function `_ZThn<off>_<target>` for multiple-inheritance overrides.
+pure fn create_this_adj_thunk(inout cu CheckedUnit, target_fid Int, base_offset Int) Text {
+    let tf = cu.funcs[target_fid]
+    let thunk_sym = abi.mangle_nonvirtual_thunk(base_offset, tf.mangled_name)
+    match cu.fn_by_name.get(thunk_sym) {
+        Some(_) => { return thunk_sym }
+        None => {}
+    }
+    var th = make_empty_sema_func(-1, thunk_sym, thunk_sym)
+    th.owner_rec_id = tf.owner_rec_id
+    th.is_method = true
+    th.ret_type = tf.ret_type
+    th.param_types = tf.param_types
+    th.param_names = tf.param_names
+    th.has_body = true
+    th.is_synthesized = true
+    th.thunk_target_id = target_fid
+    th.thunk_this_adj = 0 - base_offset
+    let fid = len(cu.funcs)
+    cu.funcs.push(th)
+    cu.fn_by_name.set(thunk_sym, fid)
+    thunk_sym
+}
+
+/// Builds the complete Itanium C++ ABI vtable & RTTI symbols for record `rid`.
+/// Enforces `override`, `final`, and pure virtual (`= 0`) abstract class rules.
+pub pure fn build_class_vtable_and_specials(inout cu CheckedUnit, rid Int) {
+    if rid < 0 || rid >= len(cu.records) { return }
+    let rec = cu.records[rid]
+    if !rec.is_complete || rec.is_union { return }
+
+    // Set Itanium vtable & RTTI symbol names for EVERY complete C++ class/struct
+    var qparts = rec.scopes
+    qparts.push(rec.name)
+    var r_upd = cu.records[rid]
+    r_upd.vtable_sym = abi.mangle_vtable_sym(qparts)
+    r_upd.rtti_sym = abi.mangle_typeinfo_sym(qparts)
+    r_upd.rtti_name_sym = abi.mangle_typeinfo_name_sym(qparts)
+    r_upd.rtti_id = rid + 100
+    cu.records[rid] = r_upd
+
+    // Collect all methods owned directly by `rid`
+    var own_methods List[Int] = []
+    var fi = 0
+    while fi < len(cu.funcs) {
+        if cu.funcs[fi].owner_rec_id == rid && cu.funcs[fi].is_method && !cu.funcs[fi].is_ctor {
+            own_methods.push(fi)
+        }
+        fi += 1
+    }
+
+    // Inherit primary base's vtable slots + build secondary vtables for non-primary polymorphic bases
+    var primary_slots List[abi.VtableSlot] = []
+    var primary_fids List[Int] = []
+    var sec_vtables List[abi.SecondaryVtable] = []
+    var sec_slot_fids List[List[Int]] = []
+    var any_base_poly = false
+
+    var bi = 0
+    while bi < len(rec.bases) {
+        let b = rec.bases[bi]
+        if b.base_rec_id >= 0 && b.base_rec_id < len(cu.records) {
+            let brec = cu.records[b.base_rec_id]
+            if brec.is_polymorphic {
+                any_base_poly = true
+                let bslots = brec.vtable_plan.primary_slots
+                if b.is_primary {
+                    var si = 0
+                    while si < len(bslots) {
+                        primary_slots.push(bslots[si])
+                        primary_fids.push(bslots[si].fn_id)
+                        si += 1
+                    }
+                } else {
+                    var s_slots List[abi.VtableSlot] = []
+                    var s_fids List[Int] = []
+                    var si = 0
+                    while si < len(bslots) {
+                        s_slots.push(bslots[si])
+                        s_fids.push(bslots[si].fn_id)
+                        si += 1
+                    }
+                    let sv_idx = len(sec_vtables)
+                    sec_vtables.push(abi.SecondaryVtable {
+                            base_rec_id = b.base_rec_id,
+                            base_offset = b.byte_offset,
+                            vtable_word_off = 0,
+                            slots = s_slots,
+                    })
+                    sec_slot_fids.push(s_fids)
+                    // Record secondary_vt_idx on the base subobject
+                    var r2 = cu.records[rid]
+                    var b2 = r2.bases[bi]
+                    b2.secondary_vt_idx = sv_idx
+                    r2.bases[bi] = b2
+                    cu.records[rid] = r2
+                }
+            }
+        }
+        bi += 1
+    }
+
+    // Check every own method for overrides & new virtual slots
+    var any_own_virt = false
+    var mi = 0
+    while mi < len(own_methods) {
+        let mfid = own_methods[mi]
+        let mf = cu.funcs[mfid]
+        var matched_primary = -1
+        var matched_any = false
+        var violated_final = false
+
+        var pi = 0
+        while pi < len(primary_fids) {
+            let bfid = primary_fids[pi]
+            if bfid >= 0 && same_virtual_sig(cu, mfid, bfid) {
+                matched_primary = pi
+                matched_any = true
+                if cu.funcs[bfid].is_final { violated_final = true }
+                break
+            }
+            pi += 1
+        }
+
+        // Also check secondary vtables (multiple inheritance!)
+        var svi = 0
+        while svi < len(sec_vtables) {
+            var ssi = 0
+            while ssi < len(sec_slot_fids[svi]) {
+                let bfid = sec_slot_fids[svi][ssi]
+                if bfid >= 0 && same_virtual_sig(cu, mfid, bfid) {
+                    matched_any = true
+                    if cu.funcs[bfid].is_final { violated_final = true }
+                    let boff = sec_vtables[svi].base_offset
+                    let thunk_sym = if boff != 0 {
+                        create_this_adj_thunk(cu, mfid, boff)
+                    } else {
+                        mf.mangled_name
+                    }
+                    var sv = sec_vtables[svi]
+                    sv.slots[ssi] = abi.VtableSlot {
+                        method_name = mf.name,
+                        sig_key = mf.name,
+                        fn_id = mfid,
+                        mangled_name = if mf.is_pure_virtual { "__cxa_pure_virtual" } else { thunk_sym },
+                        is_pure = mf.is_pure_virtual,
+                        is_final = mf.is_final,
+                        is_dtor = mf.is_dtor,
+                        this_adj = 0 - boff,
+                    }
+                    sec_vtables[svi] = sv
+                    var sfids = sec_slot_fids[svi]
+                    sfids[ssi] = mfid
+                    sec_slot_fids[svi] = sfids
+                }
+                ssi += 1
+            }
+            svi += 1
+        }
+
+        // Enforce `override` & `final` diagnostics strictly!
+        if mf.is_override && !matched_any {
+            let dd = if mf.decl_id >= 0 { cu.unit.decls[mf.decl_id] } else { front.make_empty_decl(front.DeclKind.Func, cu.unit.filename, 1, 1) }
+            cu.diags.error(
+                "E_CXX_OVERRIDE",
+                dd.file,
+                dd.line,
+                dd.col,
+                f"method `{rec.name}::{mf.name}` marked `override` does not override any base virtual function",
+            )
+        }
+        if violated_final {
+            let dd = if mf.decl_id >= 0 { cu.unit.decls[mf.decl_id] } else { front.make_empty_decl(front.DeclKind.Func, cu.unit.filename, 1, 1) }
+            cu.diags.error(
+                "E_CXX_FINAL_OVERRIDE",
+                dd.file,
+                dd.line,
+                dd.col,
+                f"method `{rec.name}::{mf.name}` cannot override a `final` virtual function",
+            )
+        }
+
+        if matched_primary >= 0 {
+            any_own_virt = true
+            primary_slots[matched_primary] = abi.VtableSlot {
+                method_name = mf.name,
+                sig_key = mf.name,
+                fn_id = mfid,
+                mangled_name = if mf.is_pure_virtual { "__cxa_pure_virtual" } else { mf.mangled_name },
+                is_pure = mf.is_pure_virtual,
+                is_final = mf.is_final,
+                is_dtor = mf.is_dtor,
+                this_adj = 0,
+            }
+            primary_fids[matched_primary] = mfid
+            var f_upd = cu.funcs[mfid]
+            f_upd.is_virtual = true
+            f_upd.vtable_slot = matched_primary
+            cu.funcs[mfid] = f_upd
+        } else if mf.is_virtual || mf.is_pure_virtual || matched_any {
+            any_own_virt = true
+            let slot_idx = len(primary_slots)
+            primary_slots.push(abi.VtableSlot {
+                    method_name = mf.name,
+                    sig_key = mf.name,
+                    fn_id = mfid,
+                    mangled_name = if mf.is_pure_virtual { "__cxa_pure_virtual" } else { mf.mangled_name },
+                    is_pure = mf.is_pure_virtual,
+                    is_final = mf.is_final,
+                    is_dtor = mf.is_dtor,
+                    this_adj = 0,
+            })
+            primary_fids.push(mfid)
+            var f_upd = cu.funcs[mfid]
+            f_upd.is_virtual = true
+            f_upd.vtable_slot = slot_idx
+            cu.funcs[mfid] = f_upd
+        }
+        mi += 1
+    }
+
+    // Check if any pure virtual slot remains -> abstract class!
+    var is_abs = false
+    var si = 0
+    while si < len(primary_slots) {
+        if primary_slots[si].is_pure { is_abs = true }
+        si += 1
+    }
+    var svi2 = 0
+    while svi2 < len(sec_vtables) {
+        var ssi2 = 0
+        while ssi2 < len(sec_vtables[svi2].slots) {
+            if sec_vtables[svi2].slots[ssi2].is_pure { is_abs = true }
+            ssi2 += 1
+        }
+        svi2 += 1
+    }
+
+    let is_poly = any_base_poly || any_own_virt || rec.is_polymorphic
+    var r_fin = cu.records[rid]
+    r_fin.is_polymorphic = is_poly
+    r_fin.is_abstract = is_abs
+    if is_poly {
+        // Compute exact `vtable_word_off` for each secondary table & total_words
+        var cur_w = 2 + len(primary_slots)
+        var swi = 0
+        while swi < len(sec_vtables) {
+            var sv = sec_vtables[swi]
+            sv.vtable_word_off = cur_w
+            cur_w += 2 + len(sv.slots)
+            sec_vtables[swi] = sv
+            swi += 1
+        }
+        r_fin.vptr_offset = 0
+        r_fin.vtable_plan = abi.ClassVtablePlan {
+            rec_id = rid,
+            vtable_sym = r_fin.vtable_sym,
+            rtti_sym = r_fin.rtti_sym,
+            rtti_name_sym = r_fin.rtti_name_sym,
+            rtti_name_str = abi.mangle_record_type(qparts),
+            primary_slots,
+            secondary_tables = sec_vtables,
+            total_words = cur_w,
+        }
+    }
+    cu.records[rid] = r_fin
+
+    // Synthesize implicit destructor if bases or members have non-trivial dtors!
+    if cu.records[rid].dtor_fn_id < 0 && class_needs_implicit_dtor(cu, rid) {
+        let this_ty = cu.make_ptr(make_record_sema_type(cu, rid))
+        let d_scopes = append_text(cu.records[rid].scopes, rec.name)
+        let mangled = abi.mangle_itanium_fn(d_scopes, "<dtor>", [], false, false)
+        var df = make_empty_sema_func(-1, "<dtor>", mangled)
+        df.scopes = d_scopes
+        df.owner_rec_id = rid
+        df.is_method = true
+        df.is_dtor = true
+        df.is_noexcept = true
+        df.ret_type = cu.ty_void
+        df.param_types = [this_ty]
+        df.param_names = ["this"]
+        df.has_body = true
+        df.is_synthesized = true
+        let dfid = len(cu.funcs)
+        cu.funcs.push(df)
+        register_method_overload(cu, rid, "<dtor>", dfid)
+        var r3 = cu.records[rid]
+        r3.dtor_fn_id = dfid
+        cu.records[rid] = r3
+    }
+
+    // Synthesize implicit default constructor when polymorphic, or base has ctor, or fields have default init/ctor,
+    // and NO user constructor was declared!
+    if len(cu.records[rid].ctor_ids) == 0 && class_needs_implicit_ctor(cu, rid) {
+        let this_ty = cu.make_ptr(make_record_sema_type(cu, rid))
+        let c_scopes = append_text(cu.records[rid].scopes, rec.name)
+        let mangled = abi.mangle_itanium_fn(c_scopes, "<ctor>", [], false, false)
+        var cf = make_empty_sema_func(-1, "<ctor>", mangled)
+        cf.scopes = c_scopes
+        cf.owner_rec_id = rid
+        cf.is_method = true
+        cf.is_ctor = true
+        cf.ret_type = cu.ty_void
+        cf.param_types = [this_ty]
+        cf.param_names = ["this"]
+        cf.has_body = true
+        cf.is_synthesized = true
+        let cfid = len(cu.funcs)
+        cu.funcs.push(cf)
+        register_method_overload(cu, rid, "<ctor>", cfid)
+        var r4 = cu.records[rid]
+        r4.ctor_fn_id = cfid
+        r4.ctor_ids.push(cfid)
+        cu.records[rid] = r4
+    }
+}
+
+pure fn find_method_by_mangled(cu CheckedUnit, sym Text) Int {
+    var i = 0
+    while i < len(cu.funcs) {
+        if cu.funcs[i].mangled_name == sym {
+            return i
+        }
+        i += 1
+    }
+    -1
+}
+
+pure fn class_needs_implicit_dtor(cu CheckedUnit, rid Int) Bool {
+    let r = cu.records[rid]
+    var bi = 0
+    while bi < len(r.bases) {
+        let brid = r.bases[bi].base_rec_id
+        if brid >= 0 && brid < len(cu.records) && cu.records[brid].dtor_fn_id >= 0 {
+            return true
+        }
+        bi += 1
+    }
+    var fi = 0
+    while fi < len(r.fields) {
+        let f = r.fields[fi]
+        if f.owner_rec_id == rid {
+            let ft = cu.type_of(f.type_id)
+            if ft.rec_id >= 0 && ft.rec_id < len(cu.records) && cu.records[ft.rec_id].dtor_fn_id >= 0 {
+                return true
+            }
+        }
+        fi += 1
+    }
+    false
+}
+
+pure fn class_needs_implicit_ctor(cu CheckedUnit, rid Int) Bool {
+    let r = cu.records[rid]
+    if r.is_polymorphic { return true }
+    var bi = 0
+    while bi < len(r.bases) {
+        let brid = r.bases[bi].base_rec_id
+        if brid >= 0 && brid < len(cu.records) && len(cu.records[brid].ctor_ids) > 0 {
+            return true
+        }
+        bi += 1
+    }
+    var fi = 0
+    while fi < len(r.fields) {
+        let f = r.fields[fi]
+        if f.owner_rec_id == rid {
+            if f.init_expr >= 0 { return true }
+            let ft = cu.type_of(f.type_id)
+            if ft.rec_id >= 0 && ft.rec_id < len(cu.records) && len(cu.records[ft.rec_id].ctor_ids) > 0 {
+                return true
+            }
+        }
+        fi += 1
+    }
+    false
+}
+
+pure fn append_text(xs List[Text], extra Text) List[Text] {
+    var out List[Text] = []
+    var i = 0
+    while i < len(xs) {
+        out.push(xs[i])
+        i += 1
+    }
+    out.push(extra)
+    out
+}
+
+// =========================================================================
+// 5. Lambda Closure Desugaring (`[]`, `[=]`, `[&]`, `[x, &y]`, Generic `[](auto x)`)
+// =========================================================================
+pure fn collect_idents_in_expr(u front.AstUnit, eid Int, inout out List[Text], inout seen collections.Set[Text]) {
+    if eid < 0 || eid >= len(u.exprs) { return }
+    let e = u.exprs[eid]
+    if e.kind == front.ExprKind.Ident {
+        if !seen.contains(e.text_val) {
+            seen.insert(e.text_val)
+            out.push(e.text_val)
+        }
+    }
+    collect_idents_in_expr(u, e.a, out, seen)
+    collect_idents_in_expr(u, e.b, out, seen)
+    collect_idents_in_expr(u, e.c, out, seen)
+    if e.stmt_id >= 0 { collect_idents_in_stmt(u, e.stmt_id, out, seen) }
+    var i = 0
+    while i < len(e.args) {
+        collect_idents_in_expr(u, e.args[i], out, seen)
+        i += 1
+    }
+    var j = 0
+    while j < len(e.init_elems) {
+        collect_idents_in_expr(u, e.init_elems[j].value, out, seen)
+        j += 1
+    }
+}
+
+pure fn collect_idents_in_stmt(u front.AstUnit, sid Int, inout out List[Text], inout seen collections.Set[Text]) {
+    if sid < 0 || sid >= len(u.stmts) { return }
+    let s = u.stmts[sid]
+    collect_idents_in_expr(u, s.expr_a, out, seen)
+    collect_idents_in_expr(u, s.expr_b, out, seen)
+    collect_idents_in_expr(u, s.expr_c, out, seen)
+    collect_idents_in_stmt(u, s.stmt_a, out, seen)
+    collect_idents_in_stmt(u, s.stmt_b, out, seen)
+    var i = 0
+    while i < len(s.stmts) {
+        collect_idents_in_stmt(u, s.stmts[i], out, seen)
+        i += 1
+    }
+    var d = 0
+    while d < len(s.decls) {
+        collect_idents_in_expr(u, s.decls[d].init_expr, out, seen)
+        d += 1
+    }
+}
+
+/// Checks a C++11/14 `LambdaExpr`, synthesizing an anonymous closure class + `operator()`!
+pub pure fn check_cxx_lambda(inout cu CheckedUnit, inout ctx CheckCtx, expr_id Int) Int {
+    let e = cu.unit.exprs[expr_id]
+    let lid = cu.lambda_counter
+    cu.lambda_counter += 1
+    let lname = f"__anvil_lambda_{lid}"
+
+    // 1. Collect captures (explicit + implicit `[=]` / `[&]`)
+    var param_names_set = collections.Set[Text].new()
+    var pi = 0
+    while pi < len(e.lambda_params) {
+        param_names_set.insert(e.lambda_params[pi].name)
+        pi += 1
+    }
+    var cap_seen = collections.Set[Text].new()
+    var cap_infos List[LambdaCaptureInfo] = []
+
+    var ci = 0
+    while ci < len(e.captures) {
+        let cap = e.captures[ci]
+        if !cap_seen.contains(cap.name) {
+            cap_seen.insert(cap.name)
+            match ctx_lookup_mark_used(ctx, cap.name) {
+                Some(lv) => {
+                    let fty = if cap.by_ref {
+                        cu.make_ref(cu.strip_ref(lv.type_id), false)
+                    } else {
+                        cu.strip_ref(lv.type_id)
+                    }
+                    cap_infos.push(LambdaCaptureInfo { name = cap.name, by_ref = cap.by_ref, ty_id = fty })
+                }
+                None => {}
+            }
+        }
+        ci += 1
+    }
+    if e.default_cap == 1 || e.default_cap == 2 {
+        let def_ref = e.default_cap == 2
+        var used_ids List[Text] = []
+        var id_seen = collections.Set[Text].new()
+        collect_idents_in_stmt(cu.unit, e.stmt_id, used_ids, id_seen)
+        var ui = 0
+        while ui < len(used_ids) {
+            let nm = used_ids[ui]
+            if !param_names_set.contains(nm) && !cap_seen.contains(nm) {
+                match ctx_lookup_mark_used(ctx, nm) {
+                    Some(lv) => {
+                        cap_seen.insert(nm)
+                        let fty = if def_ref {
+                            cu.make_ref(cu.strip_ref(lv.type_id), false)
+                        } else {
+                            cu.strip_ref(lv.type_id)
+                        }
+                        cap_infos.push(LambdaCaptureInfo { name = nm, by_ref = def_ref, ty_id = fty })
+                    }
+                    None => {}
+                }
+            }
+            ui += 1
+        }
+    }
+
+    // 2. Layout anonymous closure record
+    let rid = ensure_record_slot(cu, lname, false)
+    var finputs List[layout.StructFieldInput] = []
+    var ki = 0
+    while ki < len(cap_infos) {
+        let ft = cu.type_of(cap_infos[ki].ty_id)
+        let fsz = if ft.size >= 0 && ft.size <= layout.MAX_LAYOUT_SIZE { ft.size } else { 8 }
+        let fal = layout.normalize_pow2_align(if ft.align > 0 { ft.align } else { 1 })
+        finputs.push(layout.StructFieldInput {
+                size = fsz,
+                align = fal,
+                explicit_align = 0,
+                is_bitfield = false,
+                bit_width = 0,
+                is_signed = ft.is_signed,
+                is_flex_array = false,
+        })
+        ki += 1
+    }
+    var rsize = 1
+    var ralign = 1
+    var sfields List[SemaField] = []
+    if len(finputs) > 0 {
+        match layout.compute_struct_layout(finputs, 0, 0) {
+            Ok(rlay) => {
+                rsize = if rlay.size == 0 { 1 } else { rlay.size }
+                ralign = rlay.align
+                var j = 0
+                while j < len(rlay.fields) {
+                    let fo = rlay.fields[j]
+                    let ft = cu.type_of(cap_infos[j].ty_id)
+                    sfields.push(SemaField {
+                            name = cap_infos[j].name,
+                            type_id = cap_infos[j].ty_id,
+                            byte_offset = fo.byte_offset,
+                            bit_offset = 0,
+                            bit_width = 0,
+                            storage_size = fo.storage_size,
+                            is_bitfield = false,
+                            is_signed = ft.is_signed,
+                            access = 0,
+                            is_mutable = e.is_unsigned,
+                            init_expr = -1,
+                            owner_rec_id = rid,
+                    })
+                    j += 1
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    var lrec = make_empty_sema_record(lname, false, true)
+    lrec.is_complete = true
+    lrec.size = rsize
+    lrec.align = ralign
+    lrec.fields = sfields
+    lrec.is_lambda = true
+    cu.records[rid] = lrec
+
+    // 3. Detect generic lambda (`[](auto x)`) vs concrete lambda
+    var is_generic = false
+    var gp_tpl_params List[front.TemplateParam] = []
+    var gp_params List[front.ParamItem] = []
+    var auto_idx = 0
+    pi = 0
+    while pi < len(e.lambda_params) {
+        let lp = e.lambda_params[pi]
+        if lp.type_id >= 0 && lp.type_id < len(cu.unit.types) && ast_type_has_auto(cu.unit, lp.type_id) {
+            is_generic = true
+            let tp_name = f"__auto_{auto_idx}"
+            auto_idx += 1
+            gp_tpl_params.push(front.TemplateParam {
+                    name = tp_name,
+                    is_type = true,
+                    is_pack = false,
+                    non_type_ty = -1,
+                    default_ty = -1,
+                    default_expr = -1,
+            })
+            let replaced_ty = replace_auto_with_tparam(cu, lp.type_id, tp_name)
+            gp_params.push(front.ParamItem {
+                    name = lp.name,
+                    type_id = replaced_ty,
+                    default_expr = lp.default_expr,
+                    is_pack = false,
+            })
+        } else {
+            gp_params.push(lp)
+        }
+        pi += 1
+    }
+
+    if is_generic {
+        var md = front.make_empty_decl(front.DeclKind.Func, e.file, e.line, e.col)
+        md.name = "operator()"
+        md.owner_record = lname
+        md.scopes = [lname]
+        md.type_id = if e.type_id >= 0 { e.type_id } else { cu.unit.add_type(front.make_simple_type(front.AstTypeKind.Auto)) }
+        md.params = gp_params
+        md.is_method = true
+        md.is_const_meth = !e.is_unsigned
+        md.has_body = true
+        md.body_stmt = e.stmt_id
+        md.template_params = gp_tpl_params
+        let md_id = cu.unit.add_decl(md)
+        let mkey = f"{rid}:operator()"
+        var mlst = cu.template_methods.get(mkey).unwrap_or([])
+        mlst.push(md_id)
+        cu.template_methods.set(mkey, mlst)
+        cu.lambda_infos.set(
+            expr_id,
+            LambdaSemaInfo {
+                rec_id = rid,
+                op_call_fid = -1,
+                fn_ptr_fid = -1,
+                captures = cap_infos,
+                is_generic = true,
+            },
+        )
+        return make_record_sema_type(cu, rid)
+    }
+
+    // 4. Concrete lambda: build `operator()` method + optional captureless fn-ptr trampoline
+    let this_ty = cu.make_ptr(make_record_sema_type(cu, rid))
+    var ptys List[Int] = [this_ty]
+    var pnames List[Text] = ["this"]
+    var mangle_pcodes List[Text] = []
+    pi = 0
+    while pi < len(e.lambda_params) {
+        let pt = resolve_ast_type(cu, e.lambda_params[pi].type_id)
+        ptys.push(pt)
+        pnames.push(e.lambda_params[pi].name)
+        mangle_pcodes.push(cu.mangle_type(pt))
+        pi += 1
+    }
+    let expl_ret = if e.type_id >= 0 { resolve_ast_type(cu, e.type_id) } else { -1 }
+    let op_mangled = abi.mangle_itanium_fn([lname], "operator()", mangle_pcodes, !e.is_unsigned, false)
+    var op_fn = make_empty_sema_func(-1, "operator()", op_mangled)
+    op_fn.scopes = [lname]
+    op_fn.owner_rec_id = rid
+    op_fn.is_method = true
+    op_fn.is_const_method = !e.is_unsigned
+    op_fn.ret_type = if expl_ret >= 0 { expl_ret } else { cu.ty_int }
+    op_fn.param_types = ptys
+    op_fn.param_names = pnames
+    op_fn.has_body = true
+    op_fn.body_stmt = e.stmt_id
+    let op_fid = len(cu.funcs)
+    cu.funcs.push(op_fn)
+    register_method_overload(cu, rid, "operator()", op_fid)
+
+    // Type-check lambda body immediately to deduce return type if unspecified!
+    var lctx = CheckCtx {
+        scopes = [],
+        cur_ret_ty = op_fn.ret_type,
+        cur_rec_id = rid,
+        fn_scopes = ctx.fn_scopes,
+        using_ns = ctx.using_ns,
+        deduced_ret_ty = -1,
+    }
+    ctx_push(lctx)
+    var k2 = 0
+    while k2 < len(pnames) {
+        if !pnames[k2].is_empty() {
+            ctx_define(
+                lctx,
+                pnames[k2],
+                LocalVarInfo {
+                    type_id = ptys[k2],
+                    is_const = false,
+                    has_cval = false,
+                    cval = 0,
+                    used = true,
+                    name = pnames[k2],
+                    file = e.file,
+                    line = e.line,
+                    col = e.col,
+                },
+            )
+        }
+        k2 += 1
+    }
+    check_stmt(cu, lctx, e.stmt_id)
+    ctx_pop(lctx, cu)
+
+    let final_ret = if expl_ret >= 0 {
+        expl_ret
+    } else if lctx.deduced_ret_ty >= 0 {
+        lctx.deduced_ret_ty
+    } else {
+        cu.ty_void
+    }
+    var op_upd = cu.funcs[op_fid]
+    op_upd.ret_type = final_ret
+    cu.funcs[op_fid] = op_upd
+
+    // Captureless lambda -> synthesize free function pointer trampoline!
+    var fp_fid = -1
+    if len(cap_infos) == 0 {
+        var fp_ptys List[Int] = []
+        var fp_pnames List[Text] = []
+        var q = 1
+        while q < len(ptys) {
+            fp_ptys.push(ptys[q])
+            fp_pnames.push(pnames[q])
+            q += 1
+        }
+        let fp_name = f"{lname}__fn"
+        var fp_fn = make_empty_sema_func(-1, fp_name, fp_name)
+        fp_fn.ret_type = final_ret
+        fp_fn.param_types = fp_ptys
+        fp_fn.param_names = fp_pnames
+        fp_fn.has_body = true
+        fp_fn.body_stmt = e.stmt_id
+        fp_fn.is_synthesized = true
+        fp_fid = len(cu.funcs)
+        cu.funcs.push(fp_fn)
+        var lr2 = cu.records[rid]
+        lr2.lambda_fn_ptr_fid = fp_fid
+        cu.records[rid] = lr2
+    }
+
+    cu.lambda_infos.set(
+        expr_id,
+        LambdaSemaInfo {
+            rec_id = rid,
+            op_call_fid = op_fid,
+            fn_ptr_fid = fp_fid,
+            captures = cap_infos,
+            is_generic = false,
+        },
+    )
+    make_record_sema_type(cu, rid)
+}
+
+pure fn ast_type_has_auto(u front.AstUnit, tid Int) Bool {
+    if tid < 0 || tid >= len(u.types) { return false }
+    let t = u.types[tid]
+    if t.kind == front.AstTypeKind.Auto { return true }
+    if t.inner >= 0 { return ast_type_has_auto(u, t.inner) }
+    false
+}
+
+pure fn replace_auto_with_tparam(inout cu CheckedUnit, tid Int, tp_name Text) Int {
+    if tid < 0 || tid >= len(cu.unit.types) { return tid }
+    var t = cu.unit.types[tid]
+    if t.kind == front.AstTypeKind.Auto {
+        t.kind = front.AstTypeKind.TemplateParamRef
+        t.tag_name = tp_name
+        return cu.unit.add_type(t)
+    }
+    if t.inner >= 0 {
+        t.inner = replace_auto_with_tparam(cu, t.inner, tp_name)
+        return cu.unit.add_type(t)
+    }
+    tid
+}
+
+// =========================================================================
+// 6. RTTI Semantic Validation (`typeid`, `dynamic_cast`)
+// =========================================================================
+pub pure fn check_cxx_typeid(inout cu CheckedUnit, inout ctx CheckCtx, expr_id Int) Int {
+    let e = cu.unit.exprs[expr_id]
+    cu.uses_rtti = true
+    let ti_rid = ensure_type_info_record(cu)
+    let ti_ty = make_record_sema_type(cu, ti_rid)
+    var ti_const = cu.type_of(ti_ty)
+    ti_const.is_const = true
+    let ti_const_id = cu.add_type(ti_const)
+    let res_ty = cu.make_ref(ti_const_id, false)
+
+    if e.kind == front.ExprKind.TypeidType {
+        let tgt = cu.strip_ref(resolve_ast_type(cu, e.type_id))
+        cu.expr_rtti_target.set(expr_id, tgt)
+    } else {
+        let op_ty = cu.strip_ref(check_expr(cu, ctx, e.a))
+        let ot = cu.type_of(op_ty)
+        if ot.rec_id >= 0 && ot.rec_id < len(cu.records) && cu.records[ot.rec_id].is_polymorphic {
+            cu.expr_rtti_target.set(expr_id, -2) // dynamic runtime lookup through vtable[-1]!
+        } else {
+            cu.expr_rtti_target.set(expr_id, op_ty)
+        }
+    }
+    res_ty
+}
+
+pub pure fn check_cxx_dynamic_cast(inout cu CheckedUnit, inout ctx CheckCtx, expr_id Int) Int {
+    let e = cu.unit.exprs[expr_id]
+    cu.uses_rtti = true
+    let src_raw = check_expr(cu, ctx, e.a)
+    let dst_ty = resolve_ast_type(cu, e.type_id)
+    let dt = cu.type_of(dst_ty)
+    let st = cu.type_of(cu.strip_ref(src_raw))
+
+    let is_ref_c = dt.kind == SemaTypeKind.Ref || dt.kind == SemaTypeKind.RValueRef
+    let dst_inner = if dt.inner >= 0 { cu.type_of(dt.inner) } else { dt }
+    let src_inner = if !is_ref_c && st.kind == SemaTypeKind.Ptr && st.inner >= 0 {
+        cu.type_of(st.inner)
+    } else {
+        st
+    }
+    let is_void = dst_inner.kind == SemaTypeKind.Void
+    if src_inner.rec_id >= 0 && src_inner.rec_id < len(cu.records) {
+        if !cu.records[src_inner.rec_id].is_polymorphic {
+            cu.diags.error(
+                "E_CXX_DYN_CAST",
+                e.file,
+                e.line,
+                e.col,
+                "source type of `dynamic_cast` is not polymorphic",
+            )
+        }
+    }
+    cu.expr_dyn_cast.set(
+        expr_id,
+        DynCastInfo {
+            src_rec_id = src_inner.rec_id,
+            dst_rec_id = dst_inner.rec_id,
+            is_ref_cast = is_ref_c,
+            is_to_void = is_void,
+        },
+    )
+    dst_ty
+}

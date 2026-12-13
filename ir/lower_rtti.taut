@@ -1,0 +1,444 @@
+// ir/lower_rtti.taut — Itanium C++ ABI Vtables (`_ZTV`), RTTI (`_ZTS`/`_ZTI`), `typeid` & Portable `dynamic_cast`
+
+import std.collections
+import abi
+import front
+import sema
+
+pure fn make_zero_bytes(n Int) Bytes {
+    let sz = if n > 0 { n } else { 8 }
+    var buf = Bytes.with_capacity(sz)
+    var i = 0
+    while i < sz {
+        buf.push(0u8)
+        i += 1
+    }
+    buf
+}
+
+pure fn should_emit_class_rtti(cu sema.CheckedUnit, r sema.SemaRecord) Bool {
+    cu.opts.is_cxx && r.is_complete && !r.is_union && !r.rtti_sym.is_empty()
+        && (r.is_polymorphic || cu.uses_rtti || cu.uses_exceptions)
+}
+
+/// Emits `.rodata` `_ZTS` name strings and `.data` zero-sized buffers for `_ZTI` and `_ZTV`.
+/// Actual pointer entries (including `+16` vtable address points) are populated in `@__anvil_init_globals()`.
+pub pure fn emit_cxx_vtable_and_rtti_globals(inout lc LowerCtx) {
+    if !lc.cu.opts.is_cxx { return }
+    let psz = lc.cu.opts.target.ptr_size
+    let psz_v = if psz == 4 { 4 } else { 8 }
+
+    var rid = 0
+    while rid < len(lc.cu.records) {
+        let r = lc.cu.records[rid]
+        if should_emit_class_rtti(lc.cu, r) {
+            var name_str = r.vtable_plan.rtti_name_str
+            if name_str.is_empty() {
+                var qp = r.scopes
+                qp.push(r.name)
+                name_str = abi.mangle_record_type(qp)
+            }
+            var raw = name_str.to_bytes()
+            raw.push(0u8)
+            lc.mod.globals.push(IrGlobal {
+                    name = r.rtti_name_sym,
+                    kind = GLOBAL_RODATA,
+                    size = raw.len(),
+                    align = 1,
+                    data = raw,
+                    is_local = false,
+                    is_weak = false,
+                    is_hidden = false,
+                    is_common = false,
+                    section_name = "",
+                    relocs = [],
+            })
+
+            let nb = if len(r.bases) <= 64 { len(r.bases) } else { 64 }
+            let ti_sz = abi.itanium_rtti_bytes(nb, psz_v)
+            lc.mod.globals.push(IrGlobal {
+                    name = r.rtti_sym,
+                    kind = GLOBAL_DATA,
+                    size = ti_sz,
+                    align = psz_v,
+                    data = make_zero_bytes(ti_sz),
+                    is_local = false,
+                    is_weak = false,
+                    is_hidden = false,
+                    is_common = false,
+                    section_name = "",
+                    relocs = [],
+            })
+        }
+
+        if r.is_polymorphic && r.vtable_plan.total_words > 0 && !r.vtable_sym.is_empty() {
+            let vt_sz = r.vtable_plan.total_words * psz_v
+            lc.mod.globals.push(IrGlobal {
+                    name = r.vtable_sym,
+                    kind = GLOBAL_DATA,
+                    size = vt_sz,
+                    align = psz_v,
+                    data = make_zero_bytes(vt_sz),
+                    is_local = false,
+                    is_weak = false,
+                    is_hidden = false,
+                    is_common = false,
+                    section_name = "",
+                    relocs = [],
+            })
+        }
+        rid += 1
+    }
+
+    if lc.cu.uses_rtti {
+        emit_portable_dyn_cast_helper(lc)
+    }
+}
+
+/// Generates portable `@__anvil_dyn_cast_lookup(most_derived, dyn_ti, dst_ti) -> ptr`
+/// supporting single inheritance, multi-level inheritance, multiple inheritance downcasts & cross-casts
+/// with ZERO external ABI library dependency (works identically on macOS, Linux & Windows!).
+pure fn emit_portable_dyn_cast_helper(inout lc LowerCtx) {
+    var f = IrFunc.new_def("__anvil_dyn_cast_lookup", [IrTy.Ptr, IrTy.Ptr, IrTy.Ptr], [IrTy.Ptr])
+    f.is_local = true
+    var p0 = make_ir_inst(0, IrOp.Param, IrTy.I64); p0.int_val = 0
+    var p1 = make_ir_inst(0, IrOp.Param, IrTy.I64); p1.int_val = 1
+    var p2 = make_ir_inst(0, IrOp.Param, IrTy.I64); p2.int_val = 2
+    let md_ptr = f.emit_in(0, p0)
+    let dyn_ti = f.emit_in(0, p1)
+    let dst_ti = f.emit_in(0, p2)
+
+    var cur_bb = 0
+    var src_rid = 0
+    while src_rid < len(lc.cu.records) {
+        let srec = lc.cu.records[src_rid]
+        if srec.is_polymorphic && !srec.rtti_sym.is_empty() {
+            var sa = make_ir_inst(0, IrOp.SymAddr, IrTy.I64)
+            sa.sym_name = srec.rtti_sym
+            let s_ti = f.emit_in(cur_bb, sa)
+            var eq = make_ir_inst(0, IrOp.CmpEq, IrTy.I64)
+            eq.a0 = dyn_ti; eq.a1 = s_ti
+            let is_src = f.emit_in(cur_bb, eq)
+
+            let match_src_bb = f.add_block()
+            let next_src_bb = f.add_block()
+            var br = make_ir_inst(0, IrOp.Branch, IrTy.Void)
+            br.a0 = is_src; br.a1 = match_src_bb; br.aux = next_src_bb
+            discard f.emit_in(cur_bb, br)
+
+            var inner_bb = match_src_bb
+            var dst_rid = 0
+            while dst_rid < len(lc.cu.records) {
+                let drec = lc.cu.records[dst_rid]
+                if drec.is_polymorphic && !drec.rtti_sym.is_empty() {
+                    let (ok, boff) = sema.is_derived_from(lc.cu, src_rid, dst_rid)
+                    if ok {
+                        var da = make_ir_inst(0, IrOp.SymAddr, IrTy.I64)
+                        da.sym_name = drec.rtti_sym
+                        let d_ti = f.emit_in(inner_bb, da)
+                        var deq = make_ir_inst(0, IrOp.CmpEq, IrTy.I64)
+                        deq.a0 = dst_ti; deq.a1 = d_ti
+                        let is_dst = f.emit_in(inner_bb, deq)
+                        let hit_bb = f.add_block()
+                        let miss_bb = f.add_block()
+                        var dbr = make_ir_inst(0, IrOp.Branch, IrTy.Void)
+                        dbr.a0 = is_dst; dbr.a1 = hit_bb; dbr.aux = miss_bb
+                        discard f.emit_in(inner_bb, dbr)
+
+                        let res_ptr = if boff != 0 {
+                            var pa = make_ir_inst(0, IrOp.PtrAddImm, IrTy.I64)
+                            pa.a0 = md_ptr; pa.int_val = boff
+                            f.emit_in(hit_bb, pa)
+                        } else {
+                            md_ptr
+                        }
+                        var ret_ok = make_ir_inst(0, IrOp.Ret, IrTy.Void)
+                        ret_ok.args = [res_ptr]
+                        discard f.emit_in(hit_bb, ret_ok)
+                        inner_bb = miss_bb
+                    }
+                }
+                dst_rid += 1
+            }
+            var z0 = make_ir_inst(0, IrOp.ConstInt, IrTy.I64); z0.int_val = 0
+            let zv0 = f.emit_in(inner_bb, z0)
+            var ret_fail = make_ir_inst(0, IrOp.Ret, IrTy.Void)
+            ret_fail.args = [zv0]
+            discard f.emit_in(inner_bb, ret_fail)
+
+            cur_bb = next_src_bb
+        }
+        src_rid += 1
+    }
+
+    var z = make_ir_inst(0, IrOp.ConstInt, IrTy.I64); z.int_val = 0
+    let zv = f.emit_in(cur_bb, z)
+    var ret_end = make_ir_inst(0, IrOp.Ret, IrTy.Void)
+    ret_end.args = [zv]
+    discard f.emit_in(cur_bb, ret_end)
+    lc.mod.funcs.push(f)
+}
+
+pure fn init_fn_store_word(inout f IrFunc, base_ptr Int, word_idx Int, val Int, psz Int) {
+    let dst = if word_idx == 0 {
+        base_ptr
+    } else {
+        var pa = make_ir_inst(0, IrOp.PtrAddImm, IrTy.I64)
+        pa.a0 = base_ptr; pa.int_val = word_idx * psz
+        f.emit_in(0, pa)
+    }
+    var st = make_ir_inst(0, IrOp.Store, IrTy.Void)
+    st.a0 = dst; st.a1 = val; st.aux = psz
+    discard f.emit_in(0, st)
+}
+
+/// Emits runtime initialization instructions into `@__anvil_init_globals()` for all Itanium `_ZTI` & `_ZTV` tables!
+pub pure fn emit_cxx_vtable_rtti_init_into(inout lc LowerCtx, inout f IrFunc) Bool {
+    if !lc.cu.opts.is_cxx { return false }
+    let psz = lc.cu.opts.target.ptr_size
+    let use_unix_abi_rtti = !lc.cu.opts.target.is_windows && (lc.cu.uses_exceptions || lc.mod.uses_cxx_eh)
+    var any = false
+
+    var rid = 0
+    while rid < len(lc.cu.records) {
+        let r = lc.cu.records[rid]
+        if should_emit_class_rtti(lc.cu, r) {
+            any = true
+            var ti_sa = make_ir_inst(0, IrOp.SymAddr, IrTy.I64)
+            ti_sa.sym_name = r.rtti_sym
+            let ti_addr = f.emit_in(0, ti_sa)
+
+            let vptr_val = if use_unix_abi_rtti {
+                lc.mod.uses_rtti_abi = true
+                let abi_vt = if len(r.bases) == 0 {
+                    "_ZTVN10__cxxabiv117__class_type_infoE"
+                } else if len(r.bases) == 1 {
+                    "_ZTVN10__cxxabiv120__si_class_type_infoE"
+                } else {
+                    "_ZTVN10__cxxabiv121__vmi_class_type_infoE"
+                }
+                ensure_ext_data_sym(lc, abi_vt)
+                var le = make_ir_inst(0, IrOp.LoadExternSym, IrTy.I64)
+                le.sym_name = abi_vt
+                let raw_vt = f.emit_in(0, le)
+                var pa = make_ir_inst(0, IrOp.PtrAddImm, IrTy.I64)
+                pa.a0 = raw_vt; pa.int_val = 2 * psz
+                f.emit_in(0, pa)
+            } else {
+                var cid = make_ir_inst(0, IrOp.ConstInt, IrTy.I64)
+                cid.int_val = r.rtti_id
+                f.emit_in(0, cid)
+            }
+            init_fn_store_word(f, ti_addr, 0, vptr_val, psz)
+
+            var ts_sa = make_ir_inst(0, IrOp.SymAddr, IrTy.I64)
+            ts_sa.sym_name = r.rtti_name_sym
+            let ts_addr = f.emit_in(0, ts_sa)
+            init_fn_store_word(f, ti_addr, 1, ts_addr, psz)
+
+            if len(r.bases) == 1 {
+                let brid = r.bases[0].base_rec_id
+                if brid >= 0 && brid < len(lc.cu.records) && !lc.cu.records[brid].rtti_sym.is_empty() {
+                    var bsa = make_ir_inst(0, IrOp.SymAddr, IrTy.I64)
+                    bsa.sym_name = lc.cu.records[brid].rtti_sym
+                    let b_ti = f.emit_in(0, bsa)
+                    init_fn_store_word(f, ti_addr, 2, b_ti, psz)
+                }
+            } else if len(r.bases) >= 2 {
+                var fc = make_ir_inst(0, IrOp.ConstInt, IrTy.I64)
+                fc.int_val = len(r.bases) << 32
+                let fcv = f.emit_in(0, fc)
+                init_fn_store_word(f, ti_addr, 2, fcv, psz)
+                var bi = 0
+                while bi < len(r.bases) {
+                    let b = r.bases[bi]
+                    let brid = b.base_rec_id
+                    if brid >= 0 && brid < len(lc.cu.records) && !lc.cu.records[brid].rtti_sym.is_empty() {
+                        var bsa = make_ir_inst(0, IrOp.SymAddr, IrTy.I64)
+                        bsa.sym_name = lc.cu.records[brid].rtti_sym
+                        let b_ti = f.emit_in(0, bsa)
+                        init_fn_store_word(f, ti_addr, 3 + bi * 2, b_ti, psz)
+                    }
+                    let boff_clamped = if b.byte_offset >= 0 && b.byte_offset <= 1048576 { b.byte_offset } else { 0 }
+                    let is_pub = if b.access == 0 { 1 } else { 0 }
+                    var of = make_ir_inst(0, IrOp.ConstInt, IrTy.I64)
+                    of.int_val = abi.vmi_base_offset_flags(boff_clamped, is_pub)
+                    let ofv = f.emit_in(0, of)
+                    init_fn_store_word(f, ti_addr, 4 + bi * 2, ofv, psz)
+                    bi += 1
+                }
+            }
+        }
+
+        if r.is_polymorphic && r.vtable_plan.total_words > 0 && !r.vtable_sym.is_empty() {
+            any = true
+            var vt_sa = make_ir_inst(0, IrOp.SymAddr, IrTy.I64)
+            vt_sa.sym_name = r.vtable_sym
+            let vt_addr = f.emit_in(0, vt_sa)
+
+            var ti_sa = make_ir_inst(0, IrOp.SymAddr, IrTy.I64)
+            ti_sa.sym_name = r.rtti_sym
+            let ti_addr = f.emit_in(0, ti_sa)
+
+            var z0 = make_ir_inst(0, IrOp.ConstInt, IrTy.I64); z0.int_val = 0
+            let zero_v = f.emit_in(0, z0)
+
+            init_fn_store_word(f, vt_addr, 0, zero_v, psz)
+            init_fn_store_word(f, vt_addr, 1, ti_addr, psz)
+            var si = 0
+            while si < len(r.vtable_plan.primary_slots) {
+                let sl = r.vtable_plan.primary_slots[si]
+                if !sl.is_pure && !sl.mangled_name.is_empty() && sl.mangled_name != "__cxa_pure_virtual" {
+                    var fsa = make_ir_inst(0, IrOp.SymAddr, IrTy.I64)
+                    fsa.sym_name = sl.mangled_name
+                    let fn_v = f.emit_in(0, fsa)
+                    init_fn_store_word(f, vt_addr, 2 + si, fn_v, psz)
+                } else {
+                    init_fn_store_word(f, vt_addr, 2 + si, zero_v, psz)
+                }
+                si += 1
+            }
+
+            var svi = 0
+            while svi < len(r.vtable_plan.secondary_tables) {
+                let sv = r.vtable_plan.secondary_tables[svi]
+                let w0 = sv.vtable_word_off
+                var neg_off = make_ir_inst(0, IrOp.ConstInt, IrTy.I64)
+                neg_off.int_val = 0 - sv.base_offset
+                let nov = f.emit_in(0, neg_off)
+                init_fn_store_word(f, vt_addr, w0, nov, psz)
+                init_fn_store_word(f, vt_addr, w0 + 1, ti_addr, psz)
+                var ssi = 0
+                while ssi < len(sv.slots) {
+                    let sl = sv.slots[ssi]
+                    if !sl.is_pure && !sl.mangled_name.is_empty() && sl.mangled_name != "__cxa_pure_virtual" {
+                        var fsa = make_ir_inst(0, IrOp.SymAddr, IrTy.I64)
+                        fsa.sym_name = sl.mangled_name
+                        let fn_v = f.emit_in(0, fsa)
+                        init_fn_store_word(f, vt_addr, w0 + 2 + ssi, fn_v, psz)
+                    } else {
+                        init_fn_store_word(f, vt_addr, w0 + 2 + ssi, zero_v, psz)
+                    }
+                    ssi += 1
+                }
+                svi += 1
+            }
+        }
+        rid += 1
+    }
+
+    any
+}
+
+/// Emits a static `type_info` descriptor for a primitive/non-class type (for portable `typeid(int)`).
+pure fn ensure_prim_type_info_global(inout lc LowerCtx, ty_id Int) Text {
+    let code = lc.cu.mangle_type(lc.cu.strip_ref(ty_id))
+    let ti_sym = f"__anvil_ti_prim_{code}"
+    var i = 0
+    while i < len(lc.mod.globals) {
+        if lc.mod.globals[i].name == ti_sym { return ti_sym }
+        i += 1
+    }
+    let name_sym = lc_intern_str(lc, code)
+    let psz = lc.cu.opts.target.ptr_size
+    lc.mod.globals.push(IrGlobal {
+            name = ti_sym,
+            kind = GLOBAL_DATA,
+            size = psz * 2,
+            align = psz,
+            data = make_zero_bytes(psz * 2),
+            is_local = true,
+            is_weak = false,
+            is_hidden = false,
+            is_common = false,
+            section_name = "",
+            relocs = [IrGlobalReloc { byte_off = psz, sym_name = name_sym, addend = 0 }],
+    })
+    ti_sym
+}
+
+pub pure fn lower_cxx_typeid(inout lc LowerCtx, expr_id Int) (Int, Int) {
+    let e = lc.cu.unit.exprs[expr_id]
+    let res_ty = lc.cu.expr_types[expr_id]
+    let tgt = lc.cu.expr_rtti_target.get(expr_id).unwrap_or(lc.cu.ty_int)
+    let psz = lc.cu.opts.target.ptr_size
+
+    if tgt == -2 {
+        let obj_addr = lower_lval_addr(lc, e.a)
+        var ldv = make_ir_inst(0, IrOp.Load, IrTy.I64); ldv.a0 = obj_addr; ldv.aux = psz
+        let vptr = lc_emit(lc, ldv)
+        var ldti = make_ir_inst(0, IrOp.Load, IrTy.I64)
+        ldti.a0 = lc_ptr_add_imm(lc, vptr, 0 - psz); ldti.aux = psz
+        return (lc_emit(lc, ldti), res_ty)
+    }
+
+    let t = lc.cu.type_of(lc.cu.strip_ref(tgt))
+    if t.rec_id >= 0 && t.rec_id < len(lc.cu.records) && !lc.cu.records[t.rec_id].rtti_sym.is_empty() {
+        let rsym = lc.cu.records[t.rec_id].rtti_sym
+        return (lc_sym_addr(lc, rsym), res_ty)
+    }
+    let p_sym = ensure_prim_type_info_global(lc, tgt)
+    (lc_sym_addr(lc, p_sym), res_ty)
+}
+
+pub pure fn lower_cxx_dynamic_cast(inout lc LowerCtx, expr_id Int) (Int, Int) {
+    let e = lc.cu.unit.exprs[expr_id]
+    let dst_ty = lc.cu.expr_types[expr_id]
+    let psz = lc.cu.opts.target.ptr_size
+
+    match lc.cu.expr_dyn_cast.get(expr_id) {
+        Some(dc) => {
+            let src_ptr = if dc.is_ref_cast {
+                lower_lval_addr(lc, e.a)
+            } else {
+                let (pv, _) = lower_expr(lc, e.a)
+                pv
+            }
+            let res_slot = lc_alloca(lc, 8, 8)
+            var st0 = make_ir_inst(0, IrOp.Store, IrTy.Void)
+            st0.a0 = res_slot; st0.a1 = lc_const_i64(lc, 0); st0.aux = 8
+            discard lc_emit(lc, st0)
+
+            var ne = make_ir_inst(0, IrOp.CmpNe, IrTy.I64); ne.a0 = src_ptr; ne.a1 = lc_const_i64(lc, 0)
+            let cast_bb = lc.cur_f.add_block()
+            let done_bb = lc.cur_f.add_block()
+            lc_br(lc, lc_emit(lc, ne), cast_bb, done_bb)
+
+            lc.cur_bb = cast_bb
+            var ldv = make_ir_inst(0, IrOp.Load, IrTy.I64); ldv.a0 = src_ptr; ldv.aux = psz
+            let vptr = lc_emit(lc, ldv)
+            var ldoff = make_ir_inst(0, IrOp.Load, IrTy.I64)
+            ldoff.a0 = lc_ptr_add_imm(lc, vptr, 0 - 2 * psz); ldoff.aux = psz; ldoff.int_val = 1
+            let ott = lc_emit(lc, ldoff)
+            var pa = make_ir_inst(0, IrOp.PtrAdd, IrTy.I64); pa.a0 = src_ptr; pa.a1 = ott
+            let most_derived = lc_emit(lc, pa)
+
+            let final_ptr = if dc.is_to_void {
+                most_derived
+            } else if dc.dst_rec_id >= 0 && dc.dst_rec_id < len(lc.cu.records) {
+                var ldti = make_ir_inst(0, IrOp.Load, IrTy.I64)
+                ldti.a0 = lc_ptr_add_imm(lc, vptr, 0 - psz); ldti.aux = psz
+                let dyn_ti = lc_emit(lc, ldti)
+                let drsym = lc.cu.records[dc.dst_rec_id].rtti_sym
+                let dst_ti = lc_sym_addr(lc, drsym)
+                var call = make_ir_inst(0, IrOp.Call, IrTy.I64)
+                call.sym_name = "__anvil_dyn_cast_lookup"
+                call.args = [most_derived, dyn_ti, dst_ti]
+                call.arg_tys = [IrTy.Ptr, IrTy.Ptr, IrTy.Ptr]
+                call.ret_tys = [IrTy.Ptr]
+                lc_emit(lc, call)
+            } else {
+                lc_const_i64(lc, 0)
+            }
+            var st1 = make_ir_inst(0, IrOp.Store, IrTy.Void)
+            st1.a0 = res_slot; st1.a1 = final_ptr; st1.aux = 8
+            discard lc_emit(lc, st1)
+            lc_jmp(lc, done_bb)
+
+            lc.cur_bb = done_bb
+            var ldr = make_ir_inst(0, IrOp.Load, IrTy.I64); ldr.a0 = res_slot; ldr.aux = 8
+            (lc_emit(lc, ldr), dst_ty)
+        }
+        None => lower_expr(lc, e.a)
+    }
+}

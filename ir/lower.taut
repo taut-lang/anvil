@@ -70,9 +70,14 @@ record LowerCtx {
     label_tag_vals     List[Int]
     label_tag_bbs      List[Int]
     break_stack        List[Int]
+    break_scope_depths List[Int]
     cont_stack         List[Int]
+    cont_scope_depths  List[Int]
     switch_stack       List[SwitchCtx]
     stmt_case_bbs      collections.Map[Int, Int] // Stmt ID of Case/Default -> pre-allocated BB
+    raii_scopes        List[List[RaiiEntry]]
+    eh_frames          List[EhTryFrame]
+    in_catch_depth     Int
 }
 
 pure fn scalar_ir_ty(cu sema.CheckedUnit, ty_id Int) IrTy {
@@ -81,7 +86,8 @@ pure fn scalar_ir_ty(cu sema.CheckedUnit, ty_id Int) IrTy {
         sema.SemaTypeKind.Void => IrTy.Void
         sema.SemaTypeKind.Float => IrTy.F32
         sema.SemaTypeKind.Double | sema.SemaTypeKind.LDouble => IrTy.F64
-        sema.SemaTypeKind.Ptr | sema.SemaTypeKind.Array | sema.SemaTypeKind.NullPtr => IrTy.Ptr
+        sema.SemaTypeKind.Ptr | sema.SemaTypeKind.Array | sema.SemaTypeKind.NullPtr
+            | sema.SemaTypeKind.Ref | sema.SemaTypeKind.RValueRef => IrTy.Ptr
         sema.SemaTypeKind.Int | sema.SemaTypeKind.UInt => IrTy.I32
         sema.SemaTypeKind.Long | sema.SemaTypeKind.ULong => {
             if t.size == 4 { IrTy.I32 } else { IrTy.I64 }
@@ -335,12 +341,23 @@ pure fn lc_global_addr(inout lc LowerCtx, sym Text) Int {
 pure fn lc_push_scope(inout lc LowerCtx) {
     lc.local_scopes.push(collections.Map[Text, LocalSlot].new())
     lc.vla_scopes.push([])
+    lc.raii_scopes.push([])
 }
 
 pure fn lc_pop_scope(inout lc LowerCtx) {
+    if len(lc.raii_scopes) > 0 {
+        if !lc.cur_f.block_terminated(lc.cur_bb) {
+            emit_raii_dtors_down_to(lc, len(lc.raii_scopes) - 1)
+        }
+        discard lc.raii_scopes.pop()
+    }
     if len(lc.vla_scopes) > 0 {
         match lc.vla_scopes.pop() {
-            Some(slots) => emit_free_slot_list(lc, slots)
+            Some(slots) => {
+                if !lc.cur_f.block_terminated(lc.cur_bb) {
+                    emit_free_slot_list(lc, slots)
+                }
+            }
             None => {}
         }
     }
@@ -496,7 +513,7 @@ pure fn lower_stmt(inout lc LowerCtx, stmt_id Int) {
     if stmt_id < 0 || stmt_id >= len(lc.cu.unit.stmts) { return }
     let s = lc.cu.unit.stmts[stmt_id]
     match s.kind {
-        front.StmtKind.Empty | front.StmtKind.StaticAssert => {}
+        front.StmtKind.Empty | front.StmtKind.StaticAssert | front.StmtKind.UsingDir => {}
         front.StmtKind.Expr => {
             discard lower_expr(lc, s.expr_a)
         }
@@ -613,8 +630,59 @@ pure fn lower_stmt(inout lc LowerCtx, stmt_id Int) {
                             sym_name = "",
                         },
                     )
-                    if d.init_expr >= 0 {
-                        lower_local_init(lc, slot, vty, d.init_expr)
+                    let var_ctor = lc.cu.stmt_var_ctor.get(f"{stmt_id}:{di}").unwrap_or(-1)
+                    if lc.cu.is_ref(vty) && d.init_expr >= 0 {
+                        // Reference binding `T& r = x;` / `const Base& b = d;` / `int&& rr = 5;`
+                        let inner_ty = lc.cu.strip_ref(vty)
+                        let inner_t = lc.cu.type_of(inner_ty)
+                        let arg_raw_ty = lc.cu.strip_ref(lc.cu.expr_types[d.init_expr])
+                        let arg_t = lc.cu.type_of(arg_raw_ty)
+                        var r_addr = if sema.is_xvalue_expr(lc.cu, d.init_expr) {
+                            let (av, _) = lower_expr(lc, d.init_expr)
+                            av
+                        } else if sema.is_lvalue_expr(lc.cu, d.init_expr) {
+                            lower_lval_addr(lc, d.init_expr)
+                        } else if lc.cu.is_aggregate(arg_raw_ty) {
+                            let (av, _) = lower_expr(lc, d.init_expr)
+                            av
+                        } else {
+                            let (av, aty) = lower_expr(lc, d.init_expr)
+                            let tsz = if inner_t.size > 0 { inner_t.size } else { 8 }
+                            let tal = if inner_t.align > 0 { inner_t.align } else { 8 }
+                            let tmp = lc_alloca(lc, tsz, tal)
+                            lc_store_ty(lc, tmp, av, aty, inner_ty)
+                            tmp
+                        }
+                        if inner_t.rec_id >= 0 && arg_t.rec_id >= 0 && inner_t.rec_id != arg_t.rec_id {
+                            let (ok, boff) = sema.is_derived_from(lc.cu, arg_t.rec_id, inner_t.rec_id)
+                            if ok && boff != 0 {
+                                r_addr = lc_ptr_add_imm(lc, r_addr, boff)
+                            }
+                        }
+                        var sr = make_ir_inst(0, IrOp.Store, IrTy.Void)
+                        sr.a0 = slot; sr.a1 = r_addr; sr.aux = lc.cu.opts.target.ptr_size
+                        discard lc_emit(lc, sr)
+                    } else if var_ctor >= 0 {
+                        var cargs List[Int] = []
+                        if d.init_expr >= 0 {
+                            let ie = lc.cu.unit.exprs[d.init_expr]
+                            if ie.kind == front.ExprKind.InitList {
+                                var k = 0
+                                while k < len(ie.init_elems) {
+                                    cargs.push(ie.init_elems[k].value)
+                                    k += 1
+                                }
+                            } else {
+                                cargs.push(d.init_expr)
+                            }
+                        }
+                        lower_call_ctor(lc, slot, var_ctor, cargs)
+                        register_local_raii(lc, slot, vty)
+                    } else {
+                        if d.init_expr >= 0 {
+                            lower_local_init(lc, slot, vty, d.init_expr)
+                        }
+                        register_local_raii(lc, slot, vty)
                     }
                 }
                 di += 1
@@ -650,12 +718,16 @@ pure fn lower_stmt(inout lc LowerCtx, stmt_id Int) {
             lc_br(lc, lower_to_bool_i64(lc, cv, ct), body_bb, end_bb)
 
             lc.break_stack.push(end_bb)
+            lc.break_scope_depths.push(len(lc.raii_scopes))
             lc.cont_stack.push(cond_bb)
+            lc.cont_scope_depths.push(len(lc.raii_scopes))
             lc.cur_bb = body_bb
             lower_stmt(lc, s.stmt_a)
             lc_jmp(lc, cond_bb)
             discard lc.break_stack.pop()
+            discard lc.break_scope_depths.pop()
             discard lc.cont_stack.pop()
+            discard lc.cont_scope_depths.pop()
 
             lc.cur_bb = end_bb
         }
@@ -666,12 +738,16 @@ pure fn lower_stmt(inout lc LowerCtx, stmt_id Int) {
             lc_jmp(lc, body_bb)
 
             lc.break_stack.push(end_bb)
+            lc.break_scope_depths.push(len(lc.raii_scopes))
             lc.cont_stack.push(cond_bb)
+            lc.cont_scope_depths.push(len(lc.raii_scopes))
             lc.cur_bb = body_bb
             lower_stmt(lc, s.stmt_a)
             lc_jmp(lc, cond_bb)
             discard lc.break_stack.pop()
+            discard lc.break_scope_depths.pop()
             discard lc.cont_stack.pop()
+            discard lc.cont_scope_depths.pop()
 
             lc.cur_bb = cond_bb
             let (cv, ct) = lower_expr(lc, s.expr_a)
@@ -699,12 +775,16 @@ pure fn lower_stmt(inout lc LowerCtx, stmt_id Int) {
             }
 
             lc.break_stack.push(end_bb)
+            lc.break_scope_depths.push(len(lc.raii_scopes))
             lc.cont_stack.push(step_bb)
+            lc.cont_scope_depths.push(len(lc.raii_scopes))
             lc.cur_bb = body_bb
             lower_stmt(lc, s.stmt_b)
             lc_jmp(lc, step_bb)
             discard lc.break_stack.pop()
+            discard lc.break_scope_depths.pop()
             discard lc.cont_stack.pop()
+            discard lc.cont_scope_depths.pop()
 
             lc.cur_bb = step_bb
             if s.expr_c >= 0 { discard lower_expr(lc, s.expr_c) }
@@ -734,6 +814,7 @@ pure fn lower_stmt(inout lc LowerCtx, stmt_id Int) {
             discard lc_emit(lc, sw_ins)
 
             lc.break_stack.push(end_bb)
+            lc.break_scope_depths.push(len(lc.raii_scopes))
             lc.switch_stack.push(sw)
             let dead_start = lc.cur_f.add_block()
             lc.cur_bb = dead_start
@@ -741,6 +822,7 @@ pure fn lower_stmt(inout lc LowerCtx, stmt_id Int) {
             lc_jmp(lc, end_bb)
             discard lc.switch_stack.pop()
             discard lc.break_stack.pop()
+            discard lc.break_scope_depths.pop()
 
             lc.cur_bb = end_bb
         }
@@ -756,12 +838,18 @@ pure fn lower_stmt(inout lc LowerCtx, stmt_id Int) {
         }
         front.StmtKind.Break => {
             if len(lc.break_stack) > 0 {
+                if len(lc.break_scope_depths) > 0 {
+                    emit_raii_dtors_down_to(lc, lc.break_scope_depths[len(lc.break_scope_depths) - 1])
+                }
                 lc_jmp(lc, lc.break_stack[len(lc.break_stack) - 1])
                 lc.cur_bb = lc.cur_f.add_block()
             }
         }
         front.StmtKind.Continue => {
             if len(lc.cont_stack) > 0 {
+                if len(lc.cont_scope_depths) > 0 {
+                    emit_raii_dtors_down_to(lc, lc.cont_scope_depths[len(lc.cont_scope_depths) - 1])
+                }
                 lc_jmp(lc, lc.cont_stack[len(lc.cont_stack) - 1])
                 lc.cur_bb = lc.cur_f.add_block()
             }
@@ -808,10 +896,17 @@ pure fn lower_stmt(inout lc LowerCtx, stmt_id Int) {
             lower_return_stmt(lc, s.expr_a)
             lc.cur_bb = lc.cur_f.add_block()
         }
-        front.StmtKind.TryCatch => {
-            // M0 C++ smoke foundation: execute try block directly
-            lower_stmt(lc, s.stmt_a)
+        front.StmtKind.TryCatch => lower_cxx_try_catch(lc, stmt_id)
+        front.StmtKind.IfConstexpr => {
+            let taken = lc.cu.if_constexpr_taken.get(stmt_id).unwrap_or(0)
+            if taken != 0 {
+                lower_stmt(lc, s.stmt_a)
+            } else if s.stmt_b >= 0 {
+                lower_stmt(lc, s.stmt_b)
+            }
         }
+        front.StmtKind.RangeFor => lower_cxx_range_for(lc, stmt_id)
+        front.StmtKind.StructBind => lower_cxx_struct_bind(lc, stmt_id)
     }
 }
 
@@ -821,55 +916,64 @@ pure fn lower_return_stmt(inout lc LowerCtx, expr_id Int) {
 
     var rvals List[Int] = []
     if expr_id >= 0 {
-        let (v, vt) = lower_expr(lc, expr_id)
-        if abi.has_sret {
-            // Copy returned struct into caller-supplied `*sret`
-            var mc = make_ir_inst(0, IrOp.Memcpy, IrTy.Void)
-            mc.a0 = lc.cur_sret_val
-            mc.a1 = v
-            mc.int_val = lc.cu.type_of(lc.cur_ret_ty).size
-            discard lc_emit(lc, mc)
-        } else if abi.ret_abi.class == layout.AbiClass.DirectInt {
-            if lc.cu.is_aggregate(lc.cur_ret_ty) {
-                let sz = lc.cu.type_of(lc.cur_ret_ty).size
-                let lw = if sz == 1 || sz == 2 || sz == 4 || sz == 8 { sz } else { 8 }
-                var ld = make_ir_inst(0, IrOp.Load, IrTy.I64)
-                ld.a0 = v
-                ld.aux = lw
-                ld.int_val = 0
-                rvals.push(lc_emit(lc, ld))
+        if lc.cu.is_ref(lc.cur_ret_ty) {
+            let ref_addr = if sema.is_lvalue_expr(lc.cu, expr_id) {
+                lower_lval_addr(lc, expr_id)
             } else {
-                rvals.push(lower_coerce(lc, v, vt, lc.cur_ret_ty))
+                let (v, _) = lower_expr(lc, expr_id)
+                v
             }
-        } else if abi.ret_abi.class == layout.AbiClass.DirectPairInt {
-            var ld0 = make_ir_inst(0, IrOp.Load, IrTy.I64)
-            ld0.a0 = v
-            ld0.aux = 8
-            rvals.push(lc_emit(lc, ld0))
-            let p1 = lc_ptr_add_imm(lc, v, 8)
-            var ld1 = make_ir_inst(0, IrOp.Load, IrTy.I64)
-            ld1.a0 = p1
-            ld1.aux = 8
-            rvals.push(lc_emit(lc, ld1))
-        } else if abi.ret_abi.class == layout.AbiClass.DirectFp {
-            let cf = lower_coerce(lc, v, vt, lc.cur_ret_ty)
-            if abi.ret_abi.lane_bytes == 4 {
-                var tr = make_ir_inst(0, IrOp.Ftrunc, IrTy.F32)
-                tr.a0 = cf
-                rvals.push(lc_emit(lc, tr))
-            } else {
-                rvals.push(cf)
-            }
-        } else if abi.ret_abi.class == layout.AbiClass.DirectHfa {
-            let lb = abi.ret_abi.lane_bytes
-            var k = 0
-            while k < abi.ret_abi.reg_slots {
-                let pk = lc_ptr_add_imm(lc, v, k * lb)
-                var ld = make_ir_inst(0, IrOp.Load, if lb == 4 { IrTy.F32 } else { IrTy.F64 })
-                ld.a0 = pk
-                ld.aux = lb
-                rvals.push(lc_emit(lc, ld))
-                k += 1
+            rvals.push(ref_addr)
+        } else {
+            let (v, vt) = lower_expr(lc, expr_id)
+            if abi.has_sret {
+                var mc = make_ir_inst(0, IrOp.Memcpy, IrTy.Void)
+                mc.a0 = lc.cur_sret_val
+                mc.a1 = v
+                mc.int_val = lc.cu.type_of(lc.cur_ret_ty).size
+                discard lc_emit(lc, mc)
+            } else if abi.ret_abi.class == layout.AbiClass.DirectInt {
+                if lc.cu.is_aggregate(lc.cur_ret_ty) {
+                    let sz = lc.cu.type_of(lc.cur_ret_ty).size
+                    let lw = if sz == 1 || sz == 2 || sz == 4 || sz == 8 { sz } else { 8 }
+                    var ld = make_ir_inst(0, IrOp.Load, IrTy.I64)
+                    ld.a0 = v
+                    ld.aux = lw
+                    ld.int_val = 0
+                    rvals.push(lc_emit(lc, ld))
+                } else {
+                    rvals.push(lower_coerce(lc, v, vt, lc.cur_ret_ty))
+                }
+            } else if abi.ret_abi.class == layout.AbiClass.DirectPairInt {
+                var ld0 = make_ir_inst(0, IrOp.Load, IrTy.I64)
+                ld0.a0 = v
+                ld0.aux = 8
+                rvals.push(lc_emit(lc, ld0))
+                let p1 = lc_ptr_add_imm(lc, v, 8)
+                var ld1 = make_ir_inst(0, IrOp.Load, IrTy.I64)
+                ld1.a0 = p1
+                ld1.aux = 8
+                rvals.push(lc_emit(lc, ld1))
+            } else if abi.ret_abi.class == layout.AbiClass.DirectFp {
+                let cf = lower_coerce(lc, v, vt, lc.cur_ret_ty)
+                if abi.ret_abi.lane_bytes == 4 {
+                    var tr = make_ir_inst(0, IrOp.Ftrunc, IrTy.F32)
+                    tr.a0 = cf
+                    rvals.push(lc_emit(lc, tr))
+                } else {
+                    rvals.push(cf)
+                }
+            } else if abi.ret_abi.class == layout.AbiClass.DirectHfa {
+                let lb = abi.ret_abi.lane_bytes
+                var k = 0
+                while k < abi.ret_abi.reg_slots {
+                    let pk = lc_ptr_add_imm(lc, v, k * lb)
+                    var ld = make_ir_inst(0, IrOp.Load, if lb == 4 { IrTy.F32 } else { IrTy.F64 })
+                    ld.a0 = pk
+                    ld.aux = lb
+                    rvals.push(lc_emit(lc, ld))
+                    k += 1
+                }
             }
         }
     } else if len(abi.ret_tys) > 0 {
@@ -881,6 +985,23 @@ pure fn lower_return_stmt(inout lc LowerCtx, expr_id Int) {
         } else {
             rvals.push(lc_const_i64(lc, 0))
         }
+    }
+
+    // Run deterministic LIFO RAII destructors for ALL active local scopes BEFORE returning!
+    emit_raii_dtors_down_to(lc, 0)
+    // If inside a C++ destructor, destroy own class members & base subobjects in reverse order!
+    let cur_sf = lc.cu.funcs[lc.cur_fn_idx]
+    if cur_sf.is_dtor {
+        lower_cxx_dtor_epilogue(lc, cur_sf)
+    }
+    // Balance `libc++abi` catch stack when returning from inside `catch (...)`!
+    var ci = 0
+    while ci < lc.in_catch_depth {
+        ensure_eh_extern(lc, "__cxa_end_catch", [], [])
+        var ec = make_ir_inst(0, IrOp.Call, IrTy.Void)
+        ec.sym_name = "__cxa_end_catch"
+        discard lc_emit(lc, ec)
+        ci += 1
     }
 
     // Free any dynamically allocated VLAs & `__builtin_alloca` buffers before returning!
@@ -921,6 +1042,9 @@ pub pure fn lower_unit(cu sema.CheckedUnit, emit_data_reloc Bool) IrModule {
             has_tls = false,
             has_weak = false,
             has_custom_section = false,
+            uses_cxx_eh = false,
+            uses_rtti_abi = false,
+            ext_data_syms = [],
             globals = [],
             funcs = [],
             externs = [],
@@ -950,9 +1074,14 @@ pub pure fn lower_unit(cu sema.CheckedUnit, emit_data_reloc Bool) IrModule {
         label_tag_vals = [],
         label_tag_bbs = [],
         break_stack = [],
+        break_scope_depths = [],
         cont_stack = [],
+        cont_scope_depths = [],
         switch_stack = [],
         stmt_case_bbs = collections.Map[Int, Int].new(),
+        raii_scopes = [],
+        eh_frames = [],
+        in_catch_depth = 0,
     }
 
     // 1. Pre-compute C-ABI signatures for every function & detect hosted stdio usage
@@ -961,7 +1090,7 @@ pub pure fn lower_unit(cu sema.CheckedUnit, emit_data_reloc Bool) IrModule {
         let sf = lc.cu.funcs[fi]
         let abi = compute_fn_abi(lc.cu, sf)
         lc.fn_abis.push(abi)
-        if !sf.has_body {
+        if !sf.has_body && !sf.is_pure_virtual && !sf.is_deleted {
             if sf.mangled_name == "printf" || sf.mangled_name == "puts" || sf.mangled_name == "putchar"
                 || sf.mangled_name == "fprintf" || sf.mangled_name == "fwrite" || sf.mangled_name == "fputs"
             {
@@ -1069,11 +1198,25 @@ pub pure fn lower_unit(cu sema.CheckedUnit, emit_data_reloc Bool) IrModule {
         gi += 1
     }
 
-    // 3. Lower every defined function body (local `static` globals & jump-table relocs are added here too!)
+    // 2.5 Emit C++ Itanium vtable (`_ZTV`), RTTI (`_ZTS`/`_ZTI`) & portable `dynamic_cast` lookup!
+    emit_cxx_vtable_and_rtti_globals(lc)
+
+    // 3. Lower every defined function body (incl. synthesized ctors/dtors & multiple-inheritance thunks!)
     fi = 0
     while fi < len(lc.cu.funcs) {
         let sf = lc.cu.funcs[fi]
-        if !sf.has_body || sf.body_stmt < 0 {
+        if sf.is_deleted || sf.is_pure_virtual {
+            fi += 1
+            continue
+        }
+        if sf.thunk_target_id >= 0 {
+            let tabi = lc.fn_abis[fi]
+            lc.mod.funcs.push(lower_cxx_thunk_func(lc, sf, tabi))
+            fi += 1
+            continue
+        }
+        let has_synth_body = sf.is_ctor || sf.is_dtor || sf.is_defaulted
+        if !sf.has_body || (sf.body_stmt < 0 && !has_synth_body) {
             fi += 1
             continue
         }
@@ -1104,9 +1247,14 @@ pub pure fn lower_unit(cu sema.CheckedUnit, emit_data_reloc Bool) IrModule {
         lc.label_tag_vals = []
         lc.label_tag_bbs = []
         lc.break_stack = []
+        lc.break_scope_depths = []
         lc.cont_stack = []
+        lc.cont_scope_depths = []
         lc.switch_stack = []
         lc.stmt_case_bbs = collections.Map[Int, Int].new()
+        lc.raii_scopes = []
+        lc.eh_frames = []
+        lc.in_catch_depth = 0
 
         lc_push_scope(lc)
 
@@ -1208,8 +1356,13 @@ pub pure fn lower_unit(cu sema.CheckedUnit, emit_data_reloc Bool) IrModule {
             pi += 1
         }
 
-        prescan_labels(lc, sf.body_stmt)
-        lower_stmt(lc, sf.body_stmt)
+        if sf.is_ctor {
+            lower_cxx_ctor_prologue(lc, sf)
+        }
+        if sf.body_stmt >= 0 {
+            prescan_labels(lc, sf.body_stmt)
+            lower_stmt(lc, sf.body_stmt)
+        }
 
         // Ensure implicit return at fallthrough end of function (ISO C99/C++ `main` returns 0!)
         if !lc.cur_f.block_terminated(lc.cur_bb) {
