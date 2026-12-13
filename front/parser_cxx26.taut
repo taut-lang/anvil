@@ -1,0 +1,417 @@
+// front/parser_cxx26.taut — ISO C++23 & ISO C++26 Finalized Language Proposals Parser
+//
+// Strictly enforces `-std=c++23` / `-std=c++26` & `-fcontracts` / `-freflection` gates via
+// live verified `spec.cxx23_feature_gate` and `spec.cxx26_feature_gate` kernels:
+//   - C++23: Deducing `this` (P0847R7), `if [!]consteval` (P1938R3), `[[assume(expr)]]` (P1774R8),
+//            `auto(x)`/`auto{x}` decay-copy (P0849R8), multidimensional `operator[](i, j, ...)` (P2128R6),
+//            `static operator()` / `static operator[]` (P1169R4 / P2589R1)
+//   - C++26: Contracts `pre(...)`/`post(r: ...)`/`contract_assert(...)` (P2900R14),
+//            Pack Indexing `T...[I]` & `args...[I]` (P2662R3),
+//            `= delete("reason")` (P2573R2), user-generated `static_assert` messages (P2741R3),
+//            `constexpr` structured bindings (P2686R5) & binding packs `[a, ...rest]` (P1061R10),
+//            Static Reflection `^^T`/`^^expr` + splices `[: r :]` (P2996R13) & `template for` (P1306R5)
+
+import spec
+import options
+
+pure fn check_cxx23_gate(inout p Parser, code Text, t Token, feat Text) Bool {
+    let yr = if p.opts.std_year >= 1989 && p.opts.std_year <= 2026 { p.opts.std_year } else { 1989 }
+    if spec.cxx23_feature_gate(if p.opts.is_cxx { 1 } else { 0 }, yr) == 0 {
+        p.diags.error(code, t.file, t.line, t.col, f"{feat} requires C++23 (`-std=c++23`)")
+        return false
+    }
+    true
+}
+
+pure fn check_cxx26_gate(inout p Parser, code Text, t Token, feat Text) Bool {
+    let yr = if p.opts.std_year >= 1989 && p.opts.std_year <= 2026 { p.opts.std_year } else { 1989 }
+    if spec.cxx26_feature_gate(if p.opts.is_cxx { 1 } else { 0 }, yr) == 0 {
+        p.diags.error(code, t.file, t.line, t.col, f"{feat} requires C++26 (`-std=c++26`)")
+        return false
+    }
+    true
+}
+
+/// C++23 P0847R7: consumes leading `this` on parameter 0 of a member function or lambda.
+pure fn try_parse_explicit_this_param(inout p Parser, param_idx Int) Bool {
+    if !p.opts.is_cxx || !p_check(p, TokKind.KwThis) { return false }
+    let t = p_advance(p)
+    if !p.opts.cxx_deducing_this {
+        discard check_cxx23_gate(p, "E_CXX23_DEDUCING_THIS", t, "explicit object parameter (`this` deducing)")
+    }
+    if param_idx != 0 {
+        p.diags.error(
+            "E_CXX23_DEDUCING_THIS",
+            t.file,
+            t.line,
+            t.col,
+            "explicit object parameter `this` may only appear on the first parameter",
+        )
+    }
+    true
+}
+
+/// C++23 P1938R3: parses `if consteval { ... } [else { ... }]` or `if !consteval { ... } [else { ... }]`
+/// after `if` has already been consumed.
+pure fn try_parse_cxx23_if_consteval(inout p Parser, if_tok Token) Int {
+    if !p.opts.is_cxx { return -1 }
+    let is_pos = p_check(p, TokKind.Ident) && p_peek(p).text == "consteval"
+        || p_check(p, TokKind.KwConsteval)
+    let is_neg = p_check(p, TokKind.Bang)
+        && (p_peek_at(p, 1).kind == TokKind.KwConsteval
+        || (p_peek_at(p, 1).kind == TokKind.Ident && p_peek_at(p, 1).text == "consteval"))
+    if !is_pos && !is_neg { return -1 }
+    if is_neg { discard p_advance(p) }
+    let ct = p_advance(p)
+    discard check_cxx23_gate(p, "E_CXX23_IF_CONSTEVAL", ct, "`if consteval`")
+    let th = parse_compound_stmt(p)
+    var el = -1
+    if p_match(p, TokKind.KwElse) {
+        el = parse_stmt(p)
+    }
+    var s = make_empty_stmt(StmtKind.IfConsteval, if_tok.file, if_tok.line, if_tok.col)
+    s.stmt_a = th
+    s.stmt_b = el
+    s.is_const_bind = is_neg
+    p.unit.add_stmt(s)
+}
+
+/// C++23 P1774R8: parses statement-level `[[assume(expr)]];` when lookahead sees `[[assume(`.
+pure fn looks_like_cxx23_assume_stmt(p Parser) Bool {
+    p_check(p, TokKind.LBracket) && p_peek_at(p, 1).kind == TokKind.LBracket
+        && p_peek_at(p, 2).kind == TokKind.Ident && p_peek_at(p, 2).text == "assume"
+        && p_peek_at(p, 3).kind == TokKind.LParen
+}
+
+pure fn parse_cxx23_assume_stmt(inout p Parser) Int {
+    let t = p_advance(p) // '['
+    discard p_advance(p) // '['
+    discard p_advance(p) // 'assume'
+    discard check_cxx23_gate(p, "E_CXX23_ASSUME", t, "`[[assume(...)]]` attribute")
+    discard p_expect(p, TokKind.LParen, "`(` after `assume`")
+    let ce = parse_assign_expr(p)
+    discard p_expect(p, TokKind.RParen, "`)` closing `assume(...)`")
+    discard p_expect(p, TokKind.RBracket, "`]`")
+    discard p_expect(p, TokKind.RBracket, "`]`")
+    discard p_match(p, TokKind.Semi)
+    var s = make_empty_stmt(StmtKind.Assume, t.file, t.line, t.col)
+    s.expr_a = ce
+    p.unit.add_stmt(s)
+}
+
+/// C++23 P0849R8: parses `auto(expr)` or `auto{expr}` decay-copy expression.
+pure fn parse_cxx23_auto_decay_copy(inout p Parser, t Token) Int {
+    discard check_cxx23_gate(p, "E_CXX23_AUTO_DECAY", t, "`auto(x)` decay-copy expression")
+    let is_brace = p_match(p, TokKind.LBrace)
+    if !is_brace { discard p_expect(p, TokKind.LParen, "`(` after `auto`") }
+    let inner = parse_assign_expr(p)
+    if is_brace {
+        discard p_expect(p, TokKind.RBrace, "`}` closing `auto{...}`")
+    } else {
+        discard p_expect(p, TokKind.RParen, "`)` closing `auto(...)`")
+    }
+    var e = make_empty_expr(ExprKind.AutoDecayCopy, t.file, t.line, t.col)
+    e.a = inner
+    p.unit.add_expr(e)
+}
+
+/// C++23 P2128R6: parses `base[a, b, ...]` (single index -> `Index`; 2+ indices -> C++23 multi-subscript).
+pure fn parse_cxx_subscript_expr(inout p Parser, base Int, t Token) Int {
+    var idxs List[Int] = []
+    if !p_check(p, TokKind.RBracket) {
+        if p.opts.is_cxx {
+            idxs.push(parse_assign_expr(p))
+            while p_match(p, TokKind.Comma) {
+                idxs.push(parse_assign_expr(p))
+            }
+        } else {
+            idxs.push(parse_expr(p))
+        }
+    }
+    discard p_expect(p, TokKind.RBracket, "`]`")
+    if len(idxs) >= 2 {
+        discard check_cxx23_gate(p, "E_CXX23_MULTI_SUBSCRIPT", t, "multidimensional subscript `operator[a, b]`")
+    }
+    var e = make_empty_expr(ExprKind.Index, t.file, t.line, t.col)
+    e.a = base
+    e.b = if len(idxs) > 0 { idxs[0] } else { -1 }
+    if len(idxs) >= 2 { e.args = idxs }
+    p.unit.add_expr(e)
+}
+
+/// C++23 P1169R4 / P2589R1: validates `static operator()` / `static operator[]` gating.
+pure fn check_cxx23_static_operator_gate(inout p Parser, op_name Text, is_static Bool, t Token) {
+    if is_static && (op_name == "operator()" || op_name == "operator[]") {
+        discard check_cxx23_gate(p, "E_CXX23_STATIC_OP", t, f"`static {op_name}`")
+    }
+}
+
+/// C++26 P2900R14: parses trailing `pre(cond)` and `post(r: cond)` / `post(cond)` contract specifiers.
+pure fn parse_cxx26_contract_specs(inout p Parser) List[ContractSpec] {
+    var out List[ContractSpec] = []
+    if !p.opts.is_cxx { return out }
+    while p_check(p, TokKind.Ident)
+        && (p_peek(p).text == "pre" || p_peek(p).text == "post")
+        && p_peek_at(p, 1).kind == TokKind.LParen
+    {
+        let kw = p_advance(p)
+        let is_post = kw.text == "post"
+        if !p.opts.cxx_contracts {
+            p.diags.error(
+                "E_CXX26_CONTRACTS",
+                kw.file,
+                kw.line,
+                kw.col,
+                f"C++26 contract specifier `{kw.text}(...)` requires `-std=c++26` with `-fcontracts`",
+            )
+        }
+        discard p_advance(p) // '('
+        var rname = ""
+        if is_post && p_check(p, TokKind.Ident) && p_peek_at(p, 1).kind == TokKind.Colon {
+            rname = p_advance(p).text
+            discard p_advance(p) // ':'
+        }
+        let cond = parse_expr(p)
+        discard p_expect(p, TokKind.RParen, "`)` closing contract specifier")
+        out.push(ContractSpec {
+                is_post,
+                result_name = rname,
+                cond_expr = cond,
+                file = kw.file,
+                line = kw.line,
+                col = kw.col,
+        })
+    }
+    out
+}
+
+/// C++26 P2900R14: detects and parses `contract_assert(cond);` statements.
+pure fn looks_like_cxx26_contract_assert(p Parser) Bool {
+    p.opts.is_cxx && p_check(p, TokKind.Ident) && p_peek(p).text == "contract_assert"
+        && p_peek_at(p, 1).kind == TokKind.LParen
+}
+
+pure fn parse_cxx26_contract_assert(inout p Parser) Int {
+    let kw = p_advance(p) // 'contract_assert'
+    if !p.opts.cxx_contracts {
+        p.diags.error(
+            "E_CXX26_CONTRACTS",
+            kw.file,
+            kw.line,
+            kw.col,
+            "C++26 `contract_assert(...)` requires `-std=c++26` with `-fcontracts`",
+        )
+    }
+    discard p_expect(p, TokKind.LParen, "`(` after `contract_assert`")
+    let cond = parse_expr(p)
+    discard p_expect(p, TokKind.RParen, "`)` closing `contract_assert`")
+    discard p_expect(p, TokKind.Semi, "`;` after `contract_assert`")
+    var s = make_empty_stmt(StmtKind.ContractAssert, kw.file, kw.line, kw.col)
+    s.expr_a = cond
+    p.unit.add_stmt(s)
+}
+
+/// C++26 P2573R2: parses optional `("reason")` string after `= delete`.
+pure fn parse_cxx26_delete_reason(inout p Parser, dt Token) Text {
+    if !p_match(p, TokKind.LParen) { return "" }
+    discard check_cxx26_gate(p, "E_CXX26_DELETE_REASON", dt, "`= delete(\"reason\")`")
+    var msg = ""
+    if p_check(p, TokKind.StrLit) {
+        msg = p_advance(p).text
+    }
+    discard p_expect(p, TokKind.RParen, "`)` closing `= delete(...)`")
+    msg
+}
+
+/// C++26 P2741R3: parses `static_assert` optional second argument (string literal or C++26 user msg expr).
+pure fn parse_static_assert_second_arg(inout p Parser, kw Token) (Text, Int) {
+    if p_check(p, TokKind.StrLit) {
+        return (p_advance(p).text, -1)
+    }
+    let mt = p_peek(p)
+    let me = parse_assign_expr(p)
+    discard check_cxx26_gate(p, "E_CXX26_STATIC_ASSERT_MSG", mt, "user-generated `static_assert` message expression")
+    ("", me)
+}
+
+/// C++26 P2662R3: checks & parses type pack indexing `T...[I]` after identifier `T` has been read.
+pure fn try_parse_cxx26_type_pack_index(inout p Parser, name Text, t Token) Int {
+    if !p.opts.is_cxx || !p_check(p, TokKind.Ellipsis) || p_peek_at(p, 1).kind != TokKind.LBracket {
+        return -1
+    }
+    discard p_advance(p) // '...'
+    let lb = p_advance(p) // '['
+    discard check_cxx26_gate(p, "E_CXX26_PACK_INDEX", lb, "pack indexing `T...[I]`")
+    let idx_e = parse_assign_expr(p)
+    discard p_expect(p, TokKind.RBracket, "`]` closing `T...[I]`")
+    var ty = make_simple_type(AstTypeKind.PackIndex)
+    ty.tag_name = name
+    ty.expr_id = idx_e
+    p.unit.add_type(ty)
+}
+
+/// C++26 P2662R3: checks & parses expression pack indexing `args...[I]` in postfix position.
+pure fn try_parse_cxx26_expr_pack_index(inout p Parser, cur Int) Int {
+    if !p.opts.is_cxx || !p_check(p, TokKind.Ellipsis) || p_peek_at(p, 1).kind != TokKind.LBracket {
+        return -1
+    }
+    let ce = p.unit.exprs[cur]
+    if ce.kind != ExprKind.Ident { return -1 }
+    discard p_advance(p) // '...'
+    let lb = p_advance(p) // '['
+    discard check_cxx26_gate(p, "E_CXX26_PACK_INDEX", lb, "pack indexing `args...[I]`")
+    let idx_e = parse_assign_expr(p)
+    discard p_expect(p, TokKind.RBracket, "`]` closing `args...[I]`")
+    var e = make_empty_expr(ExprKind.PackIndexExpr, lb.file, lb.line, lb.col)
+    e.text_val = ce.text_val
+    e.a = idx_e
+    p.unit.add_expr(e)
+}
+
+/// C++26 P2996R13: parses `^^T` / `^^expr` reflection expression.
+pure fn parse_cxx26_reflect_expr(inout p Parser) Int {
+    let t = p_advance(p) // '^^'
+    if !p.opts.cxx_reflection {
+        p.diags.error(
+            "E_CXX26_REFLECTION",
+            t.file,
+            t.line,
+            t.col,
+            "C++26 static reflection (`^^`) requires `-std=c++26` with `-freflection`",
+        )
+    }
+    var e = make_empty_expr(ExprKind.Reflect, t.file, t.line, t.col)
+    // Check if operand starts a type (builtin keyword, struct/class/enum, typedef, cxx_tag, template class)
+    if is_type_starter(p) || (p_check(p, TokKind.Ident) && p.cxx_tags.contains(p_peek(p).text)) {
+        e.is_array_op = true
+        e.type_id = parse_type_name(p)
+    } else {
+        e.is_array_op = false
+        e.a = parse_postfix_expr(p)
+    }
+    p.unit.add_expr(e)
+}
+
+/// C++26 P2996R13: checks if lookahead starts a splice `[: ... :]`.
+pure fn looks_like_cxx26_splice(p Parser) Bool {
+    p.opts.is_cxx && p_check(p, TokKind.LBracket) && p_peek_at(p, 1).kind == TokKind.Colon
+}
+
+/// C++26 P2996R13: parses splice `[: r :]` as an expression (or member splice `obj.[: r :]`).
+pure fn parse_cxx26_splice_expr(inout p Parser, base_obj Int, member_op Text) Int {
+    let t = p_advance(p) // '['
+    discard p_advance(p) // ':'
+    if !p.opts.cxx_reflection {
+        p.diags.error(
+            "E_CXX26_REFLECTION",
+            t.file,
+            t.line,
+            t.col,
+            "C++26 reflection splice `[: ... :]` requires `-std=c++26` with `-freflection`",
+        )
+    }
+    let refl_e = parse_assign_expr(p)
+    discard p_expect(p, TokKind.Colon, "`:` closing `[: ... :]` splice")
+    discard p_expect(p, TokKind.RBracket, "`]` closing `[: ... :]` splice")
+    var e = make_empty_expr(ExprKind.SpliceExpr, t.file, t.line, t.col)
+    e.a = base_obj
+    e.b = refl_e
+    e.op = member_op
+    p.unit.add_expr(e)
+}
+
+/// C++26 P2996R13: parses splice `[: r :]` in type position.
+pure fn parse_cxx26_splice_type(inout p Parser) Int {
+    let t = p_advance(p) // '['
+    discard p_advance(p) // ':'
+    if !p.opts.cxx_reflection {
+        p.diags.error(
+            "E_CXX26_REFLECTION",
+            t.file,
+            t.line,
+            t.col,
+            "C++26 reflection splice `[: ... :]` requires `-std=c++26` with `-freflection`",
+        )
+    }
+    let refl_e = parse_assign_expr(p)
+    discard p_expect(p, TokKind.Colon, "`:` closing `[: ... :]` type splice")
+    discard p_expect(p, TokKind.RBracket, "`]` closing `[: ... :]` type splice")
+    var ty = make_simple_type(AstTypeKind.SpliceType)
+    ty.expr_id = refl_e
+    p.unit.add_type(ty)
+}
+
+/// C++26 P1306R5: parses `template for (constexpr auto m : range_expr) body_stmt`.
+pure fn looks_like_cxx26_template_for(p Parser) Bool {
+    p.opts.is_cxx && p_check(p, TokKind.KwTemplate) && p_peek_at(p, 1).kind == TokKind.KwFor
+}
+
+pure fn parse_cxx26_template_for(inout p Parser) Int {
+    let t = p_advance(p) // 'template'
+    discard p_advance(p) // 'for'
+    discard check_cxx26_gate(p, "E_CXX26_TEMPLATE_FOR", t, "`template for` expansion statement")
+    discard p_expect(p, TokKind.LParen, "`(` after `template for`")
+    p_push_scope(p)
+    // Optional `constexpr`, `const`, `auto`, `&`/`&&`
+    var is_ce = false
+    while p_check(p, TokKind.KwConstexpr) || p_check(p, TokKind.KwConst)
+        || p_check(p, TokKind.KwAuto) || p_check(p, TokKind.Amp) || p_check(p, TokKind.AmpAmp)
+    {
+        if p_check(p, TokKind.KwConstexpr) { is_ce = true }
+        discard p_advance(p)
+    }
+    // Optional explicit type like `std::meta::info` before loop var ident
+    if p_check(p, TokKind.Ident) && p_peek_at(p, 1).kind == TokKind.ColonColon {
+        while p_check(p, TokKind.Ident) && p_peek_at(p, 1).kind == TokKind.ColonColon {
+            discard p_advance(p)
+            discard p_advance(p)
+        }
+        if p_check(p, TokKind.Ident) && p_peek_at(p, 1).kind == TokKind.Ident {
+            discard p_advance(p)
+        }
+    }
+    let vname = if p_check(p, TokKind.Ident) { p_advance(p).text } else { "_m" }
+    discard p_expect(p, TokKind.Colon, "`:` in `template for`")
+    let range_e = parse_expr(p)
+    discard p_expect(p, TokKind.RParen, "`)` closing `template for`")
+    let body = parse_stmt(p)
+    p_pop_scope(p)
+    var s = make_empty_stmt(StmtKind.TemplateFor, t.file, t.line, t.col)
+    s.label_name = vname
+    s.expr_a = range_e
+    s.stmt_a = body
+    s.is_const_bind = is_ce
+    p.unit.add_stmt(s)
+}
+
+pure fn parse_static_assert_decl(inout p Parser) Int {
+    let kw = p_advance(p)
+    discard p_expect(p, TokKind.LParen, "`(` after static_assert")
+    let cond_e = parse_assign_expr(p)
+    var msg = ""
+    var msg_e = -1
+    var has_msg = false
+    if p_match(p, TokKind.Comma) {
+        has_msg = true
+        let (m_s, m_e) = parse_static_assert_second_arg(p, kw)
+        msg = m_s
+        msg_e = m_e
+    }
+    if !has_msg && ((!p.opts.is_cxx && p.opts.std_year < 2023) || (p.opts.is_cxx && p.opts.std_year < 2017)) {
+        p.diags.pedantic_ext(
+            p.opts,
+            "E_C23_STATIC_ASSERT_1ARG",
+            kw.file,
+            kw.line,
+            kw.col,
+            "1-argument `_Static_assert` without message requires C23 or C++17",
+        )
+    }
+    discard p_expect(p, TokKind.RParen, "`)` after static_assert")
+    discard p_expect(p, TokKind.Semi, "`;` after static_assert")
+    var d = make_empty_decl(DeclKind.StaticAssert, kw.file, kw.line, kw.col)
+    d.init_expr = cond_e
+    d.msg = msg
+    d.msg_expr = msg_e
+    p.unit.add_decl(d)
+}

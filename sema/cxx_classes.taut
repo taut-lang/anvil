@@ -111,6 +111,9 @@ pub pure fn make_empty_sema_func(decl_id Int, name Text, mangled Text) SemaFunc 
         is_synthesized = false,
         thunk_target_id = -1,
         thunk_this_adj = 0,
+        has_explicit_this = false,
+        delete_reason = "",
+        contracts = [],
     }
 }
 
@@ -432,6 +435,9 @@ pub pure fn rank_arg_conversion(
     // `T*` -> `bool`
     if pt.kind == SemaTypeKind.Bool && (at.kind == SemaTypeKind.Ptr || at.kind == SemaTypeKind.NullPtr) {
         return 3
+    }
+    if pt.rec_id >= 0 && pt.rec_id != at.rec_id {
+        return rank_converting_ctor_conv(cu, pt.rec_id, raw_at_id, arg_is_lval, arg_is_xval)
     }
     -1
 }
@@ -1183,12 +1189,13 @@ pub pure fn check_cxx_lambda(inout cu CheckedUnit, inout ctx CheckCtx, expr_id I
     lrec.is_lambda = true
     cu.records[rid] = lrec
 
-    // 3. Detect generic lambda (`[](auto x)`) vs concrete lambda
+    // 3. Detect generic lambda (`[](auto x)`) vs concrete lambda (C++23 `this auto&& self` deduces to closure!)
+    let has_exp_this = len(e.lambda_params) > 0 && e.lambda_params[0].is_explicit_this
     var is_generic = false
     var gp_tpl_params List[front.TemplateParam] = []
     var gp_params List[front.ParamItem] = []
     var auto_idx = 0
-    pi = 0
+    pi = if has_exp_this { 1 } else { 0 }
     while pi < len(e.lambda_params) {
         let lp = e.lambda_params[pi]
         if lp.type_id >= 0 && lp.type_id < len(cu.unit.types) && ast_type_has_auto(cu.unit, lp.type_id) {
@@ -1212,6 +1219,7 @@ pub pure fn check_cxx_lambda(inout cu CheckedUnit, inout ctx CheckCtx, expr_id I
                     type_id = replaced_ty,
                     default_expr = lp.default_expr,
                     is_pack = false,
+                    is_explicit_this = false,
             })
         } else {
             gp_params.push(lp)
@@ -1250,11 +1258,13 @@ pub pure fn check_cxx_lambda(inout cu CheckedUnit, inout ctx CheckCtx, expr_id I
     }
 
     // 4. Concrete lambda: build `operator()` method + optional captureless fn-ptr trampoline
-    let this_ty = cu.make_ptr(make_record_sema_type(cu, rid))
+    let rec_sty = make_record_sema_type(cu, rid)
+    let this_ty = if has_exp_this { cu.make_ref(rec_sty, false) } else { cu.make_ptr(rec_sty) }
+    let self_name = if has_exp_this && !e.lambda_params[0].name.is_empty() { e.lambda_params[0].name } else { "this" }
     var ptys List[Int] = [this_ty]
-    var pnames List[Text] = ["this"]
+    var pnames List[Text] = [self_name]
     var mangle_pcodes List[Text] = []
-    pi = 0
+    pi = if has_exp_this { 1 } else { 0 }
     while pi < len(e.lambda_params) {
         let pt = resolve_ast_type(cu, e.lambda_params[pi].type_id)
         ptys.push(pt)
@@ -1268,6 +1278,7 @@ pub pure fn check_cxx_lambda(inout cu CheckedUnit, inout ctx CheckCtx, expr_id I
     op_fn.scopes = [lname]
     op_fn.owner_rec_id = rid
     op_fn.is_method = true
+    op_fn.has_explicit_this = has_exp_this
     op_fn.is_const_method = !e.is_unsigned
     op_fn.ret_type = if expl_ret >= 0 { expl_ret } else { cu.ty_int }
     op_fn.param_types = ptys
@@ -1325,7 +1336,7 @@ pub pure fn check_cxx_lambda(inout cu CheckedUnit, inout ctx CheckCtx, expr_id I
 
     // Captureless lambda -> synthesize free function pointer trampoline!
     var fp_fid = -1
-    if len(cap_infos) == 0 {
+    if len(cap_infos) == 0 && !has_exp_this {
         var fp_ptys List[Int] = []
         var fp_pnames List[Text] = []
         var q = 1

@@ -1,0 +1,407 @@
+// tools/run_e2e/m6_suite.taut — M6 ISO C++23 & ISO C++26 Finalized Proposals + STL + rw06 E2E Suite
+//
+// Verifies:
+//   - ISO C++23: deducing `this` (P0847R7), `if consteval`/`if !consteval` (P1938R3) + constexpr cmath,
+//     multidimensional `operator[](i, j)` (P2128R6) + `static operator()`/`[]` (P1169R4/P2589R1),
+//     size_t literals `uz`/`zu`/`z` (P0330R8) + `auto(x)`/`auto{x}` (P0849R8) + `#elifdef`/`#elifndef` +
+//     `[[assume(expr)]]` (P1774R8 -> Kova KIR `assume %tc`) + `std::unreachable()`,
+//     C++23 headers `<expected>`, `<mdspan>`, `<print>`, `<flat_map>`, `<stacktrace>`
+//   - ISO C++26: P2900R14 Contracts (`pre`/`post`/`contract_assert`, ignore/observe/enforce/quick_enforce
+//     + `--verify-c` Z3 proof & refutation!), P2662R3 Pack Indexing (`Ts...[I]`, `args...[I]`),
+//     P2169R4 Placeholder `_` + P2686R5 `constexpr` structured bindings + P1061R10 structured binding packs,
+//     P2996R13 Static Reflection (`^^T`, `[: r :]`, `std::meta::*`) + P1306R5 `template for`,
+//     P2300R10 `<execution>` senders/receivers, P2573R2 `= delete("reason")`, P2741R3 user `static_assert`
+//   - Core STL completeness (`<atomic>`, `<mutex>`, `<map>`, `<stdexcept>`, multi-try Itanium EH rethrow)
+//   - Real-world C++20 header-only library stress test (`rw06_cxx20_nlohmann_fmt_engine.cpp`) bit-exact vs `c++`
+//   - Strict `-std=c++20`, `-std=c++23`, `-fno-contracts`, `-fno-reflection` negative gates + Win64 PE-COFF check
+
+import std.os.fs
+import std.os.io
+import std.os.process
+import std.time
+
+fn run_cxx23_diff(
+    inout r Runner,
+    name Text,
+    src_path Text,
+    expect_stdout_sub Text
+) {
+    let t0 = time.monotonic_ns()
+    let out_exe = f"{r.out_dir}/{name}{exe_suffix()}"
+    let cres = process.Process.spawn_capture(r.anvilxx_bin, ["-std=c++23", "-O2", src_path, "-o", out_exe])
+    if !cres.is_ok() {
+        io.eprintln(f"FAIL [CXX23-COMPILE] {name} (code={cres.exit_code}):\n{cres.stderr}\n{cres.stdout}")
+        r.failed += 1
+        return
+    }
+    let rres = process.Process.spawn_capture(out_exe, [])
+    if !rres.is_ok() {
+        io.eprintln(f"FAIL [CXX23-RUN] {name} (exit={rres.exit_code}):\n{rres.stdout}\n{rres.stderr}")
+        r.failed += 1
+        return
+    }
+    let anvil_out = rres.stdout.trim()
+    if !anvil_out.contains(expect_stdout_sub) {
+        io.eprintln(f"FAIL [CXX23-STDOUT] {name}: expected `{expect_stdout_sub}`, got `{anvil_out}`")
+        r.failed += 1
+        return
+    }
+    var diff_tag = ""
+    if exe_suffix().is_empty() {
+        let ref_exe = f"{r.out_dir}/{name}_cxx23_ref"
+        let cc_res = process.Process.spawn_capture("c++", ["-std=c++23", "-O2", src_path, "-o", ref_exe])
+        if cc_res.is_ok() {
+            let ref_run = process.Process.spawn_capture(ref_exe, [])
+            if !ref_run.is_ok() || ref_run.stdout.trim() != anvil_out {
+                io.eprintln(f"FAIL [CXX23-DIFF] {name}: anvil=`{anvil_out}` vs c++=`{ref_run.stdout.trim()}`")
+                r.failed += 1
+                return
+            }
+            diff_tag = " [== c++ -std=c++23 -O2]"
+        }
+    }
+    let dt_ms = ((time.monotonic_ns() - t0) as Float) / 1000000.0
+    io.println(f"PASS {name} ({dt_ms:.1f}ms){diff_tag} {anvil_out}")
+    r.passed += 1
+}
+
+fn run_cxx26_expect_trap(
+    inout r Runner,
+    name Text,
+    flags List[Text],
+    src_path Text
+) {
+    let t0 = time.monotonic_ns()
+    let out_exe = f"{r.out_dir}/{name}{exe_suffix()}"
+    var argv List[Text] = []
+    var i = 0
+    while i < len(flags) {
+        argv.push(flags[i])
+        i += 1
+    }
+    argv.push(src_path)
+    argv.push("-o")
+    argv.push(out_exe)
+    let cres = process.Process.spawn_capture(r.anvilxx_bin, argv)
+    if !cres.is_ok() {
+        io.eprintln(f"FAIL [CXX26-TRAP-COMPILE] {name}:\n{cres.stderr}")
+        r.failed += 1
+        return
+    }
+    let rres = process.Process.spawn_capture(out_exe, [])
+    let dt_ms = ((time.monotonic_ns() - t0) as Float) / 1000000.0
+    if rres.is_ok() {
+        io.eprintln(f"FAIL [CXX26-TRAP] {name}: expected non-zero contract trap exit, got 0")
+        r.failed += 1
+        return
+    }
+    io.println(f"PASS {name} ({dt_ms:.1f}ms) [contract trapped exit={rres.exit_code}]")
+    r.passed += 1
+}
+
+fn run_m6_assume_kir_check(inout r Runner) {
+    let t0 = time.monotonic_ns()
+    let kir_path = f"{r.out_dir}/cxx61_assume.kir"
+    let cres = process.Process.spawn_capture(
+        r.anvilxx_bin,
+        ["-std=c++23", "-S", "tests/cxx_conformance/61_cxx23_size_lit_decay_assume_preproc.cpp", "-o", kir_path]
+    )
+    let dt_ms = ((time.monotonic_ns() - t0) as Float) / 1000000.0
+    let body = fs.read(kir_path).unwrap_or("")
+    if !cres.is_ok() || !body.contains("assume %") {
+        io.eprintln(f"FAIL [M6-ASSUME-KIR]: expected `assume %` in KIR:\n{cres.stderr}")
+        r.failed += 1
+        return
+    }
+    io.println(f"PASS cxx61b_cxx23_assume_lowers_to_kir_assume ({dt_ms:.1f}ms) [KIR `assume %` verified]")
+    r.passed += 1
+}
+
+fn run_m6_win64_cross_check(inout r Runner) {
+    let t0 = time.monotonic_ns()
+    let xdir = f"{r.out_dir}/m6_xwin64"
+    discard fs.mkdir_all(xdir)
+    let c1 = process.Process.spawn_capture(
+        r.anvilxx_bin,
+        ["--target", "windows-x86_64", "-std=c++23", "-O2", "-c", "tests/cxx_conformance/58_cxx23_deducing_this.cpp", "-o", f"{xdir}/c58.obj"]
+    )
+    let c2 = process.Process.spawn_capture(
+        r.anvilxx_bin,
+        ["--target", "windows-x86_64", "-std=c++26", "-O2", "-c", "tests/cxx_conformance/66_cxx26_reflection_template_for.cpp", "-o", f"{xdir}/c66.obj"]
+    )
+    let c3 = process.Process.spawn_capture(
+        r.anvilxx_bin,
+        ["--target", "windows-x86_64", "-std=c++20", "-O2", "-c", "tests/external/cxx_realworld/rw06_cxx20_nlohmann_fmt_engine.cpp", "-o", f"{xdir}/rw06.obj"]
+    )
+    let dt_ms = ((time.monotonic_ns() - t0) as Float) / 1000000.0
+    if !c1.is_ok() || !c2.is_ok() || !c3.is_ok() {
+        io.eprintln(f"FAIL [M6-XWIN64]:\n{c1.stderr}\n{c2.stderr}\n{c3.stderr}")
+        r.failed += 1
+        return
+    }
+    io.println(f"PASS m6_win64_pecoff_cross_check ({dt_ms:.1f}ms) [3x C++23/26/rw06 PE-COFF .obj OK]")
+    r.passed += 1
+}
+
+/// Runs all M6 ISO C++23/C++26, STL completeness, `rw06`, `--verify-c` contracts & strict flag-gate tests.
+pub fn run_m6_suite(inout r Runner) {
+    // 1. ISO C++23 finalized language & library proposals (bit-exact vs `c++ -std=c++23 -O2` where host supports!)
+    run_cxx23_diff(
+        r,
+        "cxx58_cxx23_deducing_this",
+        "tests/cxx_conformance/58_cxx23_deducing_this.cpp",
+        "dthis:55,720,14,40,62"
+    )
+    run_cxx23_diff(
+        r,
+        "cxx59_cxx23_if_consteval_constexpr",
+        "tests/cxx_conformance/59_cxx23_if_consteval_constexpr.cpp",
+        "ifc:307,7,15,60,19,81,12"
+    )
+    run_cxx23_diff(
+        r,
+        "cxx60_cxx23_multi_subscript_static_ops",
+        "tests/cxx_conformance/60_cxx23_multi_subscript_static_ops.cpp",
+        "mops:13,99,31,43,48"
+    )
+    run_cxx23_diff(
+        r,
+        "cxx61_cxx23_size_lit_decay_assume_preproc",
+        "tests/cxx_conformance/61_cxx23_size_lit_decay_assume_preproc.cpp",
+        "c23:42,100,7,10,99,3,77,22,0,300"
+    )
+    run_m6_assume_kir_check(r)
+    r.run_positive(
+        "cxx62_cxx23_headers_expected_mdspan_print_flatmap",
+        true,
+        ["-std=c++23", "-O2"],
+        "tests/cxx_conformance/62_cxx23_headers_expected_mdspan_print_flatmap.cpp",
+        "c23lib:10,10,36,1,1"
+    )
+
+    // 2. ISO C++26 finalized proposals (Contracts, Pack Indexing, `_`, Constexpr Struct Bind, Reflection, Execution)
+    r.run_positive(
+        "cxx63_cxx26_contracts_enforce",
+        true,
+        ["-std=c++26", "-fcontract-semantic=enforce", "-O2"],
+        "tests/cxx_conformance/63_cxx26_contracts_enforce_observe.cpp",
+        "ctr:42,0"
+    )
+    r.run_positive(
+        "cxx64a_cxx26_contracts_observe",
+        true,
+        ["-std=c++26", "-fcontract-semantic=observe", "-O2"],
+        "tests/cxx_conformance/64_cxx26_contracts_trap.cpp",
+        "[anvil:contract] violation observed"
+    )
+    r.run_positive(
+        "cxx64b_cxx26_contracts_ignore",
+        true,
+        ["-std=c++26", "-fcontract-semantic=ignore", "-O2"],
+        "tests/cxx_conformance/64_cxx26_contracts_trap.cpp",
+        "after:-10"
+    )
+    run_cxx26_expect_trap(
+        r,
+        "cxx64c_cxx26_contracts_enforce_trap",
+        ["-std=c++26", "-fcontract-semantic=enforce", "-O2"],
+        "tests/cxx_conformance/64_cxx26_contracts_trap.cpp"
+    )
+    run_cxx26_expect_trap(
+        r,
+        "cxx64d_cxx26_contracts_quick_enforce_trap",
+        ["-std=c++26", "-fcontract-semantic=quick_enforce", "-O2"],
+        "tests/cxx_conformance/64_cxx26_contracts_trap.cpp"
+    )
+    r.run_positive(
+        "cxx65_cxx26_pack_indexing_placeholder_bindpack",
+        true,
+        ["-std=c++26", "-O2"],
+        "tests/cxx_conformance/65_cxx26_pack_indexing_placeholder_bindpack.cpp",
+        "c26p:45,7,21,33,50,2,50,2030"
+    )
+    r.run_positive(
+        "cxx66_cxx26_reflection_template_for",
+        true,
+        ["-std=c++26", "-O2"],
+        "tests/cxx_conformance/66_cxx26_reflection_template_for.cpp",
+        "refl:SensorCfg,77,id=5;rate=100;gain=3;sum=108,fn=42"
+    )
+    r.run_positive(
+        "cxx67_cxx26_execution_senders",
+        true,
+        ["-std=c++26", "-O2"],
+        "tests/cxx_conformance/67_cxx26_execution_senders.cpp",
+        "exec:37,36,20"
+    )
+    r.run_positive(
+        "cxx68_cxx26_delete_reason_user_static_assert",
+        true,
+        ["-std=c++26", "-O2"],
+        "tests/cxx_conformance/68_cxx26_delete_reason_user_static_assert.cpp",
+        "c26diag:42"
+    )
+    r.run_negative_compile(
+        "cxx68b_neg_delete_reason_msg",
+        true,
+        ["-std=c++26"],
+        "tests/cxx_conformance/68b_neg_delete_reason.cpp",
+        "use modern_api instead"
+    )
+    r.run_negative_compile(
+        "cxx68c_neg_user_static_assert_msg",
+        true,
+        ["-std=c++26"],
+        "tests/cxx_conformance/68c_neg_user_static_assert.cpp",
+        "custom C++26 assert failure"
+    )
+
+    // 3. Core STL completeness (`<atomic>`, `<mutex>`, `<map>`, `<stdexcept>`, multi-try Itanium EH rethrow)
+    r.run_positive(
+        "cxx69_cxx_stl_atomic_mutex_map_stdexcept",
+        true,
+        ["-std=c++23", "-O2"],
+        "tests/cxx_conformance/69_cxx_stl_atomic_mutex_map_stdexcept.cpp",
+        "stl:10,1,25,51,60,1,rt_err,oor_err,1"
+    )
+    if exe_suffix().is_empty() {
+        r.run_positive(
+            "cxx69b_cxx_eh_stdexcept_multicatch_rethrow",
+            true,
+            ["-std=c++23", "-O2"],
+            "tests/cxx_conformance/69b_cxx_eh_stdexcept_multicatch_rethrow.cpp",
+            "eh_multi:197"
+        )
+    } else {
+        // Windows Win64: verify Itanium EH KIR & cross-target ELF LSDA codegen cleanly
+        let kir69 = f"{r.out_dir}/cxx69b.kir"
+        let c69 = process.Process.spawn_capture(
+            r.anvilxx_bin,
+            ["--target", "linux-x86_64", "-std=c++23", "-S", "tests/cxx_conformance/69b_cxx_eh_stdexcept_multicatch_rethrow.cpp", "-o", kir69]
+        )
+        let kv69 = process.Process.spawn_capture("kova", ["check", kir69])
+        if c69.is_ok() && kv69.is_ok() {
+            io.println("PASS cxx69b_cxx_eh_stdexcept_multicatch_rethrow [Win64 cross-KIR LSDA OK]")
+            r.passed += 1
+        } else {
+            io.eprintln(f"FAIL [M6-EH-KIR] cxx69b:\n{c69.stderr}\n{kv69.stderr}")
+            r.failed += 1
+        }
+    }
+
+    // 4. Real-world C++20 header-only library stress test (`nlohmann`-style JSON DOM + `fmt`-style consteval validator)
+    run_cxx20_diff(
+        r,
+        "rw06_cxx20_nlohmann_fmt_engine",
+        "tests/external/cxx_realworld/rw06_cxx20_nlohmann_fmt_engine.cpp",
+        "rw06:pkg=anvil-compiler ver=26;sum=293;rt=1;len=231;h=52082dfe,93bb7bb4"
+    )
+
+    // 5. Strict `-std=c++20`, `-std=c++23`, `-fno-contracts`, `-fno-reflection` negative flag gates!
+    r.run_negative_compile(
+        "cxx70a_neg_cxx20_deducing_this",
+        true,
+        ["-std=c++20"],
+        "tests/cxx_conformance/70a_neg_cxx20_deducing_this.cpp",
+        "E_CXX23_DEDUCING_THIS"
+    )
+    r.run_negative_compile(
+        "cxx70b_neg_cxx20_if_consteval",
+        true,
+        ["-std=c++20"],
+        "tests/cxx_conformance/70b_neg_cxx20_if_consteval.cpp",
+        "E_CXX23_IF_CONSTEVAL"
+    )
+    r.run_negative_compile(
+        "cxx70c_neg_cxx20_multi_subscript",
+        true,
+        ["-std=c++20"],
+        "tests/cxx_conformance/70c_neg_cxx20_multi_subscript.cpp",
+        "E_CXX23_MULTI_SUBSCRIPT"
+    )
+    r.run_negative_compile(
+        "cxx70d_neg_cxx20_size_lit",
+        true,
+        ["-std=c++20"],
+        "tests/cxx_conformance/70d_neg_cxx20_size_lit.cpp",
+        "E_CXX23_SIZE_LIT"
+    )
+    r.run_negative_compile(
+        "cxx70e_neg_cxx20_assume",
+        true,
+        ["-std=c++20"],
+        "tests/cxx_conformance/70e_neg_cxx20_assume.cpp",
+        "E_CXX23_ASSUME"
+    )
+    r.run_negative_compile(
+        "cxx71a_neg_cxx23_contracts",
+        true,
+        ["-std=c++23"],
+        "tests/cxx_conformance/71a_neg_cxx23_contracts.cpp",
+        "E_CXX26_CONTRACTS"
+    )
+    r.run_negative_compile(
+        "cxx71b_neg_cxx23_reflection",
+        true,
+        ["-std=c++23"],
+        "tests/cxx_conformance/71b_neg_cxx23_reflection.cpp",
+        "E_PP_INCLUDE"
+    )
+    r.run_negative_compile(
+        "cxx71c_neg_cxx23_pack_index",
+        true,
+        ["-std=c++23"],
+        "tests/cxx_conformance/71c_neg_cxx23_pack_index.cpp",
+        "E_CXX26_PACK_INDEX"
+    )
+    r.run_negative_compile(
+        "cxx71d_neg_cxx23_delete_reason",
+        true,
+        ["-std=c++23"],
+        "tests/cxx_conformance/71d_neg_cxx23_delete_reason.cpp",
+        "E_CXX26_DELETE_REASON"
+    )
+    r.run_negative_compile(
+        "cxx71e_neg_cxx23_placeholder",
+        true,
+        ["-std=c++23"],
+        "tests/cxx_conformance/71e_neg_cxx23_placeholder.cpp",
+        "E_SEMA_REDEF"
+    )
+    r.run_negative_compile(
+        "cxx71f_neg_cxx26_fno_contracts",
+        true,
+        ["-std=c++26", "-fno-contracts"],
+        "tests/cxx_conformance/71a_neg_cxx23_contracts.cpp",
+        "E_CXX26_CONTRACTS"
+    )
+    r.run_negative_compile(
+        "cxx71g_neg_cxx26_fno_reflection",
+        true,
+        ["-std=c++26", "-fno-reflection"],
+        "tests/cxx_conformance/71b_neg_cxx23_reflection.cpp",
+        "E_PP_INCLUDE"
+    )
+
+    // 6. `--verify-c` Z3 integration with C++26 P2900R14 `pre`/`post`/`contract_assert`!
+    let has_z3 = process.Process.spawn_capture("z3", ["--version"]).is_ok()
+    if exe_suffix().is_empty() || has_z3 {
+        r.run_verify_c_case(
+            "vc07_cxx26_contracts_proved",
+            ["-x", "c++", "-std=c++26", "--verify-c", "--fn", "safe_div_inc", "tests/cxx_conformance/72_verify_c_cxx26_contracts.cpp"],
+            true,
+            "PROVED      safe_div_inc (ok)",
+            "C++26 post-contract"
+        )
+        r.run_verify_c_case(
+            "vc08_cxx26_contracts_refuted",
+            ["-x", "c++", "-std=c++26", "--verify-c", "--fn", "buggy_post", "tests/cxx_conformance/72_verify_c_cxx26_contracts.cpp"],
+            false,
+            "REFUTED     buggy_post (contract_violation)",
+            "witness:"
+        )
+    }
+
+    // 7. Win64 PE-COFF cross-compilation check
+    run_m6_win64_cross_check(r)
+}

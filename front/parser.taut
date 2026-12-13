@@ -85,6 +85,7 @@ record Parser {
     template_classes      collections.Set[Text]
     template_fns          collections.Set[Text]
     concept_names         collections.Set[Text]
+    ns_aliases            collections.Map[Text, List[Text]]
     in_template_args      Bool
     pack_stack            List[Int]
     cur_pack              Int
@@ -457,6 +458,7 @@ pure fn is_type_starter(p Parser) Bool {
             | TokKind.KwUInt128 | TokKind.KwChar8 | TokKind.KwDecltype
             | TokKind.KwMutable | TokKind.KwVirtual | TokKind.KwExplicit | TokKind.KwTypename => true
         TokKind.LBracket => p_peek_at(p, 1).kind == TokKind.LBracket
+            || (p.opts.is_cxx && p_peek_at(p, 1).kind == TokKind.Colon)
         TokKind.Ident => {
             if t.text == "__extension__" || t.text == "__attribute__" || t.text == "__attribute" { return true }
             if p.opts.cxx_concepts && p_is_concept_name(p, t.text) { return true }
@@ -729,6 +731,9 @@ pure fn parse_decl_spec(inout p Parser) DeclSpec {
                 discard p_advance(p)
                 custom_ty = p.unit.add_type(make_simple_type(AstTypeKind.Char8))
             }
+            TokKind.LBracket if looks_like_cxx26_splice(p) => {
+                custom_ty = parse_cxx26_splice_type(p)
+            }
             TokKind.KwTypeof | TokKind.KwTypeofUnqual | TokKind.KwDecltype => {
                 let is_uq = t.kind == TokKind.KwTypeofUnqual
                 let is_dt = t.kind == TokKind.KwDecltype
@@ -842,9 +847,14 @@ pure fn parse_decl_spec(inout p Parser) DeclSpec {
                     } else if p.opts.is_cxx && p.template_classes.contains(t.text) && !p_check(p, TokKind.Lt) {
                         custom_ty = make_cxx17_ctad_type(p, t, [])
                     } else if p.opts.is_cxx && p_is_tpl_type_param(p, t.text) {
-                        var tp = make_simple_type(AstTypeKind.TemplateParamRef)
-                        tp.tag_name = t.text
-                        custom_ty = p.unit.add_type(tp)
+                        let pki = try_parse_cxx26_type_pack_index(p, t.text, t)
+                        if pki >= 0 {
+                            custom_ty = pki
+                        } else {
+                            var tp = make_simple_type(AstTypeKind.TemplateParamRef)
+                            tp.tag_name = t.text
+                            custom_ty = p.unit.add_type(tp)
+                        }
                     } else {
                         var td = make_simple_type(AstTypeKind.TypedefRef)
                         td.tag_name = t.text
@@ -1084,6 +1094,7 @@ pure fn parse_param_list(inout p Parser) (List[ParamItem], Bool) {
             is_var = true
             break
         }
+        let is_exp_this = try_parse_explicit_this_param(p, len(params))
         let pspec = parse_decl_spec(p)
         let (pname, pty, _, _, _) = parse_declarator(p, pspec.base_type)
         var is_pk = false
@@ -1094,7 +1105,7 @@ pure fn parse_param_list(inout p Parser) (List[ParamItem], Bool) {
         if p.opts.is_cxx && p_match(p, TokKind.Assign) {
             def_e = parse_assign_expr(p)
         }
-        params.push(ParamItem { name = pname, type_id = pty, default_expr = def_e, is_pack = is_pk })
+        params.push(ParamItem { name = pname, type_id = pty, default_expr = def_e, is_pack = is_pk, is_explicit_this = is_exp_this })
         if !p_match(p, TokKind.Comma) { break }
     }
     discard p_expect(p, TokKind.RParen, "`)` closing parameter list")
@@ -1315,7 +1326,9 @@ pure fn parse_decl_steps(
 pure fn looks_like_param_list_start(p Parser) Bool {
     // At `(`, decide if this starts a function parameter list `(void)`, `()`, `(int ...)` vs grouped declarator `(*fp)`
     let nx = p_peek_at(p, 1)
-    if nx.kind == TokKind.RParen || nx.kind == TokKind.Ellipsis {
+    if nx.kind == TokKind.RParen || nx.kind == TokKind.Ellipsis
+        || (p.opts.is_cxx && nx.kind == TokKind.KwThis)
+    {
         return true
     }
     if nx.kind == TokKind.Star || nx.kind == TokKind.Amp || nx.kind == TokKind.LParen {
@@ -1458,34 +1471,4 @@ pure fn append_scope(scopes List[Text], extra Text) List[Text] {
     }
     out.push(extra)
     out
-}
-
-pure fn parse_static_assert_decl(inout p Parser) Int {
-    let kw = p_advance(p)
-    discard p_expect(p, TokKind.LParen, "`(` after static_assert")
-    let cond_e = parse_assign_expr(p)
-    var msg = ""
-    var has_msg = false
-    if p_match(p, TokKind.Comma) {
-        has_msg = true
-        if p_check(p, TokKind.StrLit) {
-            msg = p_advance(p).text
-        }
-    }
-    if !has_msg && ((!p.opts.is_cxx && p.opts.std_year < 2023) || (p.opts.is_cxx && p.opts.std_year < 2017)) {
-        p.diags.pedantic_ext(
-            p.opts,
-            "E_C23_STATIC_ASSERT_1ARG",
-            kw.file,
-            kw.line,
-            kw.col,
-            "1-argument `_Static_assert` without message requires C23 or C++17",
-        )
-    }
-    discard p_expect(p, TokKind.RParen, "`)` after static_assert")
-    discard p_expect(p, TokKind.Semi, "`;` after static_assert")
-    var d = make_empty_decl(DeclKind.StaticAssert, kw.file, kw.line, kw.col)
-    d.init_expr = cond_e
-    d.msg = msg
-    p.unit.add_decl(d)
 }

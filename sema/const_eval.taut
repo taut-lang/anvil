@@ -102,6 +102,10 @@ pub pure fn eval_const_int(
                 Some(v) => { return Some(v) }
                 None => {}
             }
+            match cu.meta_const_env.get(e.text_val) {
+                Some(v) => { return Some(v) }
+                None => {}
+            }
             match cu.enumerator_vals.get(e.text_val) {
                 Some(v) => { return Some(v) }
                 None => {}
@@ -191,7 +195,18 @@ pub pure fn eval_const_int(
             Some(if expr_is_noexcept(cu, e.a) { 1 } else { 0 })
         }
         front.ExprKind.Call => {
-            eval_constexpr_call(cu, expr_id, local_consts, [], 0)
+            match try_eval_meta_const_int_call(cu, expr_id) {
+                Some(mv) => Some(mv)
+                None => eval_constexpr_call(cu, expr_id, local_consts, [], 0)
+            }
+        }
+        front.ExprKind.AutoDecayCopy => eval_const_int(cu, e.a, local_consts)
+        front.ExprKind.Reflect => Some(eval_refl_handle(cu, expr_id))
+        front.ExprKind.SizeofPack => {
+            match cu.struct_bind_packs.get(e.text_val) {
+                Some(ps) => Some(len(ps))
+                None => None
+            }
         }
         front.ExprKind.AlignofType => {
             let tid = resolve_ast_type(cu, e.type_id)
@@ -354,6 +369,7 @@ pure fn find_constexpr_fn(cu CheckedUnit, name Text, scopes List[Text], cur_scop
 record ConstexprHeap {
     blocks List[List[Int]]
     freed  List[Bool]
+    is_ro  List[Bool]
 }
 
 pure fn ce_heap_alloc(inout heap ConstexprHeap, count Int, init_v Int) Int {
@@ -367,6 +383,23 @@ pure fn ce_heap_alloc(inout heap ConstexprHeap, count Int, init_v Int) Int {
     }
     heap.blocks.push(arr)
     heap.freed.push(false)
+    heap.is_ro.push(false)
+    1048576 + bid * 4096
+}
+
+pure fn ce_heap_alloc_str(inout heap ConstexprHeap, s Text) Int {
+    let bid = len(heap.blocks)
+    var arr List[Int] = []
+    var i = 0
+    let n = s.len()
+    while i < n && i < 2048 {
+        arr.push(s.byte_at(i))
+        i += 1
+    }
+    arr.push(0)
+    heap.blocks.push(arr)
+    heap.freed.push(false)
+    heap.is_ro.push(true)
     1048576 + bid * 4096
 }
 
@@ -407,18 +440,31 @@ pure fn ce_heap_free(inout heap ConstexprHeap, ptr Int) Bool {
 pure fn ce_heap_all_freed(heap ConstexprHeap) Bool {
     var i = 0
     while i < len(heap.freed) {
-        if !heap.freed[i] { return false }
+        if !heap.freed[i] && (i >= len(heap.is_ro) || !heap.is_ro[i]) { return false }
         i += 1
     }
     true
 }
 
 /// Bounded compile-time interpreter for `constexpr`/`consteval` functions (`static_assert(fact(5) == 120)`),
-/// including C++20 transient `constexpr new` / `delete` dynamic allocation!
+/// including C++20 transient `constexpr new` / `delete` dynamic allocation & `const char*` string literals!
 pure fn eval_constexpr_call(
     inout cu CheckedUnit,
     expr_id Int,
     local_consts collections.Map[Text, Int],
+    cur_scopes List[Text],
+    depth Int
+) Option[Int] {
+    var heap = ConstexprHeap { blocks = [], freed = [], is_ro = [] }
+    let res = eval_constexpr_call_with_heap(cu, expr_id, local_consts, heap, cur_scopes, depth)?
+    if ce_heap_all_freed(heap) { Some(res) } else { None }
+}
+
+pure fn eval_constexpr_call_with_heap(
+    inout cu CheckedUnit,
+    expr_id Int,
+    local_consts collections.Map[Text, Int],
+    inout heap ConstexprHeap,
     cur_scopes List[Text],
     depth Int
 ) Option[Int] {
@@ -484,17 +530,16 @@ pure fn eval_constexpr_call(
     if len(e.args) != len(f.param_names) { return None }
 
     var env = collections.Map[Text, Int].new()
-    var heap = ConstexprHeap { blocks = [], freed = [] }
     var i = 0
     while i < len(e.args) {
         let av = eval_const_int_depth(cu, e.args[i], local_consts, heap, cur_scopes, depth + 1)?
         let pty = if i < len(f.param_types) { cu.type_of(f.param_types[i]) } else { cu.type_of(cu.ty_int) }
-        env.set(f.param_names[i], cast_const_int(av, pty))
+        env.set(f.param_names[i], if pty.kind == SemaTypeKind.Ptr { av } else { cast_const_int(av, pty) })
         i += 1
     }
-    var fuel = 512
+    var fuel = 2048
     let (has_ret, ret_val) = eval_constexpr_stmt(cu, f.body_stmt, env, heap, f.scopes, depth + 1, fuel)
-    if has_ret && ce_heap_all_freed(heap) { Some(cast_const_int(ret_val, cu.type_of(f.ret_type))) } else { None }
+    if has_ret { Some(cast_const_int(ret_val, cu.type_of(f.ret_type))) } else { None }
 }
 
 pure fn eval_const_int_depth(
@@ -508,7 +553,8 @@ pure fn eval_const_int_depth(
     if depth >= 32 || expr_id < 0 || expr_id >= len(cu.unit.exprs) { return None }
     let e = cu.unit.exprs[expr_id]
     match e.kind {
-        front.ExprKind.Call => eval_constexpr_call(cu, expr_id, env, cur_scopes, depth)
+        front.ExprKind.StrLit => Some(ce_heap_alloc_str(heap, e.text_val))
+        front.ExprKind.Call => eval_constexpr_call_with_heap(cu, expr_id, env, heap, cur_scopes, depth)
         front.ExprKind.NewExpr => {
             if !cu.opts.is_cxx || cu.opts.std_year < 2020 { return None }
             let cnt = if e.a >= 0 {
@@ -693,6 +739,15 @@ pure fn eval_constexpr_stmt(
                 (false, 0)
             }
         }
+        front.StmtKind.IfConsteval => {
+            // Inside compile-time constant evaluation: `if consteval` takes `stmt_a`, `if !consteval` takes `stmt_b`!
+            if !s.is_const_bind {
+                if s.stmt_a >= 0 { eval_constexpr_stmt(cu, s.stmt_a, env, heap, cur_scopes, depth, fuel) } else { (false, 0) }
+            } else {
+                if s.stmt_b >= 0 { eval_constexpr_stmt(cu, s.stmt_b, env, heap, cur_scopes, depth, fuel) } else { (false, 0) }
+            }
+        }
+        front.StmtKind.Assume | front.StmtKind.ContractAssert => (false, 0)
         front.StmtKind.While => {
             while fuel > 0 {
                 let cv = eval_const_int_depth(cu, s.expr_a, env, heap, cur_scopes, depth).unwrap_or(0)

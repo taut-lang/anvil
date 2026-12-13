@@ -525,6 +525,7 @@ pub pure fn lower_cxx_try_catch(inout lc LowerCtx, stmt_id Int) {
     sw.a1 = unmatched_bb
     sw.sw_vals = sw_vals
     sw.sw_bbs = catch_bbs
+    sw.catch_syms = c_syms
     discard lc_emit(lc, sw)
 
     ensure_eh_extern(lc, "__cxa_begin_catch", [IrTy.Ptr], [IrTy.Ptr])
@@ -612,15 +613,11 @@ pub pure fn lower_cxx_try_catch(inout lc LowerCtx, stmt_id Int) {
     if len(lc.eh_frames) > 0 {
         let outer = lc.eh_frames[len(lc.eh_frames) - 1]
         emit_raii_dtors_down_to(lc, outer.raii_depth)
-        let n_cur = lc_const_i64(lc, len(c_syms))
-        var sub = make_ir_inst(0, IrOp.Sub, IrTy.I64)
-        sub.a0 = sel_v; sub.a1 = n_cur
-        let shifted = lc_emit(lc, sub)
         var st_oe = make_ir_inst(0, IrOp.Store, IrTy.Void)
         st_oe.a0 = outer.exc_slot; st_oe.a1 = exc_v; st_oe.aux = 8
         discard lc_emit(lc, st_oe)
         var st_os = make_ir_inst(0, IrOp.Store, IrTy.Void)
-        st_os.a0 = outer.sel_slot; st_os.a1 = shifted; st_os.aux = 8
+        st_os.a0 = outer.sel_slot; st_os.a1 = sel_v; st_os.aux = 8
         discard lc_emit(lc, st_os)
         lc_jmp(lc, outer.dispatch_bb)
     } else {
@@ -636,4 +633,64 @@ pub pure fn lower_cxx_try_catch(inout lc LowerCtx, stmt_id Int) {
     }
 
     lc.cur_bb = end_bb
+}
+
+/// Patches every EH dispatch `Switch` in `f` with exact function-wide Itanium LSDA `ttype` indices
+/// matching Kova Wave 10+ (all unique non-null catch typeinfo symbols in block order first, then `null` last).
+pub pure fn patch_fn_eh_selectors(inout f IrFunc) {
+    if f.personality_sym.is_empty() { return }
+    var ttypes List[Text] = []
+    var seen = collections.Set[Text].new()
+    var has_null = false
+    var bi = 0
+    while bi < len(f.blocks) {
+        let blk = f.blocks[bi]
+        var ii = 0
+        while ii < len(blk.insts) {
+            let iid = blk.insts[ii]
+            if iid >= 0 && iid < len(f.insts) {
+                let ins = f.insts[iid]
+                if ins.op == IrOp.LandingPad {
+                    var ci = 0
+                    while ci < len(ins.catch_syms) {
+                        let cs = ins.catch_syms[ci]
+                        if cs == "null" {
+                            has_null = true
+                        } else if !seen.contains(cs) {
+                            seen.insert(cs)
+                            ttypes.push(cs)
+                        }
+                        ci += 1
+                    }
+                }
+            }
+            ii += 1
+        }
+        bi += 1
+    }
+    if has_null { ttypes.push("null") }
+    if len(ttypes) == 0 { return }
+
+    var idx_map = collections.Map[Text, Int].new()
+    var ti = 0
+    while ti < len(ttypes) {
+        idx_map.set(ttypes[ti], ti + 1)
+        ti += 1
+    }
+
+    var id = 0
+    while id < len(f.insts) {
+        var ins = f.insts[id]
+        if ins.op == IrOp.Switch && len(ins.catch_syms) > 0 && len(ins.catch_syms) == len(ins.sw_vals) {
+            var nvals List[Int] = []
+            var ci = 0
+            while ci < len(ins.catch_syms) {
+                nvals.push(idx_map.get(ins.catch_syms[ci]).unwrap_or(ci + 1))
+                ci += 1
+            }
+            ins.sw_vals = nvals
+            f.insts[id] = ins
+        }
+        id += 1
+    }
 }

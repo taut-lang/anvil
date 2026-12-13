@@ -1,0 +1,317 @@
+// tools/run_gxx_dg/main.taut — Pure-Taut GCC `g++.dg`-Style ISO C++11–C++26 Conformance Runner (Zero Python!)
+//
+// Discovers and runs every `.cpp` test in `tests/external/gxx_dg/` in deterministic lexicographical order,
+// reading line-1 `// anvil-dg:` metadata directives:
+//   - `exec std=<S> diff=<0|1> expect=<OUT>`: compile with `anvil++ -std=<S> -O2`, execute natively,
+//     verify exact stdout, and (when `diff=1` on Unix & host `c++ -std=<S> -O2` supports the standard)
+//     verify 100% bit-exact output parity against host `c++`!
+//   - `exec-unix std=<S> diff=<0|1> expect=<OUT>`: native execute + host `c++` diff on Unix;
+//     on Windows Win64, verifies Itanium EH KIR via `kova check` + Linux x86_64 `.o` codegen!
+//   - `compile-fail std=<S> [extra=<FLAG>] err=<SUB>`: verifies strict negative-flag rejection & error message!
+
+import std.os.fs
+import std.os.io
+import std.os.process
+import std.text
+import std.time
+
+@target(os = "macos")
+extern "C" fn _NSGetArgc() Ptr[Int32]
+
+@target(os = "macos")
+extern "C" fn _NSGetArgv() Ptr[UInt8]
+
+@target(os = "windows")
+extern "C" fn __p___argc() Ptr[Int32]
+
+@target(os = "windows")
+extern "C" fn __p___argv() Ptr[UInt8]
+
+fn read_c_argv_table(argc Int, argv_ptr Int) List[Text] {
+    var out List[Text] = []
+    if argc <= 0 || argv_ptr == 0 { return out }
+    var i = 0
+    while i < argc {
+        let s_ptr = unsafe { ((argv_ptr + i * 8) as Ptr[Int]).read() }
+        if s_ptr != 0 {
+            let tb = text.TextBuilder.new()
+            var j = 0
+            while true {
+                let b = unsafe { ((s_ptr + j) as Ptr[UInt8]).read() as Int }
+                if b == 0 { break }
+                tb.push_byte(b)
+                j += 1
+            }
+            out.push(tb.finish())
+        }
+        i += 1
+    }
+    out
+}
+
+@target(os = "macos")
+fn read_cli_argv() List[Text] {
+    let p_argc = unsafe { _NSGetArgc() }
+    let p_argv = unsafe { _NSGetArgv() }
+    if (p_argc as Int) == 0 || (p_argv as Int) == 0 { return [] }
+    let argc = unsafe { p_argc.read() as Int }
+    let argv_ptr = unsafe { ((p_argv as Int) as Ptr[Int]).read() }
+    read_c_argv_table(argc, argv_ptr)
+}
+
+@target(os = "linux")
+fn read_cli_argv() List[Text] {
+    var out List[Text] = []
+    let Ok(f) = fs.File.open("/proc/self/cmdline", "r") else { return out }
+    let raw = f.read(65536)
+    var cur = text.TextBuilder.new()
+    var i = 0
+    while i < raw.len() {
+        let b = raw[i] as Int
+        if b == 0 {
+            out.push(cur.finish())
+            cur = text.TextBuilder.new()
+        } else {
+            cur.push_byte(b)
+        }
+        i += 1
+    }
+    out
+}
+
+@target(os = "windows")
+fn read_cli_argv() List[Text] {
+    let p_argc = unsafe { __p___argc() }
+    let p_argv = unsafe { __p___argv() }
+    if (p_argc as Int) == 0 || (p_argv as Int) == 0 { return [] }
+    let argc = unsafe { p_argc.read() as Int }
+    let argv_ptr = unsafe { ((p_argv as Int) as Ptr[Int]).read() }
+    read_c_argv_table(argc, argv_ptr)
+}
+
+@target(os = "windows")
+fn exe_suffix() Text { ".exe" }
+
+@target(os = "macos")
+fn exe_suffix() Text { "" }
+
+@target(os = "linux")
+fn exe_suffix() Text { "" }
+
+pure fn text_byte_lt(a Text, b Text) Bool {
+    let na = a.len()
+    let nb = b.len()
+    let m = if na < nb { na } else { nb }
+    var i = 0
+    while i < m {
+        let ba = a.byte_at(i)
+        let bb = b.byte_at(i)
+        if ba != bb { return ba < bb }
+        i += 1
+    }
+    na < nb
+}
+
+pure fn sort_texts(inout items List[Text]) {
+    var i = 1
+    while i < len(items) {
+        let key = items[i]
+        var j = i - 1
+        while j >= 0 && text_byte_lt(key, items[j]) {
+            items[j + 1] = items[j]
+            j -= 1
+        }
+        items[j + 1] = key
+        i += 1
+    }
+}
+
+record DgDirective {
+    mode   Text // "exec" | "exec-unix" | "compile-fail"
+    std    Text
+    extra  Text
+    diff   Bool
+    expect Text
+}
+
+pure fn extract_first_line(src Text) Text {
+    var i = 0
+    while i < src.len() {
+        let b = src.byte_at(i)
+        if b == 10 || b == 13 { break }
+        i += 1
+    }
+    src[0..i].trim()
+}
+
+pure fn parse_dg_directive(src Text) DgDirective {
+    var d = DgDirective { mode = "exec", std = "c++20", extra = "", diff = true, expect = "" }
+    let line = extract_first_line(src)
+    let prefix = "// anvil-dg:"
+    if !line.starts_with(prefix) { return d }
+    let rest = line[prefix.len()..line.len()].trim()
+    let n = rest.len()
+    var i = 0
+    // First token is mode
+    while i < n && rest.byte_at(i) != 32 { i += 1 }
+    d.mode = rest[0..i]
+    while i < n {
+        while i < n && rest.byte_at(i) == 32 { i += 1 }
+        if i >= n { break }
+        if rest[i..n].starts_with("expect=") {
+            d.expect = rest[i + 7..n].trim()
+            break
+        }
+        if rest[i..n].starts_with("err=") {
+            d.expect = rest[i + 4..n].trim()
+            break
+        }
+        let st = i
+        while i < n && rest.byte_at(i) != 32 { i += 1 }
+        let tok = rest[st..i]
+        if tok.starts_with("std=") {
+            d.std = tok[4..tok.len()]
+        } else if tok.starts_with("extra=") {
+            d.extra = tok[6..tok.len()]
+        } else if tok.starts_with("diff=") {
+            d.diff = tok[5..tok.len()] == "1"
+        }
+    }
+    d
+}
+
+pub fn main() Int {
+    let t_start = time.monotonic_ns()
+    let argv = read_cli_argv()
+    var anvilxx_bin = if exe_suffix().is_empty() { "./anvil++" } else { "./anvil++.exe" }
+    var suite_dir = "tests/external/gxx_dg"
+    var ai = 1
+    while ai < len(argv) {
+        if argv[ai] == "--anvilxx" && ai + 1 < len(argv) {
+            anvilxx_bin = argv[ai + 1]
+            ai += 2
+        } else if argv[ai] == "--dir" && ai + 1 < len(argv) {
+            suite_dir = argv[ai + 1]
+            ai += 2
+        } else {
+            ai += 1
+        }
+    }
+
+    let entries = fs.read_dir(suite_dir)
+    if len(entries) == 0 {
+        io.eprintln(f"g++.dg runner: no files found in `{suite_dir}`")
+        return 1
+    }
+    var files List[Text] = []
+    var ei = 0
+    while ei < len(entries) {
+        if entries[ei].ends_with(".cpp") {
+            files.push(entries[ei])
+        }
+        ei += 1
+    }
+    sort_texts(files)
+    if len(files) == 0 {
+        io.eprintln(f"g++.dg runner: no .cpp tests found in `{suite_dir}`")
+        return 1
+    }
+
+    let out_dir = "build/gxx_dg_out"
+    discard fs.mkdir_all(out_dir)
+    let is_unix = exe_suffix().is_empty()
+
+    var passed = 0
+    var failed = 0
+    var diff_checked = 0
+    var fi = 0
+    while fi < len(files) {
+        let fname = files[fi]
+        let src_path = f"{suite_dir}/{fname}"
+        let src = fs.read(src_path).unwrap_or("")
+        let dir = parse_dg_directive(src)
+        let stem = fname[0..fname.len() - 4]
+        let std_flag = f"-std={dir.std}"
+
+        if dir.mode == "compile-fail" {
+            var cargs List[Text] = [std_flag]
+            if !dir.extra.is_empty() { cargs.push(dir.extra) }
+            cargs.push("-fsyntax-only")
+            cargs.push(src_path)
+            let cr = process.Process.spawn_capture(anvilxx_bin, cargs)
+            if cr.is_ok() {
+                io.eprintln(f"FAIL [DG-NEG] {fname}: unexpectedly compiled with {std_flag}")
+                failed += 1
+            } else if !dir.expect.is_empty() && !cr.stderr.contains(dir.expect) {
+                io.eprintln(f"FAIL [DG-NEG-MSG] {fname}: expected `{dir.expect}` in stderr, got:\n{cr.stderr}")
+                failed += 1
+            } else {
+                passed += 1
+            }
+            fi += 1
+            continue
+        }
+
+        if dir.mode == "exec-unix" && !is_unix {
+            let kir_p = f"{out_dir}/{stem}.kir"
+            let c1 = process.Process.spawn_capture(anvilxx_bin, ["--target", "linux-x86_64", std_flag, "-S", src_path, "-o", kir_p])
+            let kv = process.Process.spawn_capture("kova", ["check", kir_p])
+            if c1.is_ok() && kv.is_ok() {
+                passed += 1
+            } else {
+                io.eprintln(f"FAIL [DG-EH-KIR] {fname}:\n{c1.stderr}\n{kv.stderr}")
+                failed += 1
+            }
+            fi += 1
+            continue
+        }
+
+        let anvil_exe = f"{out_dir}/{stem}_anvil{exe_suffix()}"
+        var cargs List[Text] = [std_flag, "-O2"]
+        if !dir.extra.is_empty() { cargs.push(dir.extra) }
+        cargs.push(src_path)
+        cargs.push("-o")
+        cargs.push(anvil_exe)
+        let cr = process.Process.spawn_capture(anvilxx_bin, cargs)
+        if !cr.is_ok() {
+            io.eprintln(f"FAIL [DG-COMPILE] {fname} (code={cr.exit_code}):\n{cr.stderr}")
+            failed += 1
+            fi += 1
+            continue
+        }
+        let rr = process.Process.spawn_capture(anvil_exe, [])
+        if !rr.is_ok() {
+            io.eprintln(f"FAIL [DG-RUN] {fname} (exit={rr.exit_code}):\n{rr.stdout}\n{rr.stderr}")
+            failed += 1
+            fi += 1
+            continue
+        }
+        let aout = rr.stdout.trim()
+        if !dir.expect.is_empty() && aout != dir.expect {
+            io.eprintln(f"FAIL [DG-STDOUT] {fname}: expected=`{dir.expect}` actual=`{aout}`")
+            failed += 1
+            fi += 1
+            continue
+        }
+        if is_unix && dir.diff {
+            let ref_exe = f"{out_dir}/{stem}_ref"
+            let cc_r = process.Process.spawn_capture("c++", [std_flag, "-O2", src_path, "-o", ref_exe])
+            if cc_r.is_ok() {
+                let ref_run = process.Process.spawn_capture(ref_exe, [])
+                if !ref_run.is_ok() || ref_run.stdout.trim() != aout {
+                    io.eprintln(f"FAIL [DG-DIFF] {fname}: anvil=`{aout}` vs c++=`{ref_run.stdout.trim()}`")
+                    failed += 1
+                    fi += 1
+                    continue
+                }
+                diff_checked += 1
+            }
+        }
+        passed += 1
+        fi += 1
+    }
+
+    let total_ms = ((time.monotonic_ns() - t_start) as Float) / 1000000.0
+    io.println(f"G++.DG CONFORMANCE SUMMARY: {passed}/{len(files)} passed, {failed} failed ({diff_checked} bit-exact vs host c++, {total_ms:.1f}ms)")
+    if failed == 0 { 0 } else { 1 }
+}

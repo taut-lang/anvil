@@ -304,25 +304,54 @@ pure fn check_stmt(inout cu CheckedUnit, inout ctx CheckCtx, stmt_id Int) {
 
                 var has_cv = false
                 var cv = 0
+                if d.is_constexpr && d.init_expr >= 0 {
+                    cu.local_constexpr_inits.set(d.name, d.init_expr)
+                }
                 if (d.is_const || d.is_constexpr) && d.init_expr >= 0 {
                     match eval_const_int(cu, d.init_expr, ctx_local_consts(ctx)) {
                         Some(v) => {
                             has_cv = true
                             cv = v
+                            if d.is_constexpr && !cu.is_aggregate(vty) {
+                                cu.expr_meta_int.set(d.init_expr, v)
+                            }
                         }
                         None => {}
                     }
                 }
+                // C++26 P2996: record `constexpr auto r = ^^T;` reflection handle in compile-time env
+                if cu.opts.cxx_reflection && d.init_expr >= 0 {
+                    let r_id = eval_refl_handle(cu, d.init_expr)
+                    if r_id >= 0 { cu.meta_const_env.set(d.name, r_id) }
+                }
+                // C++26 P2169R4: multiple placeholder `_` declarations in same scope get unique internal slots
+                var def_name = d.name
+                var def_used = d.is_unused
+                if d.name == "_" {
+                    if cu.opts.is_cxx && cu.opts.std_year >= 2026 {
+                        def_name = f"__anvil_ph_{stmt_id}_{di}"
+                        cu.placeholder_names.set(f"{stmt_id}:{di}", def_name)
+                        def_used = true
+                    } else if len(ctx.scopes) > 0 && ctx.scopes[len(ctx.scopes) - 1].contains_key("_") {
+                        cu.diags.error(
+                            "E_SEMA_REDEF",
+                            s.file,
+                            s.line,
+                            s.col,
+                            "redefinition of `_` (placeholder variables require C++26 `-std=c++26`)",
+                        )
+                    }
+                }
                 ctx_define(
                     ctx,
-                    d.name,
+                    def_name,
                     LocalVarInfo {
                         type_id = vty,
                         is_const = d.is_const || d.is_constexpr,
                         has_cval = has_cv,
                         cval = cv,
-                        used = d.is_unused,
-                        name = d.name,
+                        used = def_used,
+                        name = def_name,
                         file = s.file,
                         line = s.line,
                         col = s.col,
@@ -410,53 +439,133 @@ pure fn check_stmt(inout cu CheckedUnit, inout ctx CheckCtx, stmt_id Int) {
         front.StmtKind.StructBind => {
             let init_ty = cu.strip_ref(check_expr(cu, ctx, s.expr_a))
             let it = cu.type_of(init_ty)
-            var btys List[Int] = []
-            var boffs List[Int] = []
+            var all_tys List[Int] = []
+            var all_offs List[Int] = []
             if it.kind == SemaTypeKind.Array && it.inner >= 0 {
                 let esz = cu.type_of(it.inner).size
+                let alen = if it.array_len > 0 { it.array_len } else { len(s.bind_names) }
                 var bi = 0
-                while bi < len(s.bind_names) {
-                    btys.push(it.inner)
-                    boffs.push(bi * esz)
+                while bi < alen {
+                    all_tys.push(it.inner)
+                    all_offs.push(bi * esz)
                     bi += 1
                 }
             } else if it.rec_id >= 0 && it.rec_id < len(cu.records) {
                 let rec = cu.records[it.rec_id]
                 var fi = 0
-                while fi < len(rec.fields) && len(btys) < len(s.bind_names) {
+                while fi < len(rec.fields) {
                     let fl = rec.fields[fi]
                     if fl.name != "__vptr" && !fl.name.is_empty() {
-                        btys.push(fl.type_id)
-                        boffs.push(fl.byte_offset)
+                        all_tys.push(fl.type_id)
+                        all_offs.push(fl.byte_offset)
                     }
                     fi += 1
                 }
             }
-            while len(btys) < len(s.bind_names) {
-                btys.push(cu.ty_int)
-                boffs.push(0)
+            while len(all_tys) < len(s.bind_names) {
+                all_tys.push(cu.ty_int)
+                all_offs.push(0)
             }
-            cu.struct_bind_tys.set(stmt_id, btys)
-            cu.struct_bind_offs.set(stmt_id, boffs)
-            var bi = 0
-            while bi < len(s.bind_names) {
-                let bty = if s.is_ref_bind { cu.make_ref(btys[bi], false) } else { btys[bi] }
-                ctx_define(
-                    ctx,
-                    s.bind_names[bi],
-                    LocalVarInfo {
-                        type_id = bty,
-                        is_const = s.is_const_bind,
-                        has_cval = false,
-                        cval = 0,
-                        used = true,
-                        name = s.bind_names[bi],
-                        file = s.file,
-                        line = s.line,
-                        col = s.col,
-                    },
-                )
-                bi += 1
+            let lc_map = ctx_local_consts(ctx)
+            if s.bind_pack_idx >= 0 && s.bind_pack_idx < len(s.bind_names) {
+                // C++26 P1061R10: structured binding pack `auto [a, ...rest, z] = obj;`
+                let n_before = s.bind_pack_idx
+                let n_after = len(s.bind_names) - 1 - s.bind_pack_idx
+                let pack_cnt = if len(all_tys) >= n_before + n_after { len(all_tys) - n_before - n_after } else { 0 }
+                var btys List[Int] = []
+                var boffs List[Int] = []
+                var pack_names List[Text] = []
+                var pack_tys List[Int] = []
+                var pack_offs List[Int] = []
+                var bi = 0
+                while bi < n_before {
+                    btys.push(all_tys[bi]); boffs.push(all_offs[bi])
+                    let bty = if s.is_ref_bind { cu.make_ref(all_tys[bi], false) } else { all_tys[bi] }
+                    ctx_define(
+                        ctx,
+                        s.bind_names[bi],
+                        LocalVarInfo { type_id = bty, is_const = s.is_const_bind, has_cval = false, cval = 0, used = true, name = s.bind_names[bi], file = s.file, line = s.line, col = s.col }
+                    )
+                    bi += 1
+                }
+                var pk_i = 0
+                while pk_i < pack_cnt {
+                    let idx_f = n_before + pk_i
+                    let pnm = f"__anvil_bp_{stmt_id}_{pk_i}"
+                    pack_names.push(pnm)
+                    pack_tys.push(all_tys[idx_f])
+                    pack_offs.push(all_offs[idx_f])
+                    let bty = if s.is_ref_bind { cu.make_ref(all_tys[idx_f], false) } else { all_tys[idx_f] }
+                    ctx_define(
+                        ctx,
+                        pnm,
+                        LocalVarInfo { type_id = bty, is_const = s.is_const_bind, has_cval = false, cval = 0, used = true, name = pnm, file = s.file, line = s.line, col = s.col }
+                    )
+                    pk_i += 1
+                }
+                let pname = s.bind_names[s.bind_pack_idx]
+                cu.struct_bind_packs.set(pname, pack_names)
+                cu.struct_bind_pack_tys.set(pname, pack_tys)
+                cu.struct_bind_pack_offs.set(pname, pack_offs)
+                btys.push(cu.ty_int); boffs.push(0)
+                var ai = 0
+                while ai < n_after {
+                    let idx_f = n_before + pack_cnt + ai
+                    let nm = s.bind_names[s.bind_pack_idx + 1 + ai]
+                    btys.push(all_tys[idx_f]); boffs.push(all_offs[idx_f])
+                    let bty = if s.is_ref_bind { cu.make_ref(all_tys[idx_f], false) } else { all_tys[idx_f] }
+                    ctx_define(
+                        ctx,
+                        nm,
+                        LocalVarInfo { type_id = bty, is_const = s.is_const_bind, has_cval = false, cval = 0, used = true, name = nm, file = s.file, line = s.line, col = s.col }
+                    )
+                    ai += 1
+                }
+                cu.struct_bind_tys.set(stmt_id, btys)
+                cu.struct_bind_offs.set(stmt_id, boffs)
+            } else {
+                var btys List[Int] = []
+                var boffs List[Int] = []
+                var bi = 0
+                while bi < len(s.bind_names) {
+                    btys.push(all_tys[bi])
+                    boffs.push(all_offs[bi])
+                    let bty = if s.is_ref_bind { cu.make_ref(all_tys[bi], false) } else { all_tys[bi] }
+                    var hcv = false
+                    var cv = 0
+                    if s.is_constexpr_bind {
+                        match eval_constexpr_struct_bind_elem(cu, s.expr_a, bi, lc_map) {
+                            Some(v) => {
+                                hcv = true
+                                cv = v
+                            }
+                            None => {}
+                        }
+                    }
+                    var bn = s.bind_names[bi]
+                    if bn == "_" && cu.opts.is_cxx && cu.opts.std_year >= 2026 {
+                        bn = f"__anvil_ph_{stmt_id}_{bi}"
+                        cu.placeholder_names.set(f"{stmt_id}:{bi}", bn)
+                    }
+                    ctx_define(
+                        ctx,
+                        bn,
+                        LocalVarInfo {
+                            type_id = bty,
+                            is_const = s.is_const_bind,
+                            has_cval = hcv,
+                            cval = cv,
+                            used = true,
+                            name = bn,
+                            file = s.file,
+                            line = s.line,
+                            col = s.col,
+                        },
+                    )
+                    bi += 1
+                }
+                cu.struct_bind_tys.set(stmt_id, btys)
+                cu.struct_bind_offs.set(stmt_id, boffs)
             }
         }
         front.StmtKind.If => {
@@ -518,10 +627,12 @@ pure fn check_stmt(inout cu CheckedUnit, inout ctx CheckCtx, stmt_id Int) {
             }
         }
         front.StmtKind.StaticAssert => {
+            if s.msg_expr >= 0 { discard check_expr(cu, ctx, s.msg_expr) }
             match eval_const_int(cu, s.expr_a, ctx_local_consts(ctx)) {
                 Some(v) => {
                     if v == 0 {
-                        let m = if s.label_name.is_empty() { "static assertion failed" } else { f"static assertion failed: {s.label_name}" }
+                        let mtxt = eval_static_assert_msg_text(cu, s.label_name, s.msg_expr)
+                        let m = if mtxt.is_empty() { "static assertion failed" } else { f"static assertion failed: {mtxt}" }
                         cu.diags.error("E_STATIC_ASSERT", s.file, s.line, s.col, m)
                     }
                 }
@@ -535,6 +646,16 @@ pure fn check_stmt(inout cu CheckedUnit, inout ctx CheckCtx, stmt_id Int) {
                     )
                 }
             }
+        }
+        front.StmtKind.IfConsteval => {
+            if s.stmt_a >= 0 { check_stmt(cu, ctx, s.stmt_a) }
+            if s.stmt_b >= 0 { check_stmt(cu, ctx, s.stmt_b) }
+        }
+        front.StmtKind.Assume | front.StmtKind.ContractAssert => {
+            if s.expr_a >= 0 { discard check_expr(cu, ctx, s.expr_a) }
+        }
+        front.StmtKind.TemplateFor => {
+            check_cxx26_template_for_stmt(cu, ctx, stmt_id)
         }
         front.StmtKind.TryCatch => {
             cu.uses_exceptions = true

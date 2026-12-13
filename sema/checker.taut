@@ -181,7 +181,9 @@ pub pure fn resolve_ast_type(inout cu CheckedUnit, ast_ty_id Int) Int {
         front.AstTypeKind.DecltypeExpr => {
             infer_expr_type_quick(cu, at.expr_id)
         }
-        front.AstTypeKind.TemplateParamRef | front.AstTypeKind.PackExpansion => cu.ty_int
+        front.AstTypeKind.TemplateParamRef | front.AstTypeKind.PackExpansion | front.AstTypeKind.PackIndex => cu.ty_int
+        front.AstTypeKind.SpliceType => resolve_cxx26_splice_type(cu, at.expr_id)
+        front.AstTypeKind.MetaInfo => cu.ty_ullong
         front.AstTypeKind.MemberPtr => {
             let inner = resolve_ast_type(cu, at.inner)
             let rid = cu.rec_by_name.get(at.tag_name).unwrap_or(-1)
@@ -285,39 +287,45 @@ pub pure fn resolve_ast_type(inout cu CheckedUnit, ast_ty_id Int) Int {
             }
         }
         front.AstTypeKind.TypedefRef => {
+            var resolved_td = -1
             if cu.cur_owner_rec_id >= 0 {
                 match cu.member_typedefs.get(f"{cu.cur_owner_rec_id}:{at.tag_name}") {
-                    Some(mtid) => { return mtid }
-                    None => {}
-                }
-                let cur_rn = cu.records[cu.cur_owner_rec_id].name
-                if cur_rn == at.tag_name || cur_rn.ends_with(f"__{at.tag_name}") {
-                    return make_record_sema_type(cu, cu.cur_owner_rec_id)
+                    Some(mtid) => { resolved_td = mtid }
+                    None => {
+                        let cur_rn = cu.records[cu.cur_owner_rec_id].name
+                        if cur_rn == at.tag_name || cur_rn.ends_with(f"__{at.tag_name}") {
+                            resolved_td = make_record_sema_type(cu, cu.cur_owner_rec_id)
+                        }
+                    }
                 }
             }
-            match cu.typedef_map.get(at.tag_name) {
-                Some(tid) => tid
-                None => {
-                    match cu.rec_by_name.get(at.tag_name) {
-                        Some(rid) => {
-                            let r = cu.records[rid]
-                            var rt = make_sema_type(
-                                if r.is_union { SemaTypeKind.Union } else { SemaTypeKind.Struct },
-                                r.size,
-                                r.align,
-                                false,
-                            )
-                            rt.rec_id = rid
-                            cu.add_type(rt)
-                        }
-                        None => match cu.enum_by_name.get(at.tag_name) {
-                            Some(eid) => {
-                                let en = cu.enums[eid]
-                                var et = make_sema_type(SemaTypeKind.Enum, en.size, en.align, en.is_signed)
-                                et.enum_id = eid
-                                cu.add_type(et)
+            if resolved_td >= 0 {
+                resolved_td
+            } else {
+                match cu.typedef_map.get(at.tag_name) {
+                    Some(tid) => tid
+                    None => {
+                        match cu.rec_by_name.get(at.tag_name) {
+                            Some(rid) => {
+                                let r = cu.records[rid]
+                                var rt = make_sema_type(
+                                    if r.is_union { SemaTypeKind.Union } else { SemaTypeKind.Struct },
+                                    r.size,
+                                    r.align,
+                                    false,
+                                )
+                                rt.rec_id = rid
+                                cu.add_type(rt)
                             }
-                            None => cu.ty_int
+                            None => match cu.enum_by_name.get(at.tag_name) {
+                                Some(eid) => {
+                                    let en = cu.enums[eid]
+                                    var et = make_sema_type(SemaTypeKind.Enum, en.size, en.align, en.is_signed)
+                                    et.enum_id = eid
+                                    cu.add_type(et)
+                                }
+                                None => cu.ty_int
+                            }
                         }
                     }
                 }
@@ -1043,6 +1051,8 @@ pure fn finalize_enum_decl(inout cu CheckedUnit, d front.DeclNode) {
 
 /// Registers a concrete `DeclKind.Func` (or stores a template function/method in template tables).
 pub pure fn register_func_decl(inout cu CheckedUnit, d front.DeclNode, di Int) {
+    // C++23 P0847R7: desugar `this auto&& self` member functions into template methods
+    if try_desugar_explicit_this_method(cu, d, di) { return }
     // Store template functions & specializations in template tables (instantiated on demand!)
     if len(d.template_params) > 0 || d.is_template_spec {
         if (d.is_method || d.is_static) && !d.owner_record.is_empty() {
@@ -1081,7 +1091,7 @@ pub pure fn register_func_decl(inout cu CheckedUnit, d front.DeclNode, di Int) {
     var pdefs List[Int] = []
     var mangle_pcodes List[Text] = []
 
-    if d.is_method && owner_rid >= 0 {
+    if d.is_method && owner_rid >= 0 && !d.has_explicit_this {
         let this_ty = cu.make_ptr(make_record_sema_type(cu, owner_rid))
         ptys.push(this_ty)
         pnames.push("this")
@@ -1097,7 +1107,9 @@ pub pure fn register_func_decl(inout cu CheckedUnit, d front.DeclNode, di Int) {
         ptys.push(pt)
         pnames.push(pr.name)
         pdefs.push(pr.default_expr)
-        mangle_pcodes.push(cu.mangle_type(pt))
+        if !(d.has_explicit_this && pi == 0) {
+            mangle_pcodes.push(cu.mangle_type(pt))
+        }
         pi += 1
     }
 
@@ -1129,6 +1141,9 @@ pub pure fn register_func_decl(inout cu CheckedUnit, d front.DeclNode, di Int) {
         ef.member_inits = d.member_inits
         ef.is_defaulted = d.is_defaulted
         ef.is_deleted = d.is_deleted
+        ef.has_explicit_this = d.has_explicit_this
+        if !d.delete_reason.is_empty() { ef.delete_reason = d.delete_reason }
+        if len(d.contracts) > 0 { ef.contracts = d.contracts }
         if d.is_inline { ef.is_inline = true }
         if d.is_noreturn { ef.is_noreturn = true }
         if d.is_weak { ef.is_weak = true }
@@ -1160,6 +1175,9 @@ pub pure fn register_func_decl(inout cu CheckedUnit, d front.DeclNode, di Int) {
         sf.is_pure_virtual = d.is_pure_virtual
         sf.is_defaulted = d.is_defaulted
         sf.is_deleted = d.is_deleted
+        sf.has_explicit_this = d.has_explicit_this
+        sf.delete_reason = d.delete_reason
+        sf.contracts = d.contracts
         sf.is_noexcept = d.is_noexcept || d.is_dtor
         sf.is_constexpr = d.is_constexpr
         sf.access = d.access
@@ -1391,7 +1409,8 @@ pub pure fn check_unit(
             match eval_const_int(cu, d.init_expr, empty_c) {
                 Some(v) => {
                     if v == 0 {
-                        let m = if d.msg.is_empty() { "static assertion failed" } else { f"static assertion failed: {d.msg}" }
+                        let emsg = eval_static_assert_msg_text(cu, d.msg, d.msg_expr)
+                        let m = if emsg.is_empty() { "static assertion failed" } else { f"static assertion failed: {emsg}" }
                         cu.diags.error("E_STATIC_ASSERT", d.file, d.line, d.col, m)
                     }
                 }

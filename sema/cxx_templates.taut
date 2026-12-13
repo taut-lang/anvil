@@ -123,6 +123,17 @@ pub pure fn sema_type_to_ast_type(inout cu CheckedUnit, sema_tid Int) Int {
 pure fn subst_ast_type(inout cu CheckedUnit, tid Int, sm SubstMap) Int {
     if tid < 0 || tid >= len(cu.unit.types) { return tid }
     let t = cu.unit.types[tid]
+    if t.kind == front.AstTypeKind.PackIndex {
+        let sub_idx_e = subst_ast_expr(cu, t.expr_id, sm)
+        let idx = eval_const_int(cu, sub_idx_e, collections.Map[Text, Int].new()).unwrap_or(-1)
+        let fnm = cu.unit.filename
+        if verify_cxx26_pack_index(cu, idx, len(sm.pack_ast_tys), fnm, 1, 1)
+            && idx >= 0 && idx < len(sm.pack_ast_tys)
+        {
+            return sm.pack_ast_tys[idx]
+        }
+        return tid
+    }
     if t.kind == front.AstTypeKind.TemplateParamRef || t.kind == front.AstTypeKind.TypedefRef
         || (t.kind == front.AstTypeKind.TemplateSpec && t.is_ctad)
     {
@@ -173,6 +184,21 @@ pure fn subst_ast_expr(inout cu CheckedUnit, eid Int, sm SubstMap) Int {
     if eid < 0 || eid >= len(cu.unit.exprs) { return eid }
     let e = cu.unit.exprs[eid]
 
+    // C++26 P2662R3: expression pack indexing `args...[I]` -> concrete pack element Ident!
+    if e.kind == front.ExprKind.PackIndexExpr && len(sm.pack_var_names) > 0 {
+        let sub_idx_e = subst_ast_expr(cu, e.a, sm)
+        let idx = eval_const_int(cu, sub_idx_e, collections.Map[Text, Int].new()).unwrap_or(-1)
+        if verify_cxx26_pack_index(cu, idx, len(sm.pack_var_names), e.file, e.line, e.col)
+            && idx >= 0 && idx < len(sm.pack_var_names)
+        {
+            var ne = front.make_empty_expr(front.ExprKind.Ident, e.file, e.line, e.col)
+            ne.text_val = sm.pack_var_names[idx]
+            let id = cu.unit.add_expr(ne)
+            cu.sync_expr_arrays()
+            return id
+        }
+    }
+
     // `sizeof...(Args)` / `sizeof...(args)` -> exact integer constant!
     if e.kind == front.ExprKind.SizeofPack {
         var ne = front.make_empty_expr(front.ExprKind.IntLit, e.file, e.line, e.col)
@@ -206,6 +232,72 @@ pure fn subst_ast_expr(inout cu CheckedUnit, eid Int, sm SubstMap) Int {
                 }
                 None => {}
             }
+        }
+    }
+
+    // C++ template type-parameter value initialization `V()` or `T(args...)` -> `CompoundLit` ctor!
+    if e.kind == front.ExprKind.Call && e.a >= 0 && e.a < len(cu.unit.exprs) {
+        let ce0 = cu.unit.exprs[e.a]
+        if ce0.kind == front.ExprKind.Ident {
+            match sm.type_map.get(ce0.text_val) {
+                Some(rep_ty) => {
+                    var elems List[front.InitElem] = []
+                    var ai0 = 0
+                    while ai0 < len(e.args) {
+                        elems.push(front.InitElem { desigs = [], value = subst_ast_expr(cu, e.args[ai0], sm) })
+                        ai0 += 1
+                    }
+                    var il = front.make_empty_expr(front.ExprKind.InitList, e.file, e.line, e.col)
+                    il.op = "ctor"
+                    il.init_elems = elems
+                    let il_id = cu.unit.add_expr(il)
+                    var cl = front.make_empty_expr(front.ExprKind.CompoundLit, e.file, e.line, e.col)
+                    cl.op = "ctor"
+                    cl.type_id = rep_ty
+                    cl.a = il_id
+                    let cl_id = cu.unit.add_expr(cl)
+                    cu.sync_expr_arrays()
+                    return cl_id
+                }
+                None => {}
+            }
+        }
+    }
+
+    // C++ template type-parameter scoped access `Extents::rank` -> `<concrete_rec>::rank`!
+    if e.kind == front.ExprKind.ScopedIdent && len(e.scopes) > 0 {
+        var did_sub_sc = false
+        var nscopes List[Text] = []
+        var sci = 0
+        while sci < len(e.scopes) {
+            let seg = e.scopes[sci]
+            match sm.type_map.get(seg) {
+                Some(rep_ty) => {
+                    did_sub_sc = true
+                    let resolved = resolve_ast_type(cu, rep_ty)
+                    let rt = cu.type_of(cu.strip_ref(resolved))
+                    if rt.rec_id >= 0 && rt.rec_id < len(cu.records) {
+                        let rec = cu.records[rt.rec_id]
+                        var rsci = 0
+                        while rsci < len(rec.scopes) {
+                            nscopes.push(rec.scopes[rsci])
+                            rsci += 1
+                        }
+                        nscopes.push(rec.name)
+                    } else {
+                        nscopes.push(seg)
+                    }
+                }
+                None => { nscopes.push(seg) }
+            }
+            sci += 1
+        }
+        if did_sub_sc {
+            var ne_sc = e
+            ne_sc.scopes = nscopes
+            let sc_id = cu.unit.add_expr(ne_sc)
+            cu.sync_expr_arrays()
+            return sc_id
         }
     }
 
@@ -344,6 +436,7 @@ pure fn subst_ast_expr(inout cu CheckedUnit, eid Int, sm SubstMap) Int {
                 type_id = subst_ast_type(cu, lp.type_id, sm),
                 default_expr = subst_ast_expr(cu, lp.default_expr, sm),
                 is_pack = lp.is_pack,
+                is_explicit_this = lp.is_explicit_this,
         })
         lpi += 1
     }
@@ -535,6 +628,7 @@ pure fn subst_func_decl(inout cu CheckedUnit, d front.DeclNode, sm_in SubstMap) 
                         type_id = conc_ty,
                         default_expr = -1,
                         is_pack = false,
+                        is_explicit_this = false,
                 })
                 k += 1
             }
@@ -545,6 +639,7 @@ pure fn subst_func_decl(inout cu CheckedUnit, d front.DeclNode, sm_in SubstMap) 
                     type_id = subst_ast_type(cu, pr.type_id, sm),
                     default_expr = subst_ast_expr(cu, pr.default_expr, sm),
                     is_pack = false,
+                    is_explicit_this = pr.is_explicit_this,
             })
         }
         pi += 1
@@ -1184,7 +1279,7 @@ pub pure fn instantiate_func_template(
     var ptys List[Int] = []
     var pnames List[Text] = []
     var mangle_pcodes List[Text] = []
-    if owner_rec_id >= 0 {
+    if owner_rec_id >= 0 && !conc_d.has_explicit_this {
         let this_ty = cu.make_ptr(make_record_sema_type(cu, owner_rec_id))
         ptys.push(this_ty)
         pnames.push("this")
@@ -1198,7 +1293,9 @@ pub pure fn instantiate_func_template(
         }
         ptys.push(pt)
         pnames.push(pr.name)
-        mangle_pcodes.push(cu.mangle_type(pt))
+        if !(conc_d.has_explicit_this && k == 0) {
+            mangle_pcodes.push(cu.mangle_type(pt))
+        }
         k += 1
     }
     // Authentic Itanium C++ ABI template function mangling (`_Z...<unqual><I...E>...`)
@@ -1234,6 +1331,9 @@ pub pure fn instantiate_func_template(
     sf.is_inline = true
     sf.is_constexpr = conc_d.is_constexpr
     sf.is_noexcept = conc_d.is_noexcept
+    sf.has_explicit_this = conc_d.has_explicit_this
+    sf.delete_reason = conc_d.delete_reason
+    sf.contracts = conc_d.contracts
     sf.has_body = conc_d.has_body
     sf.ret_type = ret_ty
     sf.param_types = ptys

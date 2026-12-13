@@ -418,85 +418,6 @@ pure fn lc_lookup_local(lc LowerCtx, name Text) Option[LocalSlot] {
 // =========================================================================
 // Statement & Control-Flow Lowering (incl. Switch / Duff's Device & Goto)
 // =========================================================================
-pure fn prescan_labels_in_expr(inout lc LowerCtx, expr_id Int) {
-    if expr_id < 0 || expr_id >= len(lc.cu.unit.exprs) { return }
-    let e = lc.cu.unit.exprs[expr_id]
-    if e.kind == front.ExprKind.StmtExpr {
-        prescan_labels(lc, e.stmt_id)
-        return
-    }
-    if e.a >= 0 { prescan_labels_in_expr(lc, e.a) }
-    if e.b >= 0 { prescan_labels_in_expr(lc, e.b) }
-    if e.c >= 0 { prescan_labels_in_expr(lc, e.c) }
-    var ai = 0
-    while ai < len(e.args) {
-        prescan_labels_in_expr(lc, e.args[ai])
-        ai += 1
-    }
-}
-
-pure fn prescan_labels(inout lc LowerCtx, stmt_id Int) {
-    if stmt_id < 0 || stmt_id >= len(lc.cu.unit.stmts) { return }
-    let s = lc.cu.unit.stmts[stmt_id]
-    if s.expr_a >= 0 { prescan_labels_in_expr(lc, s.expr_a) }
-    if s.expr_b >= 0 { prescan_labels_in_expr(lc, s.expr_b) }
-    if s.expr_c >= 0 { prescan_labels_in_expr(lc, s.expr_c) }
-    if s.kind == front.StmtKind.VarDecl {
-        var di = 0
-        while di < len(s.decls) {
-            if s.decls[di].init_expr >= 0 { prescan_labels_in_expr(lc, s.decls[di].init_expr) }
-            di += 1
-        }
-    }
-    match s.kind {
-        front.StmtKind.Block => {
-            var i = 0
-            while i < len(s.stmts) {
-                prescan_labels(lc, s.stmts[i])
-                i += 1
-            }
-        }
-        front.StmtKind.Label => {
-            if !s.label_name.is_empty() && lc.labels.get(s.label_name).is_none() {
-                let lbb = lc.cur_f.add_block()
-                lc.labels.set(s.label_name, lbb)
-                let tag_id = len(lc.label_tag_vals) + 1
-                let tag_sym = f"__anvil_lbl_{lc.cur_f.name}_{s.label_name}_{tag_id}"
-                lc.label_tag_syms.set(s.label_name, tag_sym)
-                lc.label_tag_vals.push(tag_id)
-                lc.label_tag_bbs.push(lbb)
-                var tb = Bytes.with_capacity(4)
-                tb.push((tag_id & 255) as UInt8)
-                tb.push(((tag_id >> 8) & 255) as UInt8)
-                tb.push(((tag_id >> 16) & 255) as UInt8)
-                tb.push(((tag_id >> 24) & 255) as UInt8)
-                lc.mod.globals.push(IrGlobal {
-                        name = tag_sym,
-                        kind = GLOBAL_RODATA,
-                        size = 4,
-                        align = 4,
-                        data = tb,
-                        is_local = true,
-                        is_weak = false,
-                        is_hidden = false,
-                        is_common = false,
-                        section_name = "",
-                        relocs = [],
-                })
-            }
-            prescan_labels(lc, s.stmt_a)
-        }
-        front.StmtKind.If | front.StmtKind.For | front.StmtKind.TryCatch => {
-            prescan_labels(lc, s.stmt_a)
-            prescan_labels(lc, s.stmt_b)
-        }
-        front.StmtKind.While | front.StmtKind.DoWhile | front.StmtKind.Switch
-            | front.StmtKind.Case | front.StmtKind.Default => {
-            prescan_labels(lc, s.stmt_a)
-        }
-        _ => {}
-    }
-}
 
 /// Pre-scans all `case` and `default` labels belonging to the enclosing `switch`
 /// (even nested inside `do { ... } while(...)` for Duff's device!), stopping at nested switches.
@@ -685,9 +606,10 @@ pure fn lower_stmt(inout lc LowerCtx, stmt_id Int) {
                         }
                     }
                     let slot = coro_or_stack_var_slot(lc, stmt_id, di, sz, al)
+                    let bind_nm = lc.cu.placeholder_names.get(f"{stmt_id}:{di}").unwrap_or(d.name)
                     lc_define_local(
                         lc,
-                        d.name,
+                        bind_nm,
                         LocalSlot {
                             addr_val = slot,
                             type_id = vty,
@@ -744,7 +666,13 @@ pure fn lower_stmt(inout lc LowerCtx, stmt_id Int) {
                         register_local_raii_with_coro(lc, stmt_id, di, slot, vty)
                     } else {
                         if d.init_expr >= 0 {
-                            lower_local_init(lc, slot, vty, d.init_expr)
+                            if d.is_constexpr && !lc.cu.is_aggregate(vty)
+                                && lc.cu.expr_meta_int.contains_key(d.init_expr) {
+                                let cv = lc.cu.expr_meta_int.get(d.init_expr).unwrap_or(0)
+                                lc_store_ty(lc, slot, lc_const_i64(lc, cv), lc.cu.ty_llong, vty)
+                            } else {
+                                lower_local_init(lc, slot, vty, d.init_expr)
+                            }
                         }
                         register_local_raii_with_coro(lc, stmt_id, di, slot, vty)
                     }
@@ -967,6 +895,10 @@ pure fn lower_stmt(inout lc LowerCtx, stmt_id Int) {
         front.StmtKind.StructBind => lower_cxx_struct_bind(lc, stmt_id)
         front.StmtKind.UsingEnum => {}
         front.StmtKind.CoReturn => lower_coro_co_return(lc, s.expr_a)
+        front.StmtKind.IfConsteval => lower_cxx23_if_consteval(lc, s)
+        front.StmtKind.Assume => lower_cxx23_assume_stmt(lc, s.expr_a)
+        front.StmtKind.ContractAssert => lower_cxx26_contract_check(lc, s.expr_a, false, "", -1, lc.cu.ty_void)
+        front.StmtKind.TemplateFor => lower_cxx26_template_for(lc, stmt_id)
     }
 }
 
@@ -1072,10 +1004,11 @@ pure fn lower_return_stmt(inout lc LowerCtx, expr_id Int) {
         }
     }
 
+    let cur_sf = lc.cu.funcs[lc.cur_fn_idx]
+    lower_cxx26_return_post_contracts(lc, cur_sf, rvals)
     // Run deterministic LIFO RAII destructors for ALL active local scopes BEFORE returning (respecting NRVO)!
     emit_raii_dtors_down_to_except(lc, 0, nrvo_skip_addr)
     // If inside a C++ destructor, destroy own class members & base subobjects in reverse order!
-    let cur_sf = lc.cu.funcs[lc.cur_fn_idx]
     if cur_sf.is_dtor {
         lower_cxx_dtor_epilogue(lc, cur_sf)
     }
@@ -1432,6 +1365,7 @@ pub pure fn lower_unit(cu sema.CheckedUnit, emit_data_reloc Bool) IrModule {
         if sf.is_ctor {
             lower_cxx_ctor_prologue(lc, sf)
         }
+        lower_cxx26_entry_pre_contracts(lc, sf)
         let saved_uns = len(lc.cu.using_namespaces)
         if sf.body_stmt >= 0 {
             prescan_labels(lc, sf.body_stmt)
@@ -1449,6 +1383,7 @@ pub pure fn lower_unit(cu sema.CheckedUnit, emit_data_reloc Bool) IrModule {
             lower_return_stmt(lc, -1)
         }
         lc_pop_scope(lc)
+        patch_fn_eh_selectors(lc.cur_f)
         lc.mod.funcs.push(lc.cur_f)
         if sf.is_ctor || sf.is_dtor {
             emit_cxx_vbase_subobj_variant(lc, sf, abi, fi)
