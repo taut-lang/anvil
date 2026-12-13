@@ -5,7 +5,7 @@
 [![Language: 100% Pure Taut](https://img.shields.io/badge/Written%20in-100%25%20Pure%20Taut%20%2B%20Kova-0d9488.svg)](https://github.com/taut-lang/taut)
 [![LLVM: Zero](https://img.shields.io/badge/LLVM%20Dependencies-ZERO-16a34a.svg)](#architecture)
 
-**Anvil** (`anvil` & `anvil++`) is a brand-new, standalone, formally verified **ISO C (C89–C23)** and **ISO C++ (C++98–C++26)** compiler written in **100% Pure Taut + Kova** — with **zero `.c`/`.cpp`/`.py` compiler source files** and **zero LLVM dependencies**.
+**Anvil** (`anvil` & `anvil++`) is a brand-new, standalone, formally verified **Core ISO C (C89–C23)** and **Core ISO C++ (C++98–C++17, with C++20–C++26 standard switches)** compiler written in **100% Pure Taut + Kova** — with **zero `.c`/`.cpp`/`.py` compiler source files** and **zero LLVM dependencies**.
 
 ---
 
@@ -204,14 +204,14 @@ taut build tools/run_e2e/main.taut --backend kova --opt O2 -o build/run_e2e
   - Nested designated initializers & GNU `[lo ... hi]` ranges, static & local compound literals, flexible array members, C11/MSVC anonymous structs & unions, forward-declared typedef completion, multi-dimensional array decay, C99 VLAs (`sizeof(vla)` + scope cleanup)
   - C11 `<stdatomic.h>` & `_Atomic` lowered to native Kova hardware `atomic_*`/`barrier` instructions across 1/2/4/8B, `_Thread_local` (native Mach-O TLV / ELF `.tdata`), `inline`/`_Noreturn`/`restrict`/`offsetof`, C23 1-arg `_Static_assert` & `<stdckdint.h>`
   - Flag-gated GNU dialect (`__attribute__`, computed `goto` + static jump tables, Elvis `?:`, case ranges, zero-length arrays, `#include_next`, full bit/memory/overflow `__builtin_*`) & MSVC dialect (`-fms-extensions`: `__declspec`, `__stdcall`/`__cdecl`/`__forceinline`/`__int64`), Multi-TU direct & separate `.o`/`.obj` linking, 3 real-world pure-C workloads (`rw01`–`rw03`, all `== cc -O2`).
-- **M2 (Current — Full ISO C++98–C++17 Core, Itanium C++ ABI, Templates, RAII, RTTI & Native Exceptions)**:
-  - Complete classes, access specifiers, member initializer lists, delegating constructors, `= default`/`= delete`, deterministic LIFO RAII destructors (normal exit, `return`, `break`/`continue`, AND exception unwinding), single & multiple inheritance, `virtual`/`override`/`final`, pure virtual (`= 0`) abstract classes, virtual destructors, `new`/`delete`/`new[]`/`delete[]`/placement `new`
+- **M2 (Current — Core ISO C++98–C++17, Itanium C++ ABI, Templates, RAII, RTTI & Native Exceptions)**:
+  - Core C++98–C++17 language: classes, access specifiers, member initializer lists, delegating constructors, `= default`/`= delete`, deterministic LIFO RAII destructors (normal exit, `return`, `break`/`continue`, AND exception unwinding), single & multiple inheritance, `virtual`/`override`/`final`, pure virtual (`= 0`) abstract classes, virtual destructors, `new`/`delete`/`new[]`/`delete[]`/placement `new`
   - Lvalue (`T&`) & rvalue (`T&&`) references, `std::move`, copy/move constructors & assignment, function & operator overloading (35 operators), nested/inline namespaces, `using namespace`/`using` aliases, `enum class`
-  - Function, class, member, alias & variadic templates (`typename...`, `sizeof...`, pack expansion, C++17 fold expressions), `constexpr` functions, `if constexpr`, `decltype`, `noexcept`, lambdas (`[]`/`[=]`/`[&]`/captures/fn-ptr decay/C++14 generic `[](auto x)`), range-for & C++17 structured bindings
-  - Full Itanium C++ ABI (`_Z` mangling, primary & secondary `_ZTV` vtables + `_ZThn` non-virtual thunks, `_ZTI`/`_ZTS` RTTI with `typeid`/`dynamic_cast`, AND **native zero-cost C++ exceptions via Kova Wave 10 LSDA** `personality @__gxx_personality_v0`, `invoke`, `landingpad`, `resume` interoperating with `libc++abi`/`libstdc++`!)
+  - Function, class, member, alias & variadic templates (`typename...`, `sizeof...`, pack expansion, C++17 fold expressions), `constexpr` functions, `if constexpr`, `decltype`, `noexcept`, lambdas (`[]`/`[=]`/`[&]`/captures/fn-ptr decay/C++14 generic `[](auto x)`), range-for & C++17 structured bindings (freestanding core headers; full STL/libstdc++ headers planned in M3+)
+  - Itanium C++ ABI (`_Z` mangling, primary & secondary `_ZTV` vtables + `_ZThn` non-virtual thunks, `_ZTI`/`_ZTS` RTTI with `typeid`/`dynamic_cast`, AND **native zero-cost C++ exceptions via Kova Wave 10 LSDA** `personality @__gxx_personality_v0`, `invoke`, `landingpad`, `resume` interoperating with `libc++abi`/`libstdc++`)
   - Strict `-std=c++98/11/14/17/20`, `-fno-exceptions` & `-fno-rtti` enforcement, **94 native C & C++ E2E tests** including **4 real-world workloads** (`rw01`–`rw04`, all bit-exact vs `cc`/`c++ -O2`), **10 model-checked protocol models**, and **98 machine-checked Lean 4 proofs (`0 sorry`)**.
-- **M3 (Next — Modern C++20–C++26 & Self-Hosted Runtime)**:
-  - Concepts & constraints (`requires`), coroutines (`co_await`/`co_yield`/`co_return`), C++20 modules, Pure-Taut Itanium C++ ABI runtime (`libanvilcxxabi`), C++23/26 deducing `this` & contracts
+- **M3 (Next — External C/C++ Compliance Suites, `--verify-c` Formal C Verification & Modern C++20–C++26)**:
+  - External C compliance suite (`c-testsuite` & real-world open-source C projects), `--verify-c` SMT verification mode for C programs, C++20 concepts & constraints (`requires`), coroutines (`co_await`/`co_yield`/`co_return`), modules, Pure-Taut Itanium C++ ABI runtime (`libanvilcxxabi`), and C++23/26 deducing `this` & contracts
 
 ---
 
