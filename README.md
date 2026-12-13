@@ -16,8 +16,8 @@ Modern C/C++ toolchains bundle tens of millions of lines of unverified C++ code,
 - **100% Pure Taut + Kova**: Every phase — CLI flag parsing, 8-phase preprocessor, production verified kernel (`spec/`), target data-model layout & C-ABI classifier, lexer, parser, semantic checker, pre-optimization C verifier (`--verify-c`), SSA IR lowerer, Itanium `_Z` mangler, Kova KIR code generator, and all test/benchmark/audit runners — is written in verified Pure Taut (`<= 1,500` LOC per file) and compiles directly to native Mach-O / ELF64 / PE-COFF via [Kova](https://github.com/taut-lang/kova).
 - **Single Immutable `LangOptions` Truth & Strict Standard Isolation**: Every standard (`c89`..`c2y`, `gnu89`..`gnu2y`, `c++98`..`c++26`, `gnu++98`..`gnu++26`) and semantic/dialect switch (`-pedantic-errors`, `-fwrapv`, `-fsanitize=undefined`, `-funsigned-char`, `-fshort-enums`, `-fno-exceptions`, `-fno-rtti`, `-fno-concepts`, `-fno-coroutines`, `-fno-modules`, `-fno-char8_t`, `-fcontracts`/`-fno-contracts`, `-fcontract-semantic=ignore|observe|enforce|quick_enforce`, `-freflection`/`-fno-reflection`, `-ffreestanding`) is parsed once into one immutable record so projects pinned to older standards (`-std=c89`, `-std=c17`, `-std=c++14`, `-std=c++17`, `-std=c++20`, `-std=c++23`) deterministically reject newer syntax.
 - **Pre-Optimization C/C++ Verification (`anvil --verify-c`)**: Encodes pure-C integer functions and C++26 P2900R14 `pre`/`post`/`contract_assert` contracts directly from Anvil's typed AST/Sema into exact `QF_BV` SMT-LIB **before** any optimizer can erase undefined behavior — catching bugs like `a + 1 > a` under ISO C signed-overflow semantics, modeling `-fwrapv` wraparound accurately, proving/refuting C++26 contracts with runnable counterexamples and explicit D-53 trust boundaries, and lowering `[[assume(expr)]]` into Kova KIR `assume %tc`.
-- **Direct-Production 3-Tier Formal Verification (`0 sorry`) + Marmot-Style Token-Hash Pinning**: Static SMT bounds/overflow proofs (`taut check --strict-overflow`), exhaustive protocol model checking with negative fault controls (`taut modelcheck`), **174 machine-checked Lean 4 proofs (`0 sorry`)** — including **105 certificates exported directly from live production `spec/anvil_spec.taut`** (zero detached mirror copies!) + **69 universal metatheory theorems** — and **54 production-to-proof token-hash pins** (`verify/pins.txt`) that fail closed on 1-token source drift.
-- **Fast, Low-RSS Native Compilation**: On macOS ARM64 with **Kova Wave 14**, `anvil` compiles C/C++ straight to a signed, runnable native Mach-O executable via `kova exe` (zero `cc`/`ld`/`codesign`) **1.51x–4.02x faster** than Apple Clang 21.0 across all 7 C/C++ benchmarks (`14/14` bit-exact), using **26%–60% less compiler peak RSS** (`17.6–80.5 MiB` vs `43.6–114.8 MiB`), while **beating Apple Clang 21.0 `-O3` runtime on 4 of 7 workloads** including **`bench_gemm -O3` (`0.99x`: `20.37 ms` vs `20.54 ms`)** and **`rw06_cxx20_json_fmt -O3` (`0.93x`, `-O2` `0.75x`)**!
+- **Direct-Production 3-Tier Formal Verification (`0 sorry`) + Marmot-Style Token-Hash Pinning**: Static SMT bounds/overflow proofs (`taut check --strict-overflow`), exhaustive protocol model checking with negative fault controls (`taut modelcheck`, **6 protocols / 12 models**), **202 machine-checked Lean 4 proofs (`0 sorry`)** — including **125 certificates exported directly from live production `spec/anvil_spec.taut`** (zero detached mirror copies!) + **77 universal metatheory theorems** — and **64 production-to-proof token-hash pins** (`verify/pins.txt`) that fail closed on 1-token source drift.
+- **Fast, Low-RSS Native Compilation (Kova Wave 15B Synergy)**: With **Kova Wave 15B** (`P1` multi-ret inlining, `P3` multi-cluster jump tables, `P4` general SROA) + Anvil's `ir/opt_kir.taut` (reachability pruning, read-only param promotion, `.nsw`, `final` devirtualization, zero-bitcast `ptr_add.ptr<as0>`), Anvil cuts C++ binary sizes in half (`rw05`: `111.8 -> 56.9 KB`, `rw06`: `116.1 -> 52.3 KB`), compiles C++ workloads **1.57x–5.26x faster** than Apple Clang 21.0 with **26%–43% lower RSS**, and **beats Apple Clang 21.0 `-O3` runtime on `rw01_deflate` (`0.94x`), `rw02_json` (`0.96x`), `rw03_crypto` (`0.99x`), and `rw04_cxx17_ecs` (`0.97x`)** (plus `rw05` at `-O2`: `0.99x`) across **16/16 bit-exact comparisons**!
 - **Reusable Pure-Taut C/C++ Header Index API (`front.AnvilHeaderIndex`, CL-05)**: Exposes Anvil's ISO C/C++ parser and verified target layout engine directly to downstream Taut ecosystem tools (`plumb`, `spindle`, `taut-bindgen`) to extract structs/bitfields, enums, typedefs, and `extern "C"` prototypes with LP64/LLP64/ILP32 layout accuracy.
 
 ---
@@ -32,8 +32,9 @@ Modern C/C++ toolchains bundle tens of millions of lines of unverified C++ code,
   │ spec/               │  Live production verified kernels (alignment, bitfields, ABI, std lattice,
   │                     │  Itanium vtable/RTTI/vbase/memptr, atomics, ref-collapse, `<=>`, UB math,
   │                     │  coro frame/state, `_BitInt(1..128)`, `.pcm` BMI, C++23/26 gates,
-  │                     │  contracts, pack indexing, mdspan bounds, reflection kind tag)
-  │                     │  -> exported DIRECTLY to Lean 4 (105/105 kernel certificates, 0 sorry)
+  │                     │  contracts, pack indexing, mdspan bounds, reflection kind tag,
+  │                     │  __cxa_guard, devirt, EH/RTTI gate, switch density, SROA, .nsw)
+  │                     │  -> exported DIRECTLY to Lean 4 (125/125 kernel certificates, 0 sorry)
   └────────┬────────────┘
            ▼
   ┌─────────────────────┐
@@ -43,7 +44,7 @@ Modern C/C++ toolchains bundle tens of millions of lines of unverified C++ code,
   ┌─────────────────────┐
   │ preproc/            │  8-phase ISO preprocessor (trigraphs, splicing, comments, digraphs,
   │                     │  hide-set blue-paint, #, ##, __VA_OPT__, 64-bit #if, #elifdef/#warning,
-  │                     │  #embed, -M/-MM, freestanding + 32 Core C++98–C++26 STL headers + host SDK)
+  │                     │  #embed, -M/-MM, freestanding + 47 Core C++98–C++26 STL/ABI headers + SDK)
   └────────┬────────────┘
            ▼
   ┌─────────────────────┐
@@ -55,9 +56,9 @@ Modern C/C++ toolchains bundle tens of millions of lines of unverified C++ code,
   ┌─────────────────────┐  ┌─────────────────────┐  ┌─────────────────────┐
   │ sema/               │◄─┤ layout/             │  │ abi/                │
   │ Concepts, `<=>`,    │  │ Verified LP64/LLP64/│  │ Itanium C++ ABI     │
-  │ deducing `this`,    │  │ ILP32 struct/bitfd  │  │ `_Z` mangling (`ss`),│
-  │ consteval heap,     │  │ & C-ABI classifier  │  │ verified `_ZTV`/    │
-  │ reflection/splices  │  │                     │  │ `_ZTI`/vbase/memptr │
+  │ deducing `this`,    │  │ ILP32 struct/bitfd  │  │ `_Z` mangler &      │
+  │ consteval heap,     │  │ & C-ABI classifier  │  │ `_Z` demangler,     │
+  │ reflection/splices  │  │                     │  │ `_ZTV`/`_ZTI`/memptr│
   └────┬───────────┬────┘  └─────────────────────┘  └─────────────────────┘
        │           │
        │           ▼ (--verify-c: pre-optimization!)
@@ -67,13 +68,13 @@ Modern C/C++ toolchains bundle tens of millions of lines of unverified C++ code,
        │  └─────────────────────┘
        ▼
   ┌─────────────────────┐
-  │ ir/                 │  Anvil SSA IR lowering (C++20 stackless coroutines, `[[assume]]` -> KIR
-  │                     │  `assume`, C++26 contracts/reflection/`template for`, `libanvil_rt` 128-bit,
-  │                     │  C11 atomics, VLAs, C-ABI, NRVO+RAII, vtables/thunks, multi-try Itanium EH)
+  │ ir/                 │  Anvil SSA IR lowering & `opt_kir` optimizer (SROA ptr_add, `.nsw`, `final`
+  │                     │  devirtualization, reachability pruning, C++20 coroutines, `[[assume]]`,
+  │                     │  C++26 contracts/reflection, `libanvil_rt` 128-bit, atomics, 2D VLAs, EH)
   └────────┬────────────┘
            ▼
   ┌─────────────────────┐
-  │ backend/kova/       │  Direct Kova Wave 14 KIR v0.1 emission (mem2reg stack_slots,
+  │ backend/kova/       │  Direct Kova Wave 15B KIR v0.1 emission (SROA stack_slots, jump tables,
   │                     │  Itanium LSDA `landingpad` + `resume`, in-process libkova ABI 710,
   │                     │  native Mach-O / ELF64 / PE-COFF — ZERO LLVM)
   └────────┬────────────┘
@@ -90,16 +91,17 @@ We report exact, transparent pass rates across external third-party test suites,
 | Suite | Scope | Measured Result | Notes |
 |---|---|---|---|
 | **Official [`c-testsuite`](https://github.com/c-testsuite/c-testsuite)** (`5c727565`, MIT) | 220 external single-exec standard ISO C tests (`tests/external/c-testsuite/`) | **`220/220` (`100.0%`)** (`0` compile errors, `0` runtime diffs) | Verified via pure-Taut `tools/run_c_testsuite --min-pass 220` (`-std=gnu17 -O2 -fcommon`), bit-exact against official `.c.expected` outputs. |
-| **GCC `c-torture` Execute Suite** (`tools/run_c_torture`) | 64 torture tests (`tests/external/c_torture/`): bitfields, packed structs, C-ABI HFA/sret, Duff's device, 64-bit sparse switch, computed goto, `va_copy`, 12-arg spill, indirect variadic/struct-ret fn-ptrs, `__int128`/`_BitInt`, IEEE-754 NaN/signed-zero, VLAs, C11 atomics | **`64/64` (`100.0%`)** (`63/63` bit-exact vs `cc -O2` + C23 `_BitInt`) | Verified on all 4 CI platforms via pure-Taut `tools/run_c_torture`. |
-| **GCC `g++.dg`-Style ISO C++ Suite** (`tools/run_gxx_dg`) | 64 ISO C++11–C++26 execute & negative-flag tests (`tests/external/gxx_dg/`): templates, SFINAE, concepts, ranges, coroutines, diamond virtual inheritance + `dynamic_cast`, multi-try Itanium EH/RAII unwind, C++23 deducing `this`/`mdspan`/`expected`/`[[assume]]`, C++26 contracts/pack-indexing/reflection/`template for`/`<execution>`, plus strict `-std=` negative controls | **`64/64` (`100.0%`)** (`49/49` host-supported tests bit-exact vs `c++ -O2`) | Verified on all 4 CI platforms via pure-Taut `tools/run_gxx_dg`. |
+| **GCC `c-torture` Execute Suite** (`tools/run_c_torture`) | 128 torture tests (`tests/external/c_torture/`): bitfields, packed/aligned structs, C-ABI HFA/sret, Duff's device, 64-bit sparse & multi-cluster switches, computed goto, `va_copy`, 12-arg spill, indirect variadic/struct-ret fn-ptrs, `__int128`/`_BitInt`, IEEE-754 NaN/signed-zero, 1D & 2D VLAs, C11 atomics, GNU extensions & strict `-std=` gates | **`128/128` (`100.0%`)** (`126/126` bit-exact vs `cc -O2` + C23 `_BitInt`) | Verified on all 4 CI platforms via pure-Taut `tools/run_c_torture`. |
+| **GCC `g++.dg`-Style ISO C++ Suite** (`tools/run_gxx_dg`) | 128 ISO C++98–C++26 execute & negative-flag tests (`tests/external/gxx_dg/`): templates, partial spec, SFINAE, concepts, ranges, coroutines, diamond virtual inheritance + `dynamic_cast`, multi-try Itanium EH/RAII unwind, `libanvil_cxxabi` (`__cxa_demangle`, `exception_ptr`), `final` devirtualization, all 47 STL headers (`<bit>`, `<chrono>`, `<bitset>`, `<deque>`, `<list>`, `<set>`, `<random>`, `<sstream>`, `<regex>`, ...), C++23 deducing `this`/`mdspan`/`expected`/`[[assume]]`, C++26 contracts/pack-indexing/reflection/`template for`/`<execution>`, plus strict `-std=`/`-fno-*` negative controls | **`128/128` (`100.0%`)** (`92/92` host-supported tests bit-exact vs `c++ -O2`) | Verified on all 4 CI platforms via pure-Taut `tools/run_gxx_dg`. |
 | **Upstream Unmodified [`zlib v1.3.1`](https://github.com/madler/zlib)** (zlib License) | 11 unmodified C translation units (7,073 LOC: `adler32`, `crc32`, `deflate`, `inflate`, `inffast`, `inftrees`, `trees`, `zutil`, `compress`, `uncompr` + harness) | **PASS (`== cc -O2`)** | Multi-TU compiled with `./anvil -std=c17 -O2`; bit-exact CRC-32/Adler-32/DEFLATE/streaming inflate vs `cc -O2` & 4-target cross-compile verified. |
+| **Upstream Unmodified [`lz4 v1.10.0`](https://github.com/lz4/lz4)** (BSD-2-Clause) | Unmodified `lz4.c` + `lz4.h` (3,713 LOC) default, accelerated, and 4-block streaming compression/decompression | **PASS (`== cc -O2`)** | Multi-TU compiled with `./anvil -std=c17 -O2`; 100% bit-exact vs `cc -O2` & 4-arch cross-compile (`darwin-arm64`, `linux-x86_64`, `linux-arm64`, `windows-x86_64`). |
 | **Upstream Unmodified [`cJSON`](https://github.com/DaveGamble/cJSON)** (`6d9f2443`, MIT) | 3,512 LOC real open-source C JSON parser/printer (`cJSON.c` + driver, multi-TU) | **PASS (`== cc -O2`)** | Compiled unmodified with `./anvil -std=c17 -O2`; 100% bit-exact vs host `cc -O2`. |
-| **C++20 `nlohmann`/`fmt`-Style Engine** (`rw06_cxx20_nlohmann_fmt_engine.cpp`) | Recursive JSON DOM parser/serializer + `consteval` format-string validator (`tests/external/cxx_realworld/`) | **PASS (`== c++ -std=c++20 -O2/-O3`)** | Compiled with `./anvil++ -std=c++20 -O2/-O3` (`3.32x–3.49x` faster compile & `0.75x–0.93x` faster runtime than Apple Clang 21.0!). |
+| **C++20 `nlohmann`/`fmt` & C++23 `mdspan` Engines** (`rw06`, `rw07`) | Recursive JSON DOM + `consteval` fmt (`rw06`), 64x64 `std::mdspan` Jacobi stencil + `[[assume]]` + `std::expected` + `<bit>` + `<numbers>` (`rw07`) | **PASS (`== c++ -O2/-O3`)** | Both verified 100% bit-exact vs Apple Clang 21.0 (`2.71x–4.46x` faster compile & `32%–43%` lower RSS). |
 | **Pure-Taut C Differential Fuzzer** (`tools/run_cfuzz`) | 60 deterministic multi-function randomized C17 programs (structs, arrays, loops, switches, bitwise/shift/ternary) | **`60/60` (`100%`)** | 100% bit-exact 64-bit FNV-1a checksum parity vs host `cc -O2` (or `-O0` vs `-O2` on Windows). |
-| **Native C & C++ E2E Conformance** (`tools/run_e2e`) | 175 native tests: ISO C89–C23 (`__int128`/`_BitInt`, GNU/MSVC, Multi-TU, `zlib`, `cJSON`), ISO C++98–C++20 (coroutines, modules `.pcm`, concepts, `<=>`, NTTPs, `constexpr new`, `char8_t`, virtual inheritance, `__cxa_guard_*`, member pointers, RTTI, multi-try Itanium EH), **ISO C++23** (deducing `this`, `if consteval`, `operator[](i,j)`, `static operator()`/`[]`, `uz`/`zu`, `auto(x)`, `[[assume]]` -> KIR `assume`, `#elifdef`/`#warning`, `<expected>`/`<mdspan>`/`<print>`/`<flat_map>`/`<stacktrace>`), **ISO C++26** (P2900 contracts + `--verify-c` Z3 proof/refutation, `Ts...[I]`, `_`, `= delete("reason")`, user `static_assert`, `constexpr` structured bindings & packs, `^^T`/`[:r:]`/`template for`, `<execution>`), strict negative `-std=`/`-fno-*` gates, `--verify-c`, & 7 real-world workloads (`rw01`–`rw06`, `bench_gemm`) | **`175/175` (`100%`)** | Peak runner RSS `385.5 MiB` (`< 512 MiB` budget); all real-world C & C++ workloads verified bit-exact `== cc`/`c++ -O2`. |
+| **Native C & C++ E2E Conformance** (`tools/run_e2e`) | 182 native tests covering ISO C89–C23 (`__int128`/`_BitInt`, GNU/MSVC, Multi-TU, `zlib`, `lz4`, `cJSON`), ISO C++98–C++26 (coroutines, modules `.pcm`, concepts, `<=>`, NTTPs, `constexpr new`, `char8_t`, virtual inheritance, `__cxa_guard_*`, member pointers, RTTI, multi-try Itanium EH, `libanvil_cxxabi` demangler & `exception_ptr`, `final` devirtualization, Wave 15B SROA & `.nsw`, C++23 deducing `this`/`if consteval`/multi-dim `operator[]`/`[[assume]]`/`<expected>`/`<mdspan>`/`<print>`/`<flat_map>`, C++26 P2900 contracts + `--verify-c` Z3 proof/refutation, `Ts...[I]`, `_`, `= delete("reason")`, `^^T`/`[:r:]`/`template for`, `<execution>`), strict negative `-std=`/`-fno-*` gates, `--verify-c`, & 8 real-world workloads (`rw01`–`rw07`, `bench_gemm`) | **`182/182` (`100%`)** | Peak runner RSS `388.3 MiB` (`< 512 MiB` budget); all real-world C & C++ workloads verified bit-exact `== cc`/`c++ -O2`. |
 | **Host System SDK Headers** | Real macOS Xcode SDK (`-isystem "$SDK/usr/include"` with `<stdio.h>`, `<stdlib.h>`, `<stdint.h>`, `<string.h>`) | **PASS** | Parses real host system headers natively alongside Architecture A built-in freestanding headers. |
 
-> **Scope Honesty**: Anvil implements **Core ISO C89–C23** (`220/220 = 100%` on `c-testsuite`, `64/64 = 100%` on `c-torture`, compiles unmodified `zlib v1.3.1` & `cJSON`) and **Core ISO C++98–C++26** (`64/64 = 100%` on `g++.dg`, `175/175 = 100%` E2E, covering C++20 coroutines/modules/concepts/`<=>`, C++23 deducing `this`/`if consteval`/multi-dim `operator[]`/`[[assume]]`/`<expected>`/`<mdspan>`/`<print>`/`<flat_map>`, and finalized C++26 P2900 contracts, P2662 pack indexing, P2169 `_`, P2996 static reflection + P1306 `template for`, P2300 `<execution>`, plus 32 built-in Core STL headers). Full unmodified upstream `libc++`/`libstdc++` STL self-compilation, `sqlite3.c` amalgamation, and TBAA/LTO/PGO optimization passes are scheduled for M7 — see [`docs/ROADMAP.md`](docs/ROADMAP.md).
+> **Scope Honesty**: Anvil implements **Core ISO C89–C23** (`220/220 = 100%` on `c-testsuite`, `128/128 = 100%` on `c-torture`, compiles unmodified upstream `zlib v1.3.1`, `lz4 v1.10.0`, and `cJSON`) and **Core ISO C++98–C++26** (`128/128 = 100%` on `g++.dg`, `182/182 = 100%` E2E, covering C++20 coroutines/modules/concepts/`<=>`, C++23 deducing `this`/`if consteval`/multi-dim `operator[]`/`[[assume]]`/`<expected>`/`<mdspan>`/`<print>`/`<flat_map>`, finalized C++26 P2900 contracts, P2662 pack indexing, P2169 `_`, P2996 static reflection + P1306 `template for`, P2300 `<execution>`, `libanvil_cxxabi` demangler & `exception_ptr`, plus **47 built-in Core STL/ABI headers**). Full unmodified upstream `libc++`/`libstdc++` STL self-compilation, `sqlite3.c` amalgamation, and SLP/stencil vectorization + ThinLTO/PGO are tracked in [`docs/ROADMAP.md`](docs/ROADMAP.md).
 
 ---
 
@@ -132,38 +134,40 @@ int pick(int a, int b) {
 
 ## Benchmarks: Anvil vs Apple Clang 21.0 (Honest Measured Results)
 
-Measured natively on **macOS ARM64 (Apple Silicon)** using Anvil's pure-Taut benchmark harness (`tools/bench/main.taut`, zero Python): **3-build median compile time**, **5-run median execution time**, **native binary size**, and **compiler peak RSS** (`/usr/bin/time -l`), with **mandatory 100% bit-for-bit stdout checksum equality** across all **14 comparisons** (`-O2` & `-O3`):
+Measured natively on **macOS ARM64 (Apple Silicon)** using Anvil's pure-Taut benchmark harness (`tools/bench/main.taut`, zero Python): **3-build median compile time**, **5-run median execution time**, **native binary size**, and **compiler peak RSS** (`/usr/bin/time -l`), with **mandatory 100% bit-for-bit stdout checksum equality** across all **16 comparisons** (`-O2` & `-O3`):
 
-- **Anvil**: `anvil 0.1.0 (Taut + Kova Wave 14 native Mach-O backend, zero LLVM)`
+- **Anvil**: `anvil 0.1.0 (Taut + Kova Wave 15B native Mach-O backend, zero LLVM)`
 - **Host Compiler**: `Apple clang version 21.0.0 (clang-2100.3.34.2)`
 
 ### `-O2` Comparison
 
 | Workload | Anvil Compile (ms) | Clang Compile (ms) | Compile Speedup | Anvil Run Med (ms) | Clang Run Med (ms) | Runtime Ratio | Anvil Size (KB) | Clang Size (KB) | Anvil RSS (MiB) | Clang RSS (MiB) | Checksum |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
-| `rw01_deflate` (RFC 1951 LZ77+Huffman) | **28.3** | 82.9 | **2.93x** | 2.34 | **2.32** | 1.01x | 36.4 | **33.3** | **25.3** | 44.0 | BIT-EXACT |
-| `rw02_json` (RFC 8259 JSON DOM) | **36.6** | 83.5 | **2.28x** | **2.25** | 2.29 | **0.98x** | 36.4 | **33.1** | **28.2** | 44.1 | BIT-EXACT |
-| `rw03_crypto` (SHA-256 + ChaCha20 + Poly1305) | **31.1** | 91.9 | **2.96x** | **2.15** | 2.35 | **0.92x** | 36.4 | **33.0** | **28.1** | 44.7 | BIT-EXACT |
-| `rw04_cxx17_ecs` (C++17 ECS + MI/RTTI/EH) | **59.8** | 93.8 | **1.57x** | **2.37** | 2.56 | **0.93x** | 57.9 | **36.2** | **38.4** | 52.4 | BIT-EXACT |
-| `rw05_cxx20_query` (C++20 Concepts/`<=>`/Mini-STL) | **104.4** | 419.7 | **4.02x** | 2.35 | **2.10** | 1.12x | 111.8 | **54.9** | **80.3** | 114.7 | BIT-EXACT |
-| `rw06_cxx20_json_fmt` (C++20 JSON DOM + `consteval` fmt) | **113.7** | 396.8 | **3.49x** | **2.24** | 3.01 | **0.75x** | 100.0 | **38.6** | **78.7** | 107.3 | BIT-EXACT |
-| `bench_gemm` (96x96 GEMM + Heapsort + FSM) | **24.2** | 83.4 | **3.44x** | 27.95 | **20.50** | 1.36x | 36.4 | **32.9** | **17.6** | 44.2 | BIT-EXACT |
+| `rw01_deflate` (RFC 1951 LZ77+Huffman) | 86.4 | **80.5** | 0.93x | 2.37 | **2.34** | 1.01x | 36.4 | **33.3** | 44.5 | **43.7** | BIT-EXACT |
+| `rw02_json` (RFC 8259 JSON DOM) | 93.1 | **81.1** | 0.87x | **2.07** | 2.20 | **0.94x** | 36.4 | **33.1** | 52.4 | **43.9** | BIT-EXACT |
+| `rw03_crypto` (SHA-256 + ChaCha20 + Poly1305) | 97.3 | **90.3** | 0.93x | **2.18** | 2.26 | **0.96x** | 36.4 | **33.0** | 47.4 | **44.9** | BIT-EXACT |
+| `rw04_cxx17_ecs` (C++17 ECS + MI/RTTI/EH) | **57.4** | 93.6 | **1.63x** | 2.34 | **2.21** | 1.06x | 54.9 | **36.2** | **38.5** | 52.2 | BIT-EXACT |
+| `rw05_cxx20_query` (C++20 Concepts/`<=>`/Mini-STL) | **81.3** | 423.4 | **5.21x** | **2.27** | 2.30 | **0.99x** | 56.9 | **54.9** | **73.8** | 115.1 | BIT-EXACT |
+| `rw06_cxx20_json_fmt` (C++20 JSON DOM + `consteval` fmt) | **89.6** | 399.0 | **4.46x** | 2.42 | **2.25** | 1.08x | 52.3 | **38.6** | **73.0** | 107.5 | BIT-EXACT |
+| `rw07_cxx23_mdspan` (C++23 `mdspan` Jacobi + `[[assume]]`) | **44.4** | 121.2 | **2.73x** | 4.98 | **3.62** | 1.38x | 36.4 | **32.7** | **35.1** | 61.5 | BIT-EXACT |
+| `bench_gemm` (96x96 GEMM + Heapsort + FSM) | **56.8** | 77.9 | **1.37x** | 27.25 | **20.28** | 1.34x | 36.4 | **32.9** | **40.5** | 43.7 | BIT-EXACT |
 
 ### `-O3` Comparison
 
 | Workload | Anvil Compile (ms) | Clang Compile (ms) | Compile Speedup | Anvil Run Med (ms) | Clang Run Med (ms) | Runtime Ratio | Anvil Size (KB) | Clang Size (KB) | Anvil RSS (MiB) | Clang RSS (MiB) | Checksum |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
-| `rw01_deflate` | **32.2** | 90.3 | **2.81x** | 2.85 | **2.72** | 1.05x | 36.4 | **33.3** | **25.4** | 44.2 | BIT-EXACT |
-| `rw02_json` | **37.4** | 82.6 | **2.21x** | **2.44** | 2.51 | **0.97x** | 36.4 | **33.1** | **28.1** | 44.0 | BIT-EXACT |
-| `rw03_crypto` | **31.5** | 111.7 | **3.55x** | **2.62** | 2.76 | **0.95x** | 36.4 | **33.0** | **28.0** | 45.8 | BIT-EXACT |
-| `rw04_cxx17_ecs` | **65.7** | 99.4 | **1.51x** | 2.49 | **2.45** | 1.02x | 74.0 | **36.2** | **38.5** | 52.6 | BIT-EXACT |
-| `rw05_cxx20_query` | **110.4** | 441.8 | **4.00x** | 2.74 | **2.23** | 1.23x | 111.8 | **54.9** | **80.5** | 114.8 | BIT-EXACT |
-| `rw06_cxx20_json_fmt` | **124.5** | 413.3 | **3.32x** | **2.14** | 2.30 | **0.93x** | 116.1 | **37.8** | **79.6** | 107.0 | BIT-EXACT |
-| `bench_gemm` | **24.0** | 79.8 | **3.32x** | **20.37** | 20.54 | **0.99x** | 36.4 | **32.9** | **17.6** | 43.6 | BIT-EXACT |
+| `rw01_deflate` | 87.5 | **84.2** | 0.96x | **2.53** | 2.69 | **0.94x** | 36.4 | **33.3** | 46.5 | **44.3** | BIT-EXACT |
+| `rw02_json` | 94.1 | **82.9** | 0.88x | **2.27** | 2.36 | **0.96x** | 36.4 | **33.1** | 53.0 | **43.8** | BIT-EXACT |
+| `rw03_crypto` | **98.2** | 105.4 | **1.07x** | **2.23** | 2.26 | **0.99x** | 36.4 | **33.0** | 48.1 | **45.5** | BIT-EXACT |
+| `rw04_cxx17_ecs` | **58.9** | 92.6 | **1.57x** | **2.14** | 2.20 | **0.97x** | 54.9 | **36.2** | **39.0** | 52.2 | BIT-EXACT |
+| `rw05_cxx20_query` | **81.0** | 422.7 | **5.22x** | 2.28 | **2.03** | 1.12x | 56.9 | **54.9** | **73.9** | 114.8 | BIT-EXACT |
+| `rw06_cxx20_json_fmt` | **96.2** | 400.7 | **4.17x** | 2.33 | **2.09** | 1.11x | 52.3 | **37.8** | **73.3** | 106.6 | BIT-EXACT |
+| `rw07_cxx23_mdspan` | **45.2** | 122.6 | **2.71x** | 5.16 | **3.53** | 1.46x | 36.4 | **32.7** | **35.5** | 61.0 | BIT-EXACT |
+| `bench_gemm` | **58.2** | 79.6 | **1.37x** | 20.63 | **20.17** | 1.02x | 36.4 | **32.9** | **41.2** | 43.8 | BIT-EXACT |
 
 **Honest Takeaways**:
-- **Where Anvil wins**: **1.51x–4.02x faster compile times** across all 7 C & C++ workloads (`14/14` bit-exact, zero `ld`/`codesign` fork), **26%–60% lower compiler peak RSS** (`17.6–80.5 MiB` vs `43.6–114.8 MiB`), and **faster `-O3` runtime than Apple Clang 21.0 on 4 of 7 workloads** including **`bench_gemm -O3` (`0.99x`: `20.37 ms` vs `20.54 ms`)**, **`rw06_cxx20_json_fmt` (`0.93x` at `-O3`, `0.75x` at `-O2`)**, **`rw03_crypto` (`0.95x`)**, and **`rw02_json` (`0.97x`)**!
-- **Where Clang/LLVM still wins**: On `rw05_cxx20_query` (`1.12x–1.23x`), `bench_gemm -O2` (`1.36x`), and C++ binary sizes (`58–116 KB` vs Clang's `36–55 KB`). Closing the remaining gaps via TBAA/devirt/LTO/PGO is our M7 target ([`docs/ROADMAP.md`](docs/ROADMAP.md)).
+- **Where Anvil wins**: **1.57x–5.22x faster compile times** across all 4 C++ workloads + `bench_gemm` (`1.37x`) + `rw03_crypto -O3` (`1.07x`), **26%–43% lower compiler peak RSS** on C++ workloads (`35.1–73.9 MiB` vs `52.2–115.1 MiB`), **C++ binary sizes cut in half** via `ir/opt_kir` dead-STL pruning + Wave 15B SROA (`rw05`: `56.9 KB` vs Clang's `54.9 KB`; `rw06`: `52.3 KB` vs `37.8 KB`), and **faster `-O3` runtime than Apple Clang 21.0 on 4 of 8 workloads** (`rw01_deflate` `0.94x`, `rw02_json` `0.96x`, `rw03_crypto` `0.99x`, `rw04_cxx17_ecs` `0.97x`, with `bench_gemm` at `1.02x` and `rw05` beating Clang at `-O2`: `0.99x`, all `16/16` bit-exact)!
+- **Where Clang/LLVM still wins**: On `rw07_cxx23_mdspan` (`1.38x–1.46x`, where Clang auto-vectorizes the 64-col 5-point `double` stencil with NEON `fadd.2d`/`fmul.2d`), `bench_gemm -O2` (`1.34x`), and single-TU C compile latency when spawning external `kova exe --dynamic` CLI vs in-process `libkova.dylib` (`-c` object compile is only ~20 ms!). Adding in-process dynamic Mach-O linking to `libkova` + SLP/stencil vectorization in Kova Wave 16 are tracked in [`docs/ROADMAP.md`](docs/ROADMAP.md).
 
 ---
 
@@ -187,10 +191,10 @@ Anvil ships as **`anvil`** (ISO C driver) and **`anvil++`** (ISO C++ driver; sym
 
 ### Built-in Freestanding & Core STL Headers (Architecture A)
 
-Anvil embeds ISO freestanding headers (`preproc/headers.taut`) and **32 Core C++98–C++26 STL headers** (`preproc/cxx_headers.taut`, `preproc/cxx_headers_m5.taut`, `preproc/cxx_headers_m6.taut`) directly in the compiler binary:
+Anvil embeds ISO freestanding headers (`preproc/headers.taut`) and **47 Core C++98–C++26 STL & ABI headers** (`preproc/cxx_headers.taut`, `preproc/cxx_headers_m5.taut`, `preproc/cxx_headers_m6.taut`, `preproc/cxx_headers_m7.taut`) directly in the compiler binary:
 - **ISO C Freestanding**: `<stddef.h>`, `<stdint.h>`, `<stdbool.h>`, `<stdarg.h>`, `<stdalign.h>`, `<limits.h>`, `<float.h>`, `<iso646.h>`, `<stdckdint.h>`, `<stdatomic.h>`
-- **ISO C Hosted Shims**: `<stdio.h>`, `<stdlib.h>`, `<string.h>`, `<math.h>`, `<ctype.h>`, `<assert.h>`, `<locale.h>`, `<inttypes.h>`, `<errno.h>`, `<wchar.h>`, `<sys/types.h>`, `<fcntl.h>`, `<unistd.h>`, `<io.h>` (plus `<cstdio>`, `<cstdlib>`, `<cstring>`, `<cstddef>`, `<cstdint>`, `<climits>`, `<cfloat>`, `<cstdarg>`, `<cassert>`, `<cmath>`)
-- **Core C++98–C++26 STL**: `<new>`, `<typeinfo>`, `<utility>` (`std::unreachable`, `std::exchange`, `std::move`, `std::forward`), `<type_traits>` (backed by `__is_same`/`__is_base_of`/`__is_trivially_copyable`/`__is_convertible`/`__is_constructible`), `<exception>`, `<stdexcept>`, `<compare>`, `<concepts>`, `<coroutine>`, `<optional>`, `<expected>`, `<mdspan>`, `<print>`, `<flat_map>`, `<stacktrace>`, `<meta>`, `<execution>`, `<string>`, `<string_view>`, `<span>`, `<array>`, `<memory>`, `<vector>`, `<map>`, `<unordered_map>`, `<tuple>`, `<variant>`, `<functional>`, `<algorithm>`, `<numeric>`, `<ranges>`, `<format>`, `<atomic>`, `<mutex>`, `<thread>` (strictly gated by `-std=` and disabled cleanly under `-nostdinc++`).
+- **ISO C Hosted Shims**: `<stdio.h>`, `<stdlib.h>`, `<string.h>`, `<math.h>`, `<ctype.h>`, `<assert.h>`, `<locale.h>`, `<inttypes.h>`, `<errno.h>`, `<setjmp.h>`, `<wchar.h>`, `<sys/types.h>`, `<fcntl.h>`, `<unistd.h>`, `<io.h>` (plus `<cstdio>`, `<cstdlib>`, `<cstring>`, `<cstddef>`, `<cstdint>`, `<climits>`, `<cfloat>`, `<cstdarg>`, `<cassert>`, `<cmath>`)
+- **Core C++98–C++26 STL & ABI (`47` headers)**: `<new>`, `<typeinfo>`, `<cxxabi.h>` (`abi::__cxa_demangle`), `<utility>` (`std::unreachable`, `std::exchange`, `std::move`, `std::forward`), `<type_traits>`, `<exception>` (`std::exception_ptr`, `current_exception`, `rethrow_exception`, `uncaught_exceptions`), `<stdexcept>`, `<compare>`, `<concepts>`, `<coroutine>`, `<optional>`, `<expected>`, `<mdspan>`, `<print>`, `<flat_map>`, `<stacktrace>`, `<meta>`, `<execution>`, `<string>`, `<string_view>`, `<span>`, `<array>`, `<memory>`, `<vector>`, `<deque>`, `<list>`, `<set>`, `<queue>`, `<stack>`, `<bitset>`, `<map>`, `<unordered_map>`, `<tuple>`, `<variant>`, `<functional>`, `<algorithm>`, `<numeric>`, `<ranges>`, `<format>`, `<bit>`, `<numbers>`, `<ratio>`, `<chrono>`, `<source_location>`, `<random>`, `<sstream>`, `<regex>`, `<atomic>`, `<mutex>`, `<thread>` (strictly gated by `-std=` and disabled cleanly under `-nostdinc++`).
 
 ---
 
@@ -198,10 +202,10 @@ Anvil embeds ISO freestanding headers (`preproc/headers.taut`) and **32 Core C++
 
 | Tier / Gate | Tool / Target | Verified Properties | Status |
 |---|---|---|---|
-| **Tier 1 (SMT Static Proofs)** | `taut check --strict-overflow` on `spec/`, `layout/`, `options/` + full workspace check across 5 targets | Zero integer overflow, bounds safety, division safety, alignment, Itanium vtable/vbase/memptr/RTTI, coroutine frame/state, `_BitInt(1..128)`, `.pcm` BMI, C++23/26 feature gates, contracts, pack indexing, `mdspan` bounds, and reflection kind tag across **4,080+ compiler proofs** (`spec`, `layout`, `options`, `abi` checkfree) | **PASS** |
-| **Tier 2 (Model Checking)** | `taut modelcheck proofs/protocols.taut` | **5 compiler protocols / 10 exhaustive & fault-injection models**: Preprocessor hide-set anti-recursion, `#pragma pack` stack, Multi-TU tentative/weak/strong linkage, C11 `_Atomic` CAS loop, and C++ RAII exception-unwinding LIFO destructor discipline | **PASS** |
-| **Tier 3 (Direct-Production Lean 4)** | `taut run tools/verify_lean4/main.taut --backend kova` | **105/105** certificates exported **DIRECTLY from live production `spec/anvil_spec.taut`** (zero detached mirror copies!) -> `taut verify-proofs --solver lean4` + **69/69** universal theorems in [`proofs/lean4/AnvilMetatheory.lean`](proofs/lean4/AnvilMetatheory.lean) (incl. C++23/C++26 feature-gate monotonicity, P2900 contract semantics, P2662 pack-index bounds, nonlinear 2D `std::mdspan` bounds & injectivity, P2996 reflection kind-tag roundtrip, C++20 coroutine header/state, `_BitInt(1..128)`, `.pcm`, `<=>`, Study §05 UB/`-fwrapv`) — **174 total Lean 4 proofs, `0 sorry`**, standard axioms only | **PASS** |
-| **Production-to-Proof Pinning** | `./build/check_pins && ./build/check_pins --self-test` ([`verify/pins.txt`](verify/pins.txt)) | **54/54** modeled production `.taut` functions pinned via comment/whitespace-insensitive 62-bit dual-prime token hashes; `--self-test` verifies 1-token drift fails closed | **PASS** |
+| **Tier 1 (SMT Static Proofs)** | `taut check --strict-overflow` on `spec/`, `layout/`, `options/` + full workspace check across 5 targets | Zero integer overflow, bounds safety, division safety, alignment, Itanium vtable/vbase/memptr/RTTI, `__cxa_guard`, devirtualization, EH/RTTI flag isolation, switch density, SROA field bounds, `.nsw` soundness, coroutine frame/state, `_BitInt(1..128)`, `.pcm` BMI, C++23/26 gates, contracts, pack indexing, `mdspan`, and reflection across **4,290+ compiler proofs** (`spec`, `layout`, `options`, `abi` checkfree) | **PASS** |
+| **Tier 2 (Model Checking)** | `taut modelcheck proofs/protocols.taut` | **6 compiler protocols / 12 exhaustive & fault-injection models**: Preprocessor hide-set anti-recursion, `#pragma pack` stack, Multi-TU tentative/weak/strong linkage, C11 `_Atomic` CAS loop, C++ RAII exception-unwinding LIFO destructor discipline, and Itanium `__cxa_guard` thread-safe static-local once-only initialization | **PASS** |
+| **Tier 3 (Direct-Production Lean 4)** | `taut run tools/verify_lean4/main.taut --backend kova` | **125/125** certificates exported **DIRECTLY from live production `spec/anvil_spec.taut`** (zero detached mirror copies!) -> `taut verify-proofs --solver lean4` + **77/77** universal theorems in [`proofs/lean4/AnvilMetatheory.lean`](proofs/lean4/AnvilMetatheory.lean) (incl. `__cxa_guard` domain/absorbing, devirt monotonicity, switch density monotonicity/antitonicity, SROA subslice & disjointness, `.nsw` iff, C++23/26 gates, `mdspan` injectivity, coroutines, `_BitInt`, `.pcm`, `<=>`, Study §05 UB/`-fwrapv`) — **202 total Lean 4 proofs, `0 sorry`**, standard axioms only | **PASS** |
+| **Production-to-Proof Pinning** | `./build/check_pins && ./build/check_pins --self-test` ([`verify/pins.txt`](verify/pins.txt)) | **64/64** modeled production `.taut` functions pinned via comment/whitespace-insensitive 62-bit dual-prime token hashes; `--self-test` verifies 1-token drift fails closed | **PASS** |
 
 ---
 
@@ -210,7 +214,7 @@ Anvil embeds ISO freestanding headers (`preproc/headers.taut`) and **32 Core C++
 | Target | Data Model | Calling Convention | Object Format | CI Status |
 |---|---|---|---|---|
 | **macOS ARM64** (`darwin-arm64`) | LP64 | AAPCS64 | Mach-O (`kova exe --dynamic`, zero `cc`/`ld`) | `macos-15` |
-| **Linux x86_64** (`linux-x86_64`) | LP64 | System V AMD64 | ELF64 (+ 174 Direct-Production Lean 4 proofs) | `ubuntu-24.04` |
+| **Linux x86_64** (`linux-x86_64`) | LP64 | System V AMD64 | ELF64 (+ 202 Direct-Production Lean 4 proofs) | `ubuntu-24.04` |
 | **Linux AArch64** (`linux-arm64`) | LP64 | AAPCS64 | ELF64 | `ubuntu-24.04-arm` |
 | **Windows x86_64** (`windows-x86_64`) | LLP64 (`sizeof(long) == 4`) | Win64 | PE-COFF | `windows-2025` |
 | Cross-compile targets (`-c --target=...`) | LP64 / LLP64 / ILP32 | AAPCS64 / SysV / Win64 / RV64 / Wasm32 | `darwin-arm64`, `darwin-amd64`, `linux-amd64`, `linux-arm64`, `windows-amd64`, `windows-arm64`, `linux-riscv64`, `wasm32`, `arm32` | Verified |

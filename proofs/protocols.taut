@@ -588,3 +588,111 @@ impl StateMachine for RaiiUnwindState {
         }
     }
 }
+
+// =========================================================================
+// 6. Itanium C++ ABI Thread-Safe Function-Local Static Guard (`CxaGuardState`)
+//    Models `__cxa_guard_acquire` / `__cxa_guard_release` / `__cxa_guard_abort`:
+//      guard_state: 0 = Uninitialized, 1 = Initializing, 2 = Initialized (absorbing)
+//      init_count : exact number of completed initializations (MUST NEVER exceed 1!)
+//      owner_tid  : 0 = none, 1 = thread A, 2 = thread B
+//    Proves mutual exclusion + once-only initialization + exception-safe abort;
+//    fault injection proves double-initialization violates `inv_cxa_guard_once`!
+// =========================================================================
+pub enum CxaGuardEvent {
+    AcquireA
+    AcquireB
+    ReleaseOwner
+    AbortOwner
+    FaultBypassGuardB
+}
+
+pub record CxaGuardState {
+    guard_state Int // 0=uninit, 1=initing, 2=done
+    owner_tid   Int // 0=none, 1=A, 2=B
+    init_count  Int // completed initializations (must stay <= 1)
+    where 0 <= self.guard_state && self.guard_state <= 2
+    where 0 <= self.owner_tid && self.owner_tid <= 2
+    where 0 <= self.init_count && self.init_count <= 2
+}
+
+pub pure fn init_cxa_guard() CxaGuardState {
+    CxaGuardState { guard_state = 0, owner_tid = 0, init_count = 0 }
+}
+
+pub pure fn cxa_guard_safe_events(s CxaGuardState) List[CxaGuardEvent] {
+    [AcquireA, AcquireB, ReleaseOwner, AbortOwner]
+}
+
+pub pure fn cxa_guard_fault_events(s CxaGuardState) List[CxaGuardEvent] {
+    [AcquireA, AcquireB, ReleaseOwner, AbortOwner, FaultBypassGuardB]
+}
+
+pub pure fn inv_cxa_guard_once(s CxaGuardState) Bool {
+    s.init_count <= 1
+        && (s.guard_state != 2 || (s.init_count == 1 && s.owner_tid == 0))
+        && (s.guard_state != 1 || (s.owner_tid > 0 && s.init_count == 0))
+        && (s.guard_state != 0 || (s.owner_tid == 0 && s.init_count == 0))
+}
+
+@verify.model_check(
+    name = "cxa_guard_once_safe",
+    init = init_cxa_guard,
+    events = cxa_guard_safe_events,
+    invariants = [inv_cxa_guard_once],
+    max_states = 128
+)
+@verify.model_check(
+    name = "cxa_guard_fault_double_init",
+    baseline = cxa_guard_once_safe,
+    fault_action = FaultBypassGuardB,
+    init = init_cxa_guard,
+    events = cxa_guard_fault_events,
+    invariants = [inv_cxa_guard_once],
+    expect_violation = "inv_cxa_guard_once",
+    max_states = 128
+)
+impl StateMachine for CxaGuardState {
+    type Event = CxaGuardEvent
+    type Rejection = ProtoReject
+
+    pub pure fn step(self, ev CxaGuardEvent) Result[CxaGuardState, ProtoReject] {
+        match ev {
+            AcquireA => {
+                if self.guard_state == 0 {
+                    Ok(CxaGuardState { guard_state = 1, owner_tid = 1, init_count = 0 })
+                } else {
+                    Err(Disabled)
+                }
+            }
+            AcquireB => {
+                if self.guard_state == 0 {
+                    Ok(CxaGuardState { guard_state = 1, owner_tid = 2, init_count = 0 })
+                } else {
+                    Err(Disabled)
+                }
+            }
+            ReleaseOwner => {
+                if self.guard_state == 1 && self.owner_tid > 0 {
+                    Ok(CxaGuardState { guard_state = 2, owner_tid = 0, init_count = 1 })
+                } else {
+                    Err(Disabled)
+                }
+            }
+            AbortOwner => {
+                if self.guard_state == 1 && self.owner_tid > 0 {
+                    Ok(CxaGuardState { guard_state = 0, owner_tid = 0, init_count = 0 })
+                } else {
+                    Err(Disabled)
+                }
+            }
+            FaultBypassGuardB => {
+                if self.guard_state == 2 && self.init_count < 2 {
+                    // Fault: thread B ignores initialized bit and re-initializes the static!
+                    Ok(CxaGuardState { guard_state = 2, owner_tid = 0, init_count = self.init_count + 1 })
+                } else {
+                    Err(Disabled)
+                }
+            }
+        }
+    }
+}

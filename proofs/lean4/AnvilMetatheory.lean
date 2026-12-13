@@ -962,6 +962,95 @@ theorem cxx_std_m6_cxx23_26_lattice (s1 s2 : CxxStd)
     simp [cxxStdYear, cxxHasDeducingThis, cxxHasIfConsteval, cxxHasMultiSubscript,
           cxxHasContracts, cxxHasReflection, cxxHasPackIndexing] at hle ⊢
 
+-- ============================================================================
+-- 14. M7 Itanium `__cxa_guard`, Devirtualization, EH/RTTI Gate, Switch Density,
+--     SROA Field-Slice Disjointness & `.nsw` Soundness
+-- ============================================================================
+
+def cxaGuardNext (cur op : Nat) : Nat :=
+  if cur = 2 then 2
+  else if cur = 0 then (if op = 0 then 1 else 0)
+  else (if op = 1 then 2 else if op = 2 then 0 else 1)
+
+theorem cxa_guard_next_preserves_domain_and_absorbing (cur op : Nat)
+    (hc : cur ≤ 2) (_ho : op ≤ 2) :
+    cxaGuardNext cur op ≤ 2 ∧
+    cxaGuardNext 2 op = 2 ∧
+    cxaGuardNext (cxaGuardNext 0 0) 1 = 2 ∧
+    cxaGuardNext (cxaGuardNext 0 0) 2 = 0 := by
+  refine ⟨?_, ?_, by decide, by decide⟩
+  · by_cases hc2 : cur = 2
+    · simp [cxaGuardNext, hc2]
+    · by_cases hc0 : cur = 0
+      · by_cases ho0 : op = 0 <;> simp [cxaGuardNext, hc2, hc0, ho0]
+      · by_cases ho1 : op = 1
+        · simp [cxaGuardNext, hc2, hc0, ho1]
+        · by_cases ho2 : op = 2 <;> simp [cxaGuardNext, hc2, hc0, ho1, ho2]
+  · simp [cxaGuardNext]
+
+def devirtCallSafe (isFinalCls isFinalMeth isExactVal : Bool) : Bool :=
+  isFinalCls || isFinalMeth || isExactVal
+
+theorem devirt_call_safe_monotone (c1 c2 m1 m2 e1 e2 : Bool)
+    (hc : c1 = true → c2 = true) (hm : m1 = true → m2 = true) (he : e1 = true → e2 = true) :
+    devirtCallSafe c1 m1 e1 = true → devirtCallSafe c2 m2 e2 = true := by
+  cases c1 <;> cases c2 <;> cases m1 <;> cases m2 <;> cases e1 <;> cases e2 <;>
+    simp [devirtCallSafe] at hc hm he ⊢
+
+def cxxEhRttiFlagOk (isCxx flagEnabled : Bool) : Bool :=
+  isCxx && flagEnabled
+
+theorem cxx_eh_rtti_flag_ok_iff (isCxx flagEnabled : Bool) :
+    cxxEhRttiFlagOk isCxx flagEnabled = true ↔ (isCxx = true ∧ flagEnabled = true) := by
+  cases isCxx <;> cases flagEnabled <;> simp [cxxEhRttiFlagOk]
+
+def switchClusterDense (caseCount spanLen : Nat) : Bool :=
+  decide (caseCount ≥ 4 ∧ spanLen ≤ 1024 ∧ caseCount * 2 ≥ spanLen)
+
+theorem switch_cluster_dense_monotone_cases (c1 c2 span : Nat) (hle : c1 ≤ c2) :
+    switchClusterDense c1 span = true → switchClusterDense c2 span = true := by
+  unfold switchClusterDense
+  simp only [decide_eq_true_eq]
+  intro ⟨h4, hsp, hden⟩
+  exact ⟨by omega, hsp, by omega⟩
+
+theorem switch_cluster_dense_antitone_span (c s1 s2 : Nat) (hle : s1 ≤ s2) :
+    switchClusterDense c s2 = true → switchClusterDense c s1 = true := by
+  unfold switchClusterDense
+  simp only [decide_eq_true_eq]
+  intro ⟨h4, hsp, hden⟩
+  exact ⟨h4, by omega, by omega⟩
+
+def sroaFieldInBounds (fieldOff fieldSz slotSz : Nat) : Bool :=
+  decide (fieldOff + fieldSz ≤ slotSz)
+
+theorem sroa_field_in_bounds_subslice (off1 sz1 off2 sz2 slotSz : Nat)
+    (h_sub_lo : off1 ≤ off2) (h_sub_hi : off2 + sz2 ≤ off1 + sz1)
+    (h_outer : sroaFieldInBounds off1 sz1 slotSz = true) :
+    sroaFieldInBounds off2 sz2 slotSz = true := by
+  unfold sroaFieldInBounds at h_outer ⊢
+  simp only [decide_eq_true_eq] at h_outer ⊢
+  omega
+
+theorem sroa_disjoint_fields_no_overlap (o1 s1 o2 s2 slotSz : Nat)
+    (hb1 : sroaFieldInBounds o1 s1 slotSz = true)
+    (hb2 : sroaFieldInBounds o2 s2 slotSz = true)
+    (hsep : o1 + s1 ≤ o2) :
+    ∀ addr : Nat, ¬ ((o1 ≤ addr ∧ addr < o1 + s1) ∧ (o2 ≤ addr ∧ addr < o2 + s2)) ∧
+                  (addr < o1 + s1 → addr < slotSz) ∧ (addr < o2 + s2 → addr < slotSz) := by
+  unfold sroaFieldInBounds at hb1 hb2
+  simp only [decide_eq_true_eq] at hb1 hb2
+  intro addr
+  omega
+
+def nswArithAllowed (isSigned wrapv ubsan : Bool) : Bool :=
+  isSigned && !wrapv && !ubsan
+
+theorem nsw_arith_allowed_iff (isSigned wrapv ubsan : Bool) :
+    nswArithAllowed isSigned wrapv ubsan = true ↔
+      (isSigned = true ∧ wrapv = false ∧ ubsan = false) := by
+  cases isSigned <;> cases wrapv <;> cases ubsan <;> simp [nswArithAllowed]
+
 -- Print axioms for machine-auditable zero-`sorry` / zero-custom-axiom verification!
 #print axioms std_c_monotonic_line_comments
 #print axioms std_c_monotonic_mixed_decls
@@ -1032,5 +1121,13 @@ theorem cxx_std_m6_cxx23_26_lattice (s1 s2 : CxxStd)
 #print axioms mdspan_flat_offset_2d_injective
 #print axioms reflection_kind_tag_roundtrip
 #print axioms cxx_std_m6_cxx23_26_lattice
+#print axioms cxa_guard_next_preserves_domain_and_absorbing
+#print axioms devirt_call_safe_monotone
+#print axioms cxx_eh_rtti_flag_ok_iff
+#print axioms switch_cluster_dense_monotone_cases
+#print axioms switch_cluster_dense_antitone_span
+#print axioms sroa_field_in_bounds_subslice
+#print axioms sroa_disjoint_fields_no_overlap
+#print axioms nsw_arith_allowed_iff
 
 end AnvilMetatheory

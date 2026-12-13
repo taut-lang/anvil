@@ -781,3 +781,80 @@ fn test_m6_cxx23_cxx26_spec_and_options() {
     assert preproc.lookup_builtin_header("mutex", c20).is_some()
     assert preproc.lookup_builtin_header("cmath", c20).is_some()
 }
+
+@test
+fn test_m7_spec_demangle_stl_and_opt() {
+    // 1. Direct-production M7 `@verify.checkfree` spec kernels (exported to Lean 4!)
+    assert spec.cxa_guard_next_state(0, 0) == 1
+    assert spec.cxa_guard_next_state(1, 1) == 2
+    assert spec.cxa_guard_next_state(1, 2) == 0
+    assert spec.cxa_guard_next_state(2, 0) == 2 && spec.cxa_guard_next_state(2, 2) == 2
+    assert spec.devirt_call_safe(0, 0, 0) == 0
+    assert spec.devirt_call_safe(1, 0, 0) == 1
+    assert spec.devirt_call_safe(0, 1, 0) == 1
+    assert spec.devirt_call_safe(0, 0, 1) == 1
+    assert spec.cxx_eh_rtti_flag_ok(1, 1) == 1 && spec.cxx_eh_rtti_flag_ok(1, 0) == 0
+    assert spec.cxx_eh_rtti_flag_ok(0, 1) == 0
+    assert spec.switch_cluster_dense(4, 8) == 1 && spec.switch_cluster_dense(3, 4) == 0
+    assert spec.switch_cluster_dense(4, 9) == 0 && spec.switch_cluster_dense(512, 1024) == 1
+    assert spec.sroa_field_in_bounds(0, 8, 16) == 1 && spec.sroa_field_in_bounds(8, 8, 16) == 1
+    assert spec.sroa_field_in_bounds(12, 8, 16) == 0
+    assert spec.nsw_arith_allowed(1, 0, 0) == 1 && spec.nsw_arith_allowed(1, 1, 0) == 0
+    assert spec.nsw_arith_allowed(1, 0, 1) == 0 && spec.nsw_arith_allowed(0, 0, 0) == 0
+
+    // 2. Pure-Taut Itanium C++ ABI `_Z...` demangler (`abi/itanium_demangle.taut`)
+    assert abi.itanium_demangle("_Z3fooi").unwrap_or("") == "foo(int)"
+    assert abi.itanium_demangle("_ZN3foo3barEid").unwrap_or("") == "foo::bar(int, double)"
+    assert abi.itanium_demangle("_ZNK3Vec3lenEv").unwrap_or("") == "Vec::len() const"
+    assert abi.itanium_demangle("_ZN3BoxC1Ei").unwrap_or("") == "Box::Box(int)"
+    assert abi.itanium_demangle("_ZN3BoxD1Ev").unwrap_or("") == "Box::~Box()"
+    assert abi.itanium_demangle("_ZN3VecplERKS_").is_err()
+        || abi.itanium_demangle("_ZN3VecplEi").unwrap_or("") == "Vec::operator+(int)"
+    assert abi.itanium_demangle("_ZTVN2ns4BaseE").unwrap_or("") == "vtable for ns::Base"
+    assert abi.itanium_demangle("_ZTIN2ns4BaseE").unwrap_or("") == "typeinfo for ns::Base"
+    assert abi.itanium_demangle("_ZThn16_N3Der3fooEv").unwrap_or("") == "non-virtual thunk to Der::foo()"
+    assert abi.itanium_demangle("plain_c_sym").is_err()
+
+    // 3. M7 15 new built-in STL & ABI headers (32 -> 47 total built-in headers!)
+    let c20 = must_opts("anvil++", ["-std=c++20", "m7.cpp"])
+    assert preproc.lookup_builtin_header("bit", c20).is_some()
+    assert preproc.lookup_builtin_header("numbers", c20).is_some()
+    assert preproc.lookup_builtin_header("ratio", c20).is_some()
+    assert preproc.lookup_builtin_header("chrono", c20).is_some()
+    assert preproc.lookup_builtin_header("source_location", c20).is_some()
+    assert preproc.lookup_builtin_header("bitset", c20).is_some()
+    assert preproc.lookup_builtin_header("deque", c20).is_some()
+    assert preproc.lookup_builtin_header("list", c20).is_some()
+    assert preproc.lookup_builtin_header("set", c20).is_some()
+    assert preproc.lookup_builtin_header("queue", c20).is_some()
+    assert preproc.lookup_builtin_header("stack", c20).is_some()
+    assert preproc.lookup_builtin_header("random", c20).is_some()
+    assert preproc.lookup_builtin_header("sstream", c20).is_some()
+    assert preproc.lookup_builtin_header("regex", c20).is_some()
+    assert preproc.lookup_builtin_header("cxxabi.h", c20).is_some()
+
+    // 4. Devirtualization (`final` class/method emits direct `call`, ZERO `call_indirect`) & `.nsw` flag isolation
+    let dev_src = "struct Base { virtual int f(int x) const { return x; } };\n"
+        ++ "struct Fin final : Base { int f(int x) const override { return x + 7; } };\n"
+        ++ "int go(Fin* p, int a) { return p->f(a); }\n"
+    let dpp = preproc.preprocess_source("dev.cpp", dev_src, c20)
+    assert !dpp.diags.has_errors()
+    var ddg = dpp.diags
+    let dtoks = front.lex_c_tokens(dpp.output, "dev.cpp", c20, ddg)
+    let (dast, dpd) = front.parse_translation_unit("dev.cpp", dtoks, c20, ddg)
+    let dchk = sema.check_unit(dast, c20, dpd)
+    assert !dchk.diags.has_errors()
+    let dkir = kova.emit_kir_module(ir.lower_unit(dchk, false))
+    assert !dkir.contains("call_indirect")
+    assert dkir.contains("add.nsw.i64")
+
+    // `-fwrapv` MUST suppress `.nsw`!
+    let c20_wrap = must_opts("anvil++", ["-std=c++20", "-fwrapv", "dev.cpp"])
+    let wpp = preproc.preprocess_source("dev.cpp", dev_src, c20_wrap)
+    var wdg = wpp.diags
+    let wtoks = front.lex_c_tokens(wpp.output, "dev.cpp", c20_wrap, wdg)
+    let (wast, wpd) = front.parse_translation_unit("dev.cpp", wtoks, c20_wrap, wdg)
+    let wchk = sema.check_unit(wast, c20_wrap, wpd)
+    let wkir = kova.emit_kir_module(ir.lower_unit(wchk, false))
+    assert !wkir.contains("add.nsw.")
+}

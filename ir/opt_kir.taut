@@ -1,0 +1,595 @@
+// ir/opt_kir.taut — Anvil IR Optimization & Kova Wave 15B Synergy Pass
+//
+// Runs directly on `IrModule` before Kova KIR emission:
+//   1. Call/reloc/symaddr reachability pruning:
+//        - Always eliminates unused `extern fn` & `ext_data_syms` declarations (e.g. 20–40 unused stdio decls)
+//        - For single-TU executables (`main` defined), prunes unreachable `weak`/inline/STL functions and
+//          internalizes reachable helpers to `local fn` so Kova Wave 15B P1 inlines & dead-eliminates them!
+//   2. Per-function lightweight peephole pass:
+//        - Constant-folds pure `ConstInt op ConstInt` expressions (e.g. `96 * 96` in loop bounds)
+//        - Simplifies redundant `CmpNe(cmp_op, 0)` directly feeding `Branch` (eliminates 4 wasted ops/loop!)
+//        - Eliminates redundant `ashr(shl(x, 32), 32)` / `and(x, 0xFFFFFFFF)` directly feeding narrow `Store`
+//   3. Verified `.nsw` & C++ devirtualization helpers backed by `spec/anvil_spec.taut` (`@verify.checkfree`).
+
+import std.collections
+import spec
+
+/// Returns `1` iff signed no-wrap (`.nsw`) emission is formally sound for this operation.
+pub pure fn ir_allow_nsw(is_signed Bool, wrapv Bool, ubsan_or_trapv Bool) Int {
+    spec.nsw_arith_allowed(
+        if is_signed { 1 } else { 0 },
+        if wrapv { 1 } else { 0 },
+        if ubsan_or_trapv { 1 } else { 0 },
+    )
+}
+
+/// Returns `true` iff a virtual method call can be safely devirtualized into a direct call.
+pub pure fn ir_can_devirtualize(is_final_cls Bool, is_final_meth Bool, is_exact_val Bool) Bool {
+    spec.devirt_call_safe(
+        if is_final_cls { 1 } else { 0 },
+        if is_final_meth { 1 } else { 0 },
+        if is_exact_val { 1 } else { 0 },
+    ) == 1
+}
+
+pure fn is_bool_producing_op(op IrOp) Bool {
+    match op {
+        IrOp.CmpEq | IrOp.CmpNe | IrOp.CmpSlt | IrOp.CmpSle
+            | IrOp.CmpSgt | IrOp.CmpSge | IrOp.CmpUlt | IrOp.CmpUle
+            | IrOp.CmpUgt | IrOp.CmpUge | IrOp.FCmpEq | IrOp.FCmpNe
+            | IrOp.FCmpLt | IrOp.FCmpLe | IrOp.FCmpGt | IrOp.FCmpGe
+            | IrOp.LogicNot => true
+        _ => false
+    }
+}
+
+pure fn is_const_int(f IrFunc, id Int) (Bool, Int) {
+    if id >= 0 && id < len(f.insts) && f.insts[id].op == IrOp.ConstInt {
+        return (true, f.insts[id].int_val)
+    }
+    (false, 0)
+}
+
+/// Strips a redundant narrowing extension (`ashr(shl(x, sh), sh)` or `and(x, mask)`) directly feeding a
+/// truncating `Store` of width `w` bytes (`1 | 2 | 4`), returning `x` if valid else `val_id`.
+pure fn strip_redundant_store_ext(f IrFunc, val_id Int, w Int) Int {
+    if val_id < 0 || val_id >= len(f.insts) || (w != 1 && w != 2 && w != 4) {
+        return val_id
+    }
+    let ins = f.insts[val_id]
+    let need_sh = 64 - w * 8
+    let need_mask = if w == 1 { 255 } else if w == 2 { 65535 } else { 4294967295 }
+    if ins.op == IrOp.BitAnd {
+        let (ok1, c1) = is_const_int(f, ins.a1)
+        if ok1 && c1 == need_mask && ins.a0 >= 0 {
+            return ins.a0
+        }
+        let (ok0, c0) = is_const_int(f, ins.a0)
+        if ok0 && c0 == need_mask && ins.a1 >= 0 {
+            return ins.a1
+        }
+    } else if ins.op == IrOp.AShr || ins.op == IrOp.LShr {
+        let (ok_r, cr) = is_const_int(f, ins.a1)
+        if ok_r && cr == need_sh && ins.a0 >= 0 && ins.a0 < len(f.insts) {
+            let shl_i = f.insts[ins.a0]
+            if shl_i.op == IrOp.Shl {
+                let (ok_l, cl) = is_const_int(f, shl_i.a1)
+                if ok_l && cl == need_sh && shl_i.a0 >= 0 {
+                    return shl_i.a0
+                }
+            }
+        }
+    }
+    val_id
+}
+
+pure fn is_pure_dce_op(op IrOp) Bool {
+    match op {
+        IrOp.ConstInt | IrOp.ConstFloat | IrOp.SymAddr | IrOp.PtrAdd | IrOp.PtrAddImm
+            | IrOp.Add | IrOp.Sub | IrOp.Mul | IrOp.Neg | IrOp.BitAnd | IrOp.BitOr
+            | IrOp.BitXor | IrOp.Shl | IrOp.AShr | IrOp.LShr | IrOp.BitNot
+            | IrOp.LogicNot | IrOp.CmpEq | IrOp.CmpNe | IrOp.CmpSlt | IrOp.CmpSle
+            | IrOp.CmpSgt | IrOp.CmpSge | IrOp.CmpUlt | IrOp.CmpUle | IrOp.CmpUgt
+            | IrOp.CmpUge | IrOp.FCmpEq | IrOp.FCmpNe | IrOp.FCmpLt | IrOp.FCmpLe
+            | IrOp.FCmpGt | IrOp.FCmpGe | IrOp.Alloca => true
+        _ => false
+    }
+}
+
+pure fn rewrite_inst_uses(inout f IrFunc, repl collections.Map[Int, Int]) {
+    var i = 0
+    while i < len(f.insts) {
+        var ins = f.insts[i]
+        var ch = false
+        if ins.a0 >= 0 && ins.op != IrOp.Jump && ins.op != IrOp.Invoke {
+            match repl.get(ins.a0) {
+                Some(nv) => {
+                    ins.a0 = nv
+                    ch = true
+                }
+                None => {}
+            }
+        }
+        if ins.a1 >= 0 && ins.op != IrOp.Branch && ins.op != IrOp.Switch && ins.op != IrOp.Invoke {
+            match repl.get(ins.a1) {
+                Some(nv) => {
+                    ins.a1 = nv
+                    ch = true
+                }
+                None => {}
+            }
+        }
+        var ak = 0
+        while ak < len(ins.args) {
+            match repl.get(ins.args[ak]) {
+                Some(nv) => {
+                    ins.args[ak] = nv
+                    ch = true
+                }
+                None => {}
+            }
+            ak += 1
+        }
+        if ch { f.insts[i] = ins }
+        i += 1
+    }
+    dce_pure_insts(f)
+}
+
+/// Promotes read-only `Param` stack slots (especially C++ `this`, pointers, refs, `i64`, `f64`, signed `i32`)
+/// directly to their SSA `Param` value — eliminating `stack_slot`/`store`/`load`/`bitcast` chains so Kova
+/// Wave 15B's `P1` inliner + `P4` general SROA see direct `ptr_add.ptr<as0>` chains across method boundaries!
+pure fn promote_readonly_param_slots(inout f IrFunc, ptr_size Int) {
+    if len(f.blocks) == 0 { return }
+    var bb0_set = collections.Set[Int].new()
+    var b0i = 0
+    while b0i < len(f.blocks[0].insts) {
+        bb0_set.insert(f.blocks[0].insts[b0i])
+        b0i += 1
+    }
+
+    var store_cnt = collections.Map[Int, Int].new()
+    var store_src = collections.Map[Int, Int].new()
+    var store_inst = collections.Map[Int, Int].new()
+    var escaped = collections.Set[Int].new()
+    var loads_by_slot = collections.Map[Int, List[Int]].new()
+
+    var i = 0
+    while i < len(f.insts) {
+        let ins = f.insts[i]
+        match ins.op {
+            IrOp.Store => {
+                if ins.a1 >= 0 { escaped.insert(ins.a1) }
+                if ins.a0 >= 0 && ins.a0 < len(f.insts) && f.insts[ins.a0].op == IrOp.Alloca {
+                    let prev = store_cnt.get(ins.a0).unwrap_or(0)
+                    store_cnt.set(ins.a0, prev + 1)
+                    if prev == 0 && bb0_set.contains(ins.id) && ins.a1 >= 0 && ins.a1 < len(f.insts)
+                        && f.insts[ins.a1].op == IrOp.Param
+                    {
+                        store_src.set(ins.a0, ins.a1)
+                        store_inst.set(ins.a0, ins.id)
+                    } else {
+                        escaped.insert(ins.a0)
+                    }
+                }
+            }
+            IrOp.Load => {
+                if ins.a0 >= 0 && ins.a0 < len(f.insts) && f.insts[ins.a0].op == IrOp.Alloca {
+                    var lst = loads_by_slot.get(ins.a0).unwrap_or([])
+                    lst.push(ins.id)
+                    loads_by_slot.set(ins.a0, lst)
+                }
+            }
+            IrOp.Jump | IrOp.Nop | IrOp.Alloca | IrOp.Param | IrOp.ConstInt | IrOp.ConstFloat
+                | IrOp.SymAddr | IrOp.LandingPad | IrOp.LandingPadSel | IrOp.Trap
+                | IrOp.Unreachable | IrOp.AtomicFence => {}
+            _ => {
+                if ins.a0 >= 0 { escaped.insert(ins.a0) }
+                if ins.a1 >= 0 && ins.op != IrOp.Branch && ins.op != IrOp.Switch && ins.op != IrOp.Invoke {
+                    escaped.insert(ins.a1)
+                }
+                var ak = 0
+                while ak < len(ins.args) {
+                    if ins.args[ak] >= 0 { escaped.insert(ins.args[ak]) }
+                    ak += 1
+                }
+            }
+        }
+        i += 1
+    }
+
+    var repl = collections.Map[Int, Int].new()
+    var dead_ids = collections.Set[Int].new()
+    i = 0
+    while i < len(f.insts) {
+        let slot_id = f.insts[i].id
+        if f.insts[i].op == IrOp.Alloca && !escaped.contains(slot_id)
+            && store_cnt.get(slot_id).unwrap_or(0) == 1
+        {
+            match store_src.get(slot_id) {
+                Some(param_id) => {
+                    let pidx = f.insts[param_id].int_val
+                    if pidx >= 0 && pidx < len(f.param_tys) {
+                        let pty = f.param_tys[pidx]
+                        let loads = loads_by_slot.get(slot_id).unwrap_or([])
+                        var all_ok = true
+                        var li = 0
+                        while li < len(loads) {
+                            let ld = f.insts[loads[li]]
+                            let ok = match pty {
+                                IrTy.Ptr => ld.res_ty == IrTy.I64 && ld.aux == ptr_size
+                                IrTy.I64 => ld.res_ty == IrTy.I64 && ld.aux == 8
+                                IrTy.F64 => ld.res_ty == IrTy.F64
+                                IrTy.I32 => ld.res_ty == IrTy.I64 && ld.aux == 4 && ld.int_val != 0
+                                _ => false
+                            }
+                            if !ok {
+                                all_ok = false
+                                break
+                            }
+                            li += 1
+                        }
+                        if all_ok {
+                            li = 0
+                            while li < len(loads) {
+                                repl.set(loads[li], param_id)
+                                dead_ids.insert(loads[li])
+                                li += 1
+                            }
+                            dead_ids.insert(slot_id)
+                            match store_inst.get(slot_id) {
+                                Some(stid) => dead_ids.insert(stid)
+                                None => {}
+                            }
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
+        i += 1
+    }
+
+    if !repl.is_empty() {
+        rewrite_inst_uses(f, repl)
+    }
+    if !dead_ids.is_empty() {
+        i = 0
+        while i < len(f.insts) {
+            if dead_ids.contains(f.insts[i].id) {
+                var ni = f.insts[i]
+                ni.op = IrOp.Nop
+                ni.a0 = -1; ni.a1 = -1; ni.args = []
+                f.insts[i] = ni
+            }
+            i += 1
+        }
+    }
+}
+
+pure fn dce_pure_insts(inout f IrFunc) {
+    var pass = 0
+    while pass < 3 {
+        var used = collections.Set[Int].new()
+        var i = 0
+        while i < len(f.insts) {
+            let ins = f.insts[i]
+            if ins.op != IrOp.Nop {
+                if ins.a0 >= 0 && ins.op != IrOp.Jump && ins.op != IrOp.Invoke { used.insert(ins.a0) }
+                if ins.a1 >= 0 && ins.op != IrOp.Branch && ins.op != IrOp.Switch && ins.op != IrOp.Invoke {
+                    used.insert(ins.a1)
+                }
+                var ak = 0
+                while ak < len(ins.args) {
+                    if ins.args[ak] >= 0 { used.insert(ins.args[ak]) }
+                    ak += 1
+                }
+            }
+            i += 1
+        }
+        var removed = false
+        i = 0
+        while i < len(f.insts) {
+            let ins = f.insts[i]
+            if is_pure_dce_op(ins.op) && !used.contains(ins.id) {
+                var ni = ins
+                ni.op = IrOp.Nop
+                ni.a0 = -1; ni.a1 = -1; ni.args = []
+                f.insts[i] = ni
+                removed = true
+            }
+            i += 1
+        }
+        if !removed { break }
+        pass += 1
+    }
+}
+
+pure fn peephole_func(inout f IrFunc, ptr_size Int) {
+    promote_readonly_param_slots(f, ptr_size)
+    // 1. Constant-fold pure `ConstInt op ConstInt` in-place (preserves instruction IDs & SSA dominance!)
+    var i = 0
+    while i < len(f.insts) {
+        let ins = f.insts[i]
+        match ins.op {
+            IrOp.Add | IrOp.Sub | IrOp.Mul | IrOp.BitAnd | IrOp.BitOr | IrOp.BitXor
+                | IrOp.Shl | IrOp.AShr => {
+                let (ok0, v0) = is_const_int(f, ins.a0)
+                let (ok1, v1) = is_const_int(f, ins.a1)
+                if ok0 && ok1 {
+                    var folded = false
+                    var res = 0
+                    match ins.op {
+                        IrOp.Add => {
+                            if v0 >= -1073741824 && v0 <= 1073741824 && v1 >= -1073741824 && v1 <= 1073741824 {
+                                res = v0 + v1; folded = true
+                            }
+                        }
+                        IrOp.Sub => {
+                            if v0 >= -1073741824 && v0 <= 1073741824 && v1 >= -1073741824 && v1 <= 1073741824 {
+                                res = v0 - v1; folded = true
+                            }
+                        }
+                        IrOp.Mul => {
+                            if v0 >= -65536 && v0 <= 65536 && v1 >= -65536 && v1 <= 65536 {
+                                res = v0 * v1; folded = true
+                            }
+                        }
+                        IrOp.BitAnd => {
+                            res = v0 & v1
+                            folded = true
+                        }
+                        IrOp.BitOr => {
+                            res = v0 | v1
+                            folded = true
+                        }
+                        IrOp.BitXor => {
+                            res = v0 ^ v1
+                            folded = true
+                        }
+                        IrOp.Shl => {
+                            if v1 >= 0 && v1 < 63 && v0 >= -2147483648 && v0 <= 2147483647 && v1 <= 32 {
+                                res = v0 << v1; folded = true
+                            }
+                        }
+                        IrOp.AShr => {
+                            if v1 >= 0 && v1 < 63 {
+                                res = v0 >> v1; folded = true
+                            }
+                        }
+                        _ => {}
+                    }
+                    if folded {
+                        var ni = ins
+                        ni.op = IrOp.ConstInt
+                        ni.res_ty = IrTy.I64
+                        ni.int_val = res
+                        ni.a0 = -1
+                        ni.a1 = -1
+                        f.insts[i] = ni
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += 1
+    }
+
+    // 2. Simplify `Store` redundant narrow extensions & `Branch(CmpNe(cmp, 0))`!
+    i = 0
+    while i < len(f.insts) {
+        let ins = f.insts[i]
+        if ins.op == IrOp.Store && (ins.aux == 1 || ins.aux == 2 || ins.aux == 4) {
+            let clean_v = strip_redundant_store_ext(f, ins.a1, ins.aux)
+            if clean_v != ins.a1 {
+                var ns = ins
+                ns.a1 = clean_v
+                f.insts[i] = ns
+            }
+        } else if ins.op == IrOp.Branch && ins.a0 >= 0 && ins.a0 < len(f.insts) {
+            let cond = f.insts[ins.a0]
+            if cond.op == IrOp.CmpNe {
+                let (z1, c1) = is_const_int(f, cond.a1)
+                let (z0, c0) = is_const_int(f, cond.a0)
+                if z1 && c1 == 0 && cond.a0 >= 0 && cond.a0 < len(f.insts)
+                    && is_bool_producing_op(f.insts[cond.a0].op)
+                {
+                    var nb = ins
+                    nb.a0 = cond.a0
+                    f.insts[i] = nb
+                } else if z0 && c0 == 0 && cond.a1 >= 0 && cond.a1 < len(f.insts)
+                    && is_bool_producing_op(f.insts[cond.a1].op)
+                {
+                    var nb = ins
+                    nb.a0 = cond.a1
+                    f.insts[i] = nb
+                }
+            }
+        }
+        i += 1
+    }
+    dce_pure_insts(f)
+}
+
+pure fn mark_sym_reachable(
+    sym Text,
+    inout reach collections.Set[Text],
+    inout work List[Text]
+) {
+    if !sym.is_empty() && sym != "null" && !reach.contains(sym) {
+        reach.insert(sym)
+        work.push(sym)
+    }
+}
+
+/// Prunes unreferenced extern declarations, dead functions/globals, and internalizes single-TU
+/// executable helpers so Kova Wave 15B P1 inlines and eliminates dead STL/template code!
+pub pure fn optimize_ir_module(inout m IrModule, single_tu_exe Bool) {
+    // 1. Build name -> index maps for functions and globals
+    var fn_map = collections.Map[Text, Int].new()
+    var has_main = false
+    var fi = 0
+    while fi < len(m.funcs) {
+        fn_map.set(m.funcs[fi].name, fi)
+        if m.funcs[fi].name == "main" { has_main = true }
+        fi += 1
+    }
+    var glob_map = collections.Map[Text, Int].new()
+    var gi = 0
+    while gi < len(m.globals) {
+        glob_map.set(m.globals[gi].name, gi)
+        gi += 1
+    }
+
+    let whole_prog = single_tu_exe && has_main
+    var reach = collections.Set[Text].new()
+    var work List[Text] = []
+
+    if whole_prog {
+        mark_sym_reachable("main", reach, work)
+        fi = 0
+        while fi < len(m.funcs) {
+            let f = m.funcs[fi]
+            if f.is_ctor || !f.section_name.is_empty() {
+                mark_sym_reachable(f.name, reach, work)
+            }
+            fi += 1
+        }
+        gi = 0
+        while gi < len(m.globals) {
+            if !m.globals[gi].section_name.is_empty() {
+                mark_sym_reachable(m.globals[gi].name, reach, work)
+            }
+            gi += 1
+        }
+    } else {
+        fi = 0
+        while fi < len(m.funcs) {
+            let f = m.funcs[fi]
+            if !f.is_local || f.is_ctor || !f.section_name.is_empty() {
+                mark_sym_reachable(f.name, reach, work)
+            }
+            fi += 1
+        }
+        gi = 0
+        while gi < len(m.globals) {
+            let g = m.globals[gi]
+            if !g.is_local || !g.section_name.is_empty() {
+                mark_sym_reachable(g.name, reach, work)
+            }
+            gi += 1
+        }
+    }
+
+    // 2. BFS reachability across calls, invokes, sym_addrs, EH clauses, and global relocs
+    var wi = 0
+    while wi < len(work) {
+        let sym = work[wi]
+        wi += 1
+        match fn_map.get(sym) {
+            Some(fidx) => {
+                let f = m.funcs[fidx]
+                mark_sym_reachable(f.personality_sym, reach, work)
+                var ii = 0
+                while ii < len(f.insts) {
+                    let ins = f.insts[ii]
+                    match ins.op {
+                        IrOp.Call | IrOp.Invoke | IrOp.SymAddr | IrOp.LoadExternSym => {
+                            mark_sym_reachable(ins.sym_name, reach, work)
+                        }
+                        IrOp.LandingPad => {
+                            var ci = 0
+                            while ci < len(ins.catch_syms) {
+                                mark_sym_reachable(ins.catch_syms[ci], reach, work)
+                                ci += 1
+                            }
+                        }
+                        _ => {}
+                    }
+                    ii += 1
+                }
+            }
+            None => {}
+        }
+        match glob_map.get(sym) {
+            Some(gidx) => {
+                let g = m.globals[gidx]
+                var ri = 0
+                while ri < len(g.relocs) {
+                    mark_sym_reachable(g.relocs[ri].sym_name, reach, work)
+                    ri += 1
+                }
+            }
+            None => {}
+        }
+    }
+
+    // 3. Filter functions, internalize single-TU executable helpers, and run peephole pass!
+    var kept_fns List[IrFunc] = []
+    var any_weak = false
+    fi = 0
+    while fi < len(m.funcs) {
+        var f = m.funcs[fi]
+        if reach.contains(f.name) {
+            peephole_func(f, m.target.ptr_size)
+            if whole_prog && f.name != "main" && !f.is_ctor && f.section_name.is_empty() {
+                // Keep huge multi-loop functions (`>= 20` blocks) out-of-line so Kova preserves
+                // dedicated NEON/vector loop register budgets instead of spilling inside `main`!
+                if len(f.blocks) >= 20 && len(f.insts) >= 120 {
+                    f.is_local = false
+                    f.is_hidden = true
+                    f.is_weak = false
+                } else {
+                    f.is_local = true
+                    f.is_weak = false
+                }
+            }
+            if f.is_weak && !f.is_local { any_weak = true }
+            kept_fns.push(f)
+        }
+        fi += 1
+    }
+    m.funcs = kept_fns
+
+    // 4. Filter globals (recomputing `has_weak`)
+    var kept_globs List[IrGlobal] = []
+    gi = 0
+    while gi < len(m.globals) {
+        var g = m.globals[gi]
+        if reach.contains(g.name) {
+            let keep_rtti_global = (m.uses_cxx_eh || m.uses_rtti_abi)
+                && (g.name.starts_with("_ZTI") || g.name.starts_with("_ZTS") || g.name.starts_with("_ZTV"))
+            if whole_prog && !keep_rtti_global && g.section_name.is_empty() && g.kind != GLOBAL_TLS {
+                g.is_local = true
+                g.is_weak = false
+                g.is_common = false
+            }
+            if g.is_weak && !g.is_local { any_weak = true }
+            kept_globs.push(g)
+        }
+        gi += 1
+    }
+    m.globals = kept_globs
+    m.has_weak = any_weak
+
+    // 5. Filter `externs` and `ext_data_syms` strictly to actually referenced symbols!
+    var kept_ext List[IrFunc] = []
+    var ei = 0
+    while ei < len(m.externs) {
+        if reach.contains(m.externs[ei].name) {
+            kept_ext.push(m.externs[ei])
+        }
+        ei += 1
+    }
+    m.externs = kept_ext
+
+    var kept_xd List[Text] = []
+    var xi = 0
+    while xi < len(m.ext_data_syms) {
+        if reach.contains(m.ext_data_syms[xi]) {
+            kept_xd.push(m.ext_data_syms[xi])
+        }
+        xi += 1
+    }
+    m.ext_data_syms = kept_xd
+}

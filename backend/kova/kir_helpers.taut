@@ -1,0 +1,196 @@
+// backend/kova/kir_helpers.taut — Freestanding Atomic & Memory Builtin KIR Helpers
+//
+// Emits pure-SSA freestanding KIR helpers for C11 atomic RMW/CAS and `__builtin_{memcpy,memmove,memset,memcmp}`.
+
+import std.collections
+import std.text
+import ir
+
+pure fn kir_mem_ord(ord Int) Text {
+    match ord {
+        0 => "relaxed"
+        1 => "acquire"
+        2 => "release"
+        3 => "acq_rel"
+        _ => "seq_cst"
+    }
+}
+
+pure fn atomic_helper_name(op ir.IrOp, ord Int, w Int) Text {
+    let op_s = match op {
+        ir.IrOp.AtomicXchg => "xchg"
+        ir.IrOp.AtomicAnd => "and"
+        ir.IrOp.AtomicOr => "or"
+        ir.IrOp.AtomicCas => "cas"
+        _ => "add"
+    }
+    let ord_s = kir_mem_ord(ord)
+    let it = if w == 1 { "i8" } else if w == 2 { "i16" } else if w == 4 { "i32" } else { "i64" }
+    f"__anvil_atom_{op_s}_{ord_s}_{it}"
+}
+
+pure fn emit_atomic_helpers(tb text.TextBuilder, m ir.IrModule, cc_name Text) {
+    var emitted = collections.Set[Text].new()
+    var fi = 0
+    while fi < len(m.funcs) {
+        let f = m.funcs[fi]
+        var ii = 0
+        while ii < len(f.insts) {
+            let ins = f.insts[ii]
+            match ins.op {
+                ir.IrOp.AtomicAdd | ir.IrOp.AtomicXchg | ir.IrOp.AtomicAnd
+                    | ir.IrOp.AtomicOr | ir.IrOp.AtomicCas => {
+                    let hname = atomic_helper_name(ins.op, ins.int_val, ins.aux)
+                    if !emitted.contains(hname) {
+                        emitted.insert(hname)
+                        let ord_s = kir_mem_ord(ins.int_val)
+                        let w = ins.aux
+                        let it = if w == 1 { "i8" } else if w == 2 { "i16" } else if w == 4 { "i32" } else { "i64" }
+                        if ins.op == ir.IrOp.AtomicCas {
+                            // Dual return `-> (it, it)` preserves clean `%p0/%p1/%p2` ABI registers!
+                            tb.push(f"\nlocal fn @{hname}(ptr<as0>, {it}, {it}) -> ({it}, {it}) cc({cc_name}) {{\n")
+                            tb.push(f"bb0(ptr<as0> %p0, {it} %p1, {it} %p2):\n")
+                            tb.push(f"    %r0 = atomic_cas.{ord_s}.{it} %p0, %p1, %p2\n")
+                            tb.push("    ret %r0, %r0\n}\n")
+                        } else {
+                            let op_s = match ins.op {
+                                ir.IrOp.AtomicXchg => "atomic_xchg"
+                                ir.IrOp.AtomicAnd => "atomic_and"
+                                ir.IrOp.AtomicOr => "atomic_or"
+                                _ => "atomic_add"
+                            }
+                            tb.push(f"\nlocal fn @{hname}(ptr<as0>, {it}) -> ({it}, {it}) cc({cc_name}) {{\n")
+                            tb.push(f"bb0(ptr<as0> %p0, {it} %p1):\n")
+                            tb.push(f"    %r0 = {op_s}.{ord_s}.{it} %p0, %p1\n")
+                            tb.push("    ret %r0, %r0\n}\n")
+                        }
+                    }
+                }
+                _ => {}
+            }
+            ii += 1
+        }
+        fi += 1
+    }
+}
+
+/// Emits pure-SSA freestanding KIR helpers for `__builtin_{memcpy,memmove,memset,memcmp}`.
+pure fn emit_mem_helpers(tb text.TextBuilder, m ir.IrModule, cc_name Text) {
+    var need_cpy = false
+    var need_mov = false
+    var need_set = false
+    var need_cmp = false
+    var fi = 0
+    while fi < len(m.funcs) {
+        let f = m.funcs[fi]
+        var ii = 0
+        while ii < len(f.insts) {
+            match f.insts[ii].op {
+                ir.IrOp.IntrinMemcpyDyn => { need_cpy = true }
+                ir.IrOp.IntrinMemmoveDyn => { need_mov = true }
+                ir.IrOp.IntrinMemsetDyn => { need_set = true }
+                ir.IrOp.IntrinMemcmpDyn => { need_cmp = true }
+                _ => {}
+            }
+            ii += 1
+        }
+        fi += 1
+    }
+    if need_cpy {
+        tb.push(f"\nlocal fn @__anvil_builtin_memcpy(ptr<as0>, ptr<as0>, i64) -> () cc({cc_name}) {{\n")
+        tb.push("bb0(ptr<as0> %p0, ptr<as0> %p1, i64 %p2):\n")
+        tb.push("    %z0 = const.i64 0\n")
+        tb.push("    jmp bb1(%z0)\n")
+        tb.push("bb1(i64 %i):\n")
+        tb.push("    %c = icmp.ult.i1 %i, %p2\n")
+        tb.push("    br %c, bb2(), bb3()\n")
+        tb.push("bb2():\n")
+        tb.push("    %sp = ptr_add.ptr<as0> %p1, %i\n")
+        tb.push("    %b = load.i8 %sp, align 1\n")
+        tb.push("    %dp = ptr_add.ptr<as0> %p0, %i\n")
+        tb.push("    store %dp, %b, align 1\n")
+        tb.push("    %one = const.i64 1\n")
+        tb.push("    %ni = add.wrap.i64 %i, %one\n")
+        tb.push("    jmp bb1(%ni)\n")
+        tb.push("bb3():\n")
+        tb.push("    ret\n}\n")
+    }
+    if need_mov {
+        tb.push(f"\nlocal fn @__anvil_builtin_memmove(ptr<as0>, ptr<as0>, i64) -> () cc({cc_name}) {{\n")
+        tb.push("bb0(ptr<as0> %p0, ptr<as0> %p1, i64 %p2):\n")
+        tb.push("    %d0 = bitcast.i64 %p0\n")
+        tb.push("    %s0 = bitcast.i64 %p1\n")
+        tb.push("    %gt = icmp.ugt.i1 %d0, %s0\n")
+        tb.push("    %z0 = const.i64 0\n")
+        tb.push("    br %gt, bb4(%p2), bb1(%z0)\n")
+        tb.push("bb1(i64 %i):\n")
+        tb.push("    %c = icmp.ult.i1 %i, %p2\n")
+        tb.push("    br %c, bb2(), bb3()\n")
+        tb.push("bb2():\n")
+        tb.push("    %sp = ptr_add.ptr<as0> %p1, %i\n")
+        tb.push("    %b = load.i8 %sp, align 1\n")
+        tb.push("    %dp = ptr_add.ptr<as0> %p0, %i\n")
+        tb.push("    store %dp, %b, align 1\n")
+        tb.push("    %one = const.i64 1\n")
+        tb.push("    %ni = add.wrap.i64 %i, %one\n")
+        tb.push("    jmp bb1(%ni)\n")
+        tb.push("bb4(i64 %k):\n")
+        tb.push("    %cb = icmp.ugt.i1 %k, %z0\n")
+        tb.push("    br %cb, bb5(), bb3()\n")
+        tb.push("bb5():\n")
+        tb.push("    %one2 = const.i64 1\n")
+        tb.push("    %nk = sub.wrap.i64 %k, %one2\n")
+        tb.push("    %sp2 = ptr_add.ptr<as0> %p1, %nk\n")
+        tb.push("    %b2 = load.i8 %sp2, align 1\n")
+        tb.push("    %dp2 = ptr_add.ptr<as0> %p0, %nk\n")
+        tb.push("    store %dp2, %b2, align 1\n")
+        tb.push("    jmp bb4(%nk)\n")
+        tb.push("bb3():\n")
+        tb.push("    ret\n}\n")
+    }
+    if need_set {
+        tb.push(f"\nlocal fn @__anvil_builtin_memset(ptr<as0>, i64, i64) -> () cc({cc_name}) {{\n")
+        tb.push("bb0(ptr<as0> %p0, i64 %p1, i64 %p2):\n")
+        tb.push("    %bv = trunc.i8 %p1\n")
+        tb.push("    %z0 = const.i64 0\n")
+        tb.push("    jmp bb1(%z0)\n")
+        tb.push("bb1(i64 %i):\n")
+        tb.push("    %c = icmp.ult.i1 %i, %p2\n")
+        tb.push("    br %c, bb2(), bb3()\n")
+        tb.push("bb2():\n")
+        tb.push("    %dp = ptr_add.ptr<as0> %p0, %i\n")
+        tb.push("    store %dp, %bv, align 1\n")
+        tb.push("    %one = const.i64 1\n")
+        tb.push("    %ni = add.wrap.i64 %i, %one\n")
+        tb.push("    jmp bb1(%ni)\n")
+        tb.push("bb3():\n")
+        tb.push("    ret\n}\n")
+    }
+    if need_cmp {
+        tb.push(f"\nlocal fn @__anvil_builtin_memcmp(ptr<as0>, ptr<as0>, i64) -> (i64) cc({cc_name}) {{\n")
+        tb.push("bb0(ptr<as0> %p0, ptr<as0> %p1, i64 %p2):\n")
+        tb.push("    %z0 = const.i64 0\n")
+        tb.push("    jmp bb1(%z0)\n")
+        tb.push("bb1(i64 %i):\n")
+        tb.push("    %c = icmp.ult.i1 %i, %p2\n")
+        tb.push("    br %c, bb2(), bb4()\n")
+        tb.push("bb2():\n")
+        tb.push("    %ap = ptr_add.ptr<as0> %p0, %i\n")
+        tb.push("    %ab = load.i8 %ap, align 1\n")
+        tb.push("    %ax = zext.i64 %ab\n")
+        tb.push("    %bp = ptr_add.ptr<as0> %p1, %i\n")
+        tb.push("    %bb = load.i8 %bp, align 1\n")
+        tb.push("    %bx = zext.i64 %bb\n")
+        tb.push("    %df = sub.wrap.i64 %ax, %bx\n")
+        tb.push("    %ne = icmp.ne.i1 %df, %z0\n")
+        tb.push("    br %ne, bb3(), bb5()\n")
+        tb.push("bb3():\n")
+        tb.push("    ret %df\n")
+        tb.push("bb5():\n")
+        tb.push("    %one = const.i64 1\n")
+        tb.push("    %ni = add.wrap.i64 %i, %one\n")
+        tb.push("    jmp bb1(%ni)\n")
+        tb.push("bb4():\n")
+        tb.push("    ret %z0\n}\n")
+    }
+}

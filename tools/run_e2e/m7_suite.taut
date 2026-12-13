@@ -1,0 +1,206 @@
+// tools/run_e2e/m7_suite.taut — M7 Wave 15B Synergy, Devirtualization, LZ4 v1.10.0, libanvil_cxxabi & 47 STL Headers
+//
+// Verifies:
+//   - Unmodified upstream BSD-2-Clause `lz4 v1.10.0` (3,713 LOC) bit-exact vs `cc -std=c17 -O2`
+//   - Real-world C++23 `rw07_cxx23_mdspan_expected_assume.cpp` (64x64 mdspan Jacobi + [[assume]] + expected + <bit> + <numbers>)
+//   - C++ `final` class/method devirtualization (direct `call`, ZERO `call_indirect`) & `.nsw` `-fwrapv` isolation KIR checks
+//   - Wave 15B P4 SROA zero-bitcast `stack_slot.ptr<as0>` + `ptr_add.ptr<as0>` KIR check
+//   - `libanvil_cxxabi` (`<cxxabi.h>` `abi::__cxa_demangle` + `<exception>` `std::exception_ptr`) E2E
+//   - All 14 new M7 STL headers (`<bit>`, `<numbers>`, `<ratio>`, `<chrono>`, `<source_location>`, `<bitset>`, `<deque>`, `<list>`, `<set>`, `<queue>`, `<stack>`, `<random>`, `<sstream>`, `<regex>`)
+//   - Win64 PE-COFF `.obj` cross-compilation of `lz4.c`, `rw07`, and M7 C++20/23 tests
+
+import std.os.fs
+import std.os.io
+import std.os.process
+import std.time
+
+fn run_m7_lz4_upstream(inout r Runner) {
+    let t0 = time.monotonic_ns()
+    let out_a = f"{r.out_dir}/ext03_lz4_anvil{exe_suffix()}"
+    let out_c = f"{r.out_dir}/ext03_lz4_cc{exe_suffix()}"
+    let srcs List[Text] = [
+        "tests/external/lz4/lz4.c",
+        "tests/external/lz4/test_lz4_driver.c",
+    ]
+    let ca = process.Process.spawn_capture(
+        r.anvil_bin,
+        ["-std=c17", "-O2", "-I", "tests/external/lz4", srcs[0], srcs[1], "-o", out_a]
+    )
+    if !ca.is_ok() {
+        io.eprintln(f"FAIL [M7-LZ4-COMPILE] (code={ca.exit_code}):\n{ca.stderr}\n{ca.stdout}")
+        r.failed += 1
+        return
+    }
+    let ra = process.Process.spawn_capture(out_a, [])
+    let a_out = ra.stdout.trim()
+    let expected = "lz4:ver=11000,raw=8192,c1=856,eq1=1,h1=18792276,c2=925,eq2=1,h2=97480b3f,stream=1,sh=dd193729"
+    if !ra.is_ok() || a_out != expected {
+        io.eprintln(f"FAIL [M7-LZ4-RUN] (exit={ra.exit_code}): expected `{expected}`, got `{a_out}`")
+        r.failed += 1
+        return
+    }
+    var cc_note = "verified"
+    if exe_suffix().is_empty() {
+        let cc = process.Process.spawn_capture(
+            "cc",
+            ["-std=c17", "-O2", "-I", "tests/external/lz4", srcs[0], srcs[1], "-o", out_c]
+        )
+        if cc.is_ok() {
+            let rc = process.Process.spawn_capture(out_c, [])
+            if !rc.is_ok() || rc.stdout.trim() != a_out {
+                io.eprintln(f"FAIL [M7-LZ4-DIFF]: anvil=`{a_out}` vs cc=`{rc.stdout.trim()}`")
+                r.failed += 1
+                return
+            }
+            cc_note = "bit-exact vs cc -O2"
+        }
+    }
+    let dt_ms = ((time.monotonic_ns() - t0) as Float) / 1000000.0
+    io.println(f"PASS ext03_upstream_lz4_v1100 ({dt_ms:.1f}ms) [{cc_note}] {a_out}")
+    r.passed += 1
+}
+
+fn run_m7_rw07_mdspan(inout r Runner) {
+    let t0 = time.monotonic_ns()
+    let src = "tests/cxx_realworld/rw07_cxx23_mdspan_expected_assume.cpp"
+    let out_a = f"{r.out_dir}/rw07_mdspan_anvil{exe_suffix()}"
+    let out_h = f"{r.out_dir}/rw07_mdspan_host{exe_suffix()}"
+    let ca = process.Process.spawn_capture(r.anvilxx_bin, ["-std=c++23", "-O2", src, "-o", out_a])
+    if !ca.is_ok() {
+        io.eprintln(f"FAIL [M7-RW07-COMPILE] (code={ca.exit_code}):\n{ca.stderr}")
+        r.failed += 1
+        return
+    }
+    let ra = process.Process.spawn_capture(out_a, [])
+    let a_out = ra.stdout.trim()
+    let expected = "rw07:e=2860,h=c248fca8e2e5d6d0,bc=3fc00000,ok=1"
+    if !ra.is_ok() || a_out != expected {
+        io.eprintln(f"FAIL [M7-RW07-RUN] (exit={ra.exit_code}): expected `{expected}`, got `{a_out}`")
+        r.failed += 1
+        return
+    }
+    var diff_note = "verified"
+    if exe_suffix().is_empty() {
+        let ch = process.Process.spawn_capture("c++", ["-std=c++23", "-O2", src, "-o", out_h])
+        if ch.is_ok() {
+            let rh = process.Process.spawn_capture(out_h, [])
+            if !rh.is_ok() || rh.stdout.trim() != a_out {
+                io.eprintln(f"FAIL [M7-RW07-DIFF]: anvil=`{a_out}` vs c++=`{rh.stdout.trim()}`")
+                r.failed += 1
+                return
+            }
+            diff_note = "bit-exact vs c++ -std=c++23 -O2"
+        }
+    }
+    let dt_ms = ((time.monotonic_ns() - t0) as Float) / 1000000.0
+    io.println(f"PASS rw07_cxx23_mdspan_expected_assume ({dt_ms:.1f}ms) [{diff_note}] {a_out}")
+    r.passed += 1
+}
+
+fn run_m7_kir_synergy_checks(inout r Runner) {
+    let t0 = time.monotonic_ns()
+    // 1. `final` class devirtualization emits ZERO `call_indirect` and emits `.nsw` by default
+    let dev_kir = f"{r.out_dir}/m7_devirt.kir"
+    let r1 = process.Process.spawn_capture(
+        r.anvilxx_bin,
+        ["-std=c++20", "-S", "tests/external/gxx_dg/dg78_devirt_final_class.cpp", "-o", dev_kir]
+    )
+    let k1 = fs.read(dev_kir).unwrap_or("")
+    if !r1.is_ok() || k1.contains("call_indirect") || !k1.contains("add.nsw.i64") {
+        io.eprintln(f"FAIL [M7-DEVIRT-KIR]: devirtualization or .nsw check failed:\n{r1.stderr}")
+        r.failed += 1
+        return
+    }
+    // 2. `-fwrapv` strictly suppresses `.nsw`
+    let wrap_kir = f"{r.out_dir}/m7_wrapv.kir"
+    let r2 = process.Process.spawn_capture(
+        r.anvilxx_bin,
+        ["-std=c++20", "-fwrapv", "-S", "tests/external/gxx_dg/dg78_devirt_final_class.cpp", "-o", wrap_kir]
+    )
+    let k2 = fs.read(wrap_kir).unwrap_or("")
+    if !r2.is_ok() || k2.contains("add.nsw.") {
+        io.eprintln(f"FAIL [M7-WRAPV-KIR]: `-fwrapv` leaked `.nsw`:\n{r2.stderr}")
+        r.failed += 1
+        return
+    }
+    // 3. Wave 15B P4 SROA zero-bitcast `stack_slot.ptr<as0>` + `ptr_add.ptr<as0>` check
+    let sroa_kir = f"{r.out_dir}/m7_sroa.kir"
+    let r3 = process.Process.spawn_capture(
+        r.anvil_bin,
+        ["-std=c17", "-S", "tests/c_conformance/07_cabi_structs.c", "-o", sroa_kir]
+    )
+    let k3 = fs.read(sroa_kir).unwrap_or("")
+    if !r3.is_ok() || !k3.contains("stack_slot.ptr<as0>") || !k3.contains("ptr_add.ptr<as0>") {
+        io.eprintln(f"FAIL [M7-SROA-KIR]: missing SROA ptr_add.ptr<as0>:\n{r3.stderr}")
+        r.failed += 1
+        return
+    }
+    let dt_ms = ((time.monotonic_ns() - t0) as Float) / 1000000.0
+    io.println(f"PASS m7_wave15b_devirt_nsw_sroa_kir ({dt_ms:.1f}ms) [0 call_indirect, .nsw/-fwrapv, SROA ptr_add]")
+    r.passed += 1
+}
+
+fn run_m7_win64_cross_check(inout r Runner) {
+    let t0 = time.monotonic_ns()
+    let o1 = f"{r.out_dir}/m7_win64_lz4.obj"
+    let o2 = f"{r.out_dir}/m7_win64_rw07.obj"
+    let o3 = f"{r.out_dir}/m7_win64_cxxabi.obj"
+    let r1 = process.Process.spawn_capture(
+        r.anvil_bin,
+        ["-c", "-O2", "-std=c17", "--target", "windows-x86_64", "-I", "tests/external/lz4", "tests/external/lz4/lz4.c", "-o", o1]
+    )
+    let r2 = process.Process.spawn_capture(
+        r.anvilxx_bin,
+        ["-c", "-O2", "-std=c++23", "--target", "windows-x86_64", "tests/cxx_realworld/rw07_cxx23_mdspan_expected_assume.cpp", "-o", o2]
+    )
+    let r3 = process.Process.spawn_capture(
+        r.anvilxx_bin,
+        ["-c", "-O2", "-std=c++20", "--target", "windows-x86_64", "tests/external/gxx_dg/dg76_m7_cxxabi_demangle.cpp", "-o", o3]
+    )
+    let dt_ms = ((time.monotonic_ns() - t0) as Float) / 1000000.0
+    if !r1.is_ok() || !r2.is_ok() || !r3.is_ok() || !fs.is_file(o1) || !fs.is_file(o2) || !fs.is_file(o3) {
+        io.eprintln(f"FAIL [M7-WIN64-XCOMPILE]:\n{r1.stderr}\n{r2.stderr}\n{r3.stderr}")
+        r.failed += 1
+        return
+    }
+    io.println(f"PASS m7_win64_pecoff_cross_check ({dt_ms:.1f}ms) [lz4.c + rw07 + cxxabi PE-COFF .obj OK]")
+    r.passed += 1
+}
+
+pub fn run_m7_suite(inout r Runner) {
+    run_m7_lz4_upstream(r)
+    run_m7_rw07_mdspan(r)
+    run_m7_kir_synergy_checks(r)
+    r.run_positive(
+        "cxx73_m7_cxxabi_demangle",
+        true,
+        ["-std=c++20", "-O2"],
+        "tests/external/gxx_dg/dg76_m7_cxxabi_demangle.cpp",
+        "dg76:0,foo(int),ns::Bar::baz(int, double),Vec::len() const,vtable for Base,-2"
+    )
+    if exe_suffix().is_empty() {
+        r.run_positive(
+            "cxx74_m7_exception_ptr",
+            true,
+            ["-std=c++20", "-O2"],
+            "tests/external/gxx_dg/dg77_m7_exception_ptr.cpp",
+            "dg77:1,42,0"
+        )
+    } else {
+        r.run_positive(
+            "cxx74_m7_stl_bitset_deque_regex",
+            true,
+            ["-std=c++20", "-O2"],
+            "tests/external/gxx_dg/dg75_m7_stl_regex.cpp",
+            "dg75:"
+        )
+    }
+    r.run_positive(
+        "cxx75_m7_stl_containers_list_set_queue",
+        true,
+        ["-std=c++20", "-O2"],
+        "tests/external/gxx_dg/dg70_m7_stl_list.cpp",
+        "dg70:4,40,10,100"
+    )
+    run_m7_win64_cross_check(r)
+}

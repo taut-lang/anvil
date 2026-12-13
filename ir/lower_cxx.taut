@@ -237,7 +237,7 @@ pub pure fn lower_pass_single_arg(
             av
         } else if !is_enum_const && sema.is_lvalue_expr(lc.cu, arg_expr) {
             lower_lval_addr(lc, arg_expr)
-        } else if lc.cu.is_aggregate(arg_raw_ty) {
+        } else if lc.cu.is_aggregate(arg_raw_ty) || arg_t.kind == sema.SemaTypeKind.Array {
             let (av, _) = lower_expr(lc, arg_expr)
             av
         } else {
@@ -846,6 +846,7 @@ pub pure fn lower_cxx_range_for(inout lc LowerCtx, stmt_id Int) {
     let elem_ty = lc.cu.range_for_elem_ty.get(stmt_id).unwrap_or(lc.cu.ty_int)
     let begin_fid = lc.cu.range_for_begin_fn.get(stmt_id).unwrap_or(-1)
     let end_fid = lc.cu.range_for_end_fn.get(stmt_id).unwrap_or(-1)
+    let iter_ops = lc.cu.range_for_iter_ops.get(stmt_id).unwrap_or([])
     let vty = lc.cu.local_var_types.get(f"{stmt_id}:0").unwrap_or(elem_ty)
     let esz = lc.cu.type_of(elem_ty).size
     let stride = if esz > 0 { esz } else { 1 }
@@ -853,6 +854,110 @@ pub pure fn lower_cxx_range_for(inout lc LowerCtx, stmt_id Int) {
     lc_push_scope(lc)
     if s.init_stmt >= 0 {
         lower_stmt(lc, s.init_stmt)
+    }
+
+    // Class-iterator range-for (`std::list`, `std::set`, custom `begin()/end()` iterators)
+    if begin_fid >= 0 && end_fid >= 0 && len(iter_ops) == 3 && iter_ops[0] >= 0 {
+        let deref_fid = iter_ops[0]
+        let inc_fid = iter_ops[1]
+        let ne_fid = iter_ops[2]
+        let obj_addr = lower_lval_addr(lc, s.expr_a)
+        let (it_slot, _) = coro_call_method(lc, begin_fid, obj_addr, [], [])
+        let (end_slot, _) = coro_call_method(lc, end_fid, obj_addr, [], [])
+
+        let cond_bb = lc.cur_f.add_block()
+        let body_bb = lc.cur_f.add_block()
+        let step_bb = lc.cur_f.add_block()
+        let end_bb = lc.cur_f.add_block()
+        lc_jmp(lc, cond_bb)
+
+        lc.cur_bb = cond_bb
+        let ne_sf = lc.cu.funcs[ne_fid]
+        var ne_args List[Int] = []
+        var ne_tys List[IrTy] = []
+        if len(ne_sf.param_types) >= 2 && lc.cu.is_ref(ne_sf.param_types[1]) {
+            ne_args.push(end_slot)
+            ne_tys.push(IrTy.Ptr)
+        } else {
+            var ld_end = make_ir_inst(0, IrOp.Load, IrTy.I64)
+            ld_end.a0 = end_slot; ld_end.aux = 8
+            ne_args.push(lc_emit(lc, ld_end))
+            ne_tys.push(IrTy.I64)
+        }
+        let (cond_v, _) = coro_call_method(lc, ne_fid, it_slot, ne_args, ne_tys)
+        lc_br(lc, cond_v, body_bb, end_bb)
+
+        lc.break_stack.push(end_bb)
+        lc.break_scope_depths.push(len(lc.raii_scopes))
+        lc.cont_stack.push(step_bb)
+        lc.cont_scope_depths.push(len(lc.raii_scopes))
+        lc.cur_bb = body_bb
+        lc_push_scope(lc)
+        if len(s.decls) > 0 {
+            let lv = s.decls[0]
+            let (dv, dty) = coro_call_method(lc, deref_fid, it_slot, [], [])
+            if lc.cu.is_ref(vty) {
+                let rslot = lc_alloca(lc, 8, 8)
+                var sr = make_ir_inst(0, IrOp.Store, IrTy.Void)
+                sr.a0 = rslot; sr.a1 = dv; sr.aux = 8
+                discard lc_emit(lc, sr)
+                lc_define_local(
+                    lc,
+                    lv.name,
+                    LocalSlot {
+                        addr_val = rslot,
+                        type_id = vty,
+                        is_static = false,
+                        is_vla = false,
+                        vla_size_val = -1,
+                        sym_name = "",
+                    },
+                )
+            } else {
+                let vt = lc.cu.type_of(vty)
+                let vsz = if vt.size > 0 { vt.size } else { 8 }
+                let val = if vt.align > 0 { vt.align } else { 8 }
+                let vslot = lc_alloca(lc, vsz, val)
+                if lc.cu.is_aggregate(vty) {
+                    var mc = make_ir_inst(0, IrOp.Memcpy, IrTy.Void)
+                    mc.a0 = vslot; mc.a1 = dv; mc.int_val = vsz
+                    discard lc_emit(lc, mc)
+                } else if lc.cu.is_ref(dty) {
+                    let loaded = lc_load_ty(lc, dv, elem_ty)
+                    lc_store_ty(lc, vslot, loaded, elem_ty, vty)
+                } else {
+                    lc_store_ty(lc, vslot, dv, elem_ty, vty)
+                }
+                lc_define_local(
+                    lc,
+                    lv.name,
+                    LocalSlot {
+                        addr_val = vslot,
+                        type_id = vty,
+                        is_static = false,
+                        is_vla = false,
+                        vla_size_val = -1,
+                        sym_name = "",
+                    },
+                )
+                register_local_raii(lc, vslot, vty)
+            }
+        }
+        lower_stmt(lc, s.stmt_a)
+        lc_pop_scope(lc)
+        lc_jmp(lc, step_bb)
+        discard lc.break_stack.pop()
+        discard lc.break_scope_depths.pop()
+        discard lc.cont_stack.pop()
+        discard lc.cont_scope_depths.pop()
+
+        lc.cur_bb = step_bb
+        discard coro_call_method(lc, inc_fid, it_slot, [], [])
+        lc_jmp(lc, cond_bb)
+
+        lc.cur_bb = end_bb
+        lc_pop_scope(lc)
+        return
     }
     let (begin_ptr, end_ptr) = if begin_fid >= 0 && end_fid >= 0 {
         let obj_addr = lower_lval_addr(lc, s.expr_a)
@@ -1093,12 +1198,19 @@ pub pure fn lower_cxx_virtual_call(
     let sf = lc.cu.funcs[fid]
     let fabi = lc.fn_abis[fid]
     let psz = lc.cu.opts.target.ptr_size
+    let cls_final = sf.owner_rec_id >= 0 && sf.owner_rec_id < len(lc.cu.records)
+        && lc.cu.records[sf.owner_rec_id].is_final
+    let can_devirt = sf.has_body && !sf.is_pure_virtual
+        && ir_can_devirtualize(cls_final, sf.is_final, false)
 
-    var ldv = make_ir_inst(0, IrOp.Load, IrTy.I64); ldv.a0 = this_ptr; ldv.aux = psz
-    let vptr = lc_emit(lc, ldv)
-    var ldfn = make_ir_inst(0, IrOp.Load, IrTy.I64)
-    ldfn.a0 = lc_ptr_add_imm(lc, vptr, vslot * psz); ldfn.aux = psz
-    let fn_ptr = lc_emit(lc, ldfn)
+    var fn_ptr = -1
+    if !can_devirt {
+        var ldv = make_ir_inst(0, IrOp.Load, IrTy.I64); ldv.a0 = this_ptr; ldv.aux = psz
+        let vptr = lc_emit(lc, ldv)
+        var ldfn = make_ir_inst(0, IrOp.Load, IrTy.I64)
+        ldfn.a0 = lc_ptr_add_imm(lc, vptr, vslot * psz); ldfn.aux = psz
+        fn_ptr = lc_emit(lc, ldfn)
+    }
 
     var kir_args List[Int] = []
     var kir_arg_tys List[IrTy] = []
@@ -1134,15 +1246,27 @@ pub pure fn lower_cxx_virtual_call(
         ai += 1
     }
 
-    let r0 = emit_indirect_call_or_invoke(
-        lc,
-        fn_ptr,
-        kir_args,
-        kir_arg_tys,
-        fabi.ret_tys,
-        lc.cu.type_of(sf.ret_type).is_signed,
-        sf.is_noexcept,
-    )
+    let r0 = if can_devirt {
+        emit_call_or_invoke(
+            lc,
+            sf.mangled_name,
+            kir_args,
+            kir_arg_tys,
+            fabi.ret_tys,
+            lc.cu.type_of(sf.ret_type).is_signed,
+            sf.is_noexcept,
+        )
+    } else {
+        emit_indirect_call_or_invoke(
+            lc,
+            fn_ptr,
+            kir_args,
+            kir_arg_tys,
+            fabi.ret_tys,
+            lc.cu.type_of(sf.ret_type).is_signed,
+            sf.is_noexcept,
+        )
+    }
     if fabi.has_sret {
         return (sret_slot, sf.ret_type)
     }
