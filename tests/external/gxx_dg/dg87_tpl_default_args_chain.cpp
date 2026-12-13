@@ -1,4 +1,4 @@
-// anvil-dg: exec std=c++20 diff=1 expect=dg87:14,26
+// carve-dg: exec std=c++20 diff=1 expect=dg87:14,26
 #include <stdio.h>
 template<typename T, int N = 4>
 struct Buf {

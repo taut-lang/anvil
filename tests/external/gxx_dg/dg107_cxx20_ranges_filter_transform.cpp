@@ -1,4 +1,4 @@
-// anvil-dg: exec std=c++20 diff=0 expect=dg107:60
+// carve-dg: exec std=c++20 diff=0 expect=dg107:60
 #include <ranges>
 #include <stdio.h>
 #include <vector>

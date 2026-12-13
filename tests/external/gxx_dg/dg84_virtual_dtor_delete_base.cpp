@@ -1,4 +1,4 @@
-// anvil-dg: exec std=c++20 diff=1 expect=dg84:12
+// carve-dg: exec std=c++20 diff=1 expect=dg84:12
 #include <stdio.h>
 static int g_dtor_log = 0;
 struct B { virtual ~B() { g_dtor_log = g_dtor_log * 10 + 2; } };

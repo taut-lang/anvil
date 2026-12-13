@@ -1,4 +1,4 @@
-// anvil-dg: exec std=c++20 diff=1 expect=dg72:10,30,50,20
+// carve-dg: exec std=c++20 diff=1 expect=dg72:10,30,50,20
 #include <queue>
 #include <stack>
 #include <stdio.h>

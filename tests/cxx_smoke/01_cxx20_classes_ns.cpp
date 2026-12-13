@@ -1,4 +1,4 @@
-// 01_cxx20_classes_ns.cpp — C++20 native E2E via `anvil++ -std=c++20`:
+// 01_cxx20_classes_ns.cpp — C++20 native E2E via `carve++ -std=c++20`:
 // namespace, class, constructor member-init, const method + `this`, extern "C", bool/nullptr/constexpr/static_assert/auto
 #include <cstdio>
 

@@ -1,4 +1,4 @@
-// anvil-dg: exec std=c++20 diff=1 expect=dg105:1,1,0,1
+// carve-dg: exec std=c++20 diff=1 expect=dg105:1,1,0,1
 #include <compare>
 #include <stdio.h>
 struct Ver {

@@ -1,4 +1,4 @@
-// anvil-dg: exec std=c++20 diff=1 expect=dg92:35
+// carve-dg: exec std=c++20 diff=1 expect=dg92:35
 #include <stdio.h>
 template<typename A, typename B> struct Pair { A first; B second; };
 template<typename T> using SamePair = Pair<T, T>;

@@ -1,4 +1,4 @@
-// anvil-dg: exec std=c++26 diff=0 expect=dg57:Point,2,42
+// carve-dg: exec std=c++26 diff=0 expect=dg57:Point,2,42
 #include <stdio.h>
 #include <meta>
 struct Point { int x; int y; };

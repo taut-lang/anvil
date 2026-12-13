@@ -438,7 +438,7 @@ static int64_t sum_all_ints(const JsonVal *v) {
 int main(void) {
     const char *doc =
         "{\n"
-        "  \"compiler\": \"Anvil\\u0021\",\n"
+        "  \"compiler\": \"Carve\\u0021\",\n"
         "  \"version\": 1,\n"
         "  \"verified\": true,\n"
         "  \"llvm\": null,\n"

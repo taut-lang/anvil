@@ -1,4 +1,4 @@
-// anvil-dg: exec std=c++20 diff=1 expect=dg82:30,70
+// carve-dg: exec std=c++20 diff=1 expect=dg82:30,70
 #include <stdio.h>
 struct A { int a = 10; virtual int ga() { return a; } virtual ~A() {} };
 struct B { int b = 20; virtual int gb() { return b; } virtual ~B() {} };

@@ -1,5 +1,5 @@
 /-
-  proofs/lean4/AnvilMetatheory.lean — Zero-`sorry` Lean 4.36 Metatheory Proofs for Anvil
+  proofs/lean4/CarveMetatheory.lean — Zero-`sorry` Lean 4.36 Metatheory Proofs for Carve
 
   Pure Lean 4.36 standard library (zero Mathlib, zero `sorry`, zero `admit`, zero custom `axiom`,
   zero `native_decide`), machine-checked live by `lean` on every CI run:
@@ -16,7 +16,7 @@
        `hideset_expansion_terminates`, `pragma_pack_push_pop_identity`
 -/
 
-namespace AnvilMetatheory
+namespace CarveMetatheory
 
 -- ============================================================================
 -- 1. LangOptions Standard Monotonicity (C89..C23 & C++98..C++26)
@@ -1130,4 +1130,4 @@ theorem nsw_arith_allowed_iff (isSigned wrapv ubsan : Bool) :
 #print axioms sroa_disjoint_fields_no_overlap
 #print axioms nsw_arith_allowed_iff
 
-end AnvilMetatheory
+end CarveMetatheory

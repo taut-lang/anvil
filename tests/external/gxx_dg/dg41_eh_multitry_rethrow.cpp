@@ -1,4 +1,4 @@
-// anvil-dg: exec-unix std=c++20 diff=1 expect=dg41:197
+// carve-dg: exec-unix std=c++20 diff=1 expect=dg41:197
 #include <stdio.h>
 #include <stdexcept>
 void f_throw(int k) {

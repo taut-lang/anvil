@@ -1,4 +1,4 @@
-/* Real-world unmodified upstream zlib v1.3.1 conformance harness for Anvil.
+/* Real-world unmodified upstream zlib v1.3.1 conformance harness for Carve.
  * Verifies adler32, crc32, compress2/uncompress across levels 0/1/6/9, and streaming
  * deflate/inflate with Z_SYNC_FLUSH bit-exact against host cc -O2! */
 #include <stdio.h>
@@ -11,7 +11,7 @@ static void fill_payload(unsigned char *buf, size_t n) {
     size_t i;
     for (i = 0; i < n; ++i) {
         if ((i & 31) < 20) {
-            buf[i] = (unsigned char)("Anvil+Kova+zlib131!"[i % 19]);
+            buf[i] = (unsigned char)("Carve+Kova+zlib131!"[i % 19]);
         } else {
             s = s * 1664525u + 1013904223u;
             buf[i] = (unsigned char)((s >> 16) & 0x7fu);

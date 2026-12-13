@@ -1,4 +1,4 @@
-// anvil-dg: exec std=c++20 diff=1 expect=dg90:49
+// carve-dg: exec std=c++20 diff=1 expect=dg90:49
 #include <stdio.h>
 template<typename Derived>
 struct Counter {

@@ -1,4 +1,4 @@
-// anvil-dg: exec std=c++23 diff=1 expect=dg109:20,-7
+// carve-dg: exec std=c++23 diff=1 expect=dg109:20,-7
 #include <expected>
 #include <stdio.h>
 static std::expected<int, int> parse_pos(int x) {

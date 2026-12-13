@@ -395,10 +395,10 @@ int main(void) {
     uint8_t raw[4096];
     size_t raw_len = 0;
     const char *chunks[4] = {
-        "{\"service\":\"anvil-cc\",\"stage\":\"lowering\",\"status\":\"ok\",\"pass\":",
+        "{\"service\":\"carve-cc\",\"stage\":\"lowering\",\"status\":\"ok\",\"pass\":",
         ",\"metrics\":{\"nodes\":1024,\"blocks\":64,\"verified\":true,\"target\":\"kova\"}}\n",
-        "INFO [anvil::ir] lowered function block_entry -> kir_v0.1 (zero-llvm, formally-checked)\n",
-        "WARN [anvil::opt] constant fold & dead-code sweep converged in 2 iterations!\n"
+        "INFO [carve::ir] lowered function block_entry -> kir_v0.1 (zero-llvm, formally-checked)\n",
+        "WARN [carve::opt] constant fold & dead-code sweep converged in 2 iterations!\n"
     };
     for (int i = 0; i < 16; i++) {
         const char *c0 = chunks[0];

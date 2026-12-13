@@ -1,4 +1,4 @@
-// anvil-dg: exec std=c++23 diff=1 expect=dg65:3fc00000,1,0,3,24,1,8,8,16,00000008,3412
+// carve-dg: exec std=c++23 diff=1 expect=dg65:3fc00000,1,0,3,24,1,8,8,16,00000008,3412
 #include <bit>
 #include <stdint.h>
 #include <stdio.h>

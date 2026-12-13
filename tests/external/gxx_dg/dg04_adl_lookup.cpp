@@ -1,4 +1,4 @@
-// anvil-dg: exec std=c++17 diff=1 expect=dg04:84,11
+// carve-dg: exec std=c++17 diff=1 expect=dg04:84,11
 #include <stdio.h>
 namespace geom {
 struct Vec { int x; };

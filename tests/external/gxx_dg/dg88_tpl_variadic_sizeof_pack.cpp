@@ -1,4 +1,4 @@
-// anvil-dg: exec std=c++20 diff=1 expect=dg88:0,4,10
+// carve-dg: exec std=c++20 diff=1 expect=dg88:0,4,10
 #include <stdio.h>
 template<typename... Ts>
 int count_args(Ts... args) { return (int)sizeof...(Ts); }

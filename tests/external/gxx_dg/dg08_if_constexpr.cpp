@@ -1,4 +1,4 @@
-// anvil-dg: exec std=c++17 diff=1 expect=dg08:100,200
+// carve-dg: exec std=c++17 diff=1 expect=dg08:100,200
 #include <stdio.h>
 template<typename T>
 int dispatch_size(T x) {

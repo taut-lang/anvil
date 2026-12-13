@@ -1,4 +1,4 @@
-// anvil-dg: exec std=c++23 diff=0 expect=dg52:14,3,200
+// carve-dg: exec std=c++23 diff=0 expect=dg52:14,3,200
 #include <mdspan>
 #include <flat_map>
 #include <print>

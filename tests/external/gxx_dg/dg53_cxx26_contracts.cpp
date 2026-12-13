@@ -1,4 +1,4 @@
-// anvil-dg: exec std=c++26 diff=0 expect=dg53:35,10
+// carve-dg: exec std=c++26 diff=0 expect=dg53:35,10
 #include <stdio.h>
 int mul_pos(int a, int b) pre(a > 0) pre(b > 0) post(r: r >= a) {
     contract_assert(b >= 1);

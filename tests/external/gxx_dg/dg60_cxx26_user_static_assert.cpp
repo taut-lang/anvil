@@ -1,4 +1,4 @@
-// anvil-dg: exec std=c++26 diff=0 expect=dg60:99
+// carve-dg: exec std=c++26 diff=0 expect=dg60:99
 #include <stdio.h>
 constexpr const char* reason_fn(void) { return "ok"; }
 static_assert(sizeof(int) == 4, reason_fn());

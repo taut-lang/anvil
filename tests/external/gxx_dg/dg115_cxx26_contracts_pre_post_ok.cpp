@@ -1,4 +1,4 @@
-// anvil-dg: exec std=c++26 diff=0 expect=dg115:15
+// carve-dg: exec std=c++26 diff=0 expect=dg115:15
 #include <stdio.h>
 static int safe_add(int a, int b) pre(a >= 0 && b >= 0) post(r: r >= a) {
     contract_assert(a + b >= b);

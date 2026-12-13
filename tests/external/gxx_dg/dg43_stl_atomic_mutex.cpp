@@ -1,4 +1,4 @@
-// anvil-dg: exec std=c++20 diff=1 expect=dg43:15,1,30
+// carve-dg: exec std=c++20 diff=1 expect=dg43:15,1,30
 #include <stdio.h>
 #include <atomic>
 #include <mutex>

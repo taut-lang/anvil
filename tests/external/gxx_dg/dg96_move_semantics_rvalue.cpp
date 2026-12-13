@@ -1,4 +1,4 @@
-// anvil-dg: exec std=c++20 diff=1 expect=dg96:42,0,1
+// carve-dg: exec std=c++20 diff=1 expect=dg96:42,0,1
 #include <stdio.h>
 #include <utility>
 struct Box {

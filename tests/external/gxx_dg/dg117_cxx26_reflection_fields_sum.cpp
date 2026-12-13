@@ -1,4 +1,4 @@
-// anvil-dg: exec std=c++26 diff=0 expect=dg117:Rec3,60
+// carve-dg: exec std=c++26 diff=0 expect=dg117:Rec3,60
 #include <meta>
 #include <stdio.h>
 struct Rec3 { int a; int b; int c; };

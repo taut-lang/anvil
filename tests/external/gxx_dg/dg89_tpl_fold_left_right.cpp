@@ -1,4 +1,4 @@
-// anvil-dg: exec std=c++20 diff=1 expect=dg89:15,120,1,0
+// carve-dg: exec std=c++20 diff=1 expect=dg89:15,120,1,0
 #include <stdio.h>
 template<typename... Ts> int f_add(Ts... xs) { return (xs + ...); }
 template<typename... Ts> int f_mul(Ts... xs) { return (xs * ...); }

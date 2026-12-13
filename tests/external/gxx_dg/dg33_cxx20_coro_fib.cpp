@@ -1,4 +1,4 @@
-// anvil-dg: exec std=c++20 diff=1 expect=dg33:0,1,1,2,3,5,8
+// carve-dg: exec std=c++20 diff=1 expect=dg33:0,1,1,2,3,5,8
 #include <stdio.h>
 #include <coroutine>
 struct IntGen {

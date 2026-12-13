@@ -1,4 +1,4 @@
-// anvil-dg: exec-unix std=c++20 diff=1 expect=dg39:142,210,999
+// carve-dg: exec-unix std=c++20 diff=1 expect=dg39:142,210,999
 #include <stdio.h>
 struct EBase { int v; EBase(int x) : v(x) {} virtual ~EBase() {} };
 struct EDer : EBase { EDer(int x) : EBase(x) {} };

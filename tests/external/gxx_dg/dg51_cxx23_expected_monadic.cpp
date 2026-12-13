@@ -1,4 +1,4 @@
-// anvil-dg: exec std=c++23 diff=0 expect=dg51:15,99
+// carve-dg: exec std=c++23 diff=0 expect=dg51:15,99
 #include <stdio.h>
 #include <expected>
 std::expected<int, int> half_even(int x) {

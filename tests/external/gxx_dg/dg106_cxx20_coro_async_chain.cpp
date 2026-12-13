@@ -1,4 +1,4 @@
-// anvil-dg: exec std=c++20 diff=0 expect=dg106:55
+// carve-dg: exec std=c++20 diff=0 expect=dg106:55
 #include <coroutine>
 #include <stdio.h>
 struct Gen {

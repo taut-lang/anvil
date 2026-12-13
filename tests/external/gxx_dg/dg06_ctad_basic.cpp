@@ -1,4 +1,4 @@
-// anvil-dg: exec std=c++17 diff=1 expect=dg06:10,20,30
+// carve-dg: exec std=c++17 diff=1 expect=dg06:10,20,30
 #include <stdio.h>
 template<typename T>
 struct Wrapper {

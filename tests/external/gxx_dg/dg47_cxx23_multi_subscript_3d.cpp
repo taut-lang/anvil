@@ -1,4 +1,4 @@
-// anvil-dg: exec std=c++23 diff=1 expect=dg47:11,99,22
+// carve-dg: exec std=c++23 diff=1 expect=dg47:11,99,22
 #include <stdio.h>
 struct Cube {
     int a[8];

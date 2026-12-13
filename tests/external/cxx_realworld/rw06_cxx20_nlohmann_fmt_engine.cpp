@@ -285,7 +285,7 @@ static_assert(!mini_fmt::validate_format("broken={", 8, 1));
 int main(void) {
     const char* doc =
         "{"
-        "\"service\":\"anvil-compiler\","
+        "\"service\":\"carve-compiler\","
         "\"version\":26,"
         "\"verified\":true,"
         "\"metrics\":{\"passes\":173,\"errors\":0,\"targets\":[\"arm64\",\"x86_64\",\"riscv64\",\"win64\"]},"

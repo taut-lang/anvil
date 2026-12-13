@@ -1,4 +1,4 @@
-// anvil-dg: exec std=c++17 diff=1 expect=dg01:21,42,100
+// carve-dg: exec std=c++17 diff=1 expect=dg01:21,42,100
 #include <stdio.h>
 template<typename T> T pick_max(T a, T b) { return a > b ? a : b; }
 template<> int pick_max<int>(int a, int b) { return (a > b ? a : b) * 2; }

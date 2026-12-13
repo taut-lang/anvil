@@ -1,4 +1,4 @@
-// anvil-dg: exec std=c++17 diff=1 expect=dg15:321
+// carve-dg: exec std=c++17 diff=1 expect=dg15:321
 #include <stdio.h>
 static int g_seq = 0;
 struct Guard {

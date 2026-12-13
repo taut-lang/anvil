@@ -1,8 +1,8 @@
 // front/header_api.taut — Reusable Pure-Taut C/C++ Header Index API (`CL-05`)
 //
-// Provides a standalone, zero-dependency Pure-Taut API (`AnvilHeaderIndex.parse_c_header`)
+// Provides a standalone, zero-dependency Pure-Taut API (`CarveHeaderIndex.parse_c_header`)
 // so downstream Taut ecosystem tools (`plumb`, `spindle`, `taut-bindgen`) can directly reuse
-// Anvil's ISO C/C++ lexer, parser, and formally verified `layout/` engine to extract:
+// Carve's ISO C/C++ lexer, parser, and formally verified `layout/` engine to extract:
 //   - Struct & union layouts (exact target-accurate sizes, alignments, field offsets, bitfields)
 //   - Enum declarations & constant values (respecting `-fshort-enums` & C23 fixed types)
 //   - Typedef aliases with resolved target sizes & alignments
@@ -13,6 +13,16 @@ import std.text
 import spec
 import layout
 import options
+
+/// Nominal zero-cost AST type & expression handles (`D-54`, prevents mixing type IDs & expr IDs in Header API).
+@distinct @derive(Eq, Ord, Hash, Display)
+pub type HeaderTypeId = Int
+
+@distinct @derive(Eq, Ord, Hash, Display)
+pub type HeaderExprId = Int
+
+pub const NO_HEADER_TYPE HeaderTypeId = HeaderTypeId.from(-1)
+pub const NO_HEADER_EXPR HeaderExprId = HeaderExprId.from(-1)
 
 pub record HeaderFieldInfo {
     name        Text
@@ -66,7 +76,7 @@ pub record HeaderFuncProto {
     is_extern_c Bool
 }
 
-pub record AnvilHeaderIndex {
+pub record CarveHeaderIndex {
     filename      Text
     target_triple Text
     structs       List[HeaderStructInfo]
@@ -75,14 +85,15 @@ pub record AnvilHeaderIndex {
     funcs         List[HeaderFuncProto]
 }
 
-pure fn hapi_eval_const(u AstUnit, eid Int, enums collections.Map[Text, Int]) Int {
-    if eid < 0 || eid >= len(u.exprs) { return 0 }
-    let e = u.exprs[eid]
+pure fn hapi_eval_const(u AstUnit, eid HeaderExprId, enums collections.Map[Text, Int]) Int {
+    let raw_eid = eid.raw()
+    if raw_eid < 0 || raw_eid >= len(u.exprs) { return 0 }
+    let e = u.exprs[raw_eid]
     match e.kind {
         ExprKind.IntLit | ExprKind.BoolLit => e.int_val
         ExprKind.Ident => enums.get(e.text_val).unwrap_or(0)
         ExprKind.Unary => {
-            let v = hapi_eval_const(u, e.a, enums)
+            let v = hapi_eval_const(u, HeaderExprId.from(e.a), enums)
             match e.op {
                 "-" => 0 - v
                 "~" => v ^ -1
@@ -91,8 +102,8 @@ pure fn hapi_eval_const(u AstUnit, eid Int, enums collections.Map[Text, Int]) In
             }
         }
         ExprKind.Binary => {
-            let l = hapi_eval_const(u, e.a, enums)
-            let r = hapi_eval_const(u, e.b, enums)
+            let l = hapi_eval_const(u, HeaderExprId.from(e.a), enums)
+            let r = hapi_eval_const(u, HeaderExprId.from(e.b), enums)
             match e.op {
                 "+" => l + r
                 "-" => l - r
@@ -107,14 +118,15 @@ pure fn hapi_eval_const(u AstUnit, eid Int, enums collections.Map[Text, Int]) In
                 _ => 0
             }
         }
-        ExprKind.Cast => hapi_eval_const(u, e.a, enums)
+        ExprKind.Cast => hapi_eval_const(u, HeaderExprId.from(e.a), enums)
         _ => 0
     }
 }
 
-pure fn hapi_format_type(u AstUnit, tid Int) Text {
-    if tid < 0 || tid >= len(u.types) { return "int" }
-    let t = u.types[tid]
+pure fn hapi_format_type(u AstUnit, tid HeaderTypeId) Text {
+    let raw_tid = tid.raw()
+    if raw_tid < 0 || raw_tid >= len(u.types) { return "int" }
+    let t = u.types[raw_tid]
     let base = match t.kind {
         AstTypeKind.Void => "void"
         AstTypeKind.Bool => "bool"
@@ -134,7 +146,7 @@ pure fn hapi_format_type(u AstUnit, tid Int) Text {
         AstTypeKind.Double => "double"
         AstTypeKind.LDouble => "long double"
         AstTypeKind.BitInt => {
-            let bw = hapi_eval_const(u, t.expr_id, collections.Map[Text, Int].new())
+            let bw = hapi_eval_const(u, HeaderExprId.from(t.expr_id), collections.Map[Text, Int].new())
             if bw == 128 {
                 if t.is_unsigned { "unsigned __int128" } else { "__int128" }
             } else if t.is_unsigned {
@@ -143,13 +155,13 @@ pure fn hapi_format_type(u AstUnit, tid Int) Text {
                 f"_BitInt({bw})"
             }
         }
-        AstTypeKind.Ptr => f"{hapi_format_type(u, t.inner)}*"
-        AstTypeKind.Ref => f"{hapi_format_type(u, t.inner)}&"
-        AstTypeKind.RValueRef => f"{hapi_format_type(u, t.inner)}&&"
+        AstTypeKind.Ptr => f"{hapi_format_type(u, HeaderTypeId.from(t.inner))}*"
+        AstTypeKind.Ref => f"{hapi_format_type(u, HeaderTypeId.from(t.inner))}&"
+        AstTypeKind.RValueRef => f"{hapi_format_type(u, HeaderTypeId.from(t.inner))}&&"
         AstTypeKind.Array => {
-            let inner_s = hapi_format_type(u, t.inner)
+            let inner_s = hapi_format_type(u, HeaderTypeId.from(t.inner))
             if t.expr_id >= 0 {
-                let n = hapi_eval_const(u, t.expr_id, collections.Map[Text, Int].new())
+                let n = hapi_eval_const(u, HeaderExprId.from(t.expr_id), collections.Map[Text, Int].new())
                 f"{inner_s}[{n}]"
             } else {
                 f"{inner_s}[]"
@@ -159,7 +171,7 @@ pure fn hapi_format_type(u AstUnit, tid Int) Text {
         AstTypeKind.UnionRef => f"union {t.tag_name}"
         AstTypeKind.EnumRef => f"enum {t.tag_name}"
         AstTypeKind.TypedefRef => t.tag_name
-        AstTypeKind.Func => f"{hapi_format_type(u, t.inner)}(...)"
+        AstTypeKind.Func => f"{hapi_format_type(u, HeaderTypeId.from(t.inner))}(...)"
         _ => "int"
     }
     if t.is_const && t.kind != AstTypeKind.Ptr { f"const {base}" } else { base }
@@ -167,16 +179,17 @@ pure fn hapi_format_type(u AstUnit, tid Int) Text {
 
 pure fn hapi_type_size_align(
     u AstUnit,
-    tid Int,
+    tid HeaderTypeId,
     opts options.LangOptions,
-    td_map collections.Map[Text, Int],
+    td_map collections.Map[Text, HeaderTypeId],
     rec_sz collections.Map[Text, (Int, Int)],
     enum_sz collections.Map[Text, (Int, Bool)],
     enums collections.Map[Text, Int],
     depth Int
 ) (Int, Int, Bool) {
-    if depth >= 16 || tid < 0 || tid >= len(u.types) { return (4, 4, true) }
-    let t = u.types[tid]
+    let raw_tid = tid.raw()
+    if depth >= 16 || raw_tid < 0 || raw_tid >= len(u.types) { return (4, 4, true) }
+    let t = u.types[raw_tid]
     let tgt = opts.target
     match t.kind {
         AstTypeKind.Void => (0, 1, false)
@@ -194,7 +207,7 @@ pure fn hapi_type_size_align(
         AstTypeKind.Float => (4, 4, true)
         AstTypeKind.Double | AstTypeKind.LDouble => (8, 8, true)
         AstTypeKind.BitInt => {
-            let bw0 = hapi_eval_const(u, t.expr_id, enums)
+            let bw0 = hapi_eval_const(u, HeaderExprId.from(t.expr_id), enums)
             let bw = if bw0 >= 1 && bw0 <= 128 { bw0 } else { 32 }
             let sz = spec.bitint_storage_bytes(bw)
             (sz, sz, !t.is_unsigned)
@@ -203,9 +216,18 @@ pure fn hapi_type_size_align(
             (tgt.ptr_size, tgt.ptr_size, false)
         }
         AstTypeKind.Array => {
-            let (esz, eal, _) = hapi_type_size_align(u, t.inner, opts, td_map, rec_sz, enum_sz, enums, depth + 1)
+            let (esz, eal, _) = hapi_type_size_align(
+                u,
+                HeaderTypeId.from(t.inner),
+                opts,
+                td_map,
+                rec_sz,
+                enum_sz,
+                enums,
+                depth + 1,
+            )
             if t.expr_id >= 0 {
-                let cnt = hapi_eval_const(u, t.expr_id, enums)
+                let cnt = hapi_eval_const(u, HeaderExprId.from(t.expr_id), enums)
                 let tot = if cnt > 0 && esz > 0 { esz * cnt } else { 0 }
                 (tot, eal, false)
             } else {
@@ -267,14 +289,14 @@ pure fn strip_hash_directives(src Text) Text {
     tb.finish()
 }
 
-impl AnvilHeaderIndex {
+impl CarveHeaderIndex {
     /// Parses a C or `extern "C"` header source string and extracts all structs/unions (with verified
     /// `layout/` byte offsets), enums, typedefs, and function prototypes for `opts.target`.
     pub pure fn parse_c_header(
         filename Text,
         header_src Text,
         opts options.LangOptions
-    ) Result[AnvilHeaderIndex, Text] {
+    ) Result[CarveHeaderIndex, Text] {
         var diags = options.DiagBag.new()
         let clean_src = strip_hash_directives(header_src)
         let toks = lex_c_tokens(clean_src, filename, opts, diags)
@@ -286,7 +308,7 @@ impl AnvilHeaderIndex {
             return Err(pdiags.format_all())
         }
 
-        var td_map = collections.Map[Text, Int].new()
+        var td_map = collections.Map[Text, HeaderTypeId].new()
         var rec_sz = collections.Map[Text, (Int, Int)].new()
         var enum_sz = collections.Map[Text, (Int, Bool)].new()
         var enum_vals = collections.Map[Text, Int].new()
@@ -296,16 +318,15 @@ impl AnvilHeaderIndex {
         var typedefs List[HeaderTypedefInfo] = []
         var funcs List[HeaderFuncProto] = []
 
-        var di = 0
-        while di < len(u.decls) {
-            let d = u.decls[di]
+        for _, d in u.decls {
             match d.kind {
                 DeclKind.Typedef => {
-                    td_map.set(d.name, d.type_id)
-                    let (sz, al, _) = hapi_type_size_align(u, d.type_id, opts, td_map, rec_sz, enum_sz, enum_vals, 0)
+                    let htid = HeaderTypeId.from(d.type_id)
+                    td_map.set(d.name, htid)
+                    let (sz, al, _) = hapi_type_size_align(u, htid, opts, td_map, rec_sz, enum_sz, enum_vals, 0)
                     typedefs.push(HeaderTypedefInfo {
                             name = d.name,
-                            target_type = hapi_format_type(u, d.type_id),
+                            target_type = hapi_format_type(u, htid),
                             size = sz,
                             align = al,
                     })
@@ -315,22 +336,28 @@ impl AnvilHeaderIndex {
                     var cur = 0
                     var min_v = 0
                     var max_v = 0
-                    var ei = 0
-                    while ei < len(d.enumerators) {
-                        let en = d.enumerators[ei]
+                    for ei, en in d.enumerators {
                         if en.val_expr >= 0 {
-                            cur = hapi_eval_const(u, en.val_expr, enum_vals)
+                            cur = hapi_eval_const(u, HeaderExprId.from(en.val_expr), enum_vals)
                         }
                         if ei == 0 || cur < min_v { min_v = cur }
                         if ei == 0 || cur > max_v { max_v = cur }
                         enum_vals.set(en.name, cur)
                         consts.push(HeaderEnumConst { name = en.name, value = cur })
                         cur += 1
-                        ei += 1
                     }
                     let has_fix = d.type_id >= 0
                     let (s0, _, fsgn) = if has_fix {
-                        hapi_type_size_align(u, d.type_id, opts, td_map, rec_sz, enum_sz, enum_vals, 0)
+                        hapi_type_size_align(
+                            u,
+                            HeaderTypeId.from(d.type_id),
+                            opts,
+                            td_map,
+                            rec_sz,
+                            enum_sz,
+                            enum_vals,
+                            0
+                        )
                     } else {
                         (4, 4, true)
                     }
@@ -350,12 +377,11 @@ impl AnvilHeaderIndex {
                         var f_tstrs List[Text] = []
                         var f_szs List[Int] = []
                         var f_als List[Int] = []
-                        var fi = 0
-                        while fi < len(d.fields) {
-                            let fl = d.fields[fi]
+                        for _, fl in d.fields {
+                            let fl_tid = HeaderTypeId.from(fl.type_id)
                             let (fsz0, fal0, fsgn) = hapi_type_size_align(
                                 u,
-                                fl.type_id,
+                                fl_tid,
                                 opts,
                                 td_map,
                                 rec_sz,
@@ -368,12 +394,16 @@ impl AnvilHeaderIndex {
                             let is_flex = fl.type_id >= 0 && fl.type_id < len(u.types)
                                 && u.types[fl.type_id].kind == AstTypeKind.Array && u.types[fl.type_id].expr_id < 0
                             let bw0 = if fl.is_bitfield && fl.bit_width_expr >= 0 {
-                                hapi_eval_const(u, fl.bit_width_expr, enum_vals)
+                                hapi_eval_const(u, HeaderExprId.from(fl.bit_width_expr), enum_vals)
                             } else {
                                 0
                             }
                             let bw = if bw0 >= 0 && bw0 <= 64 { bw0 } else { 0 }
-                            let ex_al0 = if fl.align_expr >= 0 { hapi_eval_const(u, fl.align_expr, enum_vals) } else { 0 }
+                            let ex_al0 = if fl.align_expr >= 0 {
+                                hapi_eval_const(u, HeaderExprId.from(fl.align_expr), enum_vals)
+                            } else {
+                                0
+                            }
                             let ex_al = if ex_al0 >= 0 && ex_al0 <= 128 { ex_al0 } else { 0 }
                             fin.push(layout.StructFieldInput {
                                     size = clamped_sz,
@@ -384,10 +414,9 @@ impl AnvilHeaderIndex {
                                     is_signed = fsgn,
                                     is_flex_array = is_flex,
                             })
-                            f_tstrs.push(hapi_format_type(u, fl.type_id))
+                            f_tstrs.push(hapi_format_type(u, fl_tid))
                             f_szs.push(clamped_sz)
                             f_als.push(norm_al)
-                            fi += 1
                         }
                         let pk = if d.pack_align >= 0 && d.pack_align <= 128 { d.pack_align } else { 0 }
                         let rl_res = if d.is_union {
@@ -398,7 +427,7 @@ impl AnvilHeaderIndex {
                         match rl_res {
                             Ok(rl) => {
                                 var hfs List[HeaderFieldInfo] = []
-                                fi = 0
+                                var fi = 0
                                 while fi < len(d.fields) && fi < len(rl.fields) {
                                     let rf = rl.fields[fi]
                                     hfs.push(HeaderFieldInfo {
@@ -429,12 +458,11 @@ impl AnvilHeaderIndex {
                 DeclKind.Func => {
                     if !d.is_method {
                         var hps List[HeaderParamInfo] = []
-                        var pi = 0
-                        while pi < len(d.params) {
-                            let pr = d.params[pi]
+                        for _, pr in d.params {
+                            let pr_tid = HeaderTypeId.from(pr.type_id)
                             let (psz, _, _) = hapi_type_size_align(
                                 u,
-                                pr.type_id,
+                                pr_tid,
                                 opts,
                                 td_map,
                                 rec_sz,
@@ -444,14 +472,13 @@ impl AnvilHeaderIndex {
                             )
                             hps.push(HeaderParamInfo {
                                     name = pr.name,
-                                    type_str = hapi_format_type(u, pr.type_id),
+                                    type_str = hapi_format_type(u, pr_tid),
                                     size = psz,
                             })
-                            pi += 1
                         }
                         funcs.push(HeaderFuncProto {
                                 name = d.name,
-                                ret_type = hapi_format_type(u, d.type_id),
+                                ret_type = hapi_format_type(u, HeaderTypeId.from(d.type_id)),
                                 params = hps,
                                 is_variadic = d.is_variadic,
                                 is_extern_c = d.is_extern_c || !opts.is_cxx,
@@ -460,10 +487,9 @@ impl AnvilHeaderIndex {
                 }
                 _ => {}
             }
-            di += 1
         }
 
-        Ok(AnvilHeaderIndex {
+        Ok(CarveHeaderIndex {
                 filename,
                 target_triple = opts.target.triple,
                 structs,
@@ -474,37 +500,29 @@ impl AnvilHeaderIndex {
     }
 
     pub pure fn find_struct(self, name Text) Option[HeaderStructInfo] {
-        var i = 0
-        while i < len(self.structs) {
-            if self.structs[i].name == name { return Some(self.structs[i]) }
-            i += 1
+        for _, s in self.structs {
+            if s.name == name { return Some(s) }
         }
         None
     }
 
     pub pure fn find_enum(self, name Text) Option[HeaderEnumInfo] {
-        var i = 0
-        while i < len(self.enums) {
-            if self.enums[i].name == name { return Some(self.enums[i]) }
-            i += 1
+        for _, e in self.enums {
+            if e.name == name { return Some(e) }
         }
         None
     }
 
     pub pure fn find_typedef(self, name Text) Option[HeaderTypedefInfo] {
-        var i = 0
-        while i < len(self.typedefs) {
-            if self.typedefs[i].name == name { return Some(self.typedefs[i]) }
-            i += 1
+        for _, td in self.typedefs {
+            if td.name == name { return Some(td) }
         }
         None
     }
 
     pub pure fn find_func(self, name Text) Option[HeaderFuncProto] {
-        var i = 0
-        while i < len(self.funcs) {
-            if self.funcs[i].name == name { return Some(self.funcs[i]) }
-            i += 1
+        for _, f in self.funcs {
+            if f.name == name { return Some(f) }
         }
         None
     }

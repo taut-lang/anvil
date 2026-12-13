@@ -11,7 +11,7 @@
 #include <typeinfo>
 #include <utility>
 
-namespace anvil_rw::ecs {
+namespace carve_rw::ecs {
 
 enum class OpKind : int {
     Add = 1,
@@ -315,10 +315,10 @@ EvalResult run_expr(const char* src, const int* env, int& bin_hits, int& tag_sum
     return EvalResult{val, w, max_d};
 }
 
-} // namespace anvil_rw::ecs
+} // namespace carve_rw::ecs
 
 int main() {
-    using namespace anvil_rw::ecs;
+    using namespace carve_rw::ecs;
     int env[3] = {7, 5, 3};
     int bin_hits = 0;
     int tag_sum = 0;

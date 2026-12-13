@@ -1,4 +1,4 @@
-// anvil-dg: exec std=c++23 diff=1 expect=dg45:34,24
+// carve-dg: exec std=c++23 diff=1 expect=dg45:34,24
 #include <stdio.h>
 struct Mixin {
     int quad(this auto&& self) { return self.get() * 4; }

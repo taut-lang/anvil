@@ -1,4 +1,4 @@
-// anvil-dg: exec std=c++26 diff=0 expect=dg56:45,2,50,2030
+// carve-dg: exec std=c++26 diff=0 expect=dg56:45,2,50,2030
 #include <stdio.h>
 struct Pair { int a; int b; };
 struct Four { int w; int x; int y; int z; };

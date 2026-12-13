@@ -1,4 +1,4 @@
-// anvil-dg: exec std=c++20 diff=1 expect=dg66:314,5,6,2500,3
+// carve-dg: exec std=c++20 diff=1 expect=dg66:314,5,6,2500,3
 #include <chrono>
 #include <numbers>
 #include <ratio>

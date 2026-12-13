@@ -5,7 +5,7 @@
 
 int main(void) {
     const char *src =
-        "{\"compiler\":\"Anvil\",\"version\":3,\"verified\":true,\"zero_llvm\":true,"
+        "{\"compiler\":\"Carve\",\"version\":3,\"verified\":true,\"zero_llvm\":true,"
         "\"pi\":3.14159,\"targets\":[\"darwin-arm64\",\"linux-x86_64\",\"linux-arm64\",\"windows-x86_64\"],"
         "\"scores\":[10,20,30,40,50],\"nested\":{\"ok\":true,\"escaped\":\"hi\\n\\\"cJSON\\\"\"}}";
 

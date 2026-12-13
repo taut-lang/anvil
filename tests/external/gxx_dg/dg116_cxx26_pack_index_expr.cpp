@@ -1,4 +1,4 @@
-// anvil-dg: exec std=c++26 diff=0 expect=dg116:30,10
+// carve-dg: exec std=c++26 diff=0 expect=dg116:30,10
 #include <stdio.h>
 template<typename... Ts>
 int pick2(Ts... args) { return args...[2]; }

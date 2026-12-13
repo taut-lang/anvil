@@ -1,4 +1,4 @@
-// anvil-dg: exec std=c++20 diff=1 expect=dg07:53,10
+// carve-dg: exec std=c++20 diff=1 expect=dg07:53,10
 #include <stdio.h>
 struct ScaleCfg { int mul; int bias; };
 template<ScaleCfg C>

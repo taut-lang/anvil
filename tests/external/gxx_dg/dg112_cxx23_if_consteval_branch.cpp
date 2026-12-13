@@ -1,4 +1,4 @@
-// anvil-dg: exec std=c++23 diff=1 expect=dg112:100,200
+// carve-dg: exec std=c++23 diff=1 expect=dg112:100,200
 #include <stdio.h>
 constexpr int pick_mode(int x) {
     if consteval { return x + 100; } else { return x + 200; }
