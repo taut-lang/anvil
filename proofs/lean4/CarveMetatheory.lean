@@ -1051,6 +1051,61 @@ theorem nsw_arith_allowed_iff (isSigned wrapv ubsan : Bool) :
       (isSigned = true ∧ wrapv = false ∧ ubsan = false) := by
   cases isSigned <;> cases wrapv <;> cases ubsan <;> simp [nswArithAllowed]
 
+-- ============================================================================
+-- 17. M8 Finalized ISO C++26 Completeness (P2786, P3068, P2795, P0843, P0447, P2558)
+-- ============================================================================
+
+def trivialRelocEligible (hasVbase hasUserMove hasUserDtor explicitProp : Bool) : Bool :=
+  if hasVbase then false
+  else explicitProp || (!hasUserMove && !hasUserDtor)
+
+theorem trivial_reloc_vbase_forbids (hasUserMove hasUserDtor explicitProp : Bool) :
+    trivialRelocEligible true hasUserMove hasUserDtor explicitProp = false := by
+  simp [trivialRelocEligible]
+
+theorem trivial_reloc_explicit_monotone (hasVbase hasUserMove hasUserDtor : Bool)
+    (h : trivialRelocEligible hasVbase hasUserMove hasUserDtor false = true) :
+    trivialRelocEligible hasVbase hasUserMove hasUserDtor true = true := by
+  cases hasVbase <;> cases hasUserMove <;> cases hasUserDtor <;> simp [trivialRelocEligible] at h ⊢
+
+def constexprEhAllowed (isCxx : Bool) (yr : Nat) : Bool :=
+  isCxx && decide (yr ≥ 2026)
+
+theorem constexpr_eh_allowed_iff (isCxx : Bool) (yr : Nat) :
+    constexprEhAllowed isCxx yr = true ↔ (isCxx = true ∧ yr ≥ 2026) := by
+  cases isCxx <;> simp [constexprEhAllowed]
+
+def erroneousInitActive (isCxx : Bool) (yr : Nat) (hasIndet : Bool) : Bool :=
+  isCxx && decide (yr ≥ 2026) && !hasIndet
+
+theorem erroneous_init_indeterminate_suppresses (isCxx : Bool) (yr : Nat) :
+    erroneousInitActive isCxx yr true = false := by
+  cases isCxx <;> simp [erroneousInitActive]
+
+theorem erroneous_init_cxx26_iff (isCxx : Bool) (yr : Nat) (hasIndet : Bool) :
+    erroneousInitActive isCxx yr hasIndet = true ↔ (isCxx = true ∧ yr ≥ 2026 ∧ hasIndet = false) := by
+  cases isCxx <;> cases hasIndet <;> simp [erroneousInitActive]
+
+theorem inplace_vector_push_preserves_cap (curLen cap : Nat) (h : curLen < cap) :
+    curLen + 1 ≤ cap := by
+  omega
+
+def hiveSlotAccessible (idx cap : Nat) (occupied : Bool) : Bool :=
+  decide (idx < cap) && occupied
+
+theorem hive_slot_accessible_iff (idx cap : Nat) (occupied : Bool) :
+    hiveSlotAccessible idx cap occupied = true ↔ (idx < cap ∧ occupied = true) := by
+  cases occupied <;> simp [hiveSlotAccessible]
+
+def basicCharsetCxx26Ok (b : Nat) (isCxx26 : Bool) : Bool :=
+  isCxx26 && (decide (b = 36) || decide (b = 64) || decide (b = 96))
+
+theorem basic_charset_cxx26_monotone (b : Nat) (isCxx26 : Bool)
+    (h : basicCharsetCxx26Ok b isCxx26 = true) :
+    isCxx26 = true ∧ (b = 36 ∨ b = 64 ∨ b = 96) := by
+  cases isCxx26 <;> simp [basicCharsetCxx26Ok] at h ⊢
+  omega
+
 -- Print axioms for machine-auditable zero-`sorry` / zero-custom-axiom verification!
 #print axioms std_c_monotonic_line_comments
 #print axioms std_c_monotonic_mixed_decls
@@ -1129,5 +1184,13 @@ theorem nsw_arith_allowed_iff (isSigned wrapv ubsan : Bool) :
 #print axioms sroa_field_in_bounds_subslice
 #print axioms sroa_disjoint_fields_no_overlap
 #print axioms nsw_arith_allowed_iff
+#print axioms trivial_reloc_vbase_forbids
+#print axioms trivial_reloc_explicit_monotone
+#print axioms constexpr_eh_allowed_iff
+#print axioms erroneous_init_indeterminate_suppresses
+#print axioms erroneous_init_cxx26_iff
+#print axioms inplace_vector_push_preserves_cap
+#print axioms hive_slot_accessible_iff
+#print axioms basic_charset_cxx26_monotone
 
 end CarveMetatheory

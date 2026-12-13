@@ -367,9 +367,71 @@ pure fn find_constexpr_fn(cu CheckedUnit, name Text, scopes List[Text], cur_scop
 }
 
 record ConstexprHeap {
-    blocks List[List[Int]]
-    freed  List[Bool]
-    is_ro  List[Bool]
+    blocks      List[List[Int]]
+    freed       List[Bool]
+    is_ro       List[Bool]
+    has_exc     Bool
+    exc_aborted Bool
+    exc_val     Int
+    exc_ty      Int
+    caught_val  Int
+    caught_ty   Int
+}
+
+/// Checks if a C++26 P3068R6 `catch` clause type matches a thrown constexpr value type.
+pure fn ce_catch_matches(inout cu CheckedUnit, catch_ast_ty Int, exc_ty Int) Bool {
+    if catch_ast_ty < 0 || exc_ty < 0 { return true }
+    let cty = cu.strip_ref(resolve_ast_type(cu, catch_ast_ty))
+    let ety = cu.strip_ref(exc_ty)
+    if cu.types_equal_unqual(cty, ety) { return true }
+    let ct = cu.type_of(cty)
+    let et = cu.type_of(ety)
+    if ct.kind == SemaTypeKind.Ptr && et.kind == SemaTypeKind.Ptr { return true }
+    if cu.is_integer(cty) && cu.is_integer(ety) && ct.size == et.size && ct.is_signed == et.is_signed {
+        return true
+    }
+    false
+}
+
+/// Evaluates a C++26 P3068R6 `throw expr` / `throw;` inside a constant expression.
+pure fn ce_eval_throw(
+    inout cu CheckedUnit,
+    e front.ExprNode,
+    env collections.Map[Text, Int],
+    inout heap ConstexprHeap,
+    cur_scopes List[Text],
+    depth Int
+) {
+    let yr = if cu.opts.std_year >= 1989 && cu.opts.std_year <= 2026 { cu.opts.std_year } else { 1989 }
+    if spec.constexpr_eh_allowed(if cu.opts.is_cxx { 1 } else { 0 }, yr) == 0 {
+        cu.diags.error(
+            "E_CXX26_CONSTEXPR_EH",
+            e.file,
+            e.line,
+            e.col,
+            "throwing an exception in a constant expression requires C++26 (`-std=c++26`)",
+        )
+        heap.has_exc = true
+        heap.exc_aborted = true
+        return
+    }
+    if e.a < 0 {
+        // Rethrow active caught exception (`throw;`)
+        heap.has_exc = true
+        heap.exc_val = heap.caught_val
+        heap.exc_ty = heap.caught_ty
+        return
+    }
+    let tv = eval_const_int_depth(cu, e.a, env, heap, cur_scopes, depth + 1).unwrap_or(0)
+    if heap.has_exc { return }
+    let tty = if e.a < len(cu.expr_types) && cu.expr_types[e.a] >= 0 {
+        cu.expr_types[e.a]
+    } else {
+        infer_expr_type_quick(cu, e.a)
+    }
+    heap.has_exc = true
+    heap.exc_val = tv
+    heap.exc_ty = tty
 }
 
 pure fn ce_heap_alloc(inout heap ConstexprHeap, count Int, init_v Int) Int {
@@ -455,8 +517,19 @@ pure fn eval_constexpr_call(
     cur_scopes List[Text],
     depth Int
 ) Option[Int] {
-    var heap = ConstexprHeap { blocks = [], freed = [], is_ro = [] }
+    var heap = ConstexprHeap {
+        blocks = [],
+        freed = [],
+        is_ro = [],
+        has_exc = false,
+        exc_aborted = false,
+        exc_val = 0,
+        exc_ty = -1,
+        caught_val = 0,
+        caught_ty = -1,
+    }
     let res = eval_constexpr_call_with_heap(cu, expr_id, local_consts, heap, cur_scopes, depth)?
+    if heap.has_exc { return None }
     if ce_heap_all_freed(heap) { Some(res) } else { None }
 }
 
@@ -539,6 +612,7 @@ pure fn eval_constexpr_call_with_heap(
     }
     var fuel = 2048
     let (has_ret, ret_val) = eval_constexpr_stmt(cu, f.body_stmt, env, heap, f.scopes, depth + 1, fuel)
+    if heap.has_exc { return None }
     if has_ret { Some(cast_const_int(ret_val, cu.type_of(f.ret_type))) } else { None }
 }
 
@@ -550,9 +624,13 @@ pure fn eval_const_int_depth(
     cur_scopes List[Text],
     depth Int
 ) Option[Int] {
-    if depth >= 32 || expr_id < 0 || expr_id >= len(cu.unit.exprs) { return None }
+    if depth >= 32 || expr_id < 0 || expr_id >= len(cu.unit.exprs) || heap.has_exc { return None }
     let e = cu.unit.exprs[expr_id]
     match e.kind {
+        front.ExprKind.Throw => {
+            ce_eval_throw(cu, e, env, heap, cur_scopes, depth)
+            None
+        }
         front.ExprKind.StrLit => Some(ce_heap_alloc_str(heap, e.text_val))
         front.ExprKind.Call => eval_constexpr_call_with_heap(cu, expr_id, env, heap, cur_scopes, depth)
         front.ExprKind.NewExpr => {
@@ -648,35 +726,70 @@ pure fn eval_constexpr_stmt(
     depth Int,
     inout fuel Int
 ) (Bool, Int) {
-    if fuel <= 0 || stmt_id < 0 || stmt_id >= len(cu.unit.stmts) { return (false, 0) }
+    if fuel <= 0 || stmt_id < 0 || stmt_id >= len(cu.unit.stmts) || heap.has_exc { return (false, 0) }
     fuel -= 1
     let s = cu.unit.stmts[stmt_id]
     match s.kind {
         front.StmtKind.Block => {
             var i = 0
-            while i < len(s.stmts) && fuel > 0 {
+            while i < len(s.stmts) && fuel > 0 && !heap.has_exc {
                 let (hr, rv) = eval_constexpr_stmt(cu, s.stmts[i], env, heap, cur_scopes, depth, fuel)
-                if hr { return (true, rv) }
+                if hr || heap.has_exc { return (hr, rv) }
                 i += 1
+            }
+            (false, 0)
+        }
+        front.StmtKind.TryCatch => {
+            let (hr, rv) = eval_constexpr_stmt(cu, s.stmt_a, env, heap, cur_scopes, depth, fuel)
+            if !heap.has_exc {
+                return (hr, rv)
+            }
+            if heap.exc_aborted { return (false, 0) }
+            var ci = 0
+            while ci < len(s.catches) {
+                let cc = s.catches[ci]
+                if cc.is_catch_all || ce_catch_matches(cu, cc.type_id, heap.exc_ty) {
+                    let prev_cv = heap.caught_val
+                    let prev_ct = heap.caught_ty
+                    heap.caught_val = heap.exc_val
+                    heap.caught_ty = heap.exc_ty
+                    heap.has_exc = false
+                    if !cc.is_catch_all && !cc.var_name.is_empty() {
+                        let cv_v = if cc.type_id >= 0 {
+                            let cty = cu.strip_ref(resolve_ast_type(cu, cc.type_id))
+                            let ct = cu.type_of(cty)
+                            if ct.kind == SemaTypeKind.Ptr { heap.caught_val } else { cast_const_int(heap.caught_val, ct) }
+                        } else {
+                            heap.caught_val
+                        }
+                        env.set(cc.var_name, cv_v)
+                    }
+                    let (chr, crv) = eval_constexpr_stmt(cu, cc.body_stmt, env, heap, cur_scopes, depth, fuel)
+                    heap.caught_val = prev_cv
+                    heap.caught_ty = prev_ct
+                    return (chr, crv)
+                }
+                ci += 1
             }
             (false, 0)
         }
         front.StmtKind.Return => {
             if s.expr_a < 0 { return (true, 0) }
             match eval_const_int_depth(cu, s.expr_a, env, heap, cur_scopes, depth) {
-                Some(v) => (true, v)
+                Some(v) => if heap.has_exc { (false, 0) } else { (true, v) }
                 None => (false, 0)
             }
         }
         front.StmtKind.VarDecl => {
             var di = 0
-            while di < len(s.decls) {
+            while di < len(s.decls) && !heap.has_exc {
                 let d = s.decls[di]
                 let v = if d.init_expr >= 0 {
                     eval_const_int_depth(cu, d.init_expr, env, heap, cur_scopes, depth).unwrap_or(0)
                 } else {
                     0
                 }
+                if heap.has_exc { return (false, 0) }
                 let dty = resolve_ast_type(cu, d.type_id)
                 let dt = cu.type_of(dty)
                 if dt.kind == SemaTypeKind.Ptr {
@@ -691,11 +804,16 @@ pure fn eval_constexpr_stmt(
         front.StmtKind.Expr => {
             if s.expr_a >= 0 && s.expr_a < len(cu.unit.exprs) {
                 let ex = cu.unit.exprs[s.expr_a]
-                if ex.kind == front.ExprKind.DeleteExpr {
+                if ex.kind == front.ExprKind.Throw {
+                    ce_eval_throw(cu, ex, env, heap, cur_scopes, depth)
+                } else if ex.kind == front.ExprKind.Call {
+                    discard eval_constexpr_call_with_heap(cu, s.expr_a, env, heap, cur_scopes, depth)
+                } else if ex.kind == front.ExprKind.DeleteExpr {
                     discard eval_const_int_depth(cu, s.expr_a, env, heap, cur_scopes, depth)
                 } else if ex.kind == front.ExprKind.Assign && ex.a >= 0 {
                     let lhs = cu.unit.exprs[ex.a]
                     let rhs = eval_const_int_depth(cu, ex.b, env, heap, cur_scopes, depth).unwrap_or(0)
+                    if heap.has_exc { return (false, 0) }
                     if lhs.kind == front.ExprKind.Ident {
                         let nm = lhs.text_val
                         let cur = env.get(nm).unwrap_or(0)
@@ -731,6 +849,7 @@ pure fn eval_constexpr_stmt(
         }
         front.StmtKind.If | front.StmtKind.IfConstexpr => {
             let cv = eval_const_int_depth(cu, s.expr_a, env, heap, cur_scopes, depth).unwrap_or(0)
+            if heap.has_exc { return (false, 0) }
             if cv != 0 {
                 eval_constexpr_stmt(cu, s.stmt_a, env, heap, cur_scopes, depth, fuel)
             } else if s.stmt_b >= 0 {
@@ -749,23 +868,23 @@ pure fn eval_constexpr_stmt(
         }
         front.StmtKind.Assume | front.StmtKind.ContractAssert => (false, 0)
         front.StmtKind.While => {
-            while fuel > 0 {
+            while fuel > 0 && !heap.has_exc {
                 let cv = eval_const_int_depth(cu, s.expr_a, env, heap, cur_scopes, depth).unwrap_or(0)
-                if cv == 0 { break }
+                if heap.has_exc || cv == 0 { break }
                 let (hr, rv) = eval_constexpr_stmt(cu, s.stmt_a, env, heap, cur_scopes, depth, fuel)
-                if hr { return (true, rv) }
+                if hr || heap.has_exc { return (hr, rv) }
             }
             (false, 0)
         }
         front.StmtKind.For => {
             if s.stmt_a >= 0 { discard eval_constexpr_stmt(cu, s.stmt_a, env, heap, cur_scopes, depth, fuel) }
-            while fuel > 0 {
+            while fuel > 0 && !heap.has_exc {
                 if s.expr_b >= 0 {
                     let cv = eval_const_int_depth(cu, s.expr_b, env, heap, cur_scopes, depth).unwrap_or(0)
-                    if cv == 0 { break }
+                    if heap.has_exc || cv == 0 { break }
                 }
                 let (hr, rv) = eval_constexpr_stmt(cu, s.stmt_b, env, heap, cur_scopes, depth, fuel)
-                if hr { return (true, rv) }
+                if hr || heap.has_exc { return (hr, rv) }
                 if s.expr_c >= 0 {
                     let st = cu.unit.exprs[s.expr_c]
                     if st.kind == front.ExprKind.Unary && st.a >= 0

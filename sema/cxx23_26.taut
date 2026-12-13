@@ -143,6 +143,61 @@ pub pure fn register_reflection_func(inout cu CheckedUnit, fid Int) Int {
     id
 }
 
+pure fn make_enum_sema_type(inout cu CheckedUnit, eid Int) Int {
+    if eid < 0 || eid >= len(cu.enums) { return cu.ty_int }
+    let en = cu.enums[eid]
+    var et = make_sema_type(SemaTypeKind.Enum, en.size, en.align, en.is_signed)
+    et.enum_id = eid
+    cu.add_type(et)
+}
+
+pub pure fn register_reflection_enum(inout cu CheckedUnit, eid Int) Int {
+    let id = len(cu.reflections)
+    if eid < 0 || eid >= len(cu.enums) {
+        return register_reflection_type(cu, cu.ty_int)
+    }
+    let en = cu.enums[eid]
+    let ety = make_enum_sema_type(cu, eid)
+    let tag = spec.reflection_kind_tag(1, 1, clamp_u16(ety))
+    cu.reflections.push(ReflectionInfo {
+            kind = 4,
+            tag,
+            name = en.name,
+            sema_ty = ety,
+            rec_id = -1,
+            field_idx = -1,
+            func_id = eid,
+            byte_size = en.size,
+            byte_align = en.align,
+            byte_offset = 0,
+    })
+    id
+}
+
+pub pure fn register_reflection_enumerator(inout cu CheckedUnit, eid Int, idx Int) Int {
+    let id = len(cu.reflections)
+    if eid < 0 || eid >= len(cu.enums) || idx < 0 || idx >= len(cu.enums[eid].enumerator_names) {
+        return register_reflection_type(cu, cu.ty_int)
+    }
+    let en = cu.enums[eid]
+    let ety = make_enum_sema_type(cu, eid)
+    let ev = if idx < len(en.enumerator_vals) { en.enumerator_vals[idx] } else { idx }
+    let tag = spec.reflection_kind_tag(4, 0, clamp_u16(idx))
+    cu.reflections.push(ReflectionInfo {
+            kind = 5,
+            tag,
+            name = en.enumerator_names[idx],
+            sema_ty = ety,
+            rec_id = -1,
+            field_idx = idx,
+            func_id = eid,
+            byte_size = en.size,
+            byte_align = en.align,
+            byte_offset = ev,
+    })
+    id
+}
+
 /// Evaluates any reflection-producing expression (`^^T`, `^^fn`, `constexpr auto r = ...`, `type_of(m)`)
 /// to its `ReflectionInfo` ID (or `-1` if not a reflection).
 pub pure fn eval_refl_handle(inout cu CheckedUnit, expr_id Int) Int {
@@ -160,24 +215,35 @@ pub pure fn eval_refl_handle(inout cu CheckedUnit, expr_id Int) Int {
         var rid = -1
         if e.is_array_op {
             let sty = resolve_ast_type(cu, e.type_id)
-            rid = register_reflection_type(cu, sty)
+            let st = cu.type_of(sty)
+            if st.kind == SemaTypeKind.Enum && st.enum_id >= 0 {
+                rid = register_reflection_enum(cu, st.enum_id)
+            } else {
+                rid = register_reflection_type(cu, sty)
+            }
         } else if e.a >= 0 && e.a < len(cu.unit.exprs) {
             let op_e = cu.unit.exprs[e.a]
             if op_e.kind == front.ExprKind.Ident {
                 match cu.rec_by_name.get(op_e.text_val) {
                     Some(rc) => { rid = register_reflection_type(cu, make_record_sema_type(cu, rc)) }
-                    None => match cu.fn_by_name.get(op_e.text_val) {
-                        Some(fid) => { rid = register_reflection_func(cu, fid) }
-                        None => {}
+                    None => match cu.enum_by_name.get(op_e.text_val) {
+                        Some(eid) => { rid = register_reflection_enum(cu, eid) }
+                        None => match cu.fn_by_name.get(op_e.text_val) {
+                            Some(fid) => { rid = register_reflection_func(cu, fid) }
+                            None => {}
+                        }
                     }
                 }
             } else if op_e.kind == front.ExprKind.ScopedIdent {
                 let qn = join_scopes(op_e.scopes, op_e.text_val)
                 match cu.rec_by_name.get(qn) {
                     Some(rc) => { rid = register_reflection_type(cu, make_record_sema_type(cu, rc)) }
-                    None => match cu.fn_by_name.get(qn) {
-                        Some(fid) => { rid = register_reflection_func(cu, fid) }
-                        None => {}
+                    None => match cu.enum_by_name.get(qn) {
+                        Some(eid) => { rid = register_reflection_enum(cu, eid) }
+                        None => match cu.fn_by_name.get(qn) {
+                            Some(fid) => { rid = register_reflection_func(cu, fid) }
+                            None => {}
+                        }
                     }
                 }
             }
@@ -193,6 +259,16 @@ pub pure fn eval_refl_handle(inout cu CheckedUnit, expr_id Int) Int {
         let is_meta = (ce.kind == front.ExprKind.ScopedIdent
             && (join_scopes(ce.scopes, "") == "std::meta" || join_scopes(ce.scopes, "") == "meta"))
             || ce.kind == front.ExprKind.Ident
+        if is_meta
+            && (ce.text_val == "nonstatic_data_members_of" || ce.text_val == "members_of" || ce.text_val == "enumerators_of")
+            && len(e.args) == 1
+        {
+            let inner = eval_refl_handle(cu, e.args[0])
+            if inner >= 0 {
+                cu.expr_reflect_id.set(expr_id, inner)
+                return inner
+            }
+        }
         if is_meta && ce.text_val == "type_of" && len(e.args) == 1 {
             let inner = eval_refl_handle(cu, e.args[0])
             if inner >= 0 && inner < len(cu.reflections) {
@@ -224,6 +300,17 @@ pub pure fn try_check_meta_query_call(
         ""
     }
     if sc_str.is_empty() { return None }
+    // 2-arg P2996R13 metafunctions: `is_same_type(r1, r2)`
+    if fn_name == "is_same_type" && len(args) == 2 {
+        discard check_expr(cu, ctx, args[0])
+        discard check_expr(cu, ctx, args[1])
+        let r1 = eval_refl_handle(cu, args[0])
+        let r2 = eval_refl_handle(cu, args[1])
+        if r1 < 0 || r1 >= len(cu.reflections) || r2 < 0 || r2 >= len(cu.reflections) { return None }
+        let v = if cu.types_equal_exact(cu.reflections[r1].sema_ty, cu.reflections[r2].sema_ty) { 1 } else { 0 }
+        cu.expr_meta_int.set(expr_id, v)
+        return Some(cu.ty_bool)
+    }
     if len(args) != 1 { return None }
     discard check_expr(cu, ctx, args[0])
     let rid = eval_refl_handle(cu, args[0])
@@ -233,6 +320,11 @@ pub pure fn try_check_meta_query_call(
         "identifier_of" => {
             cu.expr_meta_str.set(expr_id, rf.name)
             Some(cu.ty_char_ptr)
+        }
+        "has_identifier" => {
+            let v = if !rf.name.is_empty() { 1 } else { 0 }
+            cu.expr_meta_int.set(expr_id, v)
+            Some(cu.ty_bool)
         }
         "size_of" => {
             cu.expr_meta_int.set(expr_id, rf.byte_size)
@@ -259,8 +351,34 @@ pub pure fn try_check_meta_query_call(
             cu.expr_meta_int.set(expr_id, cnt)
             Some(size_t_sema_type(cu))
         }
+        "enumerator_count" => {
+            let eid = if rf.kind == 4 { rf.func_id } else { cu.type_of(rf.sema_ty).enum_id }
+            let cnt = if eid >= 0 && eid < len(cu.enums) { len(cu.enums[eid].enumerator_names) } else { 0 }
+            cu.expr_meta_int.set(expr_id, cnt)
+            Some(size_t_sema_type(cu))
+        }
         "is_integral_type" => {
             let v = if cu.is_integer(rf.sema_ty) && cu.type_of(rf.sema_ty).kind != SemaTypeKind.Enum { 1 } else { 0 }
+            cu.expr_meta_int.set(expr_id, v)
+            Some(cu.ty_bool)
+        }
+        "is_floating_point_type" => {
+            let v = if cu.is_float(rf.sema_ty) { 1 } else { 0 }
+            cu.expr_meta_int.set(expr_id, v)
+            Some(cu.ty_bool)
+        }
+        "is_pointer_type" => {
+            let v = if cu.type_of(rf.sema_ty).kind == SemaTypeKind.Ptr { 1 } else { 0 }
+            cu.expr_meta_int.set(expr_id, v)
+            Some(cu.ty_bool)
+        }
+        "is_const_type" => {
+            let v = if cu.type_of(rf.sema_ty).is_const { 1 } else { 0 }
+            cu.expr_meta_int.set(expr_id, v)
+            Some(cu.ty_bool)
+        }
+        "is_enum_type" => {
+            let v = if rf.kind == 4 || cu.type_of(rf.sema_ty).kind == SemaTypeKind.Enum { 1 } else { 0 }
             cu.expr_meta_int.set(expr_id, v)
             Some(cu.ty_bool)
         }
@@ -270,12 +388,36 @@ pub pure fn try_check_meta_query_call(
             cu.expr_meta_int.set(expr_id, v)
             Some(cu.ty_bool)
         }
+        "is_function" => {
+            let v = if rf.kind == 3 || cu.type_of(rf.sema_ty).kind == SemaTypeKind.Func { 1 } else { 0 }
+            cu.expr_meta_int.set(expr_id, v)
+            Some(cu.ty_bool)
+        }
+        "is_nonstatic_data_member" => {
+            let v = if rf.kind == 2 { 1 } else { 0 }
+            cu.expr_meta_int.set(expr_id, v)
+            Some(cu.ty_bool)
+        }
+        "is_enumerator" => {
+            let v = if rf.kind == 5 { 1 } else { 0 }
+            cu.expr_meta_int.set(expr_id, v)
+            Some(cu.ty_bool)
+        }
+        "value_of" | "extract" => {
+            cu.expr_meta_int.set(expr_id, rf.byte_offset)
+            let call_e = cu.unit.exprs[expr_id]
+            if len(call_e.template_args) > 0 && call_e.template_args[0].is_type {
+                Some(resolve_ast_type(cu, call_e.template_args[0].type_id))
+            } else {
+                Some(cu.ty_int)
+            }
+        }
         "type_of" => {
             let tr = register_reflection_type(cu, rf.sema_ty)
             cu.expr_reflect_id.set(expr_id, tr)
             Some(cu.ty_ullong)
         }
-        "nonstatic_data_members_of" => {
+        "nonstatic_data_members_of" | "members_of" | "enumerators_of" => {
             cu.expr_reflect_id.set(expr_id, rid)
             Some(cu.ty_ullong)
         }
@@ -437,6 +579,7 @@ pure fn clone_stmt_for_meta(inout cu CheckedUnit, sid Int, var_name Text, refl_i
                 is_constexpr = dv.is_constexpr,
                 is_constinit = dv.is_constinit,
                 is_unused = dv.is_unused,
+                is_indeterminate = dv.is_indeterminate,
                 align_expr = dv.align_expr,
         })
         i += 1
@@ -462,15 +605,26 @@ pub pure fn check_cxx26_template_for_stmt(inout cu CheckedUnit, inout ctx CheckC
     } else {
         let base_rid = eval_refl_handle(cu, s.expr_a)
         if base_rid >= 0 && base_rid < len(cu.reflections) {
-            let rrec = cu.reflections[base_rid].rec_id
-            if rrec >= 0 && rrec < len(cu.records) {
-                let fs = cu.records[rrec].fields
-                var fi = 0
-                while fi < len(fs) {
-                    if fs[fi].name != "__vptr" && !fs[fi].name.is_empty() {
-                        refl_items.push(register_reflection_field(cu, rrec, fi))
+            let brf = cu.reflections[base_rid]
+            let enum_id = if brf.kind == 4 { brf.func_id } else { cu.type_of(brf.sema_ty).enum_id }
+            if enum_id >= 0 && enum_id < len(cu.enums) {
+                let en = cu.enums[enum_id]
+                var ei = 0
+                while ei < len(en.enumerator_names) {
+                    refl_items.push(register_reflection_enumerator(cu, enum_id, ei))
+                    ei += 1
+                }
+            } else {
+                let rrec = brf.rec_id
+                if rrec >= 0 && rrec < len(cu.records) {
+                    let fs = cu.records[rrec].fields
+                    var fi = 0
+                    while fi < len(fs) {
+                        if fs[fi].name != "__vptr" && !fs[fi].name.is_empty() {
+                            refl_items.push(register_reflection_field(cu, rrec, fi))
+                        }
+                        fi += 1
                     }
-                    fi += 1
                 }
             }
         }
@@ -563,8 +717,17 @@ pub pure fn try_eval_meta_const_int_call(inout cu CheckedUnit, expr_id Int) Opti
     if ce.kind != front.ExprKind.ScopedIdent || len(ce.scopes) == 0 { return None }
     let is_meta = (len(ce.scopes) == 2 && ce.scopes[0] == "std" && ce.scopes[1] == "meta")
         || (len(ce.scopes) == 1 && ce.scopes[0] == "meta")
-    if !is_meta || len(e.args) != 1 { return None }
+    if !is_meta { return None }
     let fn_nm = ce.text_val
+    if fn_nm == "is_same_type" && len(e.args) == 2 {
+        let r1 = eval_refl_handle(cu, e.args[0])
+        let r2 = eval_refl_handle(cu, e.args[1])
+        if r1 < 0 || r1 >= len(cu.reflections) || r2 < 0 || r2 >= len(cu.reflections) { return None }
+        let v = if cu.types_equal_exact(cu.reflections[r1].sema_ty, cu.reflections[r2].sema_ty) { 1 } else { 0 }
+        cu.expr_meta_int.set(expr_id, v)
+        return Some(v)
+    }
+    if len(e.args) != 1 { return None }
     let rid = eval_refl_handle(cu, e.args[0])
     if rid < 0 || rid >= len(cu.reflections) { return None }
     let info = cu.reflections[rid]
@@ -583,6 +746,16 @@ pub pure fn try_eval_meta_const_int_call(inout cu CheckedUnit, expr_id Int) Opti
         cu.expr_meta_int.set(expr_id, v)
         return Some(v)
     }
+    if fn_nm == "value_of" || fn_nm == "extract" {
+        let v = info.byte_offset
+        cu.expr_meta_int.set(expr_id, v)
+        return Some(v)
+    }
+    if fn_nm == "has_identifier" {
+        let v = if !info.name.is_empty() { 1 } else { 0 }
+        cu.expr_meta_int.set(expr_id, v)
+        return Some(v)
+    }
     if fn_nm == "member_count" {
         var cnt = 0
         if info.rec_id >= 0 && info.rec_id < len(cu.records) {
@@ -596,15 +769,58 @@ pub pure fn try_eval_meta_const_int_call(inout cu CheckedUnit, expr_id Int) Opti
         cu.expr_meta_int.set(expr_id, cnt)
         return Some(cnt)
     }
+    if fn_nm == "enumerator_count" {
+        let eid = if info.kind == 4 { info.func_id } else { cu.type_of(info.sema_ty).enum_id }
+        let cnt = if eid >= 0 && eid < len(cu.enums) { len(cu.enums[eid].enumerator_names) } else { 0 }
+        cu.expr_meta_int.set(expr_id, cnt)
+        return Some(cnt)
+    }
     if fn_nm == "is_integral_type" {
         let v = if info.sema_ty >= 0 && cu.is_integer(info.sema_ty)
             && cu.type_of(info.sema_ty).kind != SemaTypeKind.Enum { 1 } else { 0 }
         cu.expr_meta_int.set(expr_id, v)
         return Some(v)
     }
+    if fn_nm == "is_floating_point_type" {
+        let v = if info.sema_ty >= 0 && cu.is_float(info.sema_ty) { 1 } else { 0 }
+        cu.expr_meta_int.set(expr_id, v)
+        return Some(v)
+    }
+    if fn_nm == "is_pointer_type" {
+        let v = if info.sema_ty >= 0 && cu.type_of(info.sema_ty).kind == SemaTypeKind.Ptr { 1 } else { 0 }
+        cu.expr_meta_int.set(expr_id, v)
+        return Some(v)
+    }
+    if fn_nm == "is_const_type" {
+        let v = if info.sema_ty >= 0 && cu.type_of(info.sema_ty).is_const { 1 } else { 0 }
+        cu.expr_meta_int.set(expr_id, v)
+        return Some(v)
+    }
+    if fn_nm == "is_enum_type" {
+        let v = if info.kind == 4
+            || (info.sema_ty >= 0 && cu.type_of(info.sema_ty).kind == SemaTypeKind.Enum) { 1 } else { 0 }
+        cu.expr_meta_int.set(expr_id, v)
+        return Some(v)
+    }
     if fn_nm == "is_class_type" {
         let st = cu.type_of(info.sema_ty)
         let v = if st.kind == SemaTypeKind.Struct || st.kind == SemaTypeKind.Union { 1 } else { 0 }
+        cu.expr_meta_int.set(expr_id, v)
+        return Some(v)
+    }
+    if fn_nm == "is_function" {
+        let v = if info.kind == 3
+            || (info.sema_ty >= 0 && cu.type_of(info.sema_ty).kind == SemaTypeKind.Func) { 1 } else { 0 }
+        cu.expr_meta_int.set(expr_id, v)
+        return Some(v)
+    }
+    if fn_nm == "is_nonstatic_data_member" {
+        let v = if info.kind == 2 { 1 } else { 0 }
+        cu.expr_meta_int.set(expr_id, v)
+        return Some(v)
+    }
+    if fn_nm == "is_enumerator" {
+        let v = if info.kind == 5 { 1 } else { 0 }
         cu.expr_meta_int.set(expr_id, v)
         return Some(v)
     }
