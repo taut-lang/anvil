@@ -1,77 +1,364 @@
 name: Setup Taut & Kova Toolchain
-description: Install cached Taut compiler (bin/taut + share/taut/std) and Kova native backend (bin/kova + lib/libkova) with unified --opt O2 bootstrap and zero -lcurl across macOS, Linux (x86_64/arm64), and Windows.
+description: >
+  Fast, decoupled Taut + Kova installer across macOS, Linux (x86_64/arm64), and Windows:
+  (1) decoupled actions/cache keys for taut and kova so kova commits never rebuild Rust taut,
+  (2) 5-second rolling nightly prebuilt tarball fast-path with strict SHA-256 verification, and
+  (3) graceful source-build fallback (--opt O2, zero -lcurl, lld on Linux).
+
+outputs:
+  taut_sha:
+    description: Full commit SHA of taut-lang/taut@main
+    value: ${{ steps.shas.outputs.taut_sha }}
+  taut_sha_short:
+    description: Short 12-char commit SHA of taut-lang/taut@main
+    value: ${{ steps.shas.outputs.taut_sha_short }}
+  kova_sha:
+    description: Full commit SHA of taut-lang/kova@main
+    value: ${{ steps.shas.outputs.kova_sha }}
+  kova_sha_short:
+    description: Short 12-char commit SHA of taut-lang/kova@main
+    value: ${{ steps.shas.outputs.kova_sha_short }}
+  triple:
+    description: Canonical host target triple
+    value: ${{ steps.shas.outputs.triple }}
 
 runs:
   using: composite
   steps:
-    - name: Resolve latest taut-lang/taut & taut-lang/kova main SHAs
+    - name: Resolve latest taut-lang/taut & taut-lang/kova main SHAs and target triple
       id: shas
       shell: bash
       run: |
+        set -euo pipefail
         TAUT_SHA=$(git ls-remote https://github.com/taut-lang/taut.git refs/heads/main | awk '{print $1}')
         KOVA_SHA=$(git ls-remote https://github.com/taut-lang/kova.git refs/heads/main | awk '{print $1}')
+        if [ -z "$TAUT_SHA" ] || [ -z "$KOVA_SHA" ]; then
+          echo "ERROR: failed to resolve taut/kova main SHAs" >&2
+          exit 1
+        fi
+        case "${{ runner.os }}:${{ runner.arch }}" in
+          macOS:ARM64)   TRIPLE="aarch64-apple-darwin"; EXT="tar.gz" ;;
+          macOS:X64)     TRIPLE="x86_64-apple-darwin"; EXT="tar.gz" ;;
+          Linux:X64)     TRIPLE="x86_64-unknown-linux-gnu"; EXT="tar.gz" ;;
+          Linux:ARM64)   TRIPLE="aarch64-unknown-linux-gnu"; EXT="tar.gz" ;;
+          Windows:X64)   TRIPLE="x86_64-pc-windows-msvc"; EXT="zip" ;;
+          Windows:ARM64) TRIPLE="aarch64-pc-windows-msvc"; EXT="zip" ;;
+          *)
+            echo "ERROR: unsupported runner ${{ runner.os }}:${{ runner.arch }}" >&2
+            exit 1
+            ;;
+        esac
         echo "taut_sha=${TAUT_SHA}" >> "$GITHUB_OUTPUT"
+        echo "taut_sha_short=${TAUT_SHA:0:12}" >> "$GITHUB_OUTPUT"
         echo "kova_sha=${KOVA_SHA}" >> "$GITHUB_OUTPUT"
-        echo "Resolved taut@main=${TAUT_SHA}, kova@main=${KOVA_SHA}"
+        echo "kova_sha_short=${KOVA_SHA:0:12}" >> "$GITHUB_OUTPUT"
+        echo "triple=${TRIPLE}" >> "$GITHUB_OUTPUT"
+        echo "ext=${EXT}" >> "$GITHUB_OUTPUT"
+        echo "Resolved taut@main=${TAUT_SHA:0:12}, kova@main=${KOVA_SHA:0:12}, triple=${TRIPLE}"
 
-    - name: Restore cached Taut + Kova toolchain
-      id: tk_cache
+    - name: Restore decoupled Taut cache
+      id: taut_cache
       uses: actions/cache@v4
       with:
-        path: ${{ runner.temp }}/taut-kova-prefix
-        key: taut-kova-anvil-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.shas.outputs.taut_sha }}-${{ steps.shas.outputs.kova_sha }}
+        path: ${{ runner.temp }}/taut-prefix
+        key: taut-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.shas.outputs.taut_sha }}
 
-    - name: Install Rust stable (on cache miss)
-      if: steps.tk_cache.outputs.cache-hit != 'true'
+    - name: Restore decoupled Kova cache
+      id: kova_cache
+      uses: actions/cache@v4
+      with:
+        path: ${{ runner.temp }}/kova-prefix
+        key: kova-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.shas.outputs.kova_sha }}-${{ steps.shas.outputs.taut_sha_short }}
+
+    - name: Try rolling nightly prebuilt Taut tarball (Unix, on cache miss)
+      id: taut_nightly_unix
+      if: steps.taut_cache.outputs.cache-hit != 'true' && runner.os != 'Windows'
+      shell: bash
+      run: |
+        set -euo pipefail
+        HIT="false"
+        trap 'echo "hit=${HIT}" >> "$GITHUB_OUTPUT"' EXIT
+        TAUT_SHA="${{ steps.shas.outputs.taut_sha }}"
+        TRIPLE="${{ steps.shas.outputs.triple }}"
+        BASE_URL="https://github.com/taut-lang/taut/releases/download/nightly"
+        STAGE="${{ runner.temp }}/taut-nightly-stage"
+        PREFIX="${{ runner.temp }}/taut-prefix"
+        rm -rf "$STAGE"
+        mkdir -p "$STAGE"
+
+        if ! curl -fsSL --max-time 10 "${BASE_URL}/nightly-manifest.json" -o "$STAGE/manifest.json" 2>/dev/null; then
+          echo "Taut nightly manifest unavailable; falling back to source build."
+          exit 0
+        fi
+        MANIFEST_SHA=$(sed -n 's/.*"sha"[[:space:]]*:[[:space:]]*"\([0-9a-fA-F]\{7,40\}\)".*/\1/p' "$STAGE/manifest.json" | head -n 1 || true)
+        if [ "$MANIFEST_SHA" != "$TAUT_SHA" ]; then
+          echo "Taut nightly sha (${MANIFEST_SHA:-none}) != main (${TAUT_SHA:0:12}); falling back to source build."
+          exit 0
+        fi
+        ASSET="taut-nightly-${TRIPLE}.tar.gz"
+        if ! curl -fsSL --max-time 15 "${BASE_URL}/SHA256SUMS.txt" -o "$STAGE/SHA256SUMS.txt" 2>/dev/null; then
+          echo "Taut nightly SHA256SUMS.txt unavailable; falling back to source build."
+          exit 0
+        fi
+        EXPECTED=$(awk -v f="$ASSET" '{name=$2; sub(/^\*/, "", name); sub(/^\.\//, "", name); if (name == f) { print tolower($1); exit }}' "$STAGE/SHA256SUMS.txt")
+        if [ -z "$EXPECTED" ]; then
+          echo "Taut nightly asset ${ASSET} missing from SHA256SUMS.txt; falling back to source build."
+          exit 0
+        fi
+        if ! curl -fsSL --max-time 60 "${BASE_URL}/${ASSET}" -o "$STAGE/${ASSET}" 2>/dev/null; then
+          echo "Taut nightly download failed for ${ASSET}; falling back to source build."
+          exit 0
+        fi
+        if command -v sha256sum >/dev/null 2>&1; then
+          ACTUAL=$(sha256sum "$STAGE/${ASSET}" | awk '{print tolower($1)}')
+        else
+          ACTUAL=$(shasum -a 256 "$STAGE/${ASSET}" | awk '{print tolower($1)}')
+        fi
+        if [ "$ACTUAL" != "$EXPECTED" ]; then
+          echo "WARNING: Taut nightly SHA-256 mismatch (expected=${EXPECTED}, actual=${ACTUAL}); falling back to source build."
+          exit 0
+        fi
+        mkdir -p "$STAGE/extract"
+        tar -xzf "$STAGE/${ASSET}" -C "$STAGE/extract"
+        TAUT_BIN=$(find "$STAGE/extract" -maxdepth 4 -type f -name taut -path '*/bin/taut' | head -n 1 || true)
+        STD_DIR=$(find "$STAGE/extract" -maxdepth 5 -type d -name std -path '*/share/taut/std' | head -n 1 || true)
+        if [ -z "$TAUT_BIN" ] || [ -z "$STD_DIR" ]; then
+          echo "Taut nightly archive missing bin/taut or share/taut/std; falling back to source build."
+          exit 0
+        fi
+        rm -rf "$PREFIX"
+        mkdir -p "$PREFIX/bin" "$PREFIX/share/taut"
+        cp "$TAUT_BIN" "$PREFIX/bin/taut"
+        chmod +x "$PREFIX/bin/taut"
+        cp -R "$STD_DIR" "$PREFIX/share/taut/std"
+        "$PREFIX/bin/taut" --version
+        rm -rf "$STAGE"
+        HIT="true"
+        echo "FAST-PATH HIT: installed prebuilt Taut nightly (${TRIPLE}, sha256 verified)"
+
+    - name: Try rolling nightly prebuilt Taut archive (Windows, on cache miss)
+      id: taut_nightly_win
+      if: steps.taut_cache.outputs.cache-hit != 'true' && runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = "Continue"
+        $Hit = "false"
+        $TautSha = "${{ steps.shas.outputs.taut_sha }}"
+        $Triple = "${{ steps.shas.outputs.triple }}"
+        $BaseUrl = "https://github.com/taut-lang/taut/releases/download/nightly"
+        $Stage = "${{ runner.temp }}\taut-nightly-stage"
+        $Prefix = "${{ runner.temp }}\taut-prefix"
+        if (Test-Path $Stage) { Remove-Item -Recurse -Force $Stage }
+        New-Item -ItemType Directory -Force -Path $Stage | Out-Null
+        try {
+          $manifest = Invoke-RestMethod -Uri "$BaseUrl/nightly-manifest.json" -TimeoutSec 10
+          if ($manifest -and $manifest.sha -eq $TautSha) {
+            $Asset = "taut-nightly-$Triple.zip"
+            Invoke-WebRequest -Uri "$BaseUrl/SHA256SUMS.txt" -OutFile "$Stage\SHA256SUMS.txt" -TimeoutSec 15
+            $expected = ""
+            foreach ($line in (Get-Content "$Stage\SHA256SUMS.txt")) {
+              $parts = ($line.Trim() -split '\s+', 2)
+              if ($parts.Length -eq 2) {
+                $nm = $parts[1].TrimStart('*').TrimStart('.').TrimStart('/').TrimStart('\')
+                if ($nm -eq $Asset) { $expected = $parts[0].ToLowerInvariant(); break }
+              }
+            }
+            if (-not [string]::IsNullOrEmpty($expected)) {
+              Invoke-WebRequest -Uri "$BaseUrl/$Asset" -OutFile "$Stage\$Asset" -TimeoutSec 60
+              $actual = (Get-FileHash -Path "$Stage\$Asset" -Algorithm SHA256).Hash.ToLowerInvariant()
+              if ($actual -eq $expected) {
+                Expand-Archive -Path "$Stage\$Asset" -DestinationPath "$Stage\extract" -Force
+                $tautBin = Get-ChildItem -Path "$Stage\extract" -Filter "taut.exe" -Recurse | Where-Object { $_.Directory.Name -eq "bin" } | Select-Object -First 1
+                $stdDir = Get-ChildItem -Path "$Stage\extract" -Filter "std" -Directory -Recurse | Where-Object { $_.Parent.Name -eq "taut" } | Select-Object -First 1
+                if ($tautBin -and $stdDir) {
+                  if (Test-Path $Prefix) { Remove-Item -Recurse -Force $Prefix }
+                  New-Item -ItemType Directory -Force -Path "$Prefix\bin", "$Prefix\share\taut" | Out-Null
+                  Copy-Item $tautBin.FullName "$Prefix\bin\taut.exe" -Force
+                  Copy-Item -Recurse $stdDir.FullName "$Prefix\share\taut\std" -Force
+                  & "$Prefix\bin\taut.exe" --version
+                  if ($LASTEXITCODE -eq 0) {
+                    Remove-Item -Recurse -Force $Stage
+                    $Hit = "true"
+                    Write-Host "FAST-PATH HIT: installed prebuilt Taut nightly ($Triple, sha256 verified)"
+                  }
+                }
+              } else {
+                Write-Host "WARNING: Taut nightly SHA-256 mismatch; falling back to source build."
+              }
+            } else {
+              Write-Host "Taut nightly asset $Asset missing from SHA256SUMS.txt; falling back to source build."
+            }
+          } else {
+            Write-Host "Taut nightly sha ($($manifest.sha)) != main ($($TautSha.Substring(0,12))); falling back to source build."
+          }
+        } catch {
+          Write-Host "Taut nightly fast-path unavailable ($($_.Exception.Message)); falling back to source build."
+        }
+        "hit=$Hit" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+        exit 0
+
+    - name: Try rolling nightly prebuilt Kova tarball (Unix, on cache miss)
+      id: kova_nightly_unix
+      if: steps.kova_cache.outputs.cache-hit != 'true' && runner.os != 'Windows'
+      shell: bash
+      run: |
+        set -euo pipefail
+        HIT="false"
+        trap 'echo "hit=${HIT}" >> "$GITHUB_OUTPUT"' EXIT
+        KOVA_SHA="${{ steps.shas.outputs.kova_sha }}"
+        TRIPLE="${{ steps.shas.outputs.triple }}"
+        BASE_URL="https://github.com/taut-lang/kova/releases/download/nightly"
+        STAGE="${{ runner.temp }}/kova-nightly-stage"
+        PREFIX="${{ runner.temp }}/kova-prefix"
+        rm -rf "$STAGE"
+        mkdir -p "$STAGE"
+
+        if ! curl -fsSL --max-time 10 "${BASE_URL}/nightly-manifest.json" -o "$STAGE/manifest.json" 2>/dev/null; then
+          echo "Kova nightly manifest unavailable; falling back to source build."
+          exit 0
+        fi
+        MANIFEST_SHA=$(sed -n 's/.*"sha"[[:space:]]*:[[:space:]]*"\([0-9a-fA-F]\{7,40\}\)".*/\1/p' "$STAGE/manifest.json" | head -n 1 || true)
+        if [ "$MANIFEST_SHA" != "$KOVA_SHA" ]; then
+          echo "Kova nightly sha (${MANIFEST_SHA:-none}) != main (${KOVA_SHA:0:12}); falling back to source build."
+          exit 0
+        fi
+        if ! curl -fsSL --max-time 15 "${BASE_URL}/SHA256SUMS.txt" -o "$STAGE/SHA256SUMS.txt" 2>/dev/null; then
+          echo "Kova nightly SHA256SUMS.txt unavailable; falling back to source build."
+          exit 0
+        fi
+        CANDS=("kova-nightly-${TRIPLE}.tar.gz")
+        if [ "${{ runner.os }}" = "macOS" ]; then
+          CANDS+=("kova-nightly-universal-apple-darwin.tar.gz")
+        fi
+        ASSET=""
+        EXPECTED=""
+        for C in "${CANDS[@]}"; do
+          EX=$(awk -v f="$C" '{name=$2; sub(/^\*/, "", name); sub(/^\.\//, "", name); if (name == f) { print tolower($1); exit }}' "$STAGE/SHA256SUMS.txt")
+          if [ -n "$EX" ]; then
+            ASSET="$C"
+            EXPECTED="$EX"
+            break
+          fi
+        done
+        if [ -z "$ASSET" ]; then
+          echo "Kova nightly asset missing from SHA256SUMS.txt for ${TRIPLE}; falling back to source build."
+          exit 0
+        fi
+        if ! curl -fsSL --max-time 60 "${BASE_URL}/${ASSET}" -o "$STAGE/${ASSET}" 2>/dev/null; then
+          echo "Kova nightly download failed for ${ASSET}; falling back to source build."
+          exit 0
+        fi
+        if command -v sha256sum >/dev/null 2>&1; then
+          ACTUAL=$(sha256sum "$STAGE/${ASSET}" | awk '{print tolower($1)}')
+        else
+          ACTUAL=$(shasum -a 256 "$STAGE/${ASSET}" | awk '{print tolower($1)}')
+        fi
+        if [ "$ACTUAL" != "$EXPECTED" ]; then
+          echo "WARNING: Kova nightly SHA-256 mismatch (expected=${EXPECTED}, actual=${ACTUAL}); falling back to source build."
+          exit 0
+        fi
+        mkdir -p "$STAGE/extract"
+        tar -xzf "$STAGE/${ASSET}" -C "$STAGE/extract"
+        KOVA_BIN=$(find "$STAGE/extract" -maxdepth 4 -type f -name kova -path '*/bin/kova' | head -n 1 || true)
+        if [ -z "$KOVA_BIN" ]; then
+          echo "Kova nightly archive missing bin/kova; falling back to source build."
+          exit 0
+        fi
+        rm -rf "$PREFIX"
+        mkdir -p "$PREFIX/bin" "$PREFIX/lib"
+        cp "$KOVA_BIN" "$PREFIX/bin/kova"
+        chmod +x "$PREFIX/bin/kova"
+        if [ "${{ runner.os }}" = "macOS" ]; then
+          LIB_KOVA=$(find "$STAGE/extract" -maxdepth 4 -type f -name libkova.dylib | head -n 1 || true)
+          [ -n "$LIB_KOVA" ] && cp "$LIB_KOVA" "$PREFIX/lib/libkova.dylib"
+        else
+          LIB_KOVA=$(find "$STAGE/extract" -maxdepth 4 -type f -name libkova.so | head -n 1 || true)
+          [ -n "$LIB_KOVA" ] && cp "$LIB_KOVA" "$PREFIX/lib/libkova.so"
+        fi
+        "$PREFIX/bin/kova" --version
+        rm -rf "$STAGE"
+        HIT="true"
+        echo "FAST-PATH HIT: installed prebuilt Kova nightly (${ASSET}, sha256 verified)"
+
+    - name: Try rolling nightly prebuilt Kova archive (Windows, on cache miss)
+      id: kova_nightly_win
+      if: steps.kova_cache.outputs.cache-hit != 'true' && runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = "Continue"
+        $Hit = "false"
+        $KovaSha = "${{ steps.shas.outputs.kova_sha }}"
+        $Triple = "${{ steps.shas.outputs.triple }}"
+        $BaseUrl = "https://github.com/taut-lang/kova/releases/download/nightly"
+        $Stage = "${{ runner.temp }}\kova-nightly-stage"
+        $Prefix = "${{ runner.temp }}\kova-prefix"
+        if (Test-Path $Stage) { Remove-Item -Recurse -Force $Stage }
+        New-Item -ItemType Directory -Force -Path $Stage | Out-Null
+        try {
+          $manifest = Invoke-RestMethod -Uri "$BaseUrl/nightly-manifest.json" -TimeoutSec 10
+          if ($manifest -and $manifest.sha -eq $KovaSha) {
+            $Asset = "kova-nightly-$Triple.zip"
+            Invoke-WebRequest -Uri "$BaseUrl/SHA256SUMS.txt" -OutFile "$Stage\SHA256SUMS.txt" -TimeoutSec 15
+            $expected = ""
+            foreach ($line in (Get-Content "$Stage\SHA256SUMS.txt")) {
+              $parts = ($line.Trim() -split '\s+', 2)
+              if ($parts.Length -eq 2) {
+                $nm = $parts[1].TrimStart('*').TrimStart('.').TrimStart('/').TrimStart('\')
+                if ($nm -eq $Asset) { $expected = $parts[0].ToLowerInvariant(); break }
+              }
+            }
+            if (-not [string]::IsNullOrEmpty($expected)) {
+              Invoke-WebRequest -Uri "$BaseUrl/$Asset" -OutFile "$Stage\$Asset" -TimeoutSec 60
+              $actual = (Get-FileHash -Path "$Stage\$Asset" -Algorithm SHA256).Hash.ToLowerInvariant()
+              if ($actual -eq $expected) {
+                Expand-Archive -Path "$Stage\$Asset" -DestinationPath "$Stage\extract" -Force
+                $kovaBin = Get-ChildItem -Path "$Stage\extract" -Filter "kova.exe" -Recurse | Where-Object { $_.Directory.Name -eq "bin" } | Select-Object -First 1
+                if ($kovaBin) {
+                  if (Test-Path $Prefix) { Remove-Item -Recurse -Force $Prefix }
+                  New-Item -ItemType Directory -Force -Path "$Prefix\bin", "$Prefix\lib" | Out-Null
+                  Copy-Item $kovaBin.FullName "$Prefix\bin\kova.exe" -Force
+                  & "$Prefix\bin\kova.exe" --version
+                  if ($LASTEXITCODE -eq 0) {
+                    Remove-Item -Recurse -Force $Stage
+                    $Hit = "true"
+                    Write-Host "FAST-PATH HIT: installed prebuilt Kova nightly ($Asset, sha256 verified)"
+                  }
+                }
+              } else {
+                Write-Host "WARNING: Kova nightly SHA-256 mismatch; falling back to source build."
+              }
+            } else {
+              Write-Host "Kova nightly asset $Asset missing from SHA256SUMS.txt; falling back to source build."
+            }
+          } else {
+            Write-Host "Kova nightly sha ($($manifest.sha)) != main ($($KovaSha.Substring(0,12))); falling back to source build."
+          }
+        } catch {
+          Write-Host "Kova nightly fast-path unavailable ($($_.Exception.Message)); falling back to source build."
+        }
+        "hit=$Hit" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+        exit 0
+
+    - name: Install Rust stable (only when building Taut from source)
+      if: steps.taut_cache.outputs.cache-hit != 'true' && steps.taut_nightly_unix.outputs.hit != 'true' && steps.taut_nightly_win.outputs.hit != 'true'
       uses: dtolnay/rust-toolchain@stable
 
-    - name: Install Linux build dependencies (on cache miss, zero libcurl)
-      if: steps.tk_cache.outputs.cache-hit != 'true' && runner.os == 'Linux'
+    - name: Install Linux fallback build dependencies (z3, clang, lld)
+      if: runner.os == 'Linux' && ((steps.taut_cache.outputs.cache-hit != 'true' && steps.taut_nightly_unix.outputs.hit != 'true') || (steps.kova_cache.outputs.cache-hit != 'true' && steps.kova_nightly_unix.outputs.hit != 'true'))
       shell: bash
       run: |
         sudo apt-get update -qq
         sudo apt-get install -y -qq z3 clang lld
 
-    - name: Install macOS Z3 (on cache miss)
-      if: steps.tk_cache.outputs.cache-hit != 'true' && runner.os == 'macOS'
+    - name: Install macOS Z3 (for Kova source fallback)
+      if: runner.os == 'macOS' && steps.kova_cache.outputs.cache-hit != 'true' && steps.kova_nightly_unix.outputs.hit != 'true'
       env:
         HOMEBREW_NO_AUTO_UPDATE: "1"
         HOMEBREW_NO_INSTALL_CLEANUP: "1"
       shell: bash
-      run: brew install z3 || true
+      run: command -v z3 >/dev/null 2>&1 || brew install z3 || true
 
-    - name: Build Taut (zero -lcurl) + Kova + libkova (--opt O2, Unix, on cache miss)
-      if: steps.tk_cache.outputs.cache-hit != 'true' && runner.os != 'Windows'
-      shell: bash
-      run: |
-        set -euo pipefail
-        PREFIX="${{ runner.temp }}/taut-kova-prefix"
-        TAUT_SRC="${{ runner.temp }}/taut-src"
-        KOVA_SRC="${{ runner.temp }}/kova-src"
-        rm -rf "$TAUT_SRC" "$KOVA_SRC" "$PREFIX"
-        mkdir -p "$PREFIX/bin" "$PREFIX/lib" "$PREFIX/share/taut"
-
-        git clone --depth 1 https://github.com/taut-lang/taut.git "$TAUT_SRC"
-        (cd "$TAUT_SRC" && cargo build --release --bin taut --no-default-features --locked)
-        cp "$TAUT_SRC/target/release/taut" "$PREFIX/bin/taut"
-        chmod +x "$PREFIX/bin/taut"
-        cp -R "$TAUT_SRC/std" "$PREFIX/share/taut/std"
-        rm -rf "$TAUT_SRC"
-
-        export PATH="$PREFIX/bin:$PATH"
-        export TAUT_STD_DIR="$PREFIX/share/taut/std"
-
-        git clone --depth 1 https://github.com/taut-lang/kova.git "$KOVA_SRC"
-        (cd "$KOVA_SRC" && taut build main.taut --opt O2 -o "$PREFIX/bin/kova")
-        chmod +x "$PREFIX/bin/kova"
-        if [ "${{ runner.os }}" = "macOS" ]; then
-          (cd "$KOVA_SRC" && taut build libkova/libkova.taut --lib shared --opt O2 -o "$PREFIX/lib/libkova.dylib")
-        else
-          (cd "$KOVA_SRC" && taut build libkova/libkova.taut --lib shared --opt O2 -o "$PREFIX/lib/libkova.so")
-        fi
-        rm -rf "$KOVA_SRC"
-
-    - name: Export Windows LLVM & Z3 (before build)
+    - name: Export Windows LLVM & Z3
       if: runner.os == 'Windows'
       shell: pwsh
       run: |
@@ -96,33 +383,95 @@ runs:
           }
         }
 
-    - name: Build Taut + Kova from source (--opt O2, Windows, on cache miss)
-      if: steps.tk_cache.outputs.cache-hit != 'true' && runner.os == 'Windows'
+    - name: Build Taut from source (Unix fallback, zero -lcurl)
+      if: steps.taut_cache.outputs.cache-hit != 'true' && steps.taut_nightly_unix.outputs.hit != 'true' && runner.os != 'Windows'
+      shell: bash
+      run: |
+        set -euo pipefail
+        PREFIX="${{ runner.temp }}/taut-prefix"
+        TAUT_SRC="${{ runner.temp }}/taut-src"
+        rm -rf "$TAUT_SRC" "$PREFIX"
+        mkdir -p "$PREFIX/bin" "$PREFIX/share/taut"
+        git clone --depth 1 https://github.com/taut-lang/taut.git "$TAUT_SRC"
+        if [ "$(git -C "$TAUT_SRC" rev-parse HEAD)" != "${{ steps.shas.outputs.taut_sha }}" ]; then
+          git -C "$TAUT_SRC" fetch --depth 1 origin "${{ steps.shas.outputs.taut_sha }}"
+          git -C "$TAUT_SRC" checkout FETCH_HEAD
+        fi
+        (cd "$TAUT_SRC" && cargo build --release --bin taut --no-default-features --locked)
+        cp "$TAUT_SRC/target/release/taut" "$PREFIX/bin/taut"
+        chmod +x "$PREFIX/bin/taut"
+        cp -R "$TAUT_SRC/std" "$PREFIX/share/taut/std"
+        rm -rf "$TAUT_SRC"
+
+    - name: Build Taut from source (Windows fallback)
+      if: steps.taut_cache.outputs.cache-hit != 'true' && steps.taut_nightly_win.outputs.hit != 'true' && runner.os == 'Windows'
       shell: pwsh
       run: |
         $ErrorActionPreference = "Stop"
-        $Prefix = "${{ runner.temp }}\taut-kova-prefix"
+        $Prefix = "${{ runner.temp }}\taut-prefix"
         $TautSrc = "${{ runner.temp }}\taut-src"
-        $KovaSrc = "${{ runner.temp }}\kova-src"
         if (Test-Path $TautSrc) { Remove-Item -Recurse -Force $TautSrc }
-        if (Test-Path $KovaSrc) { Remove-Item -Recurse -Force $KovaSrc }
         if (Test-Path $Prefix) { Remove-Item -Recurse -Force $Prefix }
-        New-Item -ItemType Directory -Force -Path "$Prefix\bin", "$Prefix\lib", "$Prefix\share\taut" | Out-Null
-
+        New-Item -ItemType Directory -Force -Path "$Prefix\bin", "$Prefix\share\taut" | Out-Null
         git clone --depth 1 https://github.com/taut-lang/taut.git $TautSrc
+        if ((git -C $TautSrc rev-parse HEAD) -ne "${{ steps.shas.outputs.taut_sha }}") {
+          git -C $TautSrc fetch --depth 1 origin "${{ steps.shas.outputs.taut_sha }}"
+          git -C $TautSrc checkout FETCH_HEAD
+        }
         Push-Location $TautSrc
         cargo build --release --bin taut --no-default-features --locked
+        if ($LASTEXITCODE -ne 0) { throw "taut.exe cargo build failed" }
         Pop-Location
         Copy-Item "$TautSrc\target\release\taut.exe" "$Prefix\bin\taut.exe"
         Copy-Item -Recurse "$TautSrc\std" "$Prefix\share\taut\std"
         Remove-Item -Recurse -Force $TautSrc
 
-        $env:PATH = "$Prefix\bin;$env:PATH"
-        $env:TAUT_STD_DIR = "$Prefix\share\taut\std"
+    - name: Build Kova + libkova from source (Unix fallback, --opt O2)
+      if: steps.kova_cache.outputs.cache-hit != 'true' && steps.kova_nightly_unix.outputs.hit != 'true' && runner.os != 'Windows'
+      shell: bash
+      run: |
+        set -euo pipefail
+        TAUT_PREFIX="${{ runner.temp }}/taut-prefix"
+        KOVA_PREFIX="${{ runner.temp }}/kova-prefix"
+        KOVA_SRC="${{ runner.temp }}/kova-src"
+        rm -rf "$KOVA_SRC" "$KOVA_PREFIX"
+        mkdir -p "$KOVA_PREFIX/bin" "$KOVA_PREFIX/lib"
+        export PATH="$TAUT_PREFIX/bin:$PATH"
+        export TAUT_STD_DIR="$TAUT_PREFIX/share/taut/std"
+        git clone --depth 1 https://github.com/taut-lang/kova.git "$KOVA_SRC"
+        if [ "$(git -C "$KOVA_SRC" rev-parse HEAD)" != "${{ steps.shas.outputs.kova_sha }}" ]; then
+          git -C "$KOVA_SRC" fetch --depth 1 origin "${{ steps.shas.outputs.kova_sha }}"
+          git -C "$KOVA_SRC" checkout FETCH_HEAD
+        fi
+        (cd "$KOVA_SRC" && taut build main.taut --opt O2 -o "$KOVA_PREFIX/bin/kova")
+        chmod +x "$KOVA_PREFIX/bin/kova"
+        if [ "${{ runner.os }}" = "macOS" ]; then
+          (cd "$KOVA_SRC" && taut build libkova/libkova.taut --lib shared --opt O2 -o "$KOVA_PREFIX/lib/libkova.dylib")
+        else
+          (cd "$KOVA_SRC" && taut build libkova/libkova.taut --lib shared --opt O2 -o "$KOVA_PREFIX/lib/libkova.so")
+        fi
+        rm -rf "$KOVA_SRC"
 
+    - name: Build Kova from source (Windows fallback, --opt O2)
+      if: steps.kova_cache.outputs.cache-hit != 'true' && steps.kova_nightly_win.outputs.hit != 'true' && runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = "Stop"
+        $TautPrefix = "${{ runner.temp }}\taut-prefix"
+        $KovaPrefix = "${{ runner.temp }}\kova-prefix"
+        $KovaSrc = "${{ runner.temp }}\kova-src"
+        if (Test-Path $KovaSrc) { Remove-Item -Recurse -Force $KovaSrc }
+        if (Test-Path $KovaPrefix) { Remove-Item -Recurse -Force $KovaPrefix }
+        New-Item -ItemType Directory -Force -Path "$KovaPrefix\bin", "$KovaPrefix\lib" | Out-Null
+        $env:PATH = "$TautPrefix\bin;$env:PATH"
+        $env:TAUT_STD_DIR = "$TautPrefix\share\taut\std"
         git clone --depth 1 https://github.com/taut-lang/kova.git $KovaSrc
+        if ((git -C $KovaSrc rev-parse HEAD) -ne "${{ steps.shas.outputs.kova_sha }}") {
+          git -C $KovaSrc fetch --depth 1 origin "${{ steps.shas.outputs.kova_sha }}"
+          git -C $KovaSrc checkout FETCH_HEAD
+        }
         Push-Location $KovaSrc
-        & "$Prefix\bin\taut.exe" build main.taut --target windows-x86_64 --opt O2 -o "$Prefix\bin\kova.exe"
+        & "$TautPrefix\bin\taut.exe" build main.taut --target windows-x86_64 --opt O2 -o "$KovaPrefix\bin\kova.exe"
         if ($LASTEXITCODE -ne 0) { throw "kova.exe build failed" }
         Pop-Location
         Remove-Item -Recurse -Force $KovaSrc
@@ -131,26 +480,39 @@ runs:
       if: runner.os != 'Windows'
       shell: bash
       run: |
-        PREFIX="${{ runner.temp }}/taut-kova-prefix"
-        echo "${PREFIX}/bin" >> "$GITHUB_PATH"
-        echo "TAUT_STD_DIR=${PREFIX}/share/taut/std" >> "$GITHUB_ENV"
-        echo "ANVIL_KOVA_BIN=${PREFIX}/bin/kova" >> "$GITHUB_ENV"
-        if [ "${{ runner.os }}" = "macOS" ] && [ -f "${PREFIX}/lib/libkova.dylib" ]; then
-          echo "ANVIL_LIBKOVA=${PREFIX}/lib/libkova.dylib" >> "$GITHUB_ENV"
-        elif [ -f "${PREFIX}/lib/libkova.so" ]; then
-          echo "ANVIL_LIBKOVA=${PREFIX}/lib/libkova.so" >> "$GITHUB_ENV"
+        TAUT_PREFIX="${{ runner.temp }}/taut-prefix"
+        KOVA_PREFIX="${{ runner.temp }}/kova-prefix"
+        echo "${TAUT_PREFIX}/bin" >> "$GITHUB_PATH"
+        echo "${KOVA_PREFIX}/bin" >> "$GITHUB_PATH"
+        echo "TAUT_STD_DIR=${TAUT_PREFIX}/share/taut/std" >> "$GITHUB_ENV"
+        echo "ANVIL_KOVA_BIN=${KOVA_PREFIX}/bin/kova" >> "$GITHUB_ENV"
+        if [ "${{ runner.os }}" = "macOS" ] && [ -f "${KOVA_PREFIX}/lib/libkova.dylib" ]; then
+          echo "ANVIL_LIBKOVA=${KOVA_PREFIX}/lib/libkova.dylib" >> "$GITHUB_ENV"
+        elif [ -f "${KOVA_PREFIX}/lib/libkova.so" ]; then
+          echo "ANVIL_LIBKOVA=${KOVA_PREFIX}/lib/libkova.so" >> "$GITHUB_ENV"
         fi
-        "${PREFIX}/bin/taut" --version
-        "${PREFIX}/bin/kova" --version
+        if [ -z "${TAUT_CACHE_DIR:-}" ]; then
+          mkdir -p "${{ runner.temp }}/taut-cache"
+          echo "TAUT_CACHE_DIR=${{ runner.temp }}/taut-cache" >> "$GITHUB_ENV"
+        fi
+        "${TAUT_PREFIX}/bin/taut" --version
+        "${KOVA_PREFIX}/bin/kova" --version
 
     - name: Export Taut & Kova PATH/ENV (Windows)
       if: runner.os == 'Windows'
       shell: pwsh
       run: |
         $ErrorActionPreference = "Stop"
-        $Prefix = "${{ runner.temp }}\taut-kova-prefix"
-        "$Prefix\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-        "TAUT_STD_DIR=$Prefix\share\taut\std" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-        "ANVIL_KOVA_BIN=$Prefix\bin\kova.exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-        & "$Prefix\bin\taut.exe" --version
-        & "$Prefix\bin\kova.exe" --version
+        $TautPrefix = "${{ runner.temp }}\taut-prefix"
+        $KovaPrefix = "${{ runner.temp }}\kova-prefix"
+        "$TautPrefix\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+        "$KovaPrefix\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+        "TAUT_STD_DIR=$TautPrefix\share\taut\std" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+        "ANVIL_KOVA_BIN=$KovaPrefix\bin\kova.exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+        if ([string]::IsNullOrEmpty($env:TAUT_CACHE_DIR)) {
+          $CacheDir = "${{ runner.temp }}\taut-cache"
+          New-Item -ItemType Directory -Force -Path $CacheDir | Out-Null
+          "TAUT_CACHE_DIR=$CacheDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+        }
+        & "$TautPrefix\bin\taut.exe" --version
+        & "$KovaPrefix\bin\kova.exe" --version

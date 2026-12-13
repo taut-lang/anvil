@@ -6,6 +6,10 @@ on:
   pull_request:
     branches: [main]
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 jobs:
   macos-arm64:
     name: macOS ARM64 (Fmt, Verify, 64 Pins, Unit Tests, 182 E2E, 128 g++.dg, 220 c-testsuite, 128 c-torture, CFuzz)
@@ -14,14 +18,23 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Setup Taut & Kova Toolchain (cached)
+      - name: Setup Taut & Kova Toolchain (decoupled cache + nightly fast-path)
+        id: toolchain
         uses: ./.github/actions/setup-taut-kova
 
-      - name: Install Z3 (macOS)
+      - name: Cache Taut incremental verification & object cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/taut-cache
+          key: taut-cache-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.taut_sha_short }}-${{ steps.toolchain.outputs.kova_sha_short }}-${{ github.sha }}
+          restore-keys: |
+            taut-cache-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.taut_sha_short }}-${{ steps.toolchain.outputs.kova_sha_short }}-
+
+      - name: Ensure Z3 (macOS)
         env:
           HOMEBREW_NO_AUTO_UPDATE: "1"
           HOMEBREW_NO_INSTALL_CLEANUP: "1"
-        run: brew install z3 || true
+        run: command -v z3 >/dev/null 2>&1 || brew install z3 || true
 
       - name: Policy Gate (Zero .c/.cpp/.py Outside tests/ & Every .taut <= 1500 LOC)
         run: |
@@ -46,29 +59,36 @@ jobs:
 
       - name: Tier-1 Formal Verification (L0Fast + L1-Z3 + --strict-overflow + 5-Target Check)
         run: |
+          set -euo pipefail
+          # Critical kernel packages checked under --strict-overflow
           taut check spec --strict-overflow
           taut check layout --strict-overflow
           taut check options --strict-overflow
-          taut check preproc
-          taut check abi
-          taut check front
-          taut check sema
-          taut check ir
-          taut check verify_c
-          taut check backend/kova
+          # Entrypoint checks transitively verify all compiler packages (preproc, abi, front, sema, ir, verify_c, backend/kova, cmd/anvil)
           taut check cmd/anvil
+          echo "CROSS-TARGET CHECK PASS: macos-arm64"
+          # Check non-built tools explicitly (check_pins & test runners are verified fail-closed by `taut build`)
           taut check tools/verify_lean4/main.taut
-          taut check tools/run_e2e/main.taut
-          taut check tools/run_gxx_dg/main.taut
-          taut check tools/run_c_testsuite/main.taut
-          taut check tools/run_c_torture/main.taut
-          taut check tools/run_cfuzz/main.taut
           taut check tools/bench/main.taut
-          taut check tools/check_pins/main.taut
-          for tgt in macos-arm64 linux-x86_64 linux-arm64 windows-x86_64 windows-arm64; do
-            taut check --target "$tgt" cmd/anvil/main.taut >/dev/null
-            echo "CROSS-TARGET CHECK PASS: $tgt"
+          # Parallel cross-target checks for remaining 4 targets
+          mkdir -p build/logs
+          pids=()
+          tgts=(linux-x86_64 linux-arm64 windows-x86_64 windows-arm64)
+          for tgt in "${tgts[@]}"; do
+            (taut check --target "$tgt" cmd/anvil/main.taut >"build/logs/xcheck_${tgt}.log" 2>&1) &
+            pids+=($!)
           done
+          rc=0
+          for i in "${!tgts[@]}"; do
+            if wait "${pids[$i]}"; then
+              echo "CROSS-TARGET CHECK PASS: ${tgts[$i]}"
+            else
+              echo "CROSS-TARGET CHECK FAIL: ${tgts[$i]}"
+              cat "build/logs/xcheck_${tgts[$i]}.log"
+              rc=1
+            fi
+          done
+          exit "$rc"
 
       - name: Tier-2 Compiler Protocol Model Checking (6 Protocols / 12 Models, @verify.model_check)
         run: taut modelcheck proofs/protocols.taut
@@ -98,15 +118,41 @@ jobs:
           taut build tools/run_c_torture/main.taut --backend kova --opt O2 -o build/run_c_torture
           taut build tools/run_cfuzz/main.taut --backend kova --opt O2 -o build/run_cfuzz
 
-      - name: Run 182 Native E2E + 128 g++.dg + c-testsuite (220/220) + c-torture (128/128) + 60-Seed CFuzz + 4-Arch Cross-Compile
+      - name: Run 182 E2E + 128 g++.dg + 220 c-testsuite + 128 c-torture + 60 CFuzz (Parallel) + 4-Arch Cross-Compile
         run: |
-          ./build/run_e2e
-          ./build/run_gxx_dg --anvilxx ./anvil++
-          ./build/run_c_testsuite --min-pass 220
-          ./build/run_c_torture
-          ./build/run_cfuzz
-          for tgt in darwin-arm64 linux-x86_64 linux-arm64 windows-x86_64; do
-            ext="o"; [ "$tgt" = "windows-x86_64" ] && ext="obj"
+          set -euo pipefail
+          mkdir -p build/logs build/e2e_out
+          # All 5 runners write to 100% disjoint build/*_out/ directories -> safe full parallelism!
+          ./build/run_e2e >build/logs/e2e.log 2>&1 &
+          p_e2e=$!
+          ./build/run_gxx_dg --anvilxx ./anvil++ >build/logs/gxx_dg.log 2>&1 &
+          p_dg=$!
+          ./build/run_c_testsuite --min-pass 220 >build/logs/c_testsuite.log 2>&1 &
+          p_cts=$!
+          ./build/run_c_torture >build/logs/c_torture.log 2>&1 &
+          p_ctort=$!
+          ./build/run_cfuzz >build/logs/cfuzz.log 2>&1 &
+          p_cfuzz=$!
+
+          rc=0
+          for pair in "e2e:$p_e2e" "gxx_dg:$p_dg" "c_testsuite:$p_cts" "c_torture:$p_ctort" "cfuzz:$p_cfuzz"; do
+            name="${pair%%:*}"
+            pid="${pair##*:}"
+            if ! wait "$pid"; then
+              echo "=== FAIL: ${name} ==="
+              rc=1
+            else
+              echo "=== PASS: ${name} ==="
+            fi
+            cat "build/logs/${name}.log"
+          done
+          if [ "$rc" -ne 0 ]; then exit "$rc"; fi
+
+          # 4-Arch cross-compile (all 4 target arches in parallel)
+          xcompile_arch() {
+            local tgt="$1"
+            local ext="o"
+            [ "$tgt" = "windows-x86_64" ] && ext="obj"
             ./anvil -c -O2 --target "$tgt" tests/c_conformance/07_cabi_structs.c -o "build/e2e_out/xcompile_cabi_${tgt}.${ext}"
             ./anvil -c -O2 -std=c11 --target "$tgt" tests/c_conformance/37_c11_atomics_widths.c -o "build/e2e_out/xcompile_atom_${tgt}.${ext}"
             ./anvil -c -O2 -std=c23 --target "$tgt" tests/c_conformance/58_int128_bitint_libanvil_rt.c -o "build/e2e_out/xcompile_i128_${tgt}.${ext}"
@@ -129,7 +175,24 @@ jobs:
             ./anvil++ -c -O2 -std=c++23 --target "$tgt" tests/cxx_realworld/rw07_cxx23_mdspan_expected_assume.cpp -o "build/e2e_out/xcompile_rw07_${tgt}.${ext}"
             ./anvil++ -c -O2 -std=c++20 --target "$tgt" tests/external/gxx_dg/dg76_m7_cxxabi_demangle.cpp -o "build/e2e_out/xcompile_cxxabi_${tgt}.${ext}"
             ls -lh "build/e2e_out/xcompile_lz4_${tgt}.${ext}" "build/e2e_out/xcompile_rw07_${tgt}.${ext}"
+          }
+          xpids=()
+          xtgts=(darwin-arm64 linux-x86_64 linux-arm64 windows-x86_64)
+          for tgt in "${xtgts[@]}"; do
+            (xcompile_arch "$tgt" >"build/logs/xcompile_${tgt}.log" 2>&1) &
+            xpids+=($!)
           done
+          for i in "${!xtgts[@]}"; do
+            if ! wait "${xpids[$i]}"; then
+              echo "=== FAIL XCOMPILE: ${xtgts[$i]} ==="
+              cat "build/logs/xcompile_${xtgts[$i]}.log"
+              rc=1
+            else
+              echo "=== PASS XCOMPILE: ${xtgts[$i]} ==="
+              cat "build/logs/xcompile_${xtgts[$i]}.log"
+            fi
+          done
+          exit "$rc"
 
   linux-x86_64:
     name: Linux x86_64 (182 E2E + 128 g++.dg + 220 c-testsuite + 128 c-torture + CFuzz + 202 Lean 4 Proofs + 64 Pins)
@@ -138,23 +201,43 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Setup Taut & Kova Toolchain (cached)
+      - name: Setup Taut & Kova Toolchain (decoupled cache + nightly fast-path)
+        id: toolchain
         uses: ./.github/actions/setup-taut-kova
 
-      - name: Install Z3, g++ & Lean 4 (`elan`)
+      - name: Cache Taut incremental verification & object cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/taut-cache
+          key: taut-cache-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.taut_sha_short }}-${{ steps.toolchain.outputs.kova_sha_short }}-${{ github.sha }}
+          restore-keys: |
+            taut-cache-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.taut_sha_short }}-${{ steps.toolchain.outputs.kova_sha_short }}-
+
+      - name: Cache Lean 4 (`~/.elan`)
+        id: elan_cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.elan
+          key: elan-stable-v1-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Install Z3, clang, lld, g++ & Lean 4 (`elan`)
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq z3 clang lld g++ curl
-          curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain stable
+          if ! command -v z3 >/dev/null 2>&1 || ! command -v clang >/dev/null 2>&1 || ! command -v ld.lld >/dev/null 2>&1 || ! command -v g++ >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq z3 clang lld g++ curl
+          fi
+          if [ ! -x "$HOME/.elan/bin/lean" ]; then
+            curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain stable
+          fi
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
           "$HOME/.elan/bin/lean" --version
 
       - name: Tier-1 + Tier-2 Verification, Source Pins & Unit Tests
         run: |
+          set -euo pipefail
           taut check spec --strict-overflow
           taut check layout --strict-overflow
           taut check options --strict-overflow
-          taut check verify_c
           taut check cmd/anvil
           taut modelcheck proofs/protocols.taut
           taut test tests/unit_test.taut --backend kova
@@ -166,9 +249,10 @@ jobs:
       - name: Tier-3 Direct-Production Lean 4 Formal Proof Audit (Pure-Taut, 202 Proofs, 0 sorry)
         run: taut run tools/verify_lean4/main.taut --backend kova
 
-      - name: Build `anvil` + `anvil++` & Run 182 ELF64 E2E + 128 g++.dg + 220 c-testsuite + 128 c-torture + 60-Seed CFuzz
+      - name: Build `anvil` + `anvil++` & Run 182 ELF64 E2E + 128 g++.dg + 220 c-testsuite + 128 c-torture + 60 CFuzz (Parallel)
         run: |
-          mkdir -p build
+          set -euo pipefail
+          mkdir -p build build/logs
           taut build cmd/anvil/main.taut --backend kova --opt O2 -o anvil
           ln -sf anvil anvil++
           ./anvil --version
@@ -177,11 +261,31 @@ jobs:
           taut build tools/run_c_testsuite/main.taut --backend kova --opt O2 -o build/run_c_testsuite
           taut build tools/run_c_torture/main.taut --backend kova --opt O2 -o build/run_c_torture
           taut build tools/run_cfuzz/main.taut --backend kova --opt O2 -o build/run_cfuzz
-          timeout 300 ./build/run_e2e
-          timeout 300 ./build/run_gxx_dg --anvilxx ./anvil++
-          timeout 300 ./build/run_c_testsuite --min-pass 220
-          timeout 300 ./build/run_c_torture
-          timeout 240 ./build/run_cfuzz
+
+          timeout 300 ./build/run_e2e >build/logs/e2e.log 2>&1 &
+          p_e2e=$!
+          timeout 300 ./build/run_gxx_dg --anvilxx ./anvil++ >build/logs/gxx_dg.log 2>&1 &
+          p_dg=$!
+          timeout 300 ./build/run_c_testsuite --min-pass 220 >build/logs/c_testsuite.log 2>&1 &
+          p_cts=$!
+          timeout 300 ./build/run_c_torture >build/logs/c_torture.log 2>&1 &
+          p_ctort=$!
+          timeout 240 ./build/run_cfuzz >build/logs/cfuzz.log 2>&1 &
+          p_cfuzz=$!
+
+          rc=0
+          for pair in "e2e:$p_e2e" "gxx_dg:$p_dg" "c_testsuite:$p_cts" "c_torture:$p_ctort" "cfuzz:$p_cfuzz"; do
+            name="${pair%%:*}"
+            pid="${pair##*:}"
+            if ! wait "$pid"; then
+              echo "=== FAIL: ${name} ==="
+              rc=1
+            else
+              echo "=== PASS: ${name} ==="
+            fi
+            cat "build/logs/${name}.log"
+          done
+          exit "$rc"
 
   linux-arm64:
     name: Linux AArch64 (182 ELF64 ARM64 E2E + 128 g++.dg + 220 c-testsuite + 128 c-torture + CFuzz + 64 Pins)
@@ -190,24 +294,35 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Setup Taut & Kova Toolchain (cached)
+      - name: Setup Taut & Kova Toolchain (decoupled cache + nightly fast-path)
+        id: toolchain
         uses: ./.github/actions/setup-taut-kova
 
-      - name: Install Z3 & g++
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq z3 clang lld g++
+      - name: Cache Taut incremental verification & object cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/taut-cache
+          key: taut-cache-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.taut_sha_short }}-${{ steps.toolchain.outputs.kova_sha_short }}-${{ github.sha }}
+          restore-keys: |
+            taut-cache-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.taut_sha_short }}-${{ steps.toolchain.outputs.kova_sha_short }}-
 
-      - name: Verify, Pins, Unit Tests, 182 E2E + 128 g++.dg + 220 c-testsuite + 128 c-torture + 60-Seed CFuzz
+      - name: Install Z3, clang, lld & g++
         run: |
+          if ! command -v z3 >/dev/null 2>&1 || ! command -v clang >/dev/null 2>&1 || ! command -v ld.lld >/dev/null 2>&1 || ! command -v g++ >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq z3 clang lld g++
+          fi
+
+      - name: Verify, Pins, Unit Tests, 182 E2E + 128 g++.dg + 220 c-testsuite + 128 c-torture + 60 CFuzz (Parallel)
+        run: |
+          set -euo pipefail
           taut check spec --strict-overflow
           taut check layout --strict-overflow
           taut check options --strict-overflow
-          taut check verify_c
           taut check cmd/anvil
           taut modelcheck proofs/protocols.taut
           taut test tests/unit_test.taut --backend kova
-          mkdir -p build
+          mkdir -p build build/logs
           taut build tools/check_pins/main.taut --backend kova --opt O2 -o build/check_pins
           ./build/check_pins
           ./build/check_pins --self-test
@@ -219,11 +334,31 @@ jobs:
           taut build tools/run_c_testsuite/main.taut --backend kova --opt O2 -o build/run_c_testsuite
           taut build tools/run_c_torture/main.taut --backend kova --opt O2 -o build/run_c_torture
           taut build tools/run_cfuzz/main.taut --backend kova --opt O2 -o build/run_cfuzz
-          timeout 360 ./build/run_e2e
-          timeout 360 ./build/run_gxx_dg --anvilxx ./anvil++
-          timeout 360 ./build/run_c_testsuite --min-pass 220
-          timeout 360 ./build/run_c_torture
-          timeout 300 ./build/run_cfuzz
+
+          timeout 360 ./build/run_e2e >build/logs/e2e.log 2>&1 &
+          p_e2e=$!
+          timeout 360 ./build/run_gxx_dg --anvilxx ./anvil++ >build/logs/gxx_dg.log 2>&1 &
+          p_dg=$!
+          timeout 360 ./build/run_c_testsuite --min-pass 220 >build/logs/c_testsuite.log 2>&1 &
+          p_cts=$!
+          timeout 360 ./build/run_c_torture >build/logs/c_torture.log 2>&1 &
+          p_ctort=$!
+          timeout 300 ./build/run_cfuzz >build/logs/cfuzz.log 2>&1 &
+          p_cfuzz=$!
+
+          rc=0
+          for pair in "e2e:$p_e2e" "gxx_dg:$p_dg" "c_testsuite:$p_cts" "c_torture:$p_ctort" "cfuzz:$p_cfuzz"; do
+            name="${pair%%:*}"
+            pid="${pair##*:}"
+            if ! wait "$pid"; then
+              echo "=== FAIL: ${name} ==="
+              rc=1
+            else
+              echo "=== PASS: ${name} ==="
+            fi
+            cat "build/logs/${name}.log"
+          done
+          exit "$rc"
 
   windows-x86_64:
     name: Windows x86_64 (PE-COFF + 182 E2E + 128 g++.dg + c-testsuite + 128 c-torture + CFuzz + 64 Pins)
@@ -232,10 +367,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Setup Taut & Kova Toolchain (cached)
+      - name: Setup Taut & Kova Toolchain (decoupled cache + nightly fast-path)
+        id: toolchain
         uses: ./.github/actions/setup-taut-kova
 
-      - name: Verify, Pins, Build `anvil.exe` & Run Native Windows x86_64 Suites
+      - name: Cache Taut incremental verification & object cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/taut-cache
+          key: taut-cache-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.taut_sha_short }}-${{ steps.toolchain.outputs.kova_sha_short }}-${{ github.sha }}
+          restore-keys: |
+            taut-cache-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.taut_sha_short }}-${{ steps.toolchain.outputs.kova_sha_short }}-
+
+      - name: Verify, Pins, Build `anvil.exe` & Run Native Windows x86_64 Suites (Parallel)
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -245,11 +389,10 @@ jobs:
           taut check spec --strict-overflow; Check-Exit "check spec"
           taut check layout --strict-overflow; Check-Exit "check layout"
           taut check options --strict-overflow; Check-Exit "check options"
-          taut check verify_c; Check-Exit "check verify_c"
           taut check cmd/anvil/main.taut; Check-Exit "check cmd/anvil"
           taut modelcheck proofs/protocols.taut; Check-Exit "modelcheck protocols"
           taut test tests/unit_test.taut --backend kova; Check-Exit "unit tests"
-          New-Item -ItemType Directory -Force -Path build | Out-Null
+          New-Item -ItemType Directory -Force -Path build, build\logs | Out-Null
           taut build tools/check_pins/main.taut --target windows-x86_64 --backend kova --opt O2 -o build/check_pins.exe; Check-Exit "build check_pins.exe"
           ./build/check_pins.exe; Check-Exit "check_pins"
           ./build/check_pins.exe --self-test; Check-Exit "check_pins self-test"
@@ -258,14 +401,43 @@ jobs:
           ./anvil.exe --version; Check-Exit "anvil version"
           ./anvil++.exe --version; Check-Exit "anvil++ version"
           taut build tools/run_e2e/main.taut --target windows-x86_64 --backend kova --opt O2 -o build/run_e2e.exe; Check-Exit "build run_e2e.exe"
-          ./build/run_e2e.exe; Check-Exit "run_e2e"
           taut build tools/run_gxx_dg/main.taut --target windows-x86_64 --backend kova --opt O2 -o build/run_gxx_dg.exe; Check-Exit "build run_gxx_dg.exe"
-          ./build/run_gxx_dg.exe --anvilxx ./anvil++.exe; Check-Exit "run_gxx_dg"
           taut build tools/run_c_testsuite/main.taut --target windows-x86_64 --backend kova --opt O2 -o build/run_c_testsuite.exe; Check-Exit "build run_c_testsuite.exe"
-          ./build/run_c_testsuite.exe --min-pass 205; Check-Exit "run_c_testsuite"
           taut build tools/run_c_torture/main.taut --target windows-x86_64 --backend kova --opt O2 -o build/run_c_torture.exe; Check-Exit "build run_c_torture.exe"
-          ./build/run_c_torture.exe; Check-Exit "run_c_torture"
           taut build tools/run_cfuzz/main.taut --target windows-x86_64 --backend kova --opt O2 -o build/run_cfuzz.exe; Check-Exit "build run_cfuzz.exe"
-          ./build/run_cfuzz.exe; Check-Exit "run_cfuzz"
+
+          # Launch all 5 disjoint suites concurrently via native processes
+          $suites = @(
+            @{ name = "e2e";         exe = ".\build\run_e2e.exe";         args = @() },
+            @{ name = "gxx_dg";      exe = ".\build\run_gxx_dg.exe";      args = @("--anvilxx", ".\anvil++.exe") },
+            @{ name = "c_testsuite"; exe = ".\build\run_c_testsuite.exe"; args = @("--min-pass", "205") },
+            @{ name = "c_torture";   exe = ".\build\run_c_torture.exe";   args = @() },
+            @{ name = "cfuzz";       exe = ".\build\run_cfuzz.exe";       args = @() }
+          )
+          $procs = @()
+          foreach ($s in $suites) {
+            $outLog = "build\logs\$($s.name).out.log"
+            $errLog = "build\logs\$($s.name).err.log"
+            if ($s.args.Length -gt 0) {
+              $p = Start-Process -FilePath $s.exe -ArgumentList $s.args -NoNewWindow -PassThru -RedirectStandardOutput $outLog -RedirectStandardError $errLog
+            } else {
+              $p = Start-Process -FilePath $s.exe -NoNewWindow -PassThru -RedirectStandardOutput $outLog -RedirectStandardError $errLog
+            }
+            $procs += @{ name = $s.name; proc = $p; out = $outLog; err = $errLog }
+          }
+          $failed = $false
+          foreach ($item in $procs) {
+            $item.proc.WaitForExit()
+            $code = $item.proc.ExitCode
+            if ($code -ne 0) {
+              Write-Host "=== FAIL: $($item.name) (exit=$code) ==="
+              $failed = $true
+            } else {
+              Write-Host "=== PASS: $($item.name) ==="
+            }
+            if (Test-Path $item.out) { Get-Content $item.out }
+            if (Test-Path $item.err) { Get-Content $item.err }
+          }
+          if ($failed) { throw "One or more Windows x86_64 test suites failed" }
           Write-Host "ALL WINDOWS X86_64 PE-COFF SUITES PASSED"
           exit 0
