@@ -787,6 +787,80 @@ theorem cxx_std_m4_cxx20_lattice_monotone (s1 s2 : CxxStd)
     (cxxHasConsteval s1 = true → cxxHasConsteval s2 = true) := by
   cases s1 <;> cases s2 <;> simp [cxxStdYear, cxxHasCtad, cxxHasInlineVars, cxxHasSpaceship, cxxHasConsteval] at hle ⊢
 
+-- ============================================================================
+-- 12. M5 C++20 Coroutines, `_BitInt(1..128)` & `.pcm` Module BMI Soundness
+-- ============================================================================
+
+def coroFrameHeaderBytes (ptrSize : Nat) : Nat :=
+  if ptrSize == 8 then 24 else 12
+
+theorem coro_frame_header_aligned (ps : Nat) (hps : ps = 4 ∨ ps = 8) :
+    coroFrameHeaderBytes ps = 3 * ps ∧ coroFrameHeaderBytes ps % ps = 0 := by
+  rcases hps with rfl | rfl <;> decide
+
+def coroNextState (cur : Int) (isFinal : Bool) : Int :=
+  if cur = -1 ∨ isFinal = true then -1 else cur + 1
+
+theorem coro_state_done_absorbing (f : Bool) :
+    coroNextState (-1) f = -1 := by
+  cases f <;> simp [coroNextState]
+
+theorem coro_state_progress_monotone (s : Int) (hs : 0 ≤ s) :
+    coroNextState s false = s + 1 ∧ coroNextState s true = -1 := by
+  have hne : s ≠ -1 := by omega
+  simp [coroNextState, hne]
+
+def bitintStorageBytes (bw : Nat) : Nat :=
+  if bw ≤ 8 then 1
+  else if bw ≤ 16 then 2
+  else if bw ≤ 32 then 4
+  else if bw ≤ 64 then 8
+  else 16
+
+theorem bitint_storage_pow2_and_fits (bw : Nat) (hlo : 1 ≤ bw) (hhi : bw ≤ 128) :
+    bitintStorageBytes bw * 8 ≥ bw ∧
+    (bitintStorageBytes bw = 1 ∨ bitintStorageBytes bw = 2 ∨
+     bitintStorageBytes bw = 4 ∨ bitintStorageBytes bw = 8 ∨
+     bitintStorageBytes bw = 16) := by
+  unfold bitintStorageBytes
+  by_cases h1 : bw ≤ 8
+  · simp [h1]
+  · by_cases h2 : bw ≤ 16
+    · simp [h1, h2]
+    · by_cases h3 : bw ≤ 32
+      · simp [h1, h2, h3]
+      · by_cases h4 : bw ≤ 64
+        · simp [h1, h2, h3, h4]
+        · simp [h1, h2, h3, h4]; omega
+
+theorem bitint_storage_monotone (a b : Nat) (ha : 1 ≤ a) (hab : a ≤ b) (hb : b ≤ 128) :
+    bitintStorageBytes a ≤ bitintStorageBytes b := by
+  unfold bitintStorageBytes
+  repeat (first | split | omega)
+
+def pcmHeaderTag (ver yr : Nat) : Nat :=
+  ver + (yr - 1989) * 256
+
+theorem pcm_header_tag_roundtrip (ver yr : Nat) (hv : ver ≤ 255) (hlo : 1989 ≤ yr) (hhi : yr ≤ 2026) :
+    pcmHeaderTag ver yr % 256 = ver ∧
+    (pcmHeaderTag ver yr / 256) % 64 + 1989 = yr := by
+  unfold pcmHeaderTag
+  omega
+
+def cxxHasCoroutines (s : CxxStd) : Bool := cxxStdYear s ≥ 2020
+def cxxHasModules (s : CxxStd) : Bool := cxxStdYear s ≥ 2020
+def cxxHasChar8t (s : CxxStd) : Bool := cxxStdYear s ≥ 2020
+def cxxHasClassNttp (s : CxxStd) : Bool := cxxStdYear s ≥ 2020
+
+theorem cxx_std_m5_coro_modules_lattice (s1 s2 : CxxStd)
+    (hle : cxxStdYear s1 ≤ cxxStdYear s2) :
+    (cxxHasCoroutines s1 = true → cxxHasCoroutines s2 = true) ∧
+    (cxxHasModules s1 = true → cxxHasModules s2 = true) ∧
+    (cxxHasChar8t s1 = true → cxxHasChar8t s2 = true) ∧
+    (cxxHasClassNttp s1 = true → cxxHasClassNttp s2 = true) := by
+  cases s1 <;> cases s2 <;>
+    simp [cxxStdYear, cxxHasCoroutines, cxxHasModules, cxxHasChar8t, cxxHasClassNttp] at hle ⊢
+
 -- Print axioms for machine-auditable zero-`sorry` / zero-custom-axiom verification!
 #print axioms std_c_monotonic_line_comments
 #print axioms std_c_monotonic_mixed_decls
@@ -842,5 +916,12 @@ theorem cxx_std_m4_cxx20_lattice_monotone (s1 s2 : CxxStd)
 #print axioms concept_subsumption_preorder
 #print axioms concept_subsumption_conjunction_refines
 #print axioms cxx_std_m4_cxx20_lattice_monotone
+#print axioms coro_frame_header_aligned
+#print axioms coro_state_done_absorbing
+#print axioms coro_state_progress_monotone
+#print axioms bitint_storage_pow2_and_fits
+#print axioms bitint_storage_monotone
+#print axioms pcm_header_tag_roundtrip
+#print axioms cxx_std_m5_coro_modules_lattice
 
 end AnvilMetatheory

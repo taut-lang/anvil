@@ -78,6 +78,7 @@ record LowerCtx {
     raii_scopes        List[List[RaiiEntry]]
     eh_frames          List[EhTryFrame]
     in_catch_depth     Int
+    coro               CoroLowerState
 }
 
 pure fn scalar_ir_ty(cu sema.CheckedUnit, ty_id Int) IrTy {
@@ -283,10 +284,15 @@ pure fn lc_load_ty(inout lc LowerCtx, addr Int, ty_id Int) Int {
 pure fn lc_store_ty(inout lc LowerCtx, addr Int, val Int, val_ty Int, dst_ty Int) {
     let dt = lc.cu.type_of(dst_ty)
     if lc.cu.is_aggregate(dst_ty) {
-        // Aggregate value (struct, union, or 16B member-function pointer) is represented by its address in `val`
+        let src_ptr = if lc.cu.is_int128(dst_ty) {
+            lower_coerce_int128(lc, val, val_ty, dst_ty)
+        } else {
+            val
+        }
+        // Aggregate value (struct, union, 16B memptr, or 16B __int128/_BitInt) is represented by its address
         var mc = make_ir_inst(0, IrOp.Memcpy, IrTy.Void)
         mc.a0 = addr
-        mc.a1 = val
+        mc.a1 = src_ptr
         mc.int_val = dt.size
         discard lc_emit(lc, mc)
         return
@@ -678,7 +684,7 @@ pure fn lower_stmt(inout lc LowerCtx, stmt_id Int) {
                             _ => {}
                         }
                     }
-                    let slot = lc_alloca(lc, sz, al)
+                    let slot = coro_or_stack_var_slot(lc, stmt_id, di, sz, al)
                     lc_define_local(
                         lc,
                         d.name,
@@ -735,12 +741,12 @@ pure fn lower_stmt(inout lc LowerCtx, stmt_id Int) {
                             }
                         }
                         lower_call_ctor(lc, slot, var_ctor, cargs)
-                        register_local_raii(lc, slot, vty)
+                        register_local_raii_with_coro(lc, stmt_id, di, slot, vty)
                     } else {
                         if d.init_expr >= 0 {
                             lower_local_init(lc, slot, vty, d.init_expr)
                         }
-                        register_local_raii(lc, slot, vty)
+                        register_local_raii_with_coro(lc, stmt_id, di, slot, vty)
                     }
                 }
                 di += 1
@@ -863,13 +869,7 @@ pure fn lower_stmt(inout lc LowerCtx, stmt_id Int) {
                 end_bb,
             }
             prescan_switch_cases(lc, s.stmt_a, sw)
-
-            var sw_ins = make_ir_inst(0, IrOp.Switch, IrTy.Void)
-            sw_ins.a0 = sval
-            sw_ins.a1 = sw.default_bb
-            sw_ins.sw_vals = sw.case_vals
-            sw_ins.sw_bbs = sw.case_targs
-            discard lc_emit(lc, sw_ins)
+            emit_switch_dispatch(lc, sval, sw)
 
             lc.break_stack.push(end_bb)
             lc.break_scope_depths.push(len(lc.raii_scopes))
@@ -966,6 +966,7 @@ pure fn lower_stmt(inout lc LowerCtx, stmt_id Int) {
         front.StmtKind.RangeFor => lower_cxx_range_for(lc, stmt_id)
         front.StmtKind.StructBind => lower_cxx_struct_bind(lc, stmt_id)
         front.StmtKind.UsingEnum => {}
+        front.StmtKind.CoReturn => lower_coro_co_return(lc, s.expr_a)
     }
 }
 
@@ -974,6 +975,7 @@ pure fn lower_return_stmt(inout lc LowerCtx, expr_id Int) {
     let is_main = lc.cur_f.name == "main"
 
     var rvals List[Int] = []
+    var nrvo_skip_addr = -1
     if expr_id >= 0 {
         if lc.cu.is_ref(lc.cur_ret_ty) {
             let ref_addr = if sema.is_lvalue_expr(lc.cu, expr_id) {
@@ -985,14 +987,35 @@ pure fn lower_return_stmt(inout lc LowerCtx, expr_id Int) {
             rvals.push(ref_addr)
         } else {
             let (sret_done, v, vt) = lower_cxx_ret_expr(lc, abi.has_sret, expr_id)
+            if !sret_done && lc.cu.is_aggregate(lc.cur_ret_ty) && is_live_raii_slot(lc, v) {
+                nrvo_skip_addr = v
+            }
             if sret_done {
                 // Already constructed in-place into `cur_sret_val` via C++ converting ctor.
             } else if abi.has_sret {
-                var mc = make_ir_inst(0, IrOp.Memcpy, IrTy.Void)
-                mc.a0 = lc.cur_sret_val
-                mc.a1 = v
-                mc.int_val = lc.cu.type_of(lc.cur_ret_ty).size
-                discard lc_emit(lc, mc)
+                let copy_cid = if nrvo_skip_addr < 0 && sema.is_lvalue_expr(lc.cu, expr_id) {
+                    find_cxx_copy_ctor(lc.cu, lc.cur_ret_ty)
+                } else {
+                    -1
+                }
+                if copy_cid >= 0 {
+                    let cf = lc.cu.funcs[copy_cid]
+                    discard emit_call_or_invoke(
+                        lc,
+                        cf.mangled_name,
+                        [lc.cur_sret_val, v],
+                        [IrTy.Ptr, IrTy.Ptr],
+                        [],
+                        false,
+                        false,
+                    )
+                } else {
+                    var mc = make_ir_inst(0, IrOp.Memcpy, IrTy.Void)
+                    mc.a0 = lc.cur_sret_val
+                    mc.a1 = v
+                    mc.int_val = lc.cu.type_of(lc.cur_ret_ty).size
+                    discard lc_emit(lc, mc)
+                }
             } else if abi.ret_abi.class == layout.AbiClass.DirectInt {
                 if lc.cu.is_aggregate(lc.cur_ret_ty) {
                     let sz = lc.cu.type_of(lc.cur_ret_ty).size
@@ -1049,8 +1072,8 @@ pure fn lower_return_stmt(inout lc LowerCtx, expr_id Int) {
         }
     }
 
-    // Run deterministic LIFO RAII destructors for ALL active local scopes BEFORE returning!
-    emit_raii_dtors_down_to(lc, 0)
+    // Run deterministic LIFO RAII destructors for ALL active local scopes BEFORE returning (respecting NRVO)!
+    emit_raii_dtors_down_to_except(lc, 0, nrvo_skip_addr)
     // If inside a C++ destructor, destroy own class members & base subobjects in reverse order!
     let cur_sf = lc.cu.funcs[lc.cur_fn_idx]
     if cur_sf.is_dtor {
@@ -1084,13 +1107,6 @@ pure fn lower_return_stmt(inout lc LowerCtx, expr_id Int) {
     var ret = make_ir_inst(0, IrOp.Ret, IrTy.Void)
     ret.args = rvals
     discard lc_emit(lc, ret)
-}
-
-pure fn ensure_fflush_extern(inout lc LowerCtx) {
-    if !lc.extern_set.contains("fflush") {
-        lc.extern_set.insert("fflush")
-        lc.mod.externs.push(IrFunc.new_extern("fflush", [IrTy.Ptr], [IrTy.I32], -1))
-    }
 }
 
 /// Lowers a checked translation unit into a complete `IrModule` ready for Kova KIR emission.
@@ -1144,6 +1160,7 @@ pub pure fn lower_unit(cu sema.CheckedUnit, emit_data_reloc Bool) IrModule {
         raii_scopes = [],
         eh_frames = [],
         in_catch_depth = 0,
+        coro = make_empty_coro_state(),
     }
 
     // 1. Pre-compute C-ABI signatures for every function & detect hosted stdio usage
@@ -1174,7 +1191,7 @@ pub pure fn lower_unit(cu sema.CheckedUnit, emit_data_reloc Bool) IrModule {
     while gi < len(lc.cu.globals) {
         let g = lc.cu.globals[gi]
         if g.is_extern && g.init_expr < 0 {
-            // Pure `extern` global declaration (defined in another TU!)
+            // Pure `extern` global declaration (defined in another TU or host dylib!)
             if lc.cu.opts.target.is_windows {
                 // Windows PE-COFF: import address via `@__anvil_addr_<g>()` thunk (zero COFF weak-ext hazards!)
                 lc.win_extern_globals.insert(g.mangled_name)
@@ -1183,32 +1200,10 @@ pub pure fn lower_unit(cu sema.CheckedUnit, emit_data_reloc Bool) IrModule {
                     lc.extern_set.insert(helper)
                     lc.mod.externs.push(IrFunc.new_extern(helper, [], [IrTy.Ptr], -1))
                 }
-            } else if g.mangled_name == "__stdinp" || g.mangled_name == "__stdoutp"
-                || g.mangled_name == "__stderrp" || g.mangled_name == "stdin"
-                || g.mangled_name == "stdout" || g.mangled_name == "stderr"
-            {
-                // Standard libc stream globals live in host libc/libSystem dylib: resolve via GOT/data reloc!
-                ensure_ext_data_sym(lc, g.mangled_name)
-            } else {
-                // Unix (Mach-O / ELF64): emit `weak bss` so linker coalesces with strong definition in other `.o`!
-                let gt = lc.cu.type_of(g.type_id)
-                let sz = if gt.size > 0 { gt.size } else { 8 }
-                let al = if gt.align > 0 { gt.align } else { 8 }
-                lc.mod.has_weak = true
-                lc.mod.globals.push(IrGlobal {
-                        name = g.mangled_name,
-                        kind = GLOBAL_BSS,
-                        size = sz,
-                        align = al,
-                        data = Bytes.new(0),
-                        is_local = false,
-                        is_weak = true,
-                        is_hidden = false,
-                        is_common = false,
-                        section_name = "",
-                        relocs = [],
-                })
             }
+            // Unix (Mach-O / ELF64): emit ZERO definition here — `lc_global_addr` resolves
+            // any referenced extern symbol on demand via `lc_load_extern_sym` (GOT/data reloc),
+            // cleanly linking against strong `.data`/`.rodata`/`.bss` definitions in other TUs or dylibs!
             gi += 1
             continue
         }
@@ -1230,7 +1225,7 @@ pub pure fn lower_unit(cu sema.CheckedUnit, emit_data_reloc Bool) IrModule {
             GLOBAL_TLS
         } else if len(relocs) == 0 && is_all_zero(buf) {
             GLOBAL_BSS
-        } else if g.is_const && len(relocs) == 0 {
+        } else if g.is_const && g.is_static && len(relocs) == 0 {
             GLOBAL_RODATA
         } else {
             GLOBAL_DATA
@@ -1287,6 +1282,14 @@ pub pure fn lower_unit(cu sema.CheckedUnit, emit_data_reloc Bool) IrModule {
         if !sf.has_body || (sf.body_stmt < 0 && !has_synth_body) {
             fi += 1
             continue
+        }
+        match lc.cu.coro_promise_by_fid.get(fi) {
+            Some(p_ty) => {
+                lower_coroutine_function(lc, fi, p_ty)
+                fi += 1
+                continue
+            }
+            None => {}
         }
         let abi = lc.fn_abis[fi]
         lc.cur_fn_idx = fi

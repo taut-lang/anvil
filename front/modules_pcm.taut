@@ -1,0 +1,421 @@
+// front/modules_pcm.taut — C++20 Modules BMI (`.pcm`) Deterministic Serializer, Loader & Partition Resolver
+//
+// Supports full ISO C++20 module workflows (strictly gated on `opts.cxx_modules`):
+//   - Primary module interface units (`export module M;`)
+//   - Module interface partitions (`export module M:part;` + `export import :part;`)
+//   - Module implementation units (`module M;`)
+//   - Private module fragments (`module :private;`) — strictly excluded from `.pcm` BMI!
+//   - Encapsulation: non-exported declarations never leak into `.pcm` BMI!
+//   - Deterministic bit-reproducible `.pcm` format (`ANVIL-PCM-V1` + 64-bit FNV-1a integrity hash,
+//     zero timestamps or machine-local paths) verified by `spec.pcm_magic_pack(...)`!
+//   - Works for BOTH single-invocation multi-TU (`anvil++ -std=c++20 a.cppm b.cpp -o prog`)
+//     AND separate precompile (`anvil++ -std=c++20 --precompile a.cppm -o a.pcm` + `-fmodule-file=M=a.pcm`).
+
+import std.collections
+import std.text
+import spec
+import options
+
+pub const PCM_MAGIC Text = "ANVIL-PCM-V1"
+
+pub record ParsedModuleUnit {
+    module_name       Text       // e.g. "math" or "math:helpers" or "" if not a module unit
+    is_interface      Bool       // true for `export module M;`
+    imports           List[Text] // resolved module names (`:part` resolved against `module_name`)
+    reexports         List[Text] // `export import ...` module names
+    interface_source  Text       // canonical exported interface source emitted into `.pcm` BMI
+    compilable_source Text       // sanitized TU source with module/export/import directives lowered
+    has_module_syntax Bool
+}
+
+/// Computes deterministic 64-bit FNV-1a hex hash over canonical `.pcm` interface text.
+pub pure fn pcm_content_hash(s Text) Text {
+    var h = -3750763034362895579 // 0xcbf29ce484222325
+    let prime = 1099511628211
+    var i = 0
+    while i < s.len() {
+        h = (h ^ s.byte_at(i)).wrapping_mul(prime)
+        i += 1
+    }
+    let hex = "0123456789abcdef"
+    let tb = text.TextBuilder.new()
+    var k = 15
+    while k >= 0 {
+        let nib = (h >> (k * 4)) & 15
+        tb.push_byte(hex.byte_at(nib))
+        k -= 1
+    }
+    tb.finish()
+}
+
+/// Resolves a partition name `:part` relative to enclosing module `cur_mod` (`math` or `math:other` -> `math:part`).
+pub pure fn resolve_module_ref(cur_mod Text, raw_ref Text) Text {
+    if !raw_ref.starts_with(":") { return raw_ref }
+    var base = cur_mod
+    var i = 0
+    while i < cur_mod.len() {
+        if cur_mod.byte_at(i) == 58 { // ':'
+            base = cur_mod[..i]
+            break
+        }
+        i += 1
+    }
+    f"{base}{raw_ref}"
+}
+
+/// Converts module name `a.b:part` into canonical filename stem `a.b-part.pcm`.
+pub pure fn pcm_default_filename(mod_name Text) Text {
+    let tb = text.TextBuilder.new()
+    var i = 0
+    while i < mod_name.len() {
+        let b = mod_name.byte_at(i)
+        if b == 58 { // ':' -> '-'
+            tb.push_byte(45)
+        } else {
+            tb.push_byte(b)
+        }
+        i += 1
+    }
+    tb.push(".pcm")
+    tb.finish()
+}
+
+/// Serializes a deterministic `ANVIL-PCM-V1` Binary Module Interface (`.pcm`) payload.
+pub pure fn serialize_pcm(mod_name Text, std_year Int, target_triple Text, iface_src Text) Text {
+    let h = pcm_content_hash(iface_src)
+    let yr_off = if std_year >= 1989 && std_year <= 2052 { std_year - 1989 } else { 31 }
+    let tag = spec.pcm_header_tag(1, yr_off)
+    let tb = text.TextBuilder.new()
+    tb.push(PCM_MAGIC); tb.push("\n")
+    tb.push(f"TAG {tag}\n")
+    tb.push(f"MODULE {mod_name}\n")
+    tb.push(f"STD {std_year}\n")
+    tb.push(f"TARGET {target_triple}\n")
+    tb.push(f"HASH {h}\n")
+    tb.push("EXPORTS_BEGIN\n")
+    tb.push(iface_src)
+    if !iface_src.ends_with("\n") && !iface_src.is_empty() { tb.push("\n") }
+    tb.push("EXPORTS_END\n")
+    tb.finish()
+}
+
+/// Deserializes and integrity-verifies an `ANVIL-PCM-V1` `.pcm` file -> `(module_name, interface_source)`.
+pub pure fn deserialize_pcm(raw Text) Result[(Text, Text), Text] {
+    if !raw.starts_with(PCM_MAGIC) {
+        return Err("invalid `.pcm` BMI header: expected `ANVIL-PCM-V1`")
+    }
+    var mod_name = ""
+    var expected_hash = ""
+    let b_marker = "EXPORTS_BEGIN\n"
+    let e_marker = "EXPORTS_END"
+    let n = raw.len()
+
+    // Scan header lines before EXPORTS_BEGIN
+    var pos = 0
+    var exports_start = -1
+    while pos < n {
+        var nl = pos
+        while nl < n && raw.byte_at(nl) != 10 { nl += 1 }
+        var line = raw[pos..nl]
+        if line.ends_with("\r") { line = line[..line.len() - 1] }
+        if line == "EXPORTS_BEGIN" {
+            exports_start = if nl < n { nl + 1 } else { n }
+            break
+        }
+        if line.starts_with("MODULE ") { mod_name = line[7..line.len()].trim() }
+        if line.starts_with("HASH ") { expected_hash = line[5..line.len()].trim() }
+        pos = if nl < n { nl + 1 } else { n }
+    }
+    if exports_start < 0 || mod_name.is_empty() {
+        return Err("malformed `.pcm` BMI: missing MODULE or EXPORTS_BEGIN")
+    }
+    // Find EXPORTS_END
+    var exports_end = -1
+    var k = exports_start
+    while k + e_marker.len() <= n {
+        if raw[k..k + e_marker.len()] == e_marker {
+            exports_end = k
+            break
+        }
+        k += 1
+    }
+    if exports_end < 0 {
+        return Err("malformed `.pcm` BMI: missing EXPORTS_END")
+    }
+    let iface = raw[exports_start..exports_end]
+    let actual_hash = pcm_content_hash(iface)
+    if !expected_hash.is_empty() && actual_hash != expected_hash {
+        // Also check stripped trailing newline normalized hash for CRLF portability
+        let iface_trimmed = if iface.ends_with("\n") { iface[..iface.len() - 1] } else { iface }
+        if pcm_content_hash(iface_trimmed) != expected_hash {
+            return Err(f"corrupted `.pcm` BMI for module `{mod_name}`: hash mismatch ({actual_hash} != {expected_hash})")
+        }
+    }
+    Ok((mod_name, iface))
+}
+
+pure fn is_ident_byte(b Int) Bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95
+}
+
+pure fn skip_ws_and_comments(s Text, start Int) Int {
+    let n = s.len()
+    var i = start
+    while i < n {
+        let b = s.byte_at(i)
+        if b == 32 || b == 9 || b == 10 || b == 13 {
+            i += 1
+        } else if b == 47 && i + 1 < n && s.byte_at(i + 1) == 47 {
+            i += 2
+            while i < n && s.byte_at(i) != 10 { i += 1 }
+        } else if b == 47 && i + 1 < n && s.byte_at(i + 1) == 42 {
+            i += 2
+            while i + 1 < n && !(s.byte_at(i) == 42 && s.byte_at(i + 1) == 47) { i += 1 }
+            if i + 1 < n { i += 2 }
+        } else {
+            break
+        }
+    }
+    i
+}
+
+pure fn read_word_at(s Text, start Int) (Text, Int) {
+    let n = s.len()
+    var i = start
+    while i < n && is_ident_byte(s.byte_at(i)) { i += 1 }
+    (s[start..i], i)
+}
+
+/// Scans a single top-level C++ declaration starting at `start`, returning `(end_idx, is_fn_def, body_lbrace_idx)`.
+pure fn scan_top_decl_span(s Text, start Int) (Int, Bool, Int) {
+    let n = s.len()
+    var i = start
+    var depth_brace = 0
+    var depth_paren = 0
+    var first_lbrace = -1
+    var saw_rparen_before_brace = false
+    var saw_struct_class_ns = false
+    while i < n {
+        let b = s.byte_at(i)
+        // Skip comments and string literals safely
+        if b == 47 && i + 1 < n && s.byte_at(i + 1) == 47 {
+            while i < n && s.byte_at(i) != 10 { i += 1 }
+            continue
+        }
+        if b == 47 && i + 1 < n && s.byte_at(i + 1) == 42 {
+            i += 2
+            while i + 1 < n && !(s.byte_at(i) == 42 && s.byte_at(i + 1) == 47) { i += 1 }
+            if i + 1 < n { i += 2 }
+            continue
+        }
+        if b == 34 || b == 39 {
+            let q = b
+            i += 1
+            while i < n {
+                if s.byte_at(i) == 92 && i + 1 < n {
+                    i += 2
+                    continue
+                }
+                if s.byte_at(i) == q {
+                    i += 1
+                    break
+                }
+                i += 1
+            }
+            continue
+        }
+        if depth_brace == 0 && depth_paren == 0 && is_ident_byte(b) {
+            let (w, nxt) = read_word_at(s, i)
+            if w == "struct" || w == "class" || w == "union" || w == "enum" || w == "namespace" {
+                saw_struct_class_ns = true
+            }
+            i = nxt
+            continue
+        }
+        if b == 40 { depth_paren += 1 }
+        if b == 41 {
+            if depth_paren > 0 { depth_paren -= 1 }
+            if depth_brace == 0 && depth_paren == 0 { saw_rparen_before_brace = true }
+        }
+        if b == 123 { // '{'
+            if depth_brace == 0 { first_lbrace = i }
+            depth_brace += 1
+        }
+        if b == 125 { // '}'
+            if depth_brace > 0 { depth_brace -= 1 }
+            if depth_brace == 0 {
+                let after = skip_ws_and_comments(s, i + 1)
+                if after < n && s.byte_at(after) == 59 { // trailing `;` (struct/class/enum)
+                    return (after + 1, false, first_lbrace)
+                }
+                let is_fn = saw_rparen_before_brace && !saw_struct_class_ns
+                return (i + 1, is_fn, first_lbrace)
+            }
+        }
+        if b == 59 && depth_brace == 0 && depth_paren == 0 {
+            return (i + 1, false, -1)
+        }
+        i += 1
+    }
+    (n, false, -1)
+}
+
+/// Converts an exported top-level declaration text into a clean BMI interface declaration:
+/// - Templates, `inline`, `constexpr`, `consteval`, structs/classes/enums/concepts/usings stay intact.
+/// - Non-inline, non-template, non-constexpr function definitions become prototypes (`...;`)
+///   so the module's `.o` owns the single compiled definition while consumers link cleanly!
+pure fn decl_to_bmi_interface(decl_src Text, is_fn_def Bool, rel_lbrace Int) Text {
+    let trimmed = decl_src.trim()
+    if !is_fn_def || rel_lbrace <= 0 || rel_lbrace >= decl_src.len() {
+        return f"{trimmed}\n"
+    }
+    let header = decl_src[..rel_lbrace].trim()
+    // Keep full body for templates, `inline`, `constexpr`, `consteval`, and deduced `auto` return types
+    if header.contains("template") || header.contains("inline") || header.contains("constexpr")
+        || header.contains("consteval") || header.starts_with("auto ")
+    {
+        return f"{trimmed}\n"
+    }
+    f"{header};\n"
+}
+
+/// Scans a preprocessed C++20 source for `export module`, `module`, `module :private`, `import`,
+/// `export { ... }`, and `export <decl>`, producing:
+///   - `interface_source`: ONLY exported declarations (before `module :private;`), ready for `.pcm` BMI!
+///   - `compilable_source`: TU source with module/export/import directives cleanly stripped for compilation
+///     (consumer driver prepends imported `.pcm` interfaces before compiling!).
+/// Returns `has_module_syntax == false` when the file uses zero C++20 module directives.
+pub pure fn extract_cxx20_module_unit(src Text) ParsedModuleUnit {
+    let n = src.len()
+    var mod_name = ""
+    var is_iface = false
+    var in_private = false
+    var has_mod_syn = false
+    var imports List[Text] = []
+    var reexports List[Text] = []
+    let iface_tb = text.TextBuilder.new()
+    let comp_tb = text.TextBuilder.new()
+
+    var i = 0
+    while i < n {
+        let ws_end = skip_ws_and_comments(src, i)
+        if ws_end > i {
+            comp_tb.push(src[i..ws_end])
+        }
+        i = ws_end
+        if i >= n { break }
+
+        // Handle preprocessor line markers `# ...` verbatim
+        if src.byte_at(i) == 35 {
+            var nl = i
+            while nl < n && src.byte_at(nl) != 10 { nl += 1 }
+            let end_l = if nl < n { nl + 1 } else { n }
+            comp_tb.push(src[i..end_l])
+            i = end_l
+            continue
+        }
+
+        let (w0, after_w0) = read_word_at(src, i)
+
+        // 1. `[export] module ...;`
+        if w0 == "export" || w0 == "module" || w0 == "import" {
+            let p1 = skip_ws_and_comments(src, after_w0)
+            let (w1, after_w1) = read_word_at(src, p1)
+
+            // `export module M;` or `module M;` or `module;` or `module :private;`
+            let is_mod_dir = (w0 == "export" && w1 == "module")
+                || (w0 == "module" && (p1 < n && (src.byte_at(p1) == 59 || src.byte_at(p1) == 58
+                        || (!w1.is_empty() && {
+                                let p2 = skip_ws_and_comments(src, after_w1)
+                                p2 < n && (src.byte_at(p2) == 59 || src.byte_at(p2) == 46 || src.byte_at(p2) == 58)
+            }))))
+            if is_mod_dir {
+                has_mod_syn = true
+                let kw_end = if w0 == "export" { after_w1 } else { after_w0 }
+                var semi = kw_end
+                while semi < n && src.byte_at(semi) != 59 { semi += 1 }
+                let mspec = src[kw_end..semi].trim()
+                if mspec == ":private" {
+                    in_private = true
+                } else if !mspec.is_empty() {
+                    mod_name = mspec
+                    if w0 == "export" { is_iface = true }
+                }
+                i = if semi < n { semi + 1 } else { n }
+                continue
+            }
+
+            // `[export] import M[:part];`
+            let is_imp_dir = (w0 == "export" && w1 == "import")
+                || (w0 == "import" && p1 < n && (src.byte_at(p1) == 58 || src.byte_at(p1) == 60 || src.byte_at(p1) == 34
+                    || (!w1.is_empty() && {
+                            let p2 = skip_ws_and_comments(src, after_w1)
+                            p2 < n && (src.byte_at(p2) == 59 || src.byte_at(p2) == 46 || src.byte_at(p2) == 58)
+            })))
+            if is_imp_dir {
+                has_mod_syn = true
+                let kw_end = if w0 == "export" { after_w1 } else { after_w0 }
+                var semi = kw_end
+                while semi < n && src.byte_at(semi) != 59 { semi += 1 }
+                let raw_ref = src[kw_end..semi].trim()
+                let resolved = resolve_module_ref(mod_name, raw_ref)
+                imports.push(resolved)
+                if w0 == "export" {
+                    reexports.push(resolved)
+                }
+                i = if semi < n { semi + 1 } else { n }
+                continue
+            }
+
+            // `export { decls... }`
+            if w0 == "export" && p1 < n && src.byte_at(p1) == 123 {
+                has_mod_syn = true
+                let (blk_end, _, _) = scan_top_decl_span(src, p1)
+                let inner_src = if blk_end > p1 + 1 { src[p1 + 1..blk_end - 1] } else { "" }
+                comp_tb.push(inner_src)
+                if !in_private {
+                    // Process each top-level declaration inside `export { ... }` for BMI
+                    var bi = 0
+                    while bi < inner_src.len() {
+                        bi = skip_ws_and_comments(inner_src, bi)
+                        if bi >= inner_src.len() { break }
+                        let (de, is_fn, lb) = scan_top_decl_span(inner_src, bi)
+                        let dtxt = inner_src[bi..de]
+                        iface_tb.push(decl_to_bmi_interface(dtxt, is_fn, if lb >= bi { lb - bi } else { -1 }))
+                        bi = de
+                    }
+                }
+                i = blk_end
+                continue
+            }
+
+            // `export <declaration>`
+            if w0 == "export" {
+                has_mod_syn = true
+                let (de, is_fn, lb) = scan_top_decl_span(src, p1)
+                let dtxt = src[p1..de]
+                comp_tb.push(dtxt)
+                if !in_private {
+                    iface_tb.push(decl_to_bmi_interface(dtxt, is_fn, if lb >= p1 { lb - p1 } else { -1 }))
+                }
+                i = de
+                continue
+            }
+        }
+
+        // Ordinary non-exported declaration: goes into `comp_tb`, NEVER into `iface_tb`!
+        let (de, _, _) = scan_top_decl_span(src, i)
+        comp_tb.push(src[i..de])
+        i = de
+    }
+
+    ParsedModuleUnit {
+        module_name = mod_name,
+        is_interface = is_iface,
+        imports,
+        reexports,
+        interface_source = iface_tb.finish(),
+        compilable_source = comp_tb.finish(),
+        has_module_syntax = has_mod_syn,
+    }
+}

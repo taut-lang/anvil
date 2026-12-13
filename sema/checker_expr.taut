@@ -11,7 +11,10 @@ pub pure fn infer_expr_type_quick(inout cu CheckedUnit, expr_id Int) Int {
     match e.kind {
         front.ExprKind.IntLit => int_lit_type(cu, e)
         front.ExprKind.FloatLit => if e.is_f32 { cu.ty_float } else { cu.ty_double }
-        front.ExprKind.StrLit => cu.make_array(cu.ty_char, e.text_val.len() + 1)
+        front.ExprKind.StrLit => {
+            let elem_t = if e.int_suf == 8 && cu.opts.cxx_char8_t { cu.ty_char8 } else { cu.ty_char }
+            cu.make_array(elem_t, e.text_val.len() + 1)
+        }
         front.ExprKind.BoolLit => if cu.opts.bool_keyword { cu.ty_bool } else { cu.ty_int }
         front.ExprKind.NullPtr => cu.ty_nullptr
         front.ExprKind.Cast | front.ExprKind.DynamicCast => resolve_ast_type(cu, e.type_id)
@@ -94,6 +97,9 @@ pub pure fn infer_expr_type_quick(inout cu CheckedUnit, expr_id Int) Int {
 }
 
 pure fn int_lit_type(cu CheckedUnit, e front.ExprNode) Int {
+    if e.int_suf == 8 && cu.opts.cxx_char8_t {
+        return cu.ty_char8
+    }
     if e.int_suf == front.INT_SUF_LLONG {
         return if e.is_unsigned { cu.ty_ullong } else { cu.ty_llong }
     }
@@ -300,7 +306,10 @@ pure fn check_expr(inout cu CheckedUnit, inout ctx CheckCtx, expr_id Int) Int {
     let ty = match e.kind {
         front.ExprKind.IntLit => int_lit_type(cu, e)
         front.ExprKind.FloatLit => if e.is_f32 { cu.ty_float } else { cu.ty_double }
-        front.ExprKind.StrLit => cu.make_array(cu.ty_char, e.text_val.len() + 1)
+        front.ExprKind.StrLit => {
+            let elem_t = if e.int_suf == 8 && cu.opts.cxx_char8_t { cu.ty_char8 } else { cu.ty_char }
+            cu.make_array(elem_t, e.text_val.len() + 1)
+        }
         front.ExprKind.BoolLit => if cu.opts.bool_keyword { cu.ty_bool } else { cu.ty_int }
         front.ExprKind.NullPtr => cu.ty_nullptr
         front.ExprKind.This => {
@@ -429,8 +438,8 @@ pure fn check_expr(inout cu CheckedUnit, inout ctx CheckCtx, expr_id Int) Int {
                     eff_scopes = append_text(r.scopes, r.name)
                 }
             }
-            // Build candidate scope prefixes: direct, all enclosing scope prefixes, and active `using namespace`s.
-            var cand_scopes List[List[Text]] = [eff_scopes]
+            // Build candidate scope prefixes: direct, inline-namespace extensions, enclosing scopes, and active `using namespace`s.
+            var cand_scopes = expand_inline_ns_candidates(cu, eff_scopes)
             var plen = len(ctx.fn_scopes)
             while plen > 0 {
                 var sc_cur List[Text] = []
@@ -1005,7 +1014,19 @@ pure fn check_expr(inout cu CheckedUnit, inout ctx CheckCtx, expr_id Int) Int {
                 }
             }
             if ce.kind == front.ExprKind.ScopedIdent {
-                let qn = join_scopes(ce.scopes, ce.text_val)
+                var qn = join_scopes(ce.scopes, ce.text_val)
+                if !cu.fn_overloads.contains_key(qn) && !cu.template_funcs.contains_key(qn) {
+                    let inl_cands = expand_inline_ns_candidates(cu, ce.scopes)
+                    var ici = 1
+                    while ici < len(inl_cands) {
+                        let cand_qn = join_scopes(inl_cands[ici], ce.text_val)
+                        if cu.fn_overloads.contains_key(cand_qn) || cu.template_funcs.contains_key(cand_qn) {
+                            qn = cand_qn
+                            break
+                        }
+                        ici += 1
+                    }
+                }
                 var resolved_f = -1
                 // Special fast-path for `std::move(x)` -> always returns `T&&` xvalue!
                 if ce.text_val == "move" && len(ce.scopes) == 1 && ce.scopes[0] == "std" && len(arg_tys) == 1 {
@@ -1319,6 +1340,13 @@ pure fn check_expr(inout cu CheckedUnit, inout ctx CheckCtx, expr_id Int) Int {
             }
             size_t_sema_type(cu)
         }
+        front.ExprKind.CoAwait => check_co_await_or_yield(cu, ctx, expr_id, false)
+        front.ExprKind.CoYield => check_co_await_or_yield(cu, ctx, expr_id, true)
+        front.ExprKind.TypeTrait => {
+            let tv = eval_cxx_type_trait(cu, expr_id)
+            cu.trait_const_vals.set(expr_id, tv)
+            cu.ty_bool
+        }
     }
     cu.expr_types[expr_id] = ty
     ty
@@ -1339,8 +1367,9 @@ pure fn check_builtin_call_type(inout cu CheckedUnit, name Text, args List[Int])
             cu.ty_int
         }
         "__anvil_atomic_store" | "__anvil_atomic_fence"
+            | "__anvil_coro_resume" | "__anvil_coro_destroy"
             | "__builtin_unreachable" | "__builtin_trap" => cu.ty_void
-        "__anvil_atomic_cas" | "__builtin_add_overflow"
+        "__anvil_atomic_cas" | "__anvil_coro_done" | "__builtin_add_overflow"
             | "__builtin_sub_overflow" | "__builtin_mul_overflow" => cu.ty_bool
         "__builtin_expect" => {
             if len(args) > 0 { cu.expr_types[args[0]] } else { cu.ty_long }
