@@ -13,6 +13,7 @@ import std.os.env
 import std.os.fs
 import std.os.process
 import std.text
+import taut_kit.kova_sdk as ksdk
 import layout
 import options
 
@@ -21,12 +22,8 @@ import options
 pub type KovaOptCode = Int where 0 <= self && self <= 4
 
 pub record KovaDriver {
-    kova_bin      Text
-    use_libkova   Bool
-    libkova_abi   KovaAbiVer
-    lk_handle     DlHandle
-    lk_fn_verify  FnPtrAddr
-    lk_fn_compile FnPtrAddr
+    kova_bin Text
+    libkova  Option[ksdk.LibKova]
 }
 
 @target(os = "windows")
@@ -48,12 +45,25 @@ fn host_home_dir() Text {
     }
 }
 
-pure fn opt_level_code(lvl options.OptLevel) KovaOptCode {
+pure fn to_ksdk_opt(lvl options.OptLevel) ksdk.KovaOptLevel {
     match lvl {
-        options.OptLevel.O0 => KovaOptCode.from(0)
-        options.OptLevel.O1 | options.OptLevel.O2 => KovaOptCode.from(2)
-        options.OptLevel.O3 => KovaOptCode.from(4)
-        options.OptLevel.Os | options.OptLevel.Oz => KovaOptCode.from(3)
+        options.OptLevel.O0 => ksdk.KovaOptLevel.O0
+        options.OptLevel.O1 | options.OptLevel.O2 => ksdk.KovaOptLevel.O2
+        options.OptLevel.O3 => ksdk.KovaOptLevel.O3
+        options.OptLevel.Os | options.OptLevel.Oz => ksdk.KovaOptLevel.Oz
+    }
+}
+
+pure fn to_ksdk_target(id layout.TargetId) Option[ksdk.KovaTargetId] {
+    match id {
+        layout.TargetId.DarwinArm64 => Some(ksdk.KovaTargetId.DarwinArm64)
+        layout.TargetId.DarwinAmd64 => Some(ksdk.KovaTargetId.DarwinAmd64)
+        layout.TargetId.LinuxArm64 => Some(ksdk.KovaTargetId.LinuxArm64)
+        layout.TargetId.LinuxAmd64 => Some(ksdk.KovaTargetId.LinuxAmd64)
+        layout.TargetId.WindowsAmd64 => Some(ksdk.KovaTargetId.WindowsAmd64)
+        layout.TargetId.WindowsArm64 => Some(ksdk.KovaTargetId.WindowsArm64)
+        layout.TargetId.Wasm32 => Some(ksdk.KovaTargetId.Wasm32Target)
+        _ => None
     }
 }
 
@@ -75,40 +85,30 @@ impl KovaDriver {
                 break
             }
         }
-        var use_lk = false
-        var lk_abi = NO_KOVA_ABI
-        var lk_h = NO_DL_HANDLE
-        var lk_v = NO_FN_PTR
-        var lk_c = NO_FN_PTR
-        match LibKova.try_load() {
-            Some(lk) => {
-                use_lk = true
-                lk_abi = lk.abi_ver
-                lk_h = lk.handle
-                lk_v = lk.fn_verify
-                lk_c = lk.fn_compile_kir
+        let lk_opt = if host_is_windows() {
+            None
+        } else {
+            let lk_opts = ksdk.LibKovaLoadOptions.for_project("CARVE", "ANVIL")
+            match ksdk.LibKova.try_load_with(lk_opts) {
+                Ok(lk) => Some(lk)
+                Err(_) => None
             }
-            None => {}
         }
-        Ok(KovaDriver {
-                kova_bin,
-                use_libkova = use_lk,
-                libkova_abi = lk_abi,
-                lk_handle = lk_h,
-                lk_fn_verify = lk_v,
-                lk_fn_compile = lk_c,
-        })
+        Ok(KovaDriver { kova_bin, libkova = lk_opt })
     }
 
     pub fn verify_kir(self, kir_text Text, kir_path Text, strict Bool) Result[Text, Text] {
-        if !strict && self.use_libkova && self.lk_fn_verify != NO_FN_PTR {
-            let rc = unsafe { c_call_ptr(self.lk_fn_verify.raw(), kir_text.as_cstr_ptr() as Int) }
-            if rc < 0 {
-                // Fall back to `kova check` to get human-readable error message
-                let fb = process.Process.spawn_capture(self.kova_bin, ["check", kir_path])
-                return Err(f"KIR verification failed (libkova code={rc}):\n{fb.stderr}\n{fb.stdout}")
+        if !strict {
+            match self.libkova {
+                Some(lk) => match lk.verify_kir(kir_text) {
+                    Ok(rc) => { return Ok(f"libkova(abi={lk.abi_ver().raw()}) verified {rc} fn(s)") }
+                    Err(e) => {
+                        let fb = process.Process.spawn_capture(self.kova_bin, ["check", kir_path])
+                        return Err(f"KIR verification failed ({e.message}):\n{fb.stderr}\n{fb.stdout}")
+                    }
+                }
+                None => {}
             }
-            return Ok(f"libkova(abi={self.libkova_abi.raw()}) verified {rc} fn(s)")
         }
         var args List[Text] = ["check", kir_path]
         if strict {
@@ -128,20 +128,16 @@ impl KovaDriver {
         out_path Text,
         opts options.LangOptions
     ) Result[Text, Text] {
-        if self.use_libkova && self.lk_fn_compile != NO_FN_PTR && !opts.debug_info && !opts.pic {
-            let tid = layout.libkova_target_id(opts.target.id)
-            let ol = opt_level_code(opts.opt_level)
-            let rc = unsafe {
-                c_call_ptr(
-                    self.lk_fn_compile.raw(),
-                    kir_text.as_cstr_ptr() as Int,
-                    tid.raw(),
-                    ol.raw(),
-                    out_path.as_cstr_ptr() as Int,
-                )
-            }
-            if rc >= 0 {
-                return Ok(f"libkova(abi={self.libkova_abi.raw()}) compiled {rc}B -> {out_path}")
+        if !opts.debug_info && !opts.pic {
+            match self.libkova {
+                Some(lk) => match to_ksdk_target(opts.target.id) {
+                    Some(ktid) => match lk.compile_kir_to_file(kir_text, ktid, to_ksdk_opt(opts.opt_level), out_path) {
+                        Ok(rc) => { return Ok(f"libkova(abi={lk.abi_ver().raw()}) compiled {rc}B -> {out_path}") }
+                        Err(_) => {}
+                    }
+                    None => {}
+                }
+                None => {}
             }
         }
         var args List[Text] = ["compile", kir_path, opts.target.kova_target, out_path]
