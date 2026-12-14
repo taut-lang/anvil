@@ -184,8 +184,11 @@ pure fn match_type_pattern(
     let pat = cu.unit.types[pat_ast_id]
     let arg_t = cu.type_of(arg_sema_id)
 
-    // `const P` pattern requires arg to be `const`
+    // `const P` / `volatile P` patterns require matching cv-qualifiers on arg
     if pat.is_const && !arg_t.is_const {
+        return (false, 0)
+    }
+    if pat.is_volatile && !arg_t.is_volatile {
         return (false, 0)
     }
 
@@ -194,22 +197,28 @@ pure fn match_type_pattern(
         && tp_names.contains(pat.tag_name)
     {
         var bind_ty = arg_sema_id
-        if pat.is_const && arg_t.is_const {
+        if (pat.is_const && arg_t.is_const) || (pat.is_volatile && arg_t.is_volatile) {
             var unq = arg_t
-            unq.is_const = false
+            if pat.is_const { unq.is_const = false }
+            if pat.is_volatile { unq.is_volatile = false }
             bind_ty = cu.add_type(unq)
         }
         match deduced.get(pat.tag_name) {
             Some(prev) => {
                 // Repeated parameter e.g. `is_same<T, T>`!
-                if cu.types_equal_unqual(prev, bind_ty) && cu.type_of(prev).is_const == cu.type_of(bind_ty).is_const {
-                    return (true, if pat.is_const { 15 } else { 12 })
+                if cu.types_equal_unqual(prev, bind_ty)
+                    && cu.type_of(prev).is_const == cu.type_of(bind_ty).is_const
+                    && cu.type_of(prev).is_volatile == cu.type_of(bind_ty).is_volatile
+                {
+                    let bonus = (if pat.is_const { 3 } else { 0 }) + (if pat.is_volatile { 3 } else { 0 })
+                    return (true, 12 + bonus)
                 }
                 return (false, 0)
             }
             None => {
                 deduced.set(pat.tag_name, bind_ty)
-                return (true, if pat.is_const { 8 } else { 1 })
+                let cv_sc = (if pat.is_const { 8 } else { 0 }) + (if pat.is_volatile { 8 } else { 0 })
+                return (true, 1 + cv_sc)
             }
         }
     }
@@ -571,14 +580,24 @@ pub pure fn probe_func_template_sfinae(
     cu.in_sfinae_probe = true
     cu.sfinae_failed = false
 
-    // 1. Bind explicit template arguments first
+    // 1. Bind explicit template arguments first (including explicit variadic type packs!)
     var deduced_tys = collections.Map[Text, Int].new()
     var nttp_codes = collections.Map[Text, Text].new()
+    var pack_sema_tys List[Int] = []
     let empty_c = collections.Map[Text, Int].new()
     var ei = 0
     while ei < len(explicit_targs) && ei < len(prim.template_params) {
         let tp = prim.template_params[ei]
-        if tp.is_pack { break }
+        if tp.is_pack {
+            var pk = ei
+            while pk < len(explicit_targs) {
+                if explicit_targs[pk].is_type {
+                    pack_sema_tys.push(resolve_ast_type(cu, explicit_targs[pk].type_id))
+                }
+                pk += 1
+            }
+            break
+        }
         if tp.is_type && explicit_targs[ei].is_type {
             let st = resolve_ast_type(cu, explicit_targs[ei].type_id)
             if !tp.name.is_empty() { deduced_tys.set(tp.name, st) }
@@ -590,7 +609,6 @@ pub pure fn probe_func_template_sfinae(
     }
 
     // 2. Deduce remaining template params from concrete call args (with forwarding refs!)
-    var pack_sema_tys List[Int] = []
     pi = 0
     while pi < len(prim.params) {
         let pr = prim.params[pi]
@@ -839,6 +857,18 @@ pub pure fn resolve_scoped_fn_qname(
 pub pure fn expand_scoped_typedef_prefix(cu CheckedUnit, scopes List[Text]) List[Text] {
     if len(scopes) == 0 { return scopes }
     let n = len(scopes)
+    if n == 1 && cu.cur_owner_rec_id.raw() >= 0 {
+        match cu.member_typedefs.get(f"{cu.cur_owner_rec_id.raw()}:{scopes[0]}") {
+            Some(mt_ty) => {
+                let trid = cu.type_of(cu.strip_ref(mt_ty)).rec_id
+                if trid >= 0 && trid < len(cu.records) {
+                    let r = cu.records[trid]
+                    return append_text(r.scopes, r.name)
+                }
+            }
+            None => {}
+        }
+    }
     var pref List[Text] = []
     var i = 0
     while i + 1 < n {

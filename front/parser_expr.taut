@@ -57,7 +57,12 @@ pure fn parse_init_list(inout p Parser) Int {
         if len(desigs) > 0 {
             discard p_expect(p, TokKind.Assign, "`=` after designator")
         }
-        let val = parse_initializer(p)
+        var val = parse_initializer(p)
+        if p.opts.is_cxx && p_match(p, TokKind.Ellipsis) {
+            var pe = make_empty_expr(ExprKind.PackExpand, lb.file, lb.line, lb.col)
+            pe.a = val
+            val = p.unit.add_expr(pe)
+        }
         elems.push(InitElem { desigs, value = val })
         if !p_match(p, TokKind.Comma) { break }
     }
@@ -193,7 +198,7 @@ pure fn parse_bin_expr(inout p Parser, min_prec Int) Int {
     lhs
 }
 
-pure fn looks_like_cast_or_compound(p Parser) Bool {
+pure fn looks_like_cast_or_compound(p Parser, for_sizeof Bool) Bool {
     if !p_check(p, TokKind.LParen) { return false }
     let nx = p_peek_at(p, 1)
     match nx.kind {
@@ -202,13 +207,48 @@ pure fn looks_like_cast_or_compound(p Parser) Bool {
             | TokKind.KwDouble | TokKind.KwStruct | TokKind.KwUnion | TokKind.KwClass
             | TokKind.KwEnum | TokKind.KwConst | TokKind.KwVolatile | TokKind.KwRestrict
             | TokKind.KwAtomic | TokKind.KwTypeof | TokKind.KwTypeofUnqual | TokKind.KwBitInt
-            | TokKind.KwInt128 | TokKind.KwUInt128 | TokKind.KwChar8 => true
+            | TokKind.KwInt128 | TokKind.KwUInt128 | TokKind.KwChar8 | TokKind.KwTypename
+            | TokKind.KwDecltype => true
         TokKind.Ident => {
             if nx.text == "__attribute__" || nx.text == "__attribute" || nx.text == "__extension__" { return true }
             if p.opts.ms_extensions && nx.text == "__int64" { return true }
             if !p_is_typedef_name(p, nx.text) { return false }
             if p.opts.is_cxx {
                 var k = 2
+                if p_peek_at(p, k).kind == TokKind.Lt {
+                    var dep = 1
+                    var pdep = 0
+                    k += 1
+                    while dep > 0 && p_peek_at(p, k).kind != TokKind.Eof {
+                        let kk = p_peek_at(p, k).kind
+                        if kk == TokKind.LParen { pdep += 1 }
+                        else if kk == TokKind.RParen && pdep > 0 { pdep -= 1 }
+                        else if pdep == 0 && kk == TokKind.Lt { dep += 1 }
+                        else if pdep == 0 && kk == TokKind.Gt { dep -= 1 }
+                        else if pdep == 0 && kk == TokKind.Shr { dep -= 2 }
+                        k += 1
+                    }
+                    if p_peek_at(p, k).kind == TokKind.ColonColon {
+                        while p_peek_at(p, k).kind == TokKind.ColonColon { k += 2 }
+                    }
+                    let af = p_peek_at(p, k).kind
+                    let ok_af = af == TokKind.RParen || af == TokKind.Star || af == TokKind.Amp
+                        || (af == TokKind.AmpAmp && p_peek_at(p, k + 1).kind == TokKind.RParen)
+                        || af == TokKind.KwConst || af == TokKind.KwVolatile
+                    if !ok_af { return false }
+                    if af == TokKind.RParen && !for_sizeof {
+                        let nxt = p_peek_at(p, k + 1).kind
+                        if nxt == TokKind.Semi || nxt == TokKind.Comma || nxt == TokKind.RParen
+                            || nxt == TokKind.RBracket || nxt == TokKind.QMark || nxt == TokKind.Colon
+                            || nxt == TokKind.Eq || nxt == TokKind.Ne || nxt == TokKind.AmpAmp
+                            || nxt == TokKind.PipePipe || nxt == TokKind.RBrace
+                            || nxt == TokKind.Gt || nxt == TokKind.Shr
+                        {
+                            return false
+                        }
+                    }
+                    return true
+                }
                 if p_peek_at(p, k).kind == TokKind.ColonColon {
                     while p_peek_at(p, k).kind == TokKind.ColonColon {
                         k += 2
@@ -218,7 +258,7 @@ pure fn looks_like_cast_or_compound(p Parser) Bool {
                         || after == TokKind.AmpAmp || after == TokKind.KwConst || after == TokKind.KwVolatile
                         || after == TokKind.Lt || after == TokKind.LBracket
                     if !ok_after { return false }
-                    if after == TokKind.RParen {
+                    if after == TokKind.RParen && !for_sizeof {
                         let nxt = p_peek_at(p, k + 1).kind
                         if nxt == TokKind.Semi || nxt == TokKind.Comma || nxt == TokKind.RParen
                             || nxt == TokKind.RBracket || nxt == TokKind.QMark || nxt == TokKind.Colon
@@ -237,7 +277,7 @@ pure fn looks_like_cast_or_compound(p Parser) Bool {
 }
 
 pure fn parse_cast_expr(inout p Parser) Int {
-    if looks_like_cast_or_compound(p) {
+    if looks_like_cast_or_compound(p, false) {
         let lp = p_advance(p)
         let target_ty = parse_type_name(p)
         discard p_expect(p, TokKind.RParen, "`)` closing cast type")
@@ -335,7 +375,7 @@ pure fn parse_unary_expr(inout p Parser) Int {
                 e.text_val = pname
                 return p.unit.add_expr(e)
             }
-            if looks_like_cast_or_compound(p) {
+            if looks_like_cast_or_compound(p, true) {
                 discard p_advance(p) // '('
                 let ty = parse_type_name(p)
                 discard p_expect(p, TokKind.RParen, "`)` after sizeof(type)")
@@ -450,7 +490,8 @@ pure fn parse_postfix_tail(inout p Parser, base_in Int) Int {
     var cur = base_in
     while true {
         let t = p_peek(p)
-        if p_match(p, TokKind.LBracket) {
+        if p_check(p, TokKind.LBracket) && !(p.opts.c23_attrs && p_peek_at(p, 1).kind == TokKind.LBracket) {
+            discard p_advance(p)
             cur = parse_cxx_subscript_expr(p, cur, t)
         } else if p.opts.is_cxx && p_check(p, TokKind.Ellipsis) && p_peek_at(p, 1).kind == TokKind.LBracket {
             let pki = try_parse_cxx26_expr_pack_index(p, cur)
@@ -460,7 +501,7 @@ pure fn parse_postfix_tail(inout p Parser, base_in Int) Int {
             if p_match(p, TokKind.LParen) {
                 var args List[Int] = []
                 while !p_check(p, TokKind.RParen) && !p_check(p, TokKind.Eof) {
-                    var arg = parse_assign_expr(p)
+                    var arg = parse_initializer(p)
                     if p_match(p, TokKind.Ellipsis) {
                         var pe = make_empty_expr(ExprKind.PackExpand, t.file, t.line, t.col)
                         pe.a = arg
@@ -481,7 +522,7 @@ pure fn parse_postfix_tail(inout p Parser, base_in Int) Int {
         } else if p_match(p, TokKind.LParen) {
             var args List[Int] = []
             while !p_check(p, TokKind.RParen) && !p_check(p, TokKind.Eof) {
-                var arg = parse_assign_expr(p)
+                var arg = parse_initializer(p)
                 if p.opts.is_cxx && p_match(p, TokKind.Ellipsis) {
                     var pe = make_empty_expr(ExprKind.PackExpand, t.file, t.line, t.col)
                     pe.a = arg
@@ -623,21 +664,73 @@ pure fn parse_primary_expr(inout p Parser) Int {
             discard p_advance(p)
             parse_cxx20_requires_expr(p, t)
         }
-        TokKind.KwInt | TokKind.KwDouble | TokKind.KwFloat | TokKind.KwLong | TokKind.KwShort
+        TokKind.KwDecltype if p.opts.is_cxx => {
+            discard p_advance(p)
+            discard p_expect(p, TokKind.LParen, "`(` after `decltype`")
+            let prev_ta = p.in_template_args
+            p.in_template_args = false
+            let dte = if p_match(p, TokKind.KwAuto) { -1 } else { parse_expr(p) }
+            p.in_template_args = prev_ta
+            discard p_expect(p, TokKind.RParen, "`)` after `decltype`")
+            if p_match(p, TokKind.ColonColon) {
+                discard p_match(p, TokKind.KwTemplate)
+                var mname = if p_check(p, TokKind.Ident) { p_advance(p).text } else { "" }
+                while p_match(p, TokKind.ColonColon) {
+                    discard p_match(p, TokKind.KwTemplate)
+                    if p_check(p, TokKind.Ident) { mname = p_advance(p).text }
+                }
+                var se = make_empty_expr(ExprKind.ScopedIdent, t.file, t.line, t.col)
+                se.scopes = ["decltype"]
+                se.text_val = mname
+                p.unit.add_expr(se)
+            } else if p_check(p, TokKind.LParen) || p_check(p, TokKind.LBrace) {
+                let is_br = p_match(p, TokKind.LBrace)
+                if !is_br { discard p_expect(p, TokKind.LParen, "`(`") }
+                let ck = if is_br { TokKind.RBrace } else { TokKind.RParen }
+                let operand = if p_check(p, ck) {
+                    p.unit.add_expr(make_empty_expr(ExprKind.IntLit, t.file, t.line, t.col))
+                } else {
+                    parse_expr(p)
+                }
+                discard p_expect(p, ck, "closing delimiter")
+                operand
+            } else if dte >= 0 {
+                dte
+            } else {
+                p.unit.add_expr(make_empty_expr(ExprKind.IntLit, t.file, t.line, t.col))
+            }
+        }
+        TokKind.KwVoid | TokKind.KwInt | TokKind.KwDouble | TokKind.KwFloat | TokKind.KwLong | TokKind.KwShort
             | TokKind.KwChar | TokKind.KwBool | TokKind.KwUnsigned | TokKind.KwSigned
-        if p.opts.is_cxx && p_peek_at(p, 1).kind == TokKind.LParen => {
+        if p.opts.is_cxx && (p_peek_at(p, 1).kind == TokKind.LParen || p_peek_at(p, 1).kind == TokKind.LBrace) => {
             let ds = parse_decl_spec(p)
-            discard p_expect(p, TokKind.LParen, "`(`")
-            let operand = if p_check(p, TokKind.RParen) {
+            let is_br = p_match(p, TokKind.LBrace)
+            if !is_br { discard p_expect(p, TokKind.LParen, "`(`") }
+            let close_k = if is_br { TokKind.RBrace } else { TokKind.RParen }
+            let operand = if p_check(p, close_k) {
                 p.unit.add_expr(make_empty_expr(ExprKind.IntLit, t.file, t.line, t.col))
             } else {
                 parse_expr(p)
             }
-            discard p_expect(p, TokKind.RParen, "`)`")
+            discard p_expect(p, close_k, "closing delimiter")
             var ce = make_empty_expr(ExprKind.Cast, t.file, t.line, t.col)
             ce.type_id = ds.base_type
             ce.a = operand
             p.unit.add_expr(ce)
+        }
+        TokKind.ColonColon if p.opts.is_cxx && p_peek_at(p, 1).kind == TokKind.KwOperator => {
+            discard p_advance(p)
+            let op_nm = parse_cxx_operator_name(p)
+            var id = make_empty_expr(ExprKind.Ident, t.file, t.line, t.col)
+            id.text_val = op_nm
+            p.unit.add_expr(id)
+        }
+        TokKind.ColonColon if p.opts.is_cxx && p_peek_at(p, 1).kind == TokKind.Ident => {
+            discard p_advance(p)
+            let gt = p_advance(p)
+            var id = make_empty_expr(ExprKind.Ident, gt.file, gt.line, gt.col)
+            id.text_val = gt.text
+            p.unit.add_expr(id)
         }
         TokKind.LParen => {
             discard p_advance(p)
@@ -668,10 +761,15 @@ pure fn parse_primary_expr(inout p Parser) Int {
                 return p.unit.add_expr(se)
             }
             // C++17 fold expressions `(... + args)`, `(args + ...)`, `(init + ... + args)`
+            let prev_ta = p.in_template_args
+            p.in_template_args = false
             if looks_like_fold_expr_inside_paren(p) {
-                return parse_cxx_fold_expr(p, t)
+                let fe = parse_cxx_fold_expr(p, t)
+                p.in_template_args = prev_ta
+                return fe
             }
             let inner = parse_expr(p)
+            p.in_template_args = prev_ta
             discard p_expect(p, TokKind.RParen, "`)`")
             inner
         }
@@ -762,7 +860,34 @@ pure fn parse_primary_expr(inout p Parser) Int {
             if p.opts.is_cxx && p.template_classes.contains(t.text) && p_check(p, TokKind.Lt) {
                 let targs = parse_template_arg_list(p)
                 if p_match(p, TokKind.ColonColon) {
-                    let memb = if p_check(p, TokKind.Ident) { p_advance(p).text } else { "" }
+                    discard p_match(p, TokKind.KwTemplate)
+                    let memb = if p_check(p, TokKind.KwOperator) {
+                        parse_cxx_operator_name(p)
+                    } else if p_check(p, TokKind.Ident) {
+                        p_advance(p).text
+                    } else {
+                        ""
+                    }
+                    if p_check(p, TokKind.Lt) && !p_check(p, TokKind.Semi) {
+                        if looks_like_template_call_args(p) {
+                            discard parse_template_arg_list(p)
+                        } else if p.opts.is_cxx && p.in_template_args == false {
+                            // e.g. `return __dispatcher<_Is...>::template __dispatch<_Fp, _Vs...>;`
+                            var k = 1
+                            var ang = 1
+                            while ang > 0 && k < 64 && p_peek_at(p, k).kind != TokKind.Eof {
+                                let tk = p_peek_at(p, k).kind
+                                if tk == TokKind.Semi { break }
+                                if tk == TokKind.Lt { ang += 1 }
+                                else if tk == TokKind.Gt { ang -= 1 }
+                                else if tk == TokKind.Shr { ang -= 2 }
+                                k += 1
+                            }
+                            if ang <= 0 && p_peek_at(p, k).kind == TokKind.Semi {
+                                discard parse_template_arg_list(p)
+                            }
+                        }
+                    }
                     var se = make_empty_expr(ExprKind.ScopedIdent, t.file, t.line, t.col)
                     se.scopes = [t.text]
                     se.text_val = memb
@@ -795,8 +920,8 @@ pure fn parse_primary_expr(inout p Parser) Int {
                     return p.unit.add_expr(cl)
                 }
             }
-            // C++ temporary object construction `Point(3, 4)` or `Point{3, 4}`
-            if p.opts.is_cxx && p.cxx_tags.contains(t.text)
+            // C++ temporary object construction `Point(3, 4)` or `Point{3, 4}` or `size_t(1)` / `_Tp{}`
+            if p.opts.is_cxx && (p.cxx_tags.contains(t.text) || p_is_typedef_name(p, t.text))
                 && (p_check(p, TokKind.LParen) || p_check(p, TokKind.LBrace)) {
                 let il_id = if p_check(p, TokKind.LBrace) {
                     parse_init_list(p)
@@ -828,6 +953,7 @@ pure fn parse_primary_expr(inout p Parser) Int {
                     None => [t.text]
                 }
                 while p_match(p, TokKind.ColonColon) {
+                    discard p_match(p, TokKind.KwTemplate)
                     if p_check(p, TokKind.Ident) {
                         scs.push(p_advance(p).text)
                     } else {
@@ -844,7 +970,13 @@ pure fn parse_primary_expr(inout p Parser) Int {
                 if p.template_classes.contains(final_name) && p_check(p, TokKind.Lt) {
                     let targs = parse_template_arg_list(p)
                     if p_match(p, TokKind.ColonColon) {
-                        let memb = if p_check(p, TokKind.Ident) { p_advance(p).text } else { "" }
+                        let memb = if p_check(p, TokKind.KwOperator) {
+                            parse_cxx_operator_name(p)
+                        } else if p_check(p, TokKind.Ident) {
+                            p_advance(p).text
+                        } else {
+                            ""
+                        }
                         var full_sc = prefix
                         full_sc.push(final_name)
                         var se = make_empty_expr(ExprKind.ScopedIdent, t.file, t.line, t.col)

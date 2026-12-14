@@ -401,13 +401,10 @@ pure fn parse_attributes(inout p Parser, inout attrs AttrInfo) {
                     if cur.kind == TokKind.Ident && (cur.text == "aligned" || cur.text == "__aligned__") {
                         discard p_advance(p)
                         if p_match(p, TokKind.LParen) {
-                            if p_check(p, TokKind.IntLit) {
+                            if p_check(p, TokKind.IntLit) && p_peek_at(p, 1).kind == TokKind.RParen {
                                 attrs.align = p_advance(p).int_val
                             }
-                            while !p_check(p, TokKind.RParen) && !p_check(p, TokKind.Eof) {
-                                discard p_advance(p)
-                            }
-                            discard p_match(p, TokKind.RParen)
+                            skip_balanced_parens(p)
                         }
                         continue
                     }
@@ -419,10 +416,7 @@ pure fn parse_attributes(inout p Parser, inout attrs AttrInfo) {
                                 if vstr == "hidden" { attrs.is_hidden = true }
                                 else if vstr == "default" { attrs.is_default_vis = true }
                             }
-                            while !p_check(p, TokKind.RParen) && !p_check(p, TokKind.Eof) {
-                                discard p_advance(p)
-                            }
-                            discard p_match(p, TokKind.RParen)
+                            skip_balanced_parens(p)
                         }
                         continue
                     }
@@ -432,10 +426,7 @@ pure fn parse_attributes(inout p Parser, inout attrs AttrInfo) {
                             if p_check(p, TokKind.StrLit) {
                                 attrs.section_name = p_advance(p).text
                             }
-                            while !p_check(p, TokKind.RParen) && !p_check(p, TokKind.Eof) {
-                                discard p_advance(p)
-                            }
-                            discard p_match(p, TokKind.RParen)
+                            skip_balanced_parens(p)
                         }
                         continue
                     }
@@ -468,6 +459,9 @@ pure fn is_type_starter(p Parser) Bool {
             || (p.opts.is_cxx && p_peek_at(p, 1).kind == TokKind.Colon)
         TokKind.Ident => {
             if t.text == "__extension__" || t.text == "__attribute__" || t.text == "__attribute" { return true }
+            if p.opts.is_cxx && is_cxx_type_transform_builtin(t.text) && p_peek_at(p, 1).kind == TokKind.LParen {
+                return true
+            }
             if p.opts.cxx_concepts && p_is_concept_name(p, t.text) { return true }
             if p.opts.is_cxx && p.opts.std_year < 2020 && (t.text == "consteval" || t.text == "constinit") {
                 return true
@@ -571,58 +565,7 @@ pure fn parse_decl_spec(inout p Parser) DeclSpec {
                 discard p_advance(p)
             }
             TokKind.KwTypename => {
-                discard p_advance(p)
-                // Dependent type name `typename [ns::] Base[<targs>]::member_type`
-                var scs List[Text] = []
-                var bname = ""
-                var btargs List[TemplateArg] = []
-                while p_check(p, TokKind.Ident) {
-                    let id = p_advance(p).text
-                    if p.opts.is_cxx && p_check(p, TokKind.Lt) && looks_like_template_call_args(p) {
-                        bname = id
-                        btargs = parse_template_arg_list(p)
-                        break
-                    }
-                    if p_match(p, TokKind.ColonColon) {
-                        scs.push(id)
-                    } else {
-                        bname = id
-                        break
-                    }
-                }
-                if len(btargs) > 0 && p_match(p, TokKind.ColonColon) && p_check(p, TokKind.Ident) {
-                    let mem = p_advance(p).text
-                    var ts = make_simple_type(AstTypeKind.TemplateSpec)
-                    ts.tag_name = bname
-                    ts.scopes = scs
-                    ts.template_args = btargs
-                    var dm = make_simple_type(AstTypeKind.DependentMemberType)
-                    dm.inner = p.unit.add_type(ts)
-                    dm.tag_name = mem
-                    custom_ty = p.unit.add_type(dm)
-                } else if len(scs) > 0 && !bname.is_empty() {
-                    let owner = scs[len(scs) - 1]
-                    var oscs List[Text] = []
-                    var si = 0
-                    while si + 1 < len(scs) {
-                        oscs.push(scs[si])
-                        si += 1
-                    }
-                    var ot = make_simple_type(
-                        if p_is_tpl_type_param(p, owner) { AstTypeKind.TemplateParamRef } else { AstTypeKind.TypedefRef }
-                    )
-                    ot.tag_name = owner
-                    ot.scopes = oscs
-                    var dm = make_simple_type(AstTypeKind.DependentMemberType)
-                    dm.inner = p.unit.add_type(ot)
-                    dm.tag_name = bname
-                    custom_ty = p.unit.add_type(dm)
-                } else if !bname.is_empty() {
-                    var td = make_simple_type(AstTypeKind.TypedefRef)
-                    td.tag_name = bname
-                    td.scopes = scs
-                    custom_ty = p.unit.add_type(td)
-                }
+                custom_ty = parse_typename_dependent_type(p)
             }
             TokKind.KwConst => {
                 is_const = true
@@ -746,7 +689,11 @@ pure fn parse_decl_spec(inout p Parser) DeclSpec {
                 let is_dt = t.kind == TokKind.KwDecltype
                 discard p_advance(p)
                 discard p_expect(p, TokKind.LParen, "`(` after typeof/decltype")
-                if !is_dt && is_type_starter(p) {
+                if is_dt && p_check(p, TokKind.KwAuto) && p_peek_at(p, 1).kind == TokKind.RParen {
+                    discard p_advance(p)
+                    discard p_advance(p)
+                    custom_ty = p.unit.add_type(make_simple_type(AstTypeKind.Auto))
+                } else if !is_dt && is_type_starter(p) {
                     let inner = parse_type_name(p)
                     discard p_expect(p, TokKind.RParen, "`)` after typeof")
                     var tt = make_simple_type(AstTypeKind.TypeofType)
@@ -794,6 +741,11 @@ pure fn parse_decl_spec(inout p Parser) DeclSpec {
                 let already_has_base = custom_ty >= 0 || has_void || has_bool || has_char
                     || has_short || has_int || long_cnt > 0 || has_signed || has_unsigned
                     || has_float || has_double
+                if !already_has_base && p.opts.is_cxx && is_cxx_type_transform_builtin(t.text)
+                    && p_peek_at(p, 1).kind == TokKind.LParen {
+                    custom_ty = parse_cxx_type_transform_type(p)
+                    continue
+                }
                 if !already_has_base && p.opts.is_cxx && p_peek_at(p, 1).kind == TokKind.ColonColon {
                     var off = 0
                     while p_peek_at(p, off).kind == TokKind.Ident && p_peek_at(p, off + 1).kind == TokKind.ColonColon {
@@ -815,11 +767,17 @@ pure fn parse_decl_spec(inout p Parser) DeclSpec {
                             ts.scopes = scs
                             ts.template_args = targs
                             let ts_id = p.unit.add_type(ts)
-                            if p_match(p, TokKind.ColonColon) && p_check(p, TokKind.Ident) {
-                                var dm = make_simple_type(AstTypeKind.DependentMemberType)
-                                dm.inner = ts_id
-                                dm.tag_name = p_advance(p).text
-                                custom_ty = p.unit.add_type(dm)
+                            if p_match(p, TokKind.ColonColon) {
+                                discard p_match(p, TokKind.KwTemplate)
+                                if p_check(p, TokKind.Ident) {
+                                    var dm = make_simple_type(AstTypeKind.DependentMemberType)
+                                    dm.inner = ts_id
+                                    dm.tag_name = p_advance(p).text
+                                    if p_check(p, TokKind.Lt) { dm.template_args = parse_template_arg_list(p) }
+                                    custom_ty = p.unit.add_type(dm)
+                                } else {
+                                    custom_ty = ts_id
+                                }
                             } else {
                                 custom_ty = ts_id
                             }
@@ -843,11 +801,17 @@ pure fn parse_decl_spec(inout p Parser) DeclSpec {
                         ts.tag_name = t.text
                         ts.template_args = targs
                         let ts_id = p.unit.add_type(ts)
-                        if p_match(p, TokKind.ColonColon) && p_check(p, TokKind.Ident) {
-                            var dm = make_simple_type(AstTypeKind.DependentMemberType)
-                            dm.inner = ts_id
-                            dm.tag_name = p_advance(p).text
-                            custom_ty = p.unit.add_type(dm)
+                        if p_match(p, TokKind.ColonColon) {
+                            discard p_match(p, TokKind.KwTemplate)
+                            if p_check(p, TokKind.Ident) {
+                                var dm = make_simple_type(AstTypeKind.DependentMemberType)
+                                dm.inner = ts_id
+                                dm.tag_name = p_advance(p).text
+                                if p_check(p, TokKind.Lt) { dm.template_args = parse_template_arg_list(p) }
+                                custom_ty = p.unit.add_type(dm)
+                            } else {
+                                custom_ty = ts_id
+                            }
                         } else {
                             custom_ty = ts_id
                         }
@@ -958,7 +922,7 @@ pure fn parse_record_spec(inout p Parser) Int {
     let is_union = kw.kind == TokKind.KwUnion
     let is_class = kw.kind == TokKind.KwClass
     var rec_attrs = make_attr_info()
-    parse_attributes(p, rec_attrs)
+    parse_record_prefix_attrs(p, rec_attrs)
 
     var tag = ""
     if p_check(p, TokKind.Ident) {
@@ -1104,6 +1068,8 @@ pure fn parse_param_list(inout p Parser) (List[ParamItem], Bool) {
             is_var = true
             break
         }
+        var pattrs = make_attr_info()
+        parse_attributes(p, pattrs)
         let is_exp_this = try_parse_explicit_this_param(p, len(params))
         let pspec = parse_decl_spec(p)
         let (pname, pty, _, _, _) = parse_declarator(p, pspec.base_type)
@@ -1200,13 +1166,24 @@ pure fn parse_decl_steps(
         }
         var ic = false
         var iv = false
-        while p_check(p, TokKind.KwConst) || p_check(p, TokKind.KwVolatile) || p_check(p, TokKind.KwRestrict)
-            || (p.opts.ms_extensions && p_check(p, TokKind.Ident)
-            && (p_peek(p).text == "__cdecl" || p_peek(p).text == "__stdcall" || p_peek(p).text == "__fastcall"))
-        {
-            let qt = p_advance(p)
-            if qt.kind == TokKind.KwConst { ic = true }
-            if qt.kind == TokKind.KwVolatile { iv = true }
+        while true {
+            let qa_b = p.pos
+            var pqa = make_attr_info()
+            parse_attributes(p, pqa)
+            if p.pos != qa_b { continue }
+            if p_check(p, TokKind.KwConst) || p_check(p, TokKind.KwVolatile) || p_check(p, TokKind.KwRestrict)
+                || (p_check(p, TokKind.Ident)
+                && (p_peek(p).text == "_Nonnull" || p_peek(p).text == "_Nullable"
+                    || p_peek(p).text == "_Null_unspecified"
+                    || (p.opts.ms_extensions
+                        && (p_peek(p).text == "__cdecl" || p_peek(p).text == "__stdcall" || p_peek(p).text == "__fastcall"))))
+            {
+                let qt = p_advance(p)
+                if qt.kind == TokKind.KwConst { ic = true }
+                if qt.kind == TokKind.KwVolatile { iv = true }
+                continue
+            }
+            break
         }
         ptr_steps.push(DeclStep {
                 kind = step_k,
@@ -1293,6 +1270,9 @@ pure fn parse_decl_steps(
                 && p_match(p, TokKind.KwConst) {
                 fn_const = true
             }
+            if p.opts.is_cxx && len(inner_steps) > 0 && p_match(p, TokKind.KwNoexcept) {
+                if p_match(p, TokKind.LParen) { skip_balanced_parens(p) }
+            }
             post_steps.push(DeclStep {
                     kind = DeclStepKind.Func,
                     is_const = fn_const,
@@ -1337,7 +1317,8 @@ pure fn parse_decl_steps(
 
 pure fn looks_like_param_list_start(p Parser) Bool {
     // At `(`, decide if this starts a function parameter list `(void)`, `()`, `(int ...)` vs grouped declarator `(*fp)`
-    let nx = p_peek_at(p, 1)
+    let s_off = skip_attr_lookahead(p, 1)
+    let nx = p_peek_at(p, s_off)
     if nx.kind == TokKind.RParen || nx.kind == TokKind.Ellipsis
         || (p.opts.is_cxx && nx.kind == TokKind.KwThis)
     {
@@ -1346,26 +1327,9 @@ pure fn looks_like_param_list_start(p Parser) Bool {
     if nx.kind == TokKind.Star || nx.kind == TokKind.Amp || nx.kind == TokKind.LParen {
         return false
     }
-    if nx.kind == TokKind.Ident && (nx.text == "__attribute__" || nx.text == "__attribute") {
-        // `(ATTR *)` inside grouped declarator vs `(ATTR int)` param list
-        var off = 2
-        if p_peek_at(p, off).kind == TokKind.LParen {
-            var dep = 1
-            off += 1
-            while dep > 0 && p_peek_at(p, off).kind != TokKind.Eof {
-                if p_peek_at(p, off).kind == TokKind.LParen { dep += 1 }
-                else if p_peek_at(p, off).kind == TokKind.RParen { dep -= 1 }
-                off += 1
-            }
-        }
-        let after = p_peek_at(p, off).kind
-        if after == TokKind.Star || after == TokKind.Amp || after == TokKind.LParen {
-            return false
-        }
-    }
     if p.opts.ms_extensions && nx.kind == TokKind.Ident
         && (nx.text == "__cdecl" || nx.text == "__stdcall" || nx.text == "__fastcall")
-        && p_peek_at(p, 2).kind == TokKind.Star
+        && p_peek_at(p, s_off + 1).kind == TokKind.Star
     {
         return false
     }
@@ -1377,8 +1341,8 @@ pure fn looks_like_param_list_start(p Parser) Bool {
             | TokKind.KwEnum | TokKind.KwConst | TokKind.KwVolatile | TokKind.KwRestrict
             | TokKind.KwAuto | TokKind.KwDecltype | TokKind.KwTypename => true
         TokKind.Ident => {
-            if p.opts.is_cxx && p_peek_at(p, 2).kind == TokKind.ColonColon {
-                var off = 1
+            if p.opts.is_cxx && p_peek_at(p, s_off + 1).kind == TokKind.ColonColon {
+                var off = s_off
                 while p_peek_at(p, off).kind == TokKind.Ident && p_peek_at(p, off + 1).kind == TokKind.ColonColon {
                     off += 2
                 }

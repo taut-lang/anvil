@@ -35,9 +35,9 @@ pub type MacroCounter = Int
 pub type ExpandDepth = Int
 
 pub record PreprocResult {
-    output     Text
-    deps       List[Text]
-    diags      options.DiagBag
+    pub output     Text
+    pub deps       List[Text]
+    pub diags      options.DiagBag
 }
 
 record CondFrame {
@@ -375,11 +375,12 @@ fn resolve_include_file(
     None
 }
 
-/// Evaluates `defined(X)`, `defined X`, and `__has_include(...)` before macro expansion in `#if`.
+/// Evaluates `defined(X)`, `defined X`, `__has_include(...)`, and `__has_include_next(...)` before macro expansion in `#if`.
 fn expand_if_condition(
     cond_str Text,
     cur_file Text,
     cur_line Int,
+    cur_slot SearchSlotIdx,
     inout st PpState
 ) Text {
     let raw = lex_pp_tokens(cond_str, st.opts)
@@ -413,7 +414,8 @@ fn expand_if_condition(
             i = j
             continue
         }
-        if t.kind == PpTokKind.Ident && t.text == "__has_include" {
+        if t.kind == PpTokKind.Ident && (t.text == "__has_include" || t.text == "__has_include_next") {
+            let is_hn = t.text == "__has_include_next"
             var j = i + 1
             while j < n && raw[j].kind == PpTokKind.Space { j += 1 }
             if j < n && raw[j].kind == PpTokKind.Punct && raw[j].text == "(" {
@@ -431,13 +433,22 @@ fn expand_if_condition(
                     let b1 = spec.byte_at(spec.len() - 1)
                     if (b0 == 34 && b1 == 34) || (b0 == 60 && b1 == 62) {
                         let hn = spec[1..spec.len() - 1]
-                        found = resolve_include_file(hn, b0 == 60, cur_file, false, NO_SEARCH_SLOT, st.opts).is_some()
+                        let slot_arg = if is_hn { cur_slot } else { NO_SEARCH_SLOT }
+                        found = resolve_include_file(hn, b0 == 60, cur_file, is_hn, slot_arg, st.opts).is_some()
                     }
                 }
                 stage1.push(PpTok { kind = PpTokKind.Num, text = if found { "1" } else { "0" }, hide_set = [] })
                 i = j
                 continue
             }
+        }
+        match try_eval_pp_query(raw, i, st.opts) {
+            Some((qv, next_i)) => {
+                stage1.push(PpTok { kind = PpTokKind.Num, text = Text.from_int(qv), hide_set = [] })
+                i = next_i
+                continue
+            }
+            None => {}
         }
         stage1.push(t)
         i += 1
@@ -580,7 +591,7 @@ fn preprocess_source_inner(
                         let nm = rest.trim()
                         taken = st.macros.get(nm).is_none()
                     } else {
-                        let exp = expand_if_condition(rest, virt_file, cur_line, st)
+                        let exp = expand_if_condition(rest, virt_file, cur_line, search_slot, st)
                         match eval_pp_if_expr(exp) {
                             Ok(b) => { taken = b }
                             Err(msg) => {
@@ -622,7 +633,7 @@ fn preprocess_source_inner(
                         } else if dkw == "elifndef" {
                             taken = st.macros.get(rest.trim()).is_none()
                         } else {
-                            let exp = expand_if_condition(rest, virt_file, cur_line, st)
+                            let exp = expand_if_condition(rest, virt_file, cur_line, search_slot, st)
                             match eval_pp_if_expr(exp) {
                                 Ok(b) => { taken = b }
                                 Err(msg) => {
@@ -918,7 +929,7 @@ fn preprocess_source_inner(
                 mi += 1
             }
         }
-        let exp = expand_tokens(toks, virt_file, cur_line, st, ExpandDepth.from(0))
+        let exp = strip_expanded_pragmas(expand_tokens(toks, virt_file, cur_line, st, ExpandDepth.from(0)))
         out.push(pp_tokens_to_text(exp))
         out.push("\n")
         var eni = 0

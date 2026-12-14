@@ -301,6 +301,15 @@ pure fn subst_ast_expr(inout cu CheckedUnit, eid Int, sm SubstMap) Int {
         }
     }
 
+    // `sizeof...(Ts)` type-pack expansion -> exact compile-time pack count!
+    if e.kind == front.ExprKind.SizeofPack && !sm.pack_ty_name.is_empty() && e.text_val == sm.pack_ty_name {
+        var ne = front.make_empty_expr(front.ExprKind.IntLit, e.file, e.line, e.col)
+        ne.int_val = len(sm.pack_ast_tys)
+        let id = cu.unit.add_expr(ne)
+        cu.sync_expr_arrays()
+        return id
+    }
+
     // Identifier substitution (non-type template param `N` or renamed pack element)
     if e.kind == front.ExprKind.Ident {
         match sm.val_map.get(e.text_val) {
@@ -683,6 +692,23 @@ pure fn format_targ_key(cu CheckedUnit, is_ty Bool, sema_ty Int, cval Int) Text 
     }
 }
 
+pure fn ast_type_is_dependent(u front.AstUnit, tid Int, depth Int) Bool {
+    if depth > 12 || tid < 0 || tid >= len(u.types) { return false }
+    let t = u.types[tid]
+    if t.kind == front.AstTypeKind.TemplateParamRef {
+        return true
+    }
+    if t.inner >= 0 && ast_type_is_dependent(u, t.inner, depth + 1) { return true }
+    var i = 0
+    while i < len(t.template_args) {
+        if t.template_args[i].is_type && ast_type_is_dependent(u, t.template_args[i].type_id, depth + 1) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
 /// Instantiates a class template `Name<targs>` (or alias template) and returns its `SemaType` ID.
 pub pure fn instantiate_template_spec_type(
     inout cu CheckedUnit,
@@ -721,6 +747,19 @@ pub pure fn instantiate_template_spec_type(
         di += 1
     }
     let prim = cu.unit.decls[prim_id]
+    // Do not prematurely instantiate or reject concepts when template args still contain dependent type params
+    var has_dep_arg = false
+    var dak = 0
+    while dak < len(targs) {
+        if targs[dak].is_type && ast_type_is_dependent(cu.unit, targs[dak].type_id, 0) {
+            has_dep_arg = true
+            break
+        }
+        dak += 1
+    }
+    if has_dep_arg {
+        return cu.ty_int
+    }
     let (sm, key_codes, arg_is_ty, arg_sema_tys, arg_vals) = bind_explicit_template_args_rich(
         cu,
         prim.template_params,
@@ -1069,13 +1108,23 @@ pure fn bind_explicit_template_args_rich(
             let ast_tid = if i < len(targs) && targs[i].is_type {
                 targs[i].type_id
             } else {
-                tp.default_ty
+                subst_ast_type(cu, tp.default_ty, sm)
             }
             let st = resolve_ast_type(cu, ast_tid)
             let conc_ast = sema_type_to_ast_type(cu, st)
             sm.type_map.set(tp.name, conc_ast)
+            let st_rec = cu.type_of(st)
             let mc = cu.mangle_type(st)
-            codes.push(if cu.type_of(st).is_const { f"K{mc}" } else { mc })
+            let cv_pfx = if st_rec.is_const && st_rec.is_volatile {
+                "KV"
+            } else if st_rec.is_const {
+                "K"
+            } else if st_rec.is_volatile {
+                "V"
+            } else {
+                ""
+            }
+            codes.push(f"{cv_pfx}{mc}")
             arg_is_ty.push(true)
             arg_sema_tys.push(st)
             arg_vals.push(0)
@@ -1083,7 +1132,7 @@ pure fn bind_explicit_template_args_rich(
             let expr_id = if i < len(targs) && !targs[i].is_type {
                 targs[i].expr_id
             } else {
-                tp.default_expr
+                subst_ast_expr(cu, tp.default_expr, sm)
             }
             let (kcode, nsty, nv) = bind_nontype_template_arg(cu, tp, expr_id, empty_c, sm)
             codes.push(kcode)
@@ -1377,7 +1426,9 @@ pub pure fn instantiate_func_template(
             }
             j += 1
         }
-        check_stmt(cu, fctx, sf.body_stmt)
+        if sf.name != "declval" {
+            check_stmt(cu, fctx, sf.body_stmt)
+        }
         ctx_pop(fctx, cu)
         if fctx.deduced_ret_ty >= 0 {
             var sf2 = cu.funcs[fid]

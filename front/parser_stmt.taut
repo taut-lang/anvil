@@ -6,6 +6,38 @@ import options
 // =========================================================================
 // Statement Parser
 // =========================================================================
+pure fn parse_static_assert_stmt(inout p Parser) Int {
+    let kw = p_advance(p)
+    discard p_expect(p, TokKind.LParen, "`(`")
+    let ce = parse_assign_expr(p)
+    var msg = ""
+    var msg_e = -1
+    var has_msg = false
+    if p_match(p, TokKind.Comma) {
+        has_msg = true
+        let (m_s, m_e) = parse_static_assert_second_arg(p, kw)
+        msg = m_s
+        msg_e = m_e
+    }
+    if !has_msg && ((!p.opts.is_cxx && p.opts.std_year < 2023) || (p.opts.is_cxx && p.opts.std_year < 2017)) {
+        p.diags.pedantic_ext(
+            p.opts,
+            "E_C23_STATIC_ASSERT_1ARG",
+            kw.file,
+            kw.line,
+            kw.col,
+            "1-argument `_Static_assert` without message requires C23 or C++17",
+        )
+    }
+    discard p_expect(p, TokKind.RParen, "`)`")
+    discard p_expect(p, TokKind.Semi, "`;`")
+    var ss = make_empty_stmt(StmtKind.StaticAssert, kw.file, kw.line, kw.col)
+    ss.expr_a = ce
+    ss.label_name = msg
+    ss.msg_expr = msg_e
+    p.unit.add_stmt(ss)
+}
+
 pure fn parse_compound_stmt(inout p Parser) Int {
     let lbr = p_peek(p)
     discard p_expect(p, TokKind.LBrace, "`{`")
@@ -14,37 +46,10 @@ pure fn parse_compound_stmt(inout p Parser) Int {
     var saw_stmt = false
 
     while !p_check(p, TokKind.RBrace) && !p_check(p, TokKind.Eof) {
+        let stmt_start = p.pos
         consume_pragma_packs(p)
         if p_check(p, TokKind.KwStaticAssert) {
-            let kw = p_advance(p)
-            discard p_expect(p, TokKind.LParen, "`(`")
-            let ce = parse_assign_expr(p)
-            var msg = ""
-            var msg_e = -1
-            var has_msg = false
-            if p_match(p, TokKind.Comma) {
-                has_msg = true
-                let (m_s, m_e) = parse_static_assert_second_arg(p, kw)
-                msg = m_s
-                msg_e = m_e
-            }
-            if !has_msg && ((!p.opts.is_cxx && p.opts.std_year < 2023) || (p.opts.is_cxx && p.opts.std_year < 2017)) {
-                p.diags.pedantic_ext(
-                    p.opts,
-                    "E_C23_STATIC_ASSERT_1ARG",
-                    kw.file,
-                    kw.line,
-                    kw.col,
-                    "1-argument `_Static_assert` without message requires C23 or C++17",
-                )
-            }
-            discard p_expect(p, TokKind.RParen, "`)`")
-            discard p_expect(p, TokKind.Semi, "`;`")
-            var ss = make_empty_stmt(StmtKind.StaticAssert, kw.file, kw.line, kw.col)
-            ss.expr_a = ce
-            ss.label_name = msg
-            ss.msg_expr = msg_e
-            stmts.push(p.unit.add_stmt(ss))
+            stmts.push(parse_static_assert_stmt(p))
             continue
         }
         // C++ `namespace alias = a::b;` inside compound statement
@@ -82,9 +87,11 @@ pure fn parse_compound_stmt(inout p Parser) Int {
                 stmts.push(p.unit.add_stmt(us))
                 continue
             }
-            if p_check(p, TokKind.Ident) && p_peek_at(p, 1).kind == TokKind.Assign {
+            if p_check(p, TokKind.Ident) && p_peek_at(p, skip_attr_lookahead(p, 1)).kind == TokKind.Assign {
                 let alias = p_advance(p).text
-                discard p_advance(p)
+                var ua = make_attr_info()
+                parse_attributes(p, ua)
+                discard p_advance(p) // '='
                 let target_ty = parse_type_name(p)
                 discard p_expect(p, TokKind.Semi, "`;` after using alias")
                 p_add_typedef(p, alias)
@@ -142,6 +149,9 @@ pure fn parse_compound_stmt(inout p Parser) Int {
         }
         saw_stmt = true
         stmts.push(parse_stmt(p))
+        if p.pos == stmt_start && !p_check(p, TokKind.RBrace) && !p_check(p, TokKind.Eof) {
+            discard p_advance(p)
+        }
     }
     discard p_expect(p, TokKind.RBrace, "`}`")
     p_pop_scope(p)
@@ -228,6 +238,7 @@ pure fn parse_stmt(inout p Parser) Int {
     if looks_like_cxx26_contract_assert(p) { return parse_cxx26_contract_assert(p) }
     if looks_like_cxx26_template_for(p) { return parse_cxx26_template_for(p) }
     match t.kind {
+        TokKind.KwStaticAssert => parse_static_assert_stmt(p)
         TokKind.KwCoReturn => parse_co_return_stmt(p)
         TokKind.LBrace => parse_compound_stmt(p)
         TokKind.Semi => {
@@ -536,6 +547,22 @@ pure fn parse_top_level_item(inout p Parser) {
         discard parse_static_assert_decl(p)
         return
     }
+    if p.opts.is_cxx && !p.opts.static_assert_kw
+        && p_check(p, TokKind.Ident) && p_peek(p).text == "static_assert"
+        && p_peek_at(p, 1).kind == TokKind.LParen
+    {
+        let st = p_peek(p)
+        p.diags.error(
+            "E_CXX11_STATIC_ASSERT",
+            st.file,
+            st.line,
+            st.col,
+            "`static_assert` requires C++11 (`-std=c++11`)"
+        )
+        while !p_check(p, TokKind.Semi) && !p_check(p, TokKind.Eof) { discard p_advance(p) }
+        discard p_match(p, TokKind.Semi)
+        return
+    }
 
     // C++ `template<...> ...`
     if p.opts.is_cxx && p_check(p, TokKind.KwTemplate) {
@@ -551,6 +578,8 @@ pure fn parse_top_level_item(inout p Parser) {
         var is_inl_ns = false
         if p_match(p, TokKind.KwInline) { is_inl_ns = true }
         let nst = p_advance(p) // 'namespace'
+        var ns_attrs = make_attr_info()
+        parse_attributes(p, ns_attrs)
         if !is_inl_ns && p_check(p, TokKind.Ident) && p_peek_at(p, 1).kind == TokKind.Assign {
             let alias = p_advance(p).text
             discard p_advance(p)
@@ -620,7 +649,9 @@ pure fn parse_top_level_item(inout p Parser) {
         if lang_str == "C" { p.in_extern_c = true }
         if p_match(p, TokKind.LBrace) {
             while !p_check(p, TokKind.RBrace) && !p_check(p, TokKind.Eof) {
+                let prev_p = p.pos
                 parse_top_level_item(p)
+                if p.pos == prev_p { discard p_advance(p) }
             }
             discard p_expect(p, TokKind.RBrace, "`}` closing extern \"C\"")
         } else {
@@ -650,8 +681,10 @@ pure fn parse_top_level_item(inout p Parser) {
             discard p.unit.add_decl(ud)
             return
         }
-        if p_check(p, TokKind.Ident) && p_peek_at(p, 1).kind == TokKind.Assign {
+        if p_check(p, TokKind.Ident) && p_peek_at(p, skip_attr_lookahead(p, 1)).kind == TokKind.Assign {
             let alias = p_advance(p).text
+            var ua = make_attr_info()
+            parse_attributes(p, ua)
             discard p_advance(p) // '='
             let target_ty = parse_type_name(p)
             discard p_expect(p, TokKind.Semi, "`;` after using alias")
@@ -663,8 +696,28 @@ pure fn parse_top_level_item(inout p Parser) {
             discard p.unit.add_decl(td)
             return
         }
+        // C++ namespace-scope `using [::] [ns::]* name;` (e.g. `using ::printf;` in `<cstdio>`!)
+        discard p_match(p, TokKind.ColonColon)
+        var u_parts List[Text] = []
+        while p_check(p, TokKind.Ident) {
+            u_parts.push(p_advance(p).text)
+            if !p_match(p, TokKind.ColonColon) { break }
+        }
         while !p_check(p, TokKind.Semi) && !p_check(p, TokKind.Eof) { discard p_advance(p) }
         discard p_match(p, TokKind.Semi)
+        if len(u_parts) >= 1 && len(p.scopes) > 0 {
+            var src_ns List[Text] = []
+            var ui = 0
+            while ui + 1 < len(u_parts) {
+                src_ns.push(u_parts[ui])
+                ui += 1
+            }
+            var ud = make_empty_decl(DeclKind.UsingDir, ut.file, ut.line, ut.col)
+            ud.name = u_parts[len(u_parts) - 1]
+            ud.scopes = p.scopes
+            ud.using_ns = src_ns
+            discard p.unit.add_decl(ud)
+        }
         return
     }
 
@@ -851,6 +904,16 @@ pub pure fn parse_translation_unit(
         anon_counter = AnonCounter.from(0),
     }
     p_add_typedef(p, "__builtin_va_list")
+    if opts.is_cxx {
+        p_add_typedef(p, "wchar_t")
+        p.template_classes.insert("__type_pack_element")
+        p.template_classes.insert("__make_integer_seq")
+        p.template_classes.insert("__integer_pack")
+        if opts.std_year >= 2011 {
+            p_add_typedef(p, "char16_t")
+            p_add_typedef(p, "char32_t")
+        }
+    }
     if opts.cxx_concepts {
         p.concept_names.insert("__carve_same_as")
         p.concept_names.insert("__carve_derived_from")

@@ -110,6 +110,19 @@ pub pure fn eval_const_int(
                 Some(v) => { return Some(v) }
                 None => {}
             }
+            if cu.cur_owner_rec_id.raw() >= 0 && cu.cur_owner_rec_id.raw() < len(cu.records) {
+                let owr = cu.records[cu.cur_owner_rec_id.raw()]
+                let own_qn = join_scopes(append_text(owr.scopes, owr.name), e.text_val)
+                match cu.global_by_name.get(own_qn) {
+                    Some(gid) => {
+                        let g = cu.globals[gid]
+                        if g.has_const_val && (g.is_const || g.is_constexpr) {
+                            return Some(g.const_val)
+                        }
+                    }
+                    None => {}
+                }
+            }
             match cu.global_by_name.get(e.text_val) {
                 Some(gid) => {
                     let g = cu.globals[gid]
@@ -134,22 +147,29 @@ pub pure fn eval_const_int(
                     let r = cu.records[trid]
                     eff_scopes = append_text(r.scopes, r.name)
                 }
+            } else if len(eff_scopes) >= 1 {
+                eff_scopes = expand_scoped_typedef_prefix(cu, eff_scopes)
             }
-            let qname = join_scopes(eff_scopes, e.text_val)
-            match cu.enumerator_vals.get(qname) {
-                Some(v) => { return Some(v) }
-                None => {}
-            }
-            match cu.global_by_name.get(qname) {
-                Some(gid) => {
-                    let g = cu.globals[gid]
-                    if g.has_const_val && (g.is_const || g.is_constexpr) {
-                        return Some(g.const_val)
-                    }
-                    None
+            let cands = expand_inline_ns_candidates(cu, eff_scopes)
+            var ci = 0
+            while ci < len(cands) {
+                let qname = join_scopes(cands[ci], e.text_val)
+                match cu.enumerator_vals.get(qname) {
+                    Some(v) => { return Some(v) }
+                    None => {}
                 }
-                None => None
+                match cu.global_by_name.get(qname) {
+                    Some(gid) => {
+                        let g = cu.globals[gid]
+                        if g.has_const_val && (g.is_const || g.is_constexpr) {
+                            return Some(g.const_val)
+                        }
+                    }
+                    None => {}
+                }
+                ci += 1
             }
+            None
         }
         front.ExprKind.Offsetof => {
             var cur_ty = resolve_ast_type(cu, e.type_id)
@@ -195,10 +215,51 @@ pub pure fn eval_const_int(
             Some(if expr_is_noexcept(cu, e.a) { 1 } else { 0 })
         }
         front.ExprKind.Call => {
+            if e.a >= 0 && e.a < len(cu.unit.exprs) && cu.unit.exprs[e.a].kind == front.ExprKind.Ident {
+                let bname = cu.unit.exprs[e.a].text_val
+                if bname == "__builtin_is_constant_evaluated" {
+                    return Some(1)
+                }
+                if (bname == "__builtin_popcount" || bname == "__builtin_popcountl"
+                    || bname == "__builtin_popcountll" || bname == "__builtin_popcountg") && len(e.args) >= 1
+                {
+                    let av = eval_const_int(cu, e.args[0], local_consts)?
+                    let aty = cu.type_of(infer_expr_type_quick(cu, e.args[0]))
+                    let bits = if bname == "__builtin_popcountg" && aty.size > 0 && aty.size <= 8 {
+                        aty.size * 8
+                    } else if bname == "__builtin_popcount" {
+                        32
+                    } else {
+                        64
+                    }
+                    var cnt = 0
+                    var bi = 0
+                    while bi < bits {
+                        if ((av >> bi) & 1) != 0 { cnt += 1 }
+                        bi += 1
+                    }
+                    return Some(cnt)
+                }
+            }
             match try_eval_meta_const_int_call(cu, expr_id) {
                 Some(mv) => Some(mv)
                 None => eval_constexpr_call(cu, expr_id, local_consts, [], 0)
             }
+        }
+        front.ExprKind.CompoundLit if e.op == "ctor" => {
+            let tid = resolve_ast_type(cu, e.type_id)
+            let tt = cu.type_of(tid)
+            if cu.is_integer(tid) && e.a >= 0 && e.a < len(cu.unit.exprs) {
+                let il = cu.unit.exprs[e.a]
+                if len(il.init_elems) == 0 {
+                    return Some(0)
+                }
+                if len(il.init_elems) == 1 {
+                    let iv = eval_const_int(cu, il.init_elems[0].value, local_consts)?
+                    return Some(cast_const_int(iv, tt))
+                }
+            }
+            None
         }
         front.ExprKind.AutoDecayCopy => eval_const_int(cu, e.a, local_consts)
         front.ExprKind.Reflect => Some(eval_refl_handle(cu, expr_id))
