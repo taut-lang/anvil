@@ -13,7 +13,7 @@ import std.text
 import options
 
 record DeclStep {
-    kind        Int       // 1=Ptr, 2=Ref, 3=Array, 4=Func, 5=RValueRef, 6=Pack, 7=MemberPtr
+    kind        DeclStepKind
     is_const    Bool
     is_volatile Bool
     size_expr   Int       // Array size expr (-1 if unsized)
@@ -23,7 +23,7 @@ record DeclStep {
 }
 
 record AttrInfo {
-    pack                 Int
+    pack                 PackAlign
     align                Int
     is_unused            Bool
     is_noreturn          Bool
@@ -39,7 +39,7 @@ record AttrInfo {
 
 pure fn make_attr_info() AttrInfo {
     AttrInfo {
-        pack = 0,
+        pack = PACK_DEFAULT,
         align = 0,
         is_unused = false,
         is_noreturn = false,
@@ -76,7 +76,7 @@ record DeclSpec {
 
 record Parser {
     toks                  List[Token]
-    pos                   Int
+    pos                   TokPos
     opts                  options.LangOptions
     unit                  AstUnit
     diags                 options.DiagBag
@@ -89,35 +89,27 @@ record Parser {
     concept_names         collections.Set[Text]
     ns_aliases            collections.Map[Text, List[Text]]
     in_template_args      Bool
-    pack_stack            List[Int]
-    cur_pack              Int
+    pack_stack            List[PackAlign]
+    cur_pack              PackAlign
     scopes                List[Text]
     in_extern_c           Bool
-    anon_counter          Int
+    anon_counter          AnonCounter
 }
 
 pure fn p_peek(p Parser) Token {
-    if p.pos >= 0 && p.pos < len(p.toks) {
-        p.toks[p.pos]
-    } else {
-        p.toks[len(p.toks) - 1]
-    }
+    let idx = p.pos.raw()
+    if idx >= 0 && idx < len(p.toks) { p.toks[idx] } else { p.toks[len(p.toks) - 1] }
 }
 
 pure fn p_peek_at(p Parser, off Int) Token {
-    let idx = p.pos + off
-    if idx >= 0 && idx < len(p.toks) {
-        p.toks[idx]
-    } else {
-        p.toks[len(p.toks) - 1]
-    }
+    let idx = p.pos.raw() + off
+    if idx >= 0 && idx < len(p.toks) { p.toks[idx] } else { p.toks[len(p.toks) - 1] }
 }
 
 pure fn p_advance(inout p Parser) Token {
     let t = p_peek(p)
-    if p.pos + 1 < len(p.toks) {
-        p.pos += 1
-    }
+    let cur = p.pos.raw()
+    if cur + 1 < len(p.toks) { p.pos = TokPos.from(cur + 1) }
     t
 }
 
@@ -210,17 +202,17 @@ pure fn handle_pragma_pack(inout p Parser, raw Text) {
         inner = inner[1..inner.len() - 1].trim()
     }
     if inner.is_empty() {
-        p.cur_pack = 0
+        p.cur_pack = PACK_DEFAULT
         return
     }
     if inner == "pop" {
         if len(p.pack_stack) > 0 {
             match p.pack_stack.pop() {
                 Some(v) => { p.cur_pack = v }
-                None => { p.cur_pack = 0 }
+                None => { p.cur_pack = PACK_DEFAULT }
             }
         } else {
-            p.cur_pack = 0
+            p.cur_pack = PACK_DEFAULT
         }
         return
     }
@@ -230,13 +222,13 @@ pure fn handle_pragma_pack(inout p Parser, raw Text) {
         if len(parts) >= 2 {
             let n_str = parts[len(parts) - 1].trim()
             let nv = parse_small_pos_int(n_str)
-            if nv > 0 { p.cur_pack = nv }
+            if nv > 0 { p.cur_pack = PackAlign.from(nv) }
         }
         return
     }
     let nv = parse_small_pos_int(inner)
     if nv > 0 {
-        p.cur_pack = nv
+        p.cur_pack = PackAlign.from(nv)
     }
 }
 
@@ -380,7 +372,7 @@ pure fn parse_attributes(inout p Parser, inout attrs AttrInfo) {
                 while !p_check(p, TokKind.Eof) && dep > 0 {
                     let cur = p_peek(p)
                     if cur.kind == TokKind.Ident && (cur.text == "packed" || cur.text == "__packed__") {
-                        attrs.pack = 1
+                        attrs.pack = PackAlign.from(1)
                         discard p_advance(p)
                         continue
                     }
@@ -975,8 +967,9 @@ pure fn parse_record_spec(inout p Parser) Int {
     let has_body = p_check(p, TokKind.LBrace)
         || (p.opts.is_cxx && (p_check(p, TokKind.Colon) || is_cxx_class_prop_tok(p)))
     if tag.is_empty() {
-        tag = f"__anon_rec_{p.anon_counter}"
-        p.anon_counter += 1
+        let ac = p.anon_counter.raw()
+        tag = f"__anon_rec_{ac}"
+        p.anon_counter = AnonCounter.from(ac + 1)
     } else if !p.opts.is_cxx {
         // ISO C lexical tag scoping: inner-block `struct T { ... }` shadows outer `struct T` without clobbering it!
         if has_body && len(p.tag_scopes) > 1 {
@@ -984,8 +977,9 @@ pure fn parse_record_spec(inout p Parser) Int {
             match cur_m.get(tag) {
                 Some(ex) => { tag = ex }
                 None => {
-                    let unique = f"__blk{p.anon_counter}_{tag}"
-                    p.anon_counter += 1
+                    let ac = p.anon_counter.raw()
+                    let unique = f"__blk{ac}_{tag}"
+                    p.anon_counter = AnonCounter.from(ac + 1)
                     p_bind_tag_cur(p, tag, unique)
                     tag = unique
                 }
@@ -1036,8 +1030,9 @@ pure fn parse_enum_spec(inout p Parser) Int {
         tag = p_advance(p).text
     }
     if tag.is_empty() {
-        tag = f"__anon_enum_{p.anon_counter}"
-        p.anon_counter += 1
+        let ac = p.anon_counter.raw()
+        tag = f"__anon_enum_{ac}"
+        p.anon_counter = AnonCounter.from(ac + 1)
     }
     if p.opts.is_cxx {
         p.cxx_tags.insert(tag)
@@ -1170,7 +1165,7 @@ pure fn parse_decl_steps(
                     if qt.kind == TokKind.KwVolatile { iv = true }
                 }
                 ptr_steps.push(DeclStep {
-                        kind = 7,
+                        kind = DeclStepKind.MemberPtr,
                         is_const = ic,
                         is_volatile = iv,
                         size_expr = -1,
@@ -1188,7 +1183,7 @@ pure fn parse_decl_steps(
         }
         let pt = p_advance(p)
         let step_k = if pt.kind == TokKind.Amp {
-            2
+            DeclStepKind.Ref
         } else if pt.kind == TokKind.AmpAmp {
             if !p.opts.cxx_rvalue_refs {
                 p.diags.error(
@@ -1199,9 +1194,9 @@ pure fn parse_decl_steps(
                     "rvalue references `&&` require C++11",
                 )
             }
-            5
+            DeclStepKind.RValueRef
         } else {
-            1
+            DeclStepKind.Ptr
         }
         var ic = false
         var iv = false
@@ -1225,7 +1220,7 @@ pure fn parse_decl_steps(
     }
     if p.opts.is_cxx && p_match(p, TokKind.Ellipsis) {
         ptr_steps.push(DeclStep {
-                kind = 6,
+                kind = DeclStepKind.Pack,
                 is_const = false,
                 is_volatile = false,
                 size_expr = -1,
@@ -1283,7 +1278,7 @@ pure fn parse_decl_steps(
             }
             discard p_expect(p, TokKind.RBracket, "`]`")
             post_steps.push(DeclStep {
-                    kind = 3,
+                    kind = DeclStepKind.Array,
                     is_const = false,
                     is_volatile = false,
                     size_expr = sz_e,
@@ -1294,11 +1289,12 @@ pure fn parse_decl_steps(
         } else if p_check(p, TokKind.LParen) && (!p.opts.is_cxx || looks_like_param_list_start(p)) {
             let (fps, fvar) = parse_param_list(p)
             var fn_const = false
-            if p.opts.is_cxx && len(inner_steps) > 0 && inner_steps[0].kind == 7 && p_match(p, TokKind.KwConst) {
+            if p.opts.is_cxx && len(inner_steps) > 0 && inner_steps[0].kind == DeclStepKind.MemberPtr
+                && p_match(p, TokKind.KwConst) {
                 fn_const = true
             }
             post_steps.push(DeclStep {
-                    kind = 4,
+                    kind = DeclStepKind.Func,
                     is_const = fn_const,
                     is_volatile = false,
                     size_expr = -1,
@@ -1415,32 +1411,32 @@ pure fn parse_declarator(inout p Parser, base_type Int) (Text, Int, List[ParamIt
     var i = 0
     while i < len(steps) {
         let st = steps[i]
-        if st.kind == 1 {
+        if st.kind == DeclStepKind.Ptr {
             var pt = make_simple_type(AstTypeKind.Ptr)
             pt.inner = cur_ty
             pt.is_const = st.is_const
             pt.is_volatile = st.is_volatile
             cur_ty = p.unit.add_type(pt)
-        } else if st.kind == 2 {
+        } else if st.kind == DeclStepKind.Ref {
             var rt = make_simple_type(AstTypeKind.Ref)
             rt.inner = cur_ty
             rt.is_const = st.is_const
             cur_ty = p.unit.add_type(rt)
-        } else if st.kind == 5 {
+        } else if st.kind == DeclStepKind.RValueRef {
             var rt = make_simple_type(AstTypeKind.RValueRef)
             rt.inner = cur_ty
             rt.is_const = st.is_const
             cur_ty = p.unit.add_type(rt)
-        } else if st.kind == 6 {
+        } else if st.kind == DeclStepKind.Pack {
             var pt = make_simple_type(AstTypeKind.PackExpansion)
             pt.inner = cur_ty
             cur_ty = p.unit.add_type(pt)
-        } else if st.kind == 3 {
+        } else if st.kind == DeclStepKind.Array {
             var at = make_simple_type(AstTypeKind.Array)
             at.inner = cur_ty
             at.expr_id = st.size_expr
             cur_ty = p.unit.add_type(at)
-        } else if st.kind == 4 {
+        } else if st.kind == DeclStepKind.Func {
             var ft = make_simple_type(AstTypeKind.Func)
             ft.inner = cur_ty
             ft.is_const = st.is_const
@@ -1453,7 +1449,7 @@ pure fn parse_declarator(inout p Parser, base_type Int) (Text, Int, List[ParamIt
             ft.params = ptys
             ft.is_variadic = st.is_variadic
             cur_ty = p.unit.add_type(ft)
-        } else if st.kind == 7 {
+        } else if st.kind == DeclStepKind.MemberPtr {
             var mp = make_simple_type(AstTypeKind.MemberPtr)
             mp.inner = cur_ty
             mp.tag_name = st.mptr_class
@@ -1462,7 +1458,7 @@ pure fn parse_declarator(inout p Parser, base_type Int) (Text, Int, List[ParamIt
         }
         i += 1
     }
-    if len(steps) > 0 && steps[len(steps) - 1].kind == 4 {
+    if len(steps) > 0 && steps[len(steps) - 1].kind == DeclStepKind.Func {
         let last = steps[len(steps) - 1]
         is_fn = true
         fn_params = last.params
