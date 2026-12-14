@@ -29,8 +29,8 @@ record FnSigAbi {
     has_sret          Bool
     ret_abi           layout.ClassifiedValue
     param_abis        List[layout.ClassifiedValue]
-    param_slot_starts List[Int] // starting KIR param index for each C parameter
-    va_buf_param_idx  Int       // >= 0 for defined variadic functions
+    param_slot_starts List[IrParamIdx] // starting KIR param index for each C parameter
+    va_buf_param_idx  IrParamIdx       // >= 0 for defined variadic functions
     is_extern_var     Bool
 }
 
@@ -38,15 +38,15 @@ record SwitchCtx {
     case_bbs   collections.Map[Int, Int]
     case_vals  List[Int]
     case_targs List[Int]
-    default_bb Int
-    end_bb     Int
+    default_bb IrBlockId
+    end_bb     IrBlockId
 }
 
 record LowerCtx {
     cu                 sema.CheckedUnit
     mod                IrModule
-    str_counter        Int
-    static_counter     Int
+    str_counter        StrSymId
+    static_counter     StaticSymId
     str_map            collections.Map[Text, Text]
     extern_set         collections.Set[Text]
     win_extern_globals collections.Set[Text]
@@ -129,13 +129,13 @@ pure fn compute_fn_abi(cu sema.CheckedUnit, sf sema.SemaFunc) FnSigAbi {
     }
 
     var p_abis List[layout.ClassifiedValue] = []
-    var p_starts List[Int] = []
+    var p_starts List[IrParamIdx] = []
     var pi = 0
     while pi < len(sf.param_types) {
         let pt = sf.param_types[pi]
         let pa = cu.classify_param_abi(pt)
         p_abis.push(pa)
-        p_starts.push(len(param_tys))
+        p_starts.push(IrParamIdx.from(len(param_tys)))
         match pa.class {
             layout.AbiClass.Ignore => {}
             layout.AbiClass.DirectInt => {
@@ -167,10 +167,10 @@ pure fn compute_fn_abi(cu sema.CheckedUnit, sf sema.SemaFunc) FnSigAbi {
     }
 
     // Defined variadic functions receive a hidden pointer to caller's promoted vararg buffer!
-    var va_idx = -1
+    var va_idx = NO_IR_PARAM
     let is_ext_var = sf.is_variadic && !sf.has_body
     if sf.is_variadic && sf.has_body {
-        va_idx = len(param_tys)
+        va_idx = IrParamIdx.from(len(param_tys))
         param_tys.push(IrTy.Ptr)
     }
 
@@ -190,13 +190,14 @@ pure fn lc_intern_str(inout lc LowerCtx, text_val Text) Text {
     match lc.str_map.get(text_val) {
         Some(sym) => sym
         None => {
-            let sym = f".str.{lc.str_counter}"
-            lc.str_counter += 1
+            let sid = lc.str_counter.raw()
+            let sym = f".str.{sid}"
+            lc.str_counter = StrSymId.from(sid + 1)
             var raw = text_val.to_bytes()
             raw.push(0u8) // NUL-terminated C string
             lc.mod.globals.push(IrGlobal {
                     name = sym,
-                    kind = GLOBAL_RODATA,
+                    kind = IrGlobalKind.Rodata,
                     size = raw.len(),
                     align = 1,
                     data = raw,
@@ -466,7 +467,7 @@ pure fn prescan_switch_cases(inout lc LowerCtx, stmt_id Int, inout sw SwitchCtx)
         front.StmtKind.Default => {
             let bb = lc.cur_f.add_block()
             lc.stmt_case_bbs.set(stmt_id, bb)
-            sw.default_bb = bb
+            sw.default_bb = IrBlockId.from(bb)
             prescan_switch_cases(lc, s.stmt_a, sw)
         }
         front.StmtKind.Block => {
@@ -523,8 +524,9 @@ pure fn lower_stmt(inout lc LowerCtx, stmt_id Int) {
                         continue
                     }
                     // Local `static` / `_Thread_local` variable lives in `.data` / `.bss` / `.tls`!
-                    let sym = f"__carve_static_{lc.cur_f.name}_{d.name}_{lc.static_counter}"
-                    lc.static_counter += 1
+                    let sc = lc.static_counter.raw()
+                    let sym = f"__carve_static_{lc.cur_f.name}_{d.name}_{sc}"
+                    lc.static_counter = StaticSymId.from(sc + 1)
                     let sz = if vt.size > 0 { vt.size } else { 8 }
                     let al = if vt.align > 0 { vt.align } else { 8 }
                     var buf = Bytes.with_capacity(sz)
@@ -539,11 +541,11 @@ pure fn lower_stmt(inout lc LowerCtx, stmt_id Int) {
                     }
                     let gk = if d.is_thread_local {
                         lc.mod.has_tls = true
-                        GLOBAL_TLS
+                        IrGlobalKind.Tls
                     } else if len(relocs) == 0 && is_all_zero(buf) {
-                        GLOBAL_BSS
+                        IrGlobalKind.Bss
                     } else {
-                        GLOBAL_DATA
+                        IrGlobalKind.Data
                     }
                     lc.mod.globals.push(IrGlobal {
                             name = sym,
@@ -803,8 +805,8 @@ pure fn lower_stmt(inout lc LowerCtx, stmt_id Int) {
                 case_bbs = collections.Map[Int, Int].new(),
                 case_vals = [],
                 case_targs = [],
-                default_bb = end_bb,
-                end_bb,
+                default_bb = IrBlockId.from(end_bb),
+                end_bb = IrBlockId.from(end_bb),
             }
             prescan_switch_cases(lc, s.stmt_a, sw)
             emit_switch_dispatch(lc, sval, sw)
@@ -1070,8 +1072,8 @@ pub pure fn lower_unit(cu sema.CheckedUnit, emit_data_reloc Bool) IrModule {
             funcs = [],
             externs = [],
         },
-        str_counter = 0,
-        static_counter = 0,
+        str_counter = StrSymId.from(0),
+        static_counter = StaticSymId.from(0),
         str_map = collections.Map[Text, Text].new(),
         extern_set = collections.Set[Text].new(),
         win_extern_globals = collections.Set[Text].new(),
@@ -1165,13 +1167,13 @@ pub pure fn lower_unit(cu sema.CheckedUnit, emit_data_reloc Bool) IrModule {
         }
         let kind = if g.is_thread_local {
             lc.mod.has_tls = true
-            GLOBAL_TLS
+            IrGlobalKind.Tls
         } else if len(relocs) == 0 && is_all_zero(buf) {
-            GLOBAL_BSS
+            IrGlobalKind.Bss
         } else if g.is_const && g.is_static && len(relocs) == 0 {
-            GLOBAL_RODATA
+            IrGlobalKind.Rodata
         } else {
-            GLOBAL_DATA
+            IrGlobalKind.Data
         }
         let is_common = g.is_tentative && !g.is_static && lc.cu.opts.common_globals
         let is_hidden = !g.is_static && (g.is_hidden || lc.cu.opts.visibility == options.Visibility.Hidden)
@@ -1280,9 +1282,9 @@ pub pure fn lower_unit(cu sema.CheckedUnit, emit_data_reloc Bool) IrModule {
         }
 
         // Bind hidden vararg buffer parameter for defined variadic functions
-        if abi.va_buf_param_idx >= 0 {
+        if abi.va_buf_param_idx.raw() >= 0 {
             var vp = make_ir_inst(0, IrOp.Param, IrTy.I64)
-            vp.int_val = abi.va_buf_param_idx
+            vp.int_val = abi.va_buf_param_idx.raw()
             lc.cur_va_ptr = lc_emit(lc, vp)
         }
 
@@ -1292,7 +1294,7 @@ pub pure fn lower_unit(cu sema.CheckedUnit, emit_data_reloc Bool) IrModule {
             let pty = sf.param_types[pi]
             let pname = sf.param_names[pi]
             let pa = abi.param_abis[pi]
-            let pslot0 = abi.param_slot_starts[pi]
+            let pslot0 = abi.param_slot_starts[pi].raw()
             let pt = lc.cu.type_of(pty)
             let sz = if pt.size > 0 { pt.size } else { 8 }
             let slot_sz = if pa.class == layout.AbiClass.DirectPairInt && sz < 16 { 16 } else { sz }

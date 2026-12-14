@@ -206,8 +206,27 @@ Carve embeds ISO freestanding headers (`preproc/headers.taut`) and **53 Core C++
 |---|---|---|---|
 | **Tier 1 (SMT Static Proofs)** | `taut check --strict-overflow` on `spec/`, `layout/`, `options/` + full workspace check across 5 targets | Zero integer overflow, bounds safety, division safety, alignment, Itanium vtable/vbase/memptr/RTTI, `__cxa_guard`, devirtualization, EH/RTTI flag isolation, switch density, SROA field bounds, `.nsw` soundness, coroutine frame/state, `_BitInt(1..128)`, `.pcm` BMI, C++23/26 gates, contracts, pack indexing, `mdspan`, reflection, trivial relocation, `constexpr` EH, erroneous init, and `inplace_vector`/`hive` bounds across **4,250+ compiler proofs** (`spec`, `layout`, `options`, `abi` checkfree) | **PASS** |
 | **Tier 2 (Model Checking)** | `taut modelcheck proofs/protocols.taut` | **7 compiler protocols / 14 exhaustive & fault-injection models**: Preprocessor hide-set anti-recursion, `#pragma pack` stack, Multi-TU tentative/weak/strong linkage, C11 `_Atomic` CAS loop, C++ RAII exception-unwinding LIFO destructor discipline, Itanium `__cxa_guard` thread-safe static-local once-only initialization, and C++26 `std::inplace_vector` fixed-capacity overflow safety | **PASS** |
-| **Tier 3 (Direct-Production Lean 4)** | `taut run tools/verify_lean4/main.taut --backend kova` | **145/145** certificates exported **DIRECTLY from live production `spec/carve_spec.taut`** (zero detached mirror copies!) -> `taut verify-proofs --solver lean4` + **85/85** universal theorems in [`proofs/lean4/CarveMetatheory.lean`](proofs/lean4/CarveMetatheory.lean) (incl. P2786 trivial relocation, P3068 `constexpr` EH, P2795 erroneous init, P0843 `inplace_vector`, P0447 `hive`, P2558 basic charset, `__cxa_guard`, devirt, switch density, SROA, `.nsw`, C++23/26 gates, `mdspan` injectivity, coroutines, `_BitInt`, `.pcm`, `<=>`, Study §05 UB/`-fwrapv`) — **230 total Lean 4 proofs, `0 sorry`**, standard axioms only | **PASS** |
+| **Tier 3 (Direct-Production Lean 4)** | `taut run tools/verify_lean4/main.taut --backend kova` (plus Lake IDE project `proofs/lean4/lakefile.toml`) | **145/145** certificates exported **DIRECTLY from live production `spec/carve_spec.taut`** (zero detached mirror copies; synced into `proofs/lean4/TautSpecDefs.lean` for instant Lean 4 LSP / `lake build`) -> `taut verify-proofs --solver lean4` + **85/85** universal theorems in [`proofs/lean4/CarveMetatheory.lean`](proofs/lean4/CarveMetatheory.lean) (incl. P2786 trivial relocation, P3068 `constexpr` EH, P2795 erroneous init, P0843 `inplace_vector`, P0447 `hive`, P2558 basic charset, `__cxa_guard`, devirt, switch density, SROA, `.nsw`, C++23/26 gates, `mdspan` injectivity, coroutines, `_BitInt`, `.pcm`, `<=>`, Study §05 UB/`-fwrapv`) — **230 total Lean 4 proofs, `0 sorry`**, standard axioms only | **PASS** |
 | **Production-to-Proof Pinning** | `./build/check_pins && ./build/check_pins --self-test` ([`verify/pins.txt`](verify/pins.txt)) | **72/72** modeled production `.taut` functions pinned via comment/whitespace-insensitive 62-bit dual-prime token hashes; `--self-test` verifies 1-token drift fails closed | **PASS** |
+
+---
+
+## Nominal Type Safety (`@distinct` & `@ffi.repr` Inventory)
+
+Carve eliminates raw-`Int` handle/index/tag conflation across every compiler phase using **57 `@distinct` nominal types** (zero-cost newtypes with static `where` refinement invariants) and **31 `@ffi.repr(UInt8)` unit tag enums** (zero raw magic tag constants):
+
+| Package | `@distinct` Count | Nominal Compiler Types |
+|---|---:|---|
+| `options/` | 5 | `SourceLine`, `SourceCol`, `DiagCount`, `StdYear`, `DwarfVer` |
+| `layout/` | 8 | `ByteSize`, `ByteOffset`, `BitOffset`, `BitCount`, `AlignBytes`, `RegSlotCount`, `StructFieldIdx`, `KovaTargetCode` |
+| `preproc/` | 5 | `PpExprPos`, `IncludeDepth`, `SearchSlotIdx`, `MacroCounter`, `ExpandDepth` (+ `@ffi.repr(UInt8)` `PpTokKind`, `PpExprTokKind`) |
+| `abi/` | 5 | `VtableSlotIdx`, `VBaseIdx`, `VtableWordOff`, `ThisAdjBytes`, `RttiTypeId` |
+| `front/` | 10 | `TokPos`, `AstTypeId`, `AstExprId`, `AstStmtId`, `AstDeclId`, `ReqExprId`, `AnonCounter`, `PackAlign`, `HeaderTypeId`, `HeaderExprId` (+ `@ffi.repr(UInt8)` `IntSuffix`, `DeclStepKind`, `RequiresItemKind`, `AccessSpec`, `LambdaDefaultCap`) |
+| `sema/` | 9 | `SemaTypeId`, `RecordId`, `EnumId`, `FuncId`, `GlobalId`, `ReflectId`, `ScopeDepth`, `TemplateDepth`, `LambdaId` (+ `@ffi.repr(UInt8)` `ReflectionKind`) |
+| `verify_c/` | 2 | `BitWidth`, `SmtSymIdx` |
+| `ir/` | 8 | `IrInstId`, `IrBlockId`, `IrParamIdx`, `IrRelocOffset`, `CoroFrameOff`, `CoroStateId`, `StrSymId`, `StaticSymId` (+ `@ffi.repr(UInt8)` `IrGlobalKind`) |
+| `backend/kova/` | 5 | `DlHandle`, `FnPtrAddr`, `KovaAbiVer`, `KovaOptCode`, `KirTempId` |
+| **Total** | **57** | Verified across all 10 compiler packages + `test_distinct_nominal_type_inventory` (Perceus `live=0`) |
 
 ---
 

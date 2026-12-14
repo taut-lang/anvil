@@ -25,8 +25,8 @@ import front
 import sema
 
 pub record CoroRaiiEntry {
-    var_off  Int
-    flag_off Int
+    var_off  CoroFrameOff
+    flag_off CoroFrameOff
     dtor_fid Int
 }
 
@@ -38,11 +38,11 @@ pub record CoroLowerState {
     promise_rec_id Int
     resume_sym     Text
     destroy_sym    Text
-    body_start_bb  Int
-    suspend_bbs    List[Int]
-    var_offs       collections.Map[Text, Int]
+    body_start_bb  IrBlockId
+    suspend_bbs    List[IrBlockId]
+    var_offs       collections.Map[Text, CoroFrameOff]
     var_addr_vals  collections.Map[Text, Int]
-    flag_offs      collections.Map[Text, Int]
+    flag_offs      collections.Map[Text, CoroFrameOff]
     awaiter_offs   collections.Map[Int, Int]
     awaiter_addrs  collections.Map[Int, Int]
     raii_entries   List[CoroRaiiEntry]
@@ -57,11 +57,11 @@ pub pure fn make_empty_coro_state() CoroLowerState {
         promise_rec_id = -1,
         resume_sym = "",
         destroy_sym = "",
-        body_start_bb = -1,
+        body_start_bb = NO_IR_BLOCK,
         suspend_bbs = [],
-        var_offs = collections.Map[Text, Int].new(),
+        var_offs = collections.Map[Text, CoroFrameOff].new(),
         var_addr_vals = collections.Map[Text, Int].new(),
-        flag_offs = collections.Map[Text, Int].new(),
+        flag_offs = collections.Map[Text, CoroFrameOff].new(),
         awaiter_offs = collections.Map[Int, Int].new(),
         awaiter_addrs = collections.Map[Int, Int].new(),
         raii_entries = [],
@@ -111,8 +111,8 @@ pure fn coro_scan_expr_slots(
         i += 1
     }
     if e.stmt_id >= 0 {
-        var dummy_v = collections.Map[Text, Int].new()
-        var dummy_f = collections.Map[Text, Int].new()
+        var dummy_v = collections.Map[Text, CoroFrameOff].new()
+        var dummy_f = collections.Map[Text, CoroFrameOff].new()
         var dummy_r List[CoroRaiiEntry] = []
         coro_scan_stmt_slots(cu, e.stmt_id, cur_off, dummy_v, dummy_f, awaiter_offs, dummy_r)
     }
@@ -124,8 +124,8 @@ pure fn coro_scan_stmt_slots(
     cu sema.CheckedUnit,
     stmt_id Int,
     inout cur_off Int,
-    inout var_offs collections.Map[Text, Int],
-    inout flag_offs collections.Map[Text, Int],
+    inout var_offs collections.Map[Text, CoroFrameOff],
+    inout flag_offs collections.Map[Text, CoroFrameOff],
     inout awaiter_offs collections.Map[Int, Int],
     inout raii_entries List[CoroRaiiEntry]
 ) {
@@ -149,15 +149,21 @@ pure fn coro_scan_stmt_slots(
                 let al = if vt.align > 0 { vt.align } else { 8 }
                 cur_off = align_up_8(cur_off, al)
                 let voff = cur_off
-                var_offs.set(key, voff)
+                var_offs.set(key, CoroFrameOff.from(voff))
                 cur_off += sz
                 if !cu.is_ref(vty) && vt.rec_id >= 0 && vt.rec_id < len(cu.records) {
                     let dfid = cu.records[vt.rec_id].dtor_fn_id
                     if dfid >= 0 {
                         let foff = cur_off
-                        flag_offs.set(key, foff)
+                        flag_offs.set(key, CoroFrameOff.from(foff))
                         cur_off += 8
-                        raii_entries.push(CoroRaiiEntry { var_off = voff, flag_off = foff, dtor_fid = dfid })
+                        raii_entries.push(
+                            CoroRaiiEntry {
+                                var_off = CoroFrameOff.from(voff),
+                                flag_off = CoroFrameOff.from(foff),
+                                dtor_fid = dfid,
+                            },
+                        )
                     }
                 }
             }
@@ -373,9 +379,9 @@ pub pure fn lower_coro_await_or_yield(inout lc LowerCtx, expr_id Int) (Int, Int)
 
     // 3. Allocate suspension point ID `state_id = 1..K` via verified `spec.coro_next_state_id` and resume block.
     let cur_n = len(lc.coro.suspend_bbs)
-    let state_id = if cur_n >= 0 && cur_n <= 4096 { spec.coro_next_state_id(cur_n, 0) } else { cur_n + 1 }
+    let state_id = CoroStateId.from(if cur_n >= 0 && cur_n <= 4096 { spec.coro_next_state_id(cur_n, 0) } else { cur_n + 1 })
     let resume_bb = lc.cur_f.add_block()
-    lc.coro.suspend_bbs.push(resume_bb)
+    lc.coro.suspend_bbs.push(IrBlockId.from(resume_bb))
 
     // 4. Evaluate `aw.await_ready()`.
     let (ready_v, ready_ty) = coro_call_method(lc, info.ready_fid, aw_slot, [], [])
@@ -387,7 +393,7 @@ pub pure fn lower_coro_await_or_yield(inout lc LowerCtx, expr_id Int) (Int, Int)
     lc.cur_bb = suspend_bb
     var st_state = make_ir_inst(0, IrOp.Store, IrTy.Void)
     st_state.a0 = lc_ptr_add_imm(lc, lc.coro.frame_ptr, 16)
-    st_state.a1 = lc_const_i64(lc, state_id)
+    st_state.a1 = lc_const_i64(lc, state_id.raw())
     st_state.aux = 8
     discard lc_emit(lc, st_state)
     emit_coro_await_suspend_call(lc, info.suspend_fid, aw_slot, lc.coro.frame_ptr, resume_bb)
@@ -406,7 +412,7 @@ pure fn emit_coro_destroy_all_locals(inout lc LowerCtx, frame_ptr Int, entries L
     var ri = len(entries) - 1
     while ri >= 0 {
         let ent = entries[ri]
-        let f_addr = lc_ptr_add_imm(lc, frame_ptr, ent.flag_off)
+        let f_addr = lc_ptr_add_imm(lc, frame_ptr, ent.flag_off.raw())
         var ld = make_ir_inst(0, IrOp.Load, IrTy.I64)
         ld.a0 = f_addr; ld.aux = 1; ld.int_val = 0
         let fl = lc_emit(lc, ld)
@@ -420,7 +426,7 @@ pure fn emit_coro_destroy_all_locals(inout lc LowerCtx, frame_ptr Int, entries L
         clr.a0 = f_addr; clr.a1 = lc_const_i64(lc, 0); clr.aux = 1
         discard lc_emit(lc, clr)
         let df = lc.cu.funcs[ent.dtor_fid]
-        let obj_addr = lc_ptr_add_imm(lc, frame_ptr, ent.var_off)
+        let obj_addr = lc_ptr_add_imm(lc, frame_ptr, ent.var_off.raw())
         discard emit_call_or_invoke(lc, df.mangled_name, [obj_addr], [IrTy.Ptr], [], false, df.is_noexcept)
         lc_jmp(lc, next_bb)
         lc.cur_bb = next_bb
@@ -525,8 +531,8 @@ pub pure fn lower_coroutine_function(inout lc LowerCtx, fid Int, promise_ty Int)
         pi += 1
     }
 
-    var var_offs = collections.Map[Text, Int].new()
-    var flag_offs = collections.Map[Text, Int].new()
+    var var_offs = collections.Map[Text, CoroFrameOff].new()
+    var flag_offs = collections.Map[Text, CoroFrameOff].new()
     var awaiter_offs = collections.Map[Int, Int].new()
     var raii_entries List[CoroRaiiEntry] = []
     coro_scan_stmt_slots(lc.cu, sf.body_stmt, cur_off, var_offs, flag_offs, awaiter_offs, raii_entries)
@@ -614,7 +620,7 @@ pub pure fn lower_coroutine_function(inout lc LowerCtx, fid Int, promise_ty Int)
     var vki = 0
     while vki < len(v_keys) {
         let vk = v_keys[vki]
-        let voff = var_offs.get(vk).unwrap_or(0)
+        let voff = var_offs.get(vk).unwrap_or(CoroFrameOff.from(0)).raw()
         var_addr_vals.set(vk, lc_ptr_add_imm(lc, r_frame, voff))
         vki += 1
     }
@@ -637,7 +643,7 @@ pub pure fn lower_coroutine_function(inout lc LowerCtx, fid Int, promise_ty Int)
         promise_rec_id = p_rec,
         resume_sym,
         destroy_sym,
-        body_start_bb,
+        body_start_bb = IrBlockId.from(body_start_bb),
         suspend_bbs = [],
         var_offs,
         var_addr_vals,
@@ -670,7 +676,7 @@ pub pure fn lower_coroutine_function(inout lc LowerCtx, fid Int, promise_ty Int)
         let nxt = if si + 1 < len(lc.coro.suspend_bbs) { lc.cur_f.add_block() } else { done_ret_bb }
         var eqs = make_ir_inst(0, IrOp.CmpEq, IrTy.I64)
         eqs.a0 = st_v; eqs.a1 = lc_const_i64(lc, si + 1)
-        lc_br(lc, lc_emit(lc, eqs), lc.coro.suspend_bbs[si], nxt)
+        lc_br(lc, lc_emit(lc, eqs), lc.coro.suspend_bbs[si].raw(), nxt)
         next_chk_bb = nxt
         si += 1
     }
@@ -733,7 +739,7 @@ pub pure fn lower_coroutine_function(inout lc LowerCtx, fid Int, promise_ty Int)
     while pi < len(sf.param_types) {
         let pty = sf.param_types[pi]
         let pa = abi.param_abis[pi]
-        let pslot0 = abi.param_slot_starts[pi]
+        let pslot0 = abi.param_slot_starts[pi].raw()
         let pt = lc.cu.type_of(pty)
         let sz = if lc.cu.is_ref(pty) { lc.cu.opts.target.ptr_size } else if pt.size > 0 { pt.size } else { 8 }
         let slot = lc_ptr_add_imm(lc, e_frame, param_offs[pi])
@@ -853,7 +859,7 @@ pub pure fn coro_or_stack_var_slot(inout lc LowerCtx, stmt_id Int, di Int, sz In
             Some(addr) => { return addr }
             None => {}
         }
-        let off = lc.coro.var_offs.get(key).unwrap_or(-1)
+        let off = lc.coro.var_offs.get(key).unwrap_or(NO_CORO_OFF).raw()
         if off >= 0 {
             return lc_ptr_add_imm(lc, lc.coro.frame_ptr, off)
         }
@@ -868,10 +874,10 @@ pub pure fn register_local_raii_with_coro(inout lc LowerCtx, stmt_id Int, di Int
         return
     }
     let key = f"{stmt_id}:{di}"
-    let foff = lc.coro.flag_offs.get(key).unwrap_or(-1)
-    if foff >= 0 {
+    let foff = lc.coro.flag_offs.get(key).unwrap_or(NO_CORO_OFF)
+    if foff.raw() >= 0 {
         var st = make_ir_inst(0, IrOp.Store, IrTy.Void)
-        st.a0 = lc_ptr_add_imm(lc, lc.coro.frame_ptr, foff)
+        st.a0 = lc_ptr_add_imm(lc, lc.coro.frame_ptr, foff.raw())
         st.a1 = lc_const_i64(lc, 1)
         st.aux = 1
         discard lc_emit(lc, st)
@@ -883,7 +889,7 @@ pub pure fn register_local_raii_with_coro(inout lc LowerCtx, stmt_id Int, di Int
                     let top = len(lc.raii_scopes) - 1
                     var ent = lc.raii_scopes[top]
                     ent.push(RaiiEntry {
-                            addr_val = slot,
+                            addr_val = IrInstId.from(slot),
                             rec_id = t.rec_id,
                             dtor_fid = dfid,
                             is_virtual = false,
