@@ -1,0 +1,198 @@
+// front/parser_attrs.taut — C23/C++11 [[...]], GNU __attribute__ & MSVC __declspec Parsing
+//
+// Features:
+//   - Full inside-out C declarator parser (pointers, multi-dim arrays, function pointers, `qsort` callbacks)
+//   - Scoped typedef-name & C++ class/enum tag disambiguation
+//   - Structs/unions/classes with bitfields (`:N`, `:0`), anonymous structs/unions, flexible arrays,
+//     `_Alignas`/`alignas`, `#pragma pack(push/pop/N)`, and C++ member methods
+//   - C23 fixed-underlying-type enums (`enum E : uint8_t`), `typeof`/`typeof_unqual`, `_BitInt(N)`
+//   - Strict `LangOptions` enforcement (`-std=c89 -pedantic-errors`, `-fno-exceptions`, `-fno-rtti`)
+
+import std.collections
+import std.text
+import options
+
+/// Skips `[[...]]` C23/C++11 attributes and parses `__attribute__((...))` / `__extension__`.
+/// Parses `[[...]]` C23/C++11 attributes, GNU `__attribute__((...))`, `__extension__`,
+/// and MSVC `__declspec(...)` (strictly gated on `-fms-extensions`).
+pure fn parse_attributes(inout p Parser, inout attrs AttrInfo) {
+    while true {
+        // C23 / C++11 `[[ ... ]]`
+        if p_check(p, TokKind.LBracket) && p_peek_at(p, 1).kind == TokKind.LBracket {
+            let t = p_peek(p)
+            if !p.opts.c23_attrs {
+                p.diags.pedantic_ext(
+                    p.opts,
+                    "E_ATTRS_STD",
+                    t.file,
+                    t.line,
+                    t.col,
+                    "`[[...]]` attributes require C23 or C++11",
+                )
+            }
+            discard p_advance(p)
+            discard p_advance(p)
+            var dep = 2
+            while !p_check(p, TokKind.Eof) && dep > 0 {
+                let cur = p_peek(p)
+                if cur.kind == TokKind.Ident {
+                    if cur.text == "maybe_unused" || cur.text == "unused" { attrs.is_unused = true }
+                    else if cur.text == "noreturn" || cur.text == "_Noreturn" { attrs.is_noreturn = true }
+                    else if cur.text == "indeterminate" {
+                        if !p.opts.is_cxx || p.opts.std_year < 2026 {
+                            p.diags.error(
+                                "E_CXX26_INDETERMINATE",
+                                cur.file,
+                                cur.line,
+                                cur.col,
+                                "`[[indeterminate]]` requires C++26 (`-std=c++26`)"
+                            )
+                        } else {
+                            attrs.is_indeterminate = true
+                        }
+                    }
+                } else if cur.kind == TokKind.KwNoreturn {
+                    attrs.is_noreturn = true
+                }
+                if cur.kind == TokKind.LBracket { dep += 1 }
+                else if cur.kind == TokKind.RBracket { dep -= 1 }
+                discard p_advance(p)
+            }
+            continue
+        }
+        // GNU `__extension__`
+        if p_check(p, TokKind.Ident) && p_peek(p).text == "__extension__" {
+            discard p_advance(p)
+            continue
+        }
+        // GNU symbol-alias `__asm("sym")` / `__asm__("sym")` on declarations (used in macOS/glibc system headers!)
+        if p_check(p, TokKind.Ident)
+            && (p_peek(p).text == "__asm" || p_peek(p).text == "__asm__" || p_peek(p).text == "asm")
+        {
+            discard p_advance(p)
+            if p_match(p, TokKind.LParen) {
+                var dep = 1
+                while !p_check(p, TokKind.Eof) && dep > 0 {
+                    if p_check(p, TokKind.LParen) { dep += 1 }
+                    else if p_check(p, TokKind.RParen) { dep -= 1 }
+                    discard p_advance(p)
+                }
+            }
+            continue
+        }
+        // MSVC `__declspec(align(N) | noreturn | dllexport | dllimport)` (gated on `-fms-extensions`)
+        if p.opts.ms_extensions && p_check(p, TokKind.Ident) && p_peek(p).text == "__declspec" {
+            discard p_advance(p)
+            if p_match(p, TokKind.LParen) {
+                var dep = 1
+                while !p_check(p, TokKind.Eof) && dep > 0 {
+                    let cur = p_peek(p)
+                    if cur.kind == TokKind.Ident && cur.text == "align" {
+                        discard p_advance(p)
+                        if p_match(p, TokKind.LParen) {
+                            if p_check(p, TokKind.IntLit) { attrs.align = p_advance(p).int_val }
+                            while !p_check(p, TokKind.RParen) && !p_check(p, TokKind.Eof) { discard p_advance(p) }
+                            discard p_match(p, TokKind.RParen)
+                        }
+                        continue
+                    }
+                    if cur.kind == TokKind.Ident && cur.text == "noreturn" {
+                        attrs.is_noreturn = true
+                        discard p_advance(p)
+                        continue
+                    }
+                    if cur.kind == TokKind.Ident && cur.text == "dllexport" {
+                        attrs.is_dllexport = true
+                        discard p_advance(p)
+                        continue
+                    }
+                    if cur.kind == TokKind.Ident && cur.text == "dllimport" {
+                        attrs.is_dllimport = true
+                        discard p_advance(p)
+                        continue
+                    }
+                    if cur.kind == TokKind.LParen { dep += 1 }
+                    else if cur.kind == TokKind.RParen { dep -= 1 }
+                    discard p_advance(p)
+                }
+            }
+            continue
+        }
+        // GNU `__attribute__((...))`
+        if p_check(p, TokKind.Ident)
+            && (p_peek(p).text == "__attribute__" || p_peek(p).text == "__attribute")
+        {
+            discard p_advance(p)
+            if p_match(p, TokKind.LParen) && p_match(p, TokKind.LParen) {
+                var dep = 2
+                while !p_check(p, TokKind.Eof) && dep > 0 {
+                    let cur = p_peek(p)
+                    if cur.kind == TokKind.Ident && (cur.text == "packed" || cur.text == "__packed__") {
+                        attrs.pack = PackAlign.from(1)
+                        discard p_advance(p)
+                        continue
+                    }
+                    if cur.kind == TokKind.Ident && (cur.text == "unused" || cur.text == "__unused__") {
+                        attrs.is_unused = true
+                        discard p_advance(p)
+                        continue
+                    }
+                    if cur.kind == TokKind.Ident && (cur.text == "noreturn" || cur.text == "__noreturn__") {
+                        attrs.is_noreturn = true
+                        discard p_advance(p)
+                        continue
+                    }
+                    if cur.kind == TokKind.Ident && (cur.text == "weak" || cur.text == "__weak__") {
+                        attrs.is_weak = true
+                        discard p_advance(p)
+                        continue
+                    }
+                    if cur.kind == TokKind.Ident
+                        && (cur.text == "transparent_union" || cur.text == "__transparent_union__")
+                    {
+                        attrs.is_transparent_union = true
+                        discard p_advance(p)
+                        continue
+                    }
+                    if cur.kind == TokKind.Ident && (cur.text == "aligned" || cur.text == "__aligned__") {
+                        discard p_advance(p)
+                        if p_match(p, TokKind.LParen) {
+                            if p_check(p, TokKind.IntLit) && p_peek_at(p, 1).kind == TokKind.RParen {
+                                attrs.align = p_advance(p).int_val
+                            }
+                            skip_balanced_parens(p)
+                        }
+                        continue
+                    }
+                    if cur.kind == TokKind.Ident && (cur.text == "visibility" || cur.text == "__visibility__") {
+                        discard p_advance(p)
+                        if p_match(p, TokKind.LParen) {
+                            if p_check(p, TokKind.StrLit) {
+                                let vstr = p_advance(p).text
+                                if vstr == "hidden" { attrs.is_hidden = true }
+                                else if vstr == "default" { attrs.is_default_vis = true }
+                            }
+                            skip_balanced_parens(p)
+                        }
+                        continue
+                    }
+                    if cur.kind == TokKind.Ident && (cur.text == "section" || cur.text == "__section__") {
+                        discard p_advance(p)
+                        if p_match(p, TokKind.LParen) {
+                            if p_check(p, TokKind.StrLit) {
+                                attrs.section_name = p_advance(p).text
+                            }
+                            skip_balanced_parens(p)
+                        }
+                        continue
+                    }
+                    if cur.kind == TokKind.LParen { dep += 1 }
+                    else if cur.kind == TokKind.RParen { dep -= 1 }
+                    discard p_advance(p)
+                }
+            }
+            continue
+        }
+        break
+    }
+}
