@@ -345,13 +345,17 @@ pure fn try_lower_builtin_call(
         let p = lower_dynamic_alloc(lc, sz_v, false)
         return Some((p, lc.cu.ty_void_ptr))
     }
-    if (name == "__builtin_clz" || name == "__builtin_clzl" || name == "__builtin_clzll"
-        || name == "__builtin_ctz" || name == "__builtin_ctzl" || name == "__builtin_ctzll"
-        || name == "__builtin_popcount" || name == "__builtin_popcountl" || name == "__builtin_popcountll")
+    if (name == "__builtin_clz" || name == "__builtin_clzl" || name == "__builtin_clzll" || name == "__builtin_clzg"
+        || name == "__builtin_ctz" || name == "__builtin_ctzl" || name == "__builtin_ctzll" || name == "__builtin_ctzg"
+        || name == "__builtin_popcount" || name == "__builtin_popcountl" || name == "__builtin_popcountll"
+        || name == "__builtin_popcountg")
         && len(args) >= 1
     {
-        let (xv, _) = lower_expr(lc, args[0])
-        let bits = if name.ends_with("ll") {
+        let (xv, xty) = lower_expr(lc, args[0])
+        let bits = if name.ends_with("g") {
+            let sz = lc.cu.type_of(xty).size
+            if sz == 8 { 64 } else if sz == 2 { 16 } else if sz == 1 { 8 } else { 32 }
+        } else if name.ends_with("ll") {
             64
         } else if name.ends_with("l") {
             lc.cu.opts.target.long_size * 8
@@ -368,6 +372,75 @@ pure fn try_lower_builtin_call(
         var ins = make_ir_inst(0, op, IrTy.I64)
         ins.a0 = xv; ins.aux = bits
         return Some((lc_emit(lc, ins), lc.cu.ty_int))
+    }
+    if name == "__builtin_is_constant_evaluated" {
+        return Some((lc_const_i64(lc, 0), lc.cu.ty_bool))
+    }
+    if name == "__builtin_addressof" && len(args) >= 1 {
+        let addr = lower_lval_addr(lc, args[0])
+        return Some((addr, ret_ty))
+    }
+    if name == "__builtin_launder" && len(args) >= 1 {
+        let (pv, pt) = lower_expr(lc, args[0])
+        return Some((pv, pt))
+    }
+    if (name == "__builtin_fabs" || name == "__builtin_fabsf" || name == "__builtin_fabsl") && len(args) >= 1 {
+        let (xv, xty) = lower_expr(lc, args[0])
+        let fv = lower_coerce(lc, xv, xty, lc.cu.ty_double)
+        let zv = lc_const_f64(lc, 0)
+        var neg = make_ir_inst(0, IrOp.FNeg, IrTy.F64)
+        neg.a0 = fv
+        let nv = lc_emit(lc, neg)
+        var cmp = make_ir_inst(0, IrOp.FCmpLt, IrTy.I64)
+        cmp.a0 = fv; cmp.a1 = zv
+        let cv = lc_emit(lc, cmp)
+        let slot = lc_alloca(lc, 8, 8)
+        let b_neg = lc.cur_f.add_block()
+        let b_pos = lc.cur_f.add_block()
+        let b_end = lc.cur_f.add_block()
+        lc_br(lc, cv, b_neg, b_pos)
+        lc.cur_bb = b_neg
+        lc_store_ty(lc, slot, nv, lc.cu.ty_double, lc.cu.ty_double)
+        lc_jmp(lc, b_end)
+        lc.cur_bb = b_pos
+        lc_store_ty(lc, slot, fv, lc.cu.ty_double, lc.cu.ty_double)
+        lc_jmp(lc, b_end)
+        lc.cur_bb = b_end
+        return Some((lc_load_ty(lc, slot, lc.cu.ty_double), ret_ty))
+    }
+    if (name == "__builtin_isnan" || name == "__builtin_isinf" || name == "__builtin_isfinite"
+        || name == "__builtin_isnormal" || name == "__builtin_signbit") && len(args) >= 1
+    {
+        let (xv, xty) = lower_expr(lc, args[0])
+        let fv = lower_coerce(lc, xv, xty, lc.cu.ty_double)
+        if name == "__builtin_isnan" {
+            var c = make_ir_inst(0, IrOp.FCmpNe, IrTy.I64)
+            c.a0 = fv; c.a1 = fv
+            return Some((lc_emit(lc, c), lc.cu.ty_int))
+        }
+        var d = make_ir_inst(0, IrOp.FSub, IrTy.F64)
+        d.a0 = fv; d.a1 = fv
+        let dv = lc_emit(lc, d)
+        let zv = lc_const_f64(lc, 0)
+        if name == "__builtin_isfinite" || name == "__builtin_isnormal" {
+            var c = make_ir_inst(0, IrOp.FCmpEq, IrTy.I64)
+            c.a0 = dv; c.a1 = zv
+            return Some((lc_emit(lc, c), lc.cu.ty_int))
+        }
+        if name == "__builtin_signbit" {
+            var c = make_ir_inst(0, IrOp.FCmpLt, IrTy.I64)
+            c.a0 = fv; c.a1 = zv
+            return Some((lc_emit(lc, c), lc.cu.ty_int))
+        }
+        var c_eq = make_ir_inst(0, IrOp.FCmpEq, IrTy.I64)
+        c_eq.a0 = fv; c_eq.a1 = fv
+        let eqv = lc_emit(lc, c_eq)
+        var c_inf = make_ir_inst(0, IrOp.FCmpNe, IrTy.I64)
+        c_inf.a0 = dv; c_inf.a1 = zv
+        let infv = lc_emit(lc, c_inf)
+        var both = make_ir_inst(0, IrOp.BitAnd, IrTy.I64)
+        both.a0 = eqv; both.a1 = infv
+        return Some((lc_emit(lc, both), lc.cu.ty_int))
     }
     if (name == "__builtin_bswap16" || name == "__builtin_bswap32" || name == "__builtin_bswap64") && len(args) >= 1 {
         let (xv, _) = lower_expr(lc, args[0])

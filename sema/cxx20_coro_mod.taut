@@ -351,6 +351,95 @@ pure fn is_replaceable_type(cu CheckedUnit, tid Int) Bool {
     false
 }
 
+/// Resolves Clang/GCC/LLVM `libc++` type-transforming compiler builtins (`__remove_reference_t`, `__decay`, etc.).
+pub pure fn resolve_cxx_type_transform(inout cu CheckedUnit, op Text, inner_ty Int) Int {
+    let t = cu.type_of(inner_ty)
+    match op {
+        "__remove_reference_t" | "__remove_reference" => cu.strip_ref(inner_ty)
+        "__remove_const" | "__remove_const_t" => {
+            var cp = t
+            cp.is_const = false
+            cu.add_type(cp)
+        }
+        "__remove_volatile" | "__remove_volatile_t" => {
+            var cp = t
+            cp.is_volatile = false
+            cu.add_type(cp)
+        }
+        "__remove_cv" | "__remove_cv_t" => {
+            var cp = t
+            cp.is_const = false
+            cp.is_volatile = false
+            cu.add_type(cp)
+        }
+        "__remove_cvref" | "__remove_cvref_t" => {
+            let sr = cu.strip_ref(inner_ty)
+            var cp = cu.type_of(sr)
+            cp.is_const = false
+            cp.is_volatile = false
+            cu.add_type(cp)
+        }
+        "__decay" | "__decay_t" => {
+            let sr = cu.strip_ref(inner_ty)
+            let st = cu.type_of(sr)
+            if st.kind == SemaTypeKind.Array && st.inner >= 0 {
+                cu.make_ptr(st.inner)
+            } else if st.kind == SemaTypeKind.Func {
+                cu.make_ptr(sr)
+            } else {
+                var cp = st
+                cp.is_const = false
+                cu.add_type(cp)
+            }
+        }
+        "__add_lvalue_reference" | "__add_lvalue_reference_t" => {
+            if t.kind == SemaTypeKind.Void { inner_ty } else { cu.make_ref(inner_ty, false) }
+        }
+        "__add_rvalue_reference" | "__add_rvalue_reference_t" => {
+            if t.kind == SemaTypeKind.Void { inner_ty } else { cu.make_ref(inner_ty, true) }
+        }
+        "__add_pointer" | "__add_pointer_t" => cu.make_ptr(cu.strip_ref(inner_ty))
+        "__remove_pointer" | "__remove_pointer_t" => {
+            if t.kind == SemaTypeKind.Ptr && t.inner >= 0 { t.inner } else { inner_ty }
+        }
+        "__remove_extent" | "__remove_extent_t" => {
+            if t.kind == SemaTypeKind.Array && t.inner >= 0 { t.inner } else { inner_ty }
+        }
+        "__remove_all_extents" | "__remove_all_extents_t" => {
+            var cur = inner_ty
+            var depth = 0
+            while depth < 16 && cu.type_of(cur).kind == SemaTypeKind.Array && cu.type_of(cur).inner >= 0 {
+                cur = cu.type_of(cur).inner
+                depth += 1
+            }
+            cur
+        }
+        "__underlying_type" => {
+            if t.kind == SemaTypeKind.Enum {
+                if t.size == 1 { if t.is_signed { cu.ty_schar } else { cu.ty_uchar } }
+                else if t.size == 2 { if t.is_signed { cu.ty_short } else { cu.ty_ushort } }
+                else if t.size == 8 { if t.is_signed { cu.ty_llong } else { cu.ty_ullong } }
+                else { if t.is_signed { cu.ty_int } else { cu.ty_uint } }
+            } else {
+                cu.ty_int
+            }
+        }
+        "__make_signed" => {
+            if t.size == 1 { cu.ty_schar }
+            else if t.size == 2 { cu.ty_short }
+            else if t.size == 8 { cu.ty_llong }
+            else { cu.ty_int }
+        }
+        "__make_unsigned" => {
+            if t.size == 1 { cu.ty_uchar }
+            else if t.size == 2 { cu.ty_ushort }
+            else if t.size == 8 { cu.ty_ullong }
+            else { cu.ty_uint }
+        }
+        _ => inner_ty
+    }
+}
+
 /// Evaluates any compiler type-trait intrinsic (`__is_same`, `__is_base_of`, `__is_trivially_copyable`,
 /// `__is_convertible`, `__is_constructible`, etc.) to `0` or `1`.
 pub pure fn eval_cxx_type_trait(inout cu CheckedUnit, expr_id Int) Int {
@@ -497,7 +586,7 @@ pub pure fn eval_cxx_type_trait(inout cu CheckedUnit, expr_id Int) Int {
         "__is_lvalue_reference" => t0.kind == SemaTypeKind.Ref
         "__is_rvalue_reference" => t0.kind == SemaTypeKind.RValueRef
         "__is_const" => t0.is_const
-        "__is_volatile" => false
+        "__is_volatile" => t0.is_volatile
         "__is_signed" => (cu.is_integer(t0_id) && t0.kind != SemaTypeKind.Enum && t0.is_signed) || cu.is_float(t0_id)
         "__is_unsigned" => cu.is_integer(t0_id) && t0.kind != SemaTypeKind.Enum && !t0.is_signed
         "__is_array" => t0.kind == SemaTypeKind.Array
@@ -523,26 +612,34 @@ pub pure fn eval_cxx_type_trait(inout cu CheckedUnit, expr_id Int) Int {
     iv
 }
 
-/// Expands `base_scopes` (e.g. `["std"]`) with any matching inline child namespaces (`["std", "__1"]`)
-/// registered in `cu.using_namespaces` (supporting `libc++` `inline namespace __1` transparent lookup!).
+/// Expands `base_scopes` (e.g. `["std"]` or `["std", "endian"]`) with any matching inline child
+/// namespaces (`["std", "__1"]` -> `["std", "__1", "endian"]`) registered in `cu.using_namespaces`
+/// (supporting `libc++` `inline namespace __1` transparent lookup at any nesting level!).
 pub pure fn expand_inline_ns_candidates(cu CheckedUnit, base_scopes List[Text]) List[List[Text]] {
     var out List[List[Text]] = [base_scopes]
     if len(base_scopes) == 0 { return out }
     var ui = 0
     while ui < len(cu.using_namespaces) {
         let u = cu.using_namespaces[ui]
-        if len(u) > len(base_scopes) {
-            var m = true
-            var k = 0
-            while k < len(base_scopes) {
-                if u[k] != base_scopes[k] {
-                    m = false
-                    break
-                }
-                k += 1
+        if len(u) >= 2 && u[0] == base_scopes[0] {
+            // Find longest prefix of `u` matching `base_scopes` (at least 1 segment)
+            var plen = 1
+            while plen < len(u) && plen < len(base_scopes) && u[plen] == base_scopes[plen] {
+                plen += 1
             }
-            if m {
-                out.push(u)
+            if plen < len(u) {
+                var cand List[Text] = []
+                var k = 0
+                while k < len(u) {
+                    cand.push(u[k])
+                    k += 1
+                }
+                k = plen
+                while k < len(base_scopes) {
+                    cand.push(base_scopes[k])
+                    k += 1
+                }
+                out.push(cand)
             }
         }
         ui += 1
@@ -550,12 +647,50 @@ pub pure fn expand_inline_ns_candidates(cu CheckedUnit, base_scopes List[Text]) 
     out
 }
 
+/// Applies a namespace-scope `using [::] [ns::]* sym;` declaration (e.g. `using ::printf;` in `<cstdio>`).
+pub pure fn apply_using_symbol_decl(inout cu CheckedUnit, d front.DeclNode) {
+    let src_qn = join_scopes(d.using_ns, d.name)
+    let dst_qn = join_scopes(d.scopes, d.name)
+    if src_qn == dst_qn { return }
+    match cu.fn_overloads.get(src_qn) {
+        Some(fids) => {
+            var i = 0
+            while i < len(fids) {
+                register_fn_overload(cu, dst_qn, fids[i])
+                i += 1
+            }
+        }
+        None => {
+            match cu.fn_by_name.get(src_qn) {
+                Some(fid) => register_fn_overload(cu, dst_qn, fid)
+                None => {}
+            }
+        }
+    }
+    match cu.global_by_name.get(src_qn) {
+        Some(gid) => {
+            if !cu.global_by_name.contains_key(dst_qn) {
+                cu.global_by_name.set(dst_qn, gid)
+            }
+        }
+        None => {}
+    }
+    match cu.enumerator_vals.get(src_qn) {
+        Some(ev) => {
+            if !cu.enumerator_vals.contains_key(dst_qn) {
+                cu.enumerator_vals.set(dst_qn, ev)
+            }
+        }
+        None => {}
+    }
+}
+
 /// Phase-3 semantic checking pass over all concrete function bodies (including late-instantiated templates).
 pub pure fn check_all_function_bodies(inout cu CheckedUnit) {
     var fi = 0
     while fi < len(cu.funcs) {
         let f = cu.funcs[fi]
-        if f.has_body && !f.is_synthesized && (f.body_stmt >= 0 || len(f.member_inits) > 0) {
+        if f.has_body && !f.is_synthesized && f.name != "declval" && (f.body_stmt >= 0 || len(f.member_inits) > 0) {
             var ctx = CheckCtx {
                 scopes = [],
                 cur_ret_ty = f.ret_type,
@@ -624,5 +759,45 @@ pub pure fn check_all_function_bodies(inout cu CheckedUnit) {
             ctx_pop(ctx, cu)
         }
         fi += 1
+    }
+}
+
+pure fn check_builtin_call_type(inout cu CheckedUnit, name Text, args List[Int]) Int {
+    match name {
+        "__carve_atomic_load" | "__carve_atomic_xchg"
+            | "__carve_atomic_fetch_add" | "__carve_atomic_fetch_sub"
+            | "__carve_atomic_fetch_and" | "__carve_atomic_fetch_or"
+            | "__carve_atomic_fetch_xor" => {
+            if len(args) > 0 {
+                let pt = cu.type_of(cu.expr_types[args[0]])
+                if pt.kind == SemaTypeKind.Ptr && pt.inner >= 0 {
+                    return pt.inner
+                }
+            }
+            cu.ty_int
+        }
+        "__carve_atomic_store" | "__carve_atomic_fence"
+            | "__carve_coro_resume" | "__carve_coro_destroy"
+            | "__builtin_unreachable" | "__builtin_trap" => cu.ty_void
+        "__carve_atomic_cas" | "__carve_coro_done" | "__builtin_add_overflow"
+            | "__builtin_sub_overflow" | "__builtin_mul_overflow"
+            | "__builtin_is_constant_evaluated" => cu.ty_bool
+        "__builtin_addressof" => if len(args) > 0 { cu.make_ptr(cu.strip_ref(cu.expr_types[args[0]])) } else { cu.ty_void_ptr }
+        "__builtin_expect" | "__builtin_launder" => {
+            if len(args) > 0 { cu.expr_types[args[0]] } else { cu.ty_long }
+        }
+        "__builtin_clz" | "__builtin_clzl" | "__builtin_clzll" | "__builtin_clzg"
+            | "__builtin_ctz" | "__builtin_ctzl" | "__builtin_ctzll" | "__builtin_ctzg"
+            | "__builtin_popcount" | "__builtin_popcountl" | "__builtin_popcountll" | "__builtin_popcountg"
+            | "__builtin_isnan" | "__builtin_isinf" | "__builtin_isfinite" | "__builtin_isnormal"
+            | "__builtin_signbit" | "__builtin_memcmp" => cu.ty_int
+        "__builtin_fabs" | "__builtin_fabsl" => cu.ty_double
+        "__builtin_fabsf" => cu.ty_float
+        "__builtin_bswap16" => cu.ty_ushort
+        "__builtin_bswap32" => cu.ty_uint
+        "__builtin_bswap64" => cu.ty_ullong
+        "__builtin_alloca" | "__builtin_memcpy" | "__builtin_memmove"
+            | "__builtin_memset" => cu.ty_void_ptr
+        _ => -1
     }
 }

@@ -8,6 +8,82 @@
 
 import options
 
+/// Skips tokens until the matching closing `)` (assuming the opening `(` was just consumed).
+pub pure fn skip_balanced_parens(inout p Parser) {
+    var dep = 1
+    while !p_check(p, TokKind.Eof) && dep > 0 {
+        if p_check(p, TokKind.LParen) { dep += 1 }
+        else if p_check(p, TokKind.RParen) { dep -= 1 }
+        discard p_advance(p)
+    }
+}
+
+/// Parses C++14 variable template (and partial specialization) tail after declarator `dname`
+/// inside `template<...> [inline] [constexpr] Type dname[<spec>] [= init];`.
+pub pure fn finish_cxx_var_template_decl(
+    inout p Parser,
+    start_tok Token,
+    dspec DeclSpec,
+    dname Text,
+    dty Int,
+    tparams List[TemplateParam],
+    is_spec Bool
+) {
+    var v_attrs = make_attr_info()
+    parse_attributes(p, v_attrs)
+    var has_spec_args = is_spec
+    if p_check(p, TokKind.Lt) {
+        discard parse_template_arg_list(p)
+        has_spec_args = true
+    }
+    parse_attributes(p, v_attrs)
+    var init_e = -1
+    if p_match(p, TokKind.Assign) {
+        init_e = parse_initializer(p)
+    } else if p_check(p, TokKind.LBrace) {
+        init_e = parse_init_list(p)
+    }
+    discard p_match(p, TokKind.Semi)
+    if !dname.is_empty() && !has_spec_args {
+        // Register boolean/constexpr variable templates (e.g. `is_convertible_v<A, B>`) for template-arg expr parsing!
+        p.concept_names.insert(dname)
+        var cd = make_empty_decl(DeclKind.Concept, start_tok.file, start_tok.line, start_tok.col)
+        cd.name = dname
+        cd.scopes = p.scopes
+        cd.template_params = tparams
+        cd.init_expr = init_e
+        cd.type_id = dty
+        cd.is_const = dspec.is_const
+        cd.is_constexpr = dspec.is_constexpr
+        discard p.unit.add_decl(cd)
+    }
+}
+
+/// Returns true if `name` is a Clang/GCC/LLVM `libc++` type-transforming compiler builtin (`__remove_reference_t(T)`, etc.).
+pub pure fn is_cxx_type_transform_builtin(name Text) Bool {
+    match name {
+        "__remove_reference_t" | "__remove_reference" | "__remove_cv"
+            | "__remove_const" | "__remove_volatile" | "__remove_cvref" | "__decay"
+            | "__add_lvalue_reference" | "__add_rvalue_reference"
+            | "__add_pointer" | "__remove_pointer"
+            | "__remove_extent" | "__remove_all_extents"
+            | "__underlying_type" | "__make_signed" | "__make_unsigned" => true
+        _ => false
+    }
+}
+
+/// Parses a type-transforming compiler builtin in type position: `__remove_reference_t(_Tp)`.
+pub pure fn parse_cxx_type_transform_type(inout p Parser) Int {
+    let t = p_advance(p)
+    discard p_expect(p, TokKind.LParen, f"`(` after `{t.text}`")
+    let inner = parse_type_name(p)
+    discard p_expect(p, TokKind.RParen, f"`)` closing `{t.text}`")
+    var ty = make_simple_type(AstTypeKind.TypeTransform)
+    ty.tag_name = t.text
+    ty.inner = inner
+    p.unit.add_type(ty)
+}
+
 /// Returns true if `name` is a Clang/GCC/MSVC compiler type-trait intrinsic taking `(Type [, Type...])`.
 pub pure fn is_cxx_type_trait_intrinsic(name Text) Bool {
     match name {
@@ -374,5 +450,480 @@ pub pure fn parse_cxx_class_prop_specifiers(inout p Parser, inout rdecl DeclNode
             }
             rdecl.is_replaceable = true
         }
+    }
+}
+
+/// Skips `__attribute__((...))`, `[[...]]`, and `alignas(...)` in lookahead starting at `off`.
+pure fn skip_attr_lookahead(p Parser, off_in Int) Int {
+    var off = off_in
+    while true {
+        let tk = p_peek_at(p, off)
+        if tk.kind == TokKind.Ident && (tk.text == "__attribute__" || tk.text == "__attribute") {
+            off += 1
+            if p_peek_at(p, off).kind == TokKind.LParen {
+                var dep = 1
+                off += 1
+                while dep > 0 && p_peek_at(p, off).kind != TokKind.Eof {
+                    if p_peek_at(p, off).kind == TokKind.LParen { dep += 1 }
+                    else if p_peek_at(p, off).kind == TokKind.RParen { dep -= 1 }
+                    off += 1
+                }
+            }
+            continue
+        }
+        if tk.kind == TokKind.LBracket && p_peek_at(p, off + 1).kind == TokKind.LBracket {
+            var dep = 2
+            off += 2
+            while dep > 0 && p_peek_at(p, off).kind != TokKind.Eof {
+                if p_peek_at(p, off).kind == TokKind.LBracket { dep += 1 }
+                else if p_peek_at(p, off).kind == TokKind.RBracket { dep -= 1 }
+                off += 1
+            }
+            continue
+        }
+        if tk.kind == TokKind.KwAlignas {
+            off += 1
+            if p_peek_at(p, off).kind == TokKind.LParen {
+                var dep = 1
+                off += 1
+                while dep > 0 && p_peek_at(p, off).kind != TokKind.Eof {
+                    if p_peek_at(p, off).kind == TokKind.LParen { dep += 1 }
+                    else if p_peek_at(p, off).kind == TokKind.RParen { dep -= 1 }
+                    off += 1
+                }
+            }
+            continue
+        }
+        break
+    }
+    off
+}
+
+pure fn looks_like_dtor_in_class(p Parser) Bool {
+    var off = skip_attr_lookahead(p, 0)
+    while p_peek_at(p, off).kind == TokKind.KwVirtual
+        || p_peek_at(p, off).kind == TokKind.KwConstexpr
+        || p_peek_at(p, off).kind == TokKind.KwInline
+    {
+        off = skip_attr_lookahead(p, off + 1)
+    }
+    p_peek_at(p, off).kind == TokKind.Tilde
+}
+
+pure fn looks_like_ctor_in_class(p Parser, tag Text) Bool {
+    var off = skip_attr_lookahead(p, 0)
+    while p_peek_at(p, off).kind == TokKind.KwExplicit
+        || p_peek_at(p, off).kind == TokKind.KwConstexpr
+        || p_peek_at(p, off).kind == TokKind.KwConsteval
+        || p_peek_at(p, off).kind == TokKind.KwInline
+    {
+        let k = p_peek_at(p, off).kind
+        off += 1
+        if k == TokKind.KwExplicit && p_peek_at(p, off).kind == TokKind.LParen {
+            var dep = 1
+            off += 1
+            while dep > 0 && p_peek_at(p, off).kind != TokKind.Eof {
+                if p_peek_at(p, off).kind == TokKind.LParen { dep += 1 }
+                else if p_peek_at(p, off).kind == TokKind.RParen { dep -= 1 }
+                off += 1
+            }
+        }
+        off = skip_attr_lookahead(p, off)
+    }
+    p_peek_at(p, off).kind == TokKind.Ident
+        && p_peek_at(p, off).text == tag
+        && p_peek_at(p, off + 1).kind == TokKind.LParen
+}
+
+pure fn looks_like_conv_operator(p Parser) Bool {
+    var off = skip_attr_lookahead(p, 0)
+    while p_peek_at(p, off).kind == TokKind.KwExplicit
+        || p_peek_at(p, off).kind == TokKind.KwVirtual
+        || p_peek_at(p, off).kind == TokKind.KwConstexpr
+        || p_peek_at(p, off).kind == TokKind.KwConsteval
+        || p_peek_at(p, off).kind == TokKind.KwInline
+    {
+        let k = p_peek_at(p, off).kind
+        off += 1
+        if k == TokKind.KwExplicit && p_peek_at(p, off).kind == TokKind.LParen {
+            var dep = 1
+            off += 1
+            while dep > 0 && p_peek_at(p, off).kind != TokKind.Eof {
+                if p_peek_at(p, off).kind == TokKind.LParen { dep += 1 }
+                else if p_peek_at(p, off).kind == TokKind.RParen { dep -= 1 }
+                off += 1
+            }
+        }
+        off = skip_attr_lookahead(p, off)
+    }
+    p_peek_at(p, off).kind == TokKind.KwOperator
+}
+
+/// Parses `using Alias [[attr]] = Type;` or `using Base::member;` inside a class body.
+pure fn parse_cxx_member_using(inout p Parser, tag Text, inout rdecl DeclNode, is_tpl_member Bool) {
+    let ut = p_advance(p)
+    if p_check(p, TokKind.Ident) && (p_peek_at(p, 1).kind == TokKind.Assign
+        || p_peek_at(p, 1).kind == TokKind.LBracket
+        || (p_peek_at(p, 1).kind == TokKind.Ident && (p_peek_at(p, 1).text == "__attribute__" || p_peek_at(p, 1).text == "__attribute")))
+    {
+        let alias = p_advance(p).text
+        var ua = make_attr_info()
+        parse_attributes(p, ua)
+        if p_match(p, TokKind.Assign) {
+            let target_ty = parse_type_name(p)
+            discard p_expect(p, TokKind.Semi, "`;`")
+            p_add_typedef(p, alias)
+            if is_tpl_member { p.template_classes.insert(alias) }
+            rdecl.member_typedefs.push(MemberTypedefItem { name = alias, type_id = target_ty })
+            if len(p.template_param_scopes) == 0 {
+                var td = make_empty_decl(DeclKind.Typedef, ut.file, ut.line, ut.col)
+                td.name = alias
+                td.scopes = append_scope(p.scopes, tag)
+                td.type_id = target_ty
+                discard p.unit.add_decl(td)
+            }
+            return
+        }
+    }
+    while !p_check(p, TokKind.Semi) && !p_check(p, TokKind.Eof) { discard p_advance(p) }
+    discard p_match(p, TokKind.Semi)
+}
+
+/// Consumes attributes and `alignas(...)` right after `struct`/`union`/`class` keyword.
+pure fn parse_record_prefix_attrs(inout p Parser, inout rec_attrs AttrInfo) {
+    while true {
+        let before = p.pos
+        parse_attributes(p, rec_attrs)
+        if p_match(p, TokKind.KwAlignas) {
+            if p_match(p, TokKind.LParen) {
+                if is_type_starter(p) {
+                    discard parse_type_name(p)
+                } else {
+                    discard parse_assign_expr(p)
+                }
+                discard p_expect(p, TokKind.RParen, "`)` after alignas")
+            }
+            continue
+        }
+        if p.pos == before { break }
+    }
+}
+
+/// Parses a C++ template-template parameter: `template <class...> class|typename [Name] [= Def]`.
+pure fn parse_template_template_param(inout p Parser) TemplateParam {
+    let (_, _) = parse_template_header(p)
+    p_pop_tpl_scope(p)
+    if p_check(p, TokKind.KwClass) || p_check(p, TokKind.KwTypename) {
+        discard p_advance(p)
+    }
+    let is_pack = p_match(p, TokKind.Ellipsis)
+    var pname = ""
+    if p_check(p, TokKind.Ident) {
+        pname = p_advance(p).text
+        p_add_tpl_param(p, pname)
+        p.template_classes.insert(pname)
+    }
+    var def_ty = -1
+    if p_match(p, TokKind.Assign) {
+        def_ty = parse_type_name(p)
+    }
+    TemplateParam {
+        name = pname,
+        is_type = true,
+        is_pack,
+        non_type_ty = -1,
+        default_ty = def_ty,
+        default_expr = -1,
+        concept_name = "",
+        concept_scopes = [],
+        concept_args = [],
+    }
+}
+
+/// Parses C++ dependent type `typename [::] [ns::] Base[<targs>]::[template] member[<mtargs>][::...]`.
+pure fn parse_typename_dependent_type(inout p Parser) Int {
+    discard p_advance(p) // 'typename'
+    discard p_match(p, TokKind.ColonColon)
+    var scs List[Text] = []
+    var bname = ""
+    var btargs List[TemplateArg] = []
+    while p_check(p, TokKind.Ident) {
+        let id = p_advance(p).text
+        if p.opts.is_cxx && p_check(p, TokKind.Lt) {
+            bname = id
+            btargs = parse_template_arg_list(p)
+            break
+        }
+        if p_match(p, TokKind.ColonColon) {
+            scs.push(id)
+            discard p_match(p, TokKind.KwTemplate)
+        } else {
+            bname = id
+            break
+        }
+    }
+    var cur_ty = -1
+    if len(btargs) > 0 {
+        var ts = make_simple_type(AstTypeKind.TemplateSpec)
+        ts.tag_name = bname
+        ts.scopes = scs
+        ts.template_args = btargs
+        cur_ty = p.unit.add_type(ts)
+    } else if len(scs) > 0 && !bname.is_empty() {
+        let owner = scs[len(scs) - 1]
+        var oscs List[Text] = []
+        var si = 0
+        while si + 1 < len(scs) {
+            oscs.push(scs[si])
+            si += 1
+        }
+        var ot = make_simple_type(
+            if p_is_tpl_type_param(p, owner) { AstTypeKind.TemplateParamRef } else { AstTypeKind.TypedefRef }
+        )
+        ot.tag_name = owner
+        ot.scopes = oscs
+        var dm = make_simple_type(AstTypeKind.DependentMemberType)
+        dm.inner = p.unit.add_type(ot)
+        dm.tag_name = bname
+        if p.opts.is_cxx && p_check(p, TokKind.Lt) {
+            dm.template_args = parse_template_arg_list(p)
+        }
+        cur_ty = p.unit.add_type(dm)
+    } else if !bname.is_empty() {
+        var td = make_simple_type(AstTypeKind.TypedefRef)
+        td.tag_name = bname
+        td.scopes = scs
+        cur_ty = p.unit.add_type(td)
+    }
+    while cur_ty >= 0 && p_match(p, TokKind.ColonColon) {
+        discard p_match(p, TokKind.KwTemplate)
+        if p_check(p, TokKind.Ident) {
+            let mem = p_advance(p).text
+            var mtargs List[TemplateArg] = []
+            if p.opts.is_cxx && p_check(p, TokKind.Lt) {
+                mtargs = parse_template_arg_list(p)
+            }
+            var dm = make_simple_type(AstTypeKind.DependentMemberType)
+            dm.inner = cur_ty
+            dm.tag_name = mem
+            dm.template_args = mtargs
+            cur_ty = p.unit.add_type(dm)
+        } else {
+            break
+        }
+    }
+    cur_ty
+}
+
+/// Parses C++11–C++23 lambda expressions, including C++20 P0428R2 explicit template parameter lists
+/// `[]<class T, class U>(const T& a, const U& b) [constexpr] [mutable] [noexcept[(e)]] [-> Ret] [requires ...] { ... }`.
+pure fn parse_cxx_lambda(inout p Parser) Int {
+    let lb = p_advance(p) // '['
+    if !p.opts.cxx_lambdas {
+        p.diags.error("E_CXX11_LAMBDA", lb.file, lb.line, lb.col, "lambda expressions require C++11")
+    }
+    var default_cap = LambdaDefaultCap.None
+    var captures List[LambdaCapture] = []
+    while !p_check(p, TokKind.RBracket) && !p_check(p, TokKind.Eof) {
+        if p_match(p, TokKind.Assign) {
+            default_cap = LambdaDefaultCap.ByValue
+        } else if p_check(p, TokKind.Amp)
+            && (p_peek_at(p, 1).kind == TokKind.Comma || p_peek_at(p, 1).kind == TokKind.RBracket)
+        {
+            discard p_advance(p)
+            default_cap = LambdaDefaultCap.ByRef
+        } else if p_match(p, TokKind.Amp) {
+            if p_check(p, TokKind.Ident) {
+                captures.push(LambdaCapture { name = p_advance(p).text, by_ref = true })
+            }
+        } else if p_match(p, TokKind.KwThis) {
+            captures.push(LambdaCapture { name = "this", by_ref = false })
+        } else if p_check(p, TokKind.Ident) {
+            captures.push(LambdaCapture { name = p_advance(p).text, by_ref = false })
+        } else {
+            discard p_advance(p)
+        }
+        if !p_match(p, TokKind.Comma) { break }
+    }
+    discard p_expect(p, TokKind.RBracket, "`]` closing lambda capture list")
+
+    // Optional C++20 explicit template parameter list `<typename T, ...>`
+    var has_ltpl = false
+    if p_check(p, TokKind.Lt) {
+        discard p_advance(p) // '<'
+        p_push_tpl_scope(p)
+        has_ltpl = true
+        let prev_in = p.in_template_args
+        p.in_template_args = true
+        while !p_check(p, TokKind.Gt) && !p_check(p, TokKind.Shr) && !p_check(p, TokKind.Eof) {
+            if p_check(p, TokKind.KwClass) || p_check(p, TokKind.KwTypename) {
+                discard p_advance(p)
+                discard p_match(p, TokKind.Ellipsis)
+                if p_check(p, TokKind.Ident) { p_add_tpl_param(p, p_advance(p).text) }
+                if p_match(p, TokKind.Assign) { discard parse_type_name(p) }
+            } else {
+                let ds = parse_decl_spec(p)
+                let (_, _, _, _, _) = parse_declarator(p, ds.base_type)
+                if p_match(p, TokKind.Assign) { discard parse_cond_expr(p) }
+            }
+            if !p_match(p, TokKind.Comma) { break }
+        }
+        p.in_template_args = prev_in
+        discard p_expect_template_gt(p, "`>` closing lambda template parameters")
+        if p_check(p, TokKind.KwRequires) {
+            discard parse_cxx20_requires_clause(p)
+        }
+    }
+
+    var lparams List[ParamItem] = []
+    if p_check(p, TokKind.LParen) {
+        let (ps, _) = parse_param_list(p)
+        lparams = ps
+        var pi = 0
+        while pi < len(lparams) {
+            if is_auto_in_ast_type(p.unit, lparams[pi].type_id) && !p.opts.cxx_generic_lambdas {
+                p.diags.error(
+                    "E_CXX14_GENERIC_LAMBDA",
+                    lb.file,
+                    lb.line,
+                    lb.col,
+                    "generic lambdas with `auto` parameters require C++14",
+                )
+            }
+            pi += 1
+        }
+    }
+    var is_mut = false
+    var ret_ty = -1
+    while true {
+        if p_match(p, TokKind.KwMutable) {
+            is_mut = true
+            continue
+        }
+        if p_match(p, TokKind.KwConstexpr) || p_match(p, TokKind.KwConsteval) || p_match(p, TokKind.KwStatic) {
+            continue
+        }
+        if p_match(p, TokKind.KwNoexcept) {
+            if p_match(p, TokKind.LParen) { skip_balanced_parens(p) }
+            continue
+        }
+        if p_match(p, TokKind.Arrow) {
+            ret_ty = parse_type_name(p)
+            continue
+        }
+        if p_check(p, TokKind.KwRequires) {
+            discard parse_cxx20_requires_clause(p)
+            continue
+        }
+        let ab = p.pos
+        var la = make_attr_info()
+        parse_attributes(p, la)
+        if p.pos != ab { continue }
+        break
+    }
+    let body = parse_compound_stmt(p)
+    if has_ltpl { p_pop_tpl_scope(p) }
+    var le = make_empty_expr(ExprKind.LambdaExpr, lb.file, lb.line, lb.col)
+    le.captures = captures
+    le.default_cap = default_cap
+    le.lambda_params = lparams
+    le.type_id = ret_ty
+    le.stmt_id = body
+    le.is_unsigned = is_mut
+    p.unit.add_expr(le)
+}
+
+/// Lookahead helper: returns `true` for `[attrs] [constexpr|consteval|inline]* friend ...`.
+pure fn looks_like_member_friend(p Parser) Bool {
+    var off = skip_attr_lookahead(p, 0)
+    while true {
+        let k = p_peek_at(p, off).kind
+        if k == TokKind.KwConstexpr || k == TokKind.KwConsteval || k == TokKind.KwInline {
+            off = skip_attr_lookahead(p, off + 1)
+            continue
+        }
+        break
+    }
+    p_peek_at(p, off).kind == TokKind.KwFriend
+}
+
+/// Parses C++17 explicit CTAD deduction guide `template<...> [explicit[(e)]] ClassName(params) -> RetType;`.
+pure fn try_parse_cxx_deduction_guide(inout p Parser) Bool {
+    var off = skip_attr_lookahead(p, 0)
+    if p_peek_at(p, off).kind == TokKind.KwExplicit {
+        off += 1
+        if p_peek_at(p, off).kind == TokKind.LParen {
+            var dep = 1
+            off += 1
+            while dep > 0 && p_peek_at(p, off).kind != TokKind.Eof {
+                if p_peek_at(p, off).kind == TokKind.LParen { dep += 1 }
+                else if p_peek_at(p, off).kind == TokKind.RParen { dep -= 1 }
+                off += 1
+            }
+        }
+        off = skip_attr_lookahead(p, off)
+    }
+    let nt = p_peek_at(p, off)
+    if nt.kind != TokKind.Ident || !p.template_classes.contains(nt.text)
+        || p_peek_at(p, off + 1).kind != TokKind.LParen
+    {
+        return false
+    }
+    var da = make_attr_info()
+    parse_attributes(p, da)
+    if p_match(p, TokKind.KwExplicit) && p_match(p, TokKind.LParen) {
+        skip_balanced_parens(p)
+    }
+    parse_attributes(p, da)
+    discard p_advance(p) // class name
+    let (_, _) = parse_param_list(p)
+    if p_match(p, TokKind.Arrow) {
+        discard parse_type_name(p)
+    }
+    discard p_match(p, TokKind.Semi)
+    true
+}
+
+/// Parses `[attrs] [constexpr|consteval|inline]* friend class|struct ...;` or `... friend Ret fn(...) ...`.
+pure fn parse_cxx_member_friend(
+    inout p Parser,
+    kw Token,
+    inout rdecl DeclNode,
+    inout method_decls List[DeclNode]
+) {
+    var fa = make_attr_info()
+    parse_attributes(p, fa)
+    var is_ce = false
+    while p_check(p, TokKind.KwConstexpr) || p_check(p, TokKind.KwConsteval) || p_check(p, TokKind.KwInline) {
+        let qt = p_advance(p)
+        if qt.kind == TokKind.KwConstexpr || qt.kind == TokKind.KwConsteval { is_ce = true }
+        parse_attributes(p, fa)
+    }
+    discard p_advance(p) // 'friend'
+    if p_check(p, TokKind.KwClass) || p_check(p, TokKind.KwStruct) {
+        discard p_advance(p)
+        if p_check(p, TokKind.Ident) {
+            rdecl.friend_names.push(p_advance(p).text)
+        }
+        discard p_expect(p, TokKind.Semi, "`;` after friend class")
+        return
+    }
+    let fd_spec = parse_decl_spec(p)
+    let (fnm, fty, fparams, fvar, _) = parse_declarator(p, fd_spec.base_type)
+    rdecl.friend_names.push(fnm)
+    var fd = make_empty_decl(DeclKind.Func, kw.file, kw.line, kw.col)
+    fd.name = fnm
+    fd.scopes = p.scopes
+    let ftn = p.unit.types[fty]
+    fd.type_id = if ftn.kind == AstTypeKind.Func { ftn.inner } else { fd_spec.base_type }
+    fd.params = fparams
+    fd.is_variadic = fvar
+    fd.is_friend = true
+    fd.is_inline = true
+    fd.is_constexpr = is_ce || fd_spec.is_constexpr
+    parse_cxx_method_qualifiers(p, fd)
+    parse_cxx_fn_body_or_spec(p, fd)
+    if fd.has_body || fd.is_defaulted || fd.is_deleted {
+        method_decls.push(fd)
     }
 }
