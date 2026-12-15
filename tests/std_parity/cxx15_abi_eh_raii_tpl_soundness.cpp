@@ -595,6 +595,59 @@ template<int N>
 struct alignas(N) DepAlignR6 {
     char c;
 };
+
+// R7: Secondary polymorphic base with user copy ctor (vptr replaced before later throwing base!),
+//     overload rank hierarchy, NTTP out-of-line static matching, & nested template default-arg boundaries!
+int g_sec_vptr_unw_r7 = 0;
+struct PolyA1R7 {
+    int a = 1;
+    virtual int fa() { return a; }
+    virtual ~PolyA1R7() = default;
+};
+struct PolySecB2R7 {
+    int b;
+    PolySecB2R7(int x = 13) : b(x) {}
+    PolySecB2R7(const PolySecB2R7& o) : b(o.b + 1) {}
+    virtual int fb() { return b; }
+    virtual ~PolySecB2R7() { g_sec_vptr_unw_r7 += this->fb(); }
+};
+struct ThrowThirdR7 {
+    static int armed;
+    ThrowThirdR7() = default;
+    ThrowThirdR7(const ThrowThirdR7&) { if (armed) throw 73; }
+};
+int ThrowThirdR7::armed = 0;
+struct PolyMultiUnwR7 : PolyA1R7, PolySecB2R7, ThrowThirdR7 {
+    int fb() override { return b + 100; }
+};
+static PolyMultiUnwR7 copy_poly_multi_r7(const PolyMultiUnwR7& s) { return s; }
+
+struct OvBaseR7 { int v = 1; };
+struct OvDerR7 : OvBaseR7 {};
+static int ov_drv_r7(const OvBaseR7&) { return 1; }
+static int ov_drv_r7(OvBaseR7&&) { return 2; }
+static int ov_promo_r7(double) { return 10; }
+static int ov_promo_r7(const int&) { return 20; }
+
+template<int N> struct TagR7 {};
+struct OolTagOvR7 {
+    int bias;
+    template<class T> static int g(TagR7<1>, T);
+    template<class T> int g(TagR7<2>, T);
+};
+template<class T> int OolTagOvR7::g(TagR7<1>, T x) { return (int)x + 50; }
+template<class T> int OolTagOvR7::g(TagR7<2>, T x) { return bias + (int)x; }
+
+template<class T = char>
+struct OuterDefR7 {
+    template<class U = short>
+    struct InnerDef {
+        struct Leaf {
+            T a;
+            U b;
+        };
+    };
+};
 #ifdef __clang__
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wparentheses"
@@ -610,10 +663,15 @@ static int test_r2_no_mem_tpl_leak(int mt_leak, int NestedTplR2, int c) {
     iv.second = 2.5;
     WrapTypeR5<OuterFinalR4<int>::Inner<double>> wrapped;
     (void)wrapped;
+    OuterDefR7<>::InnerDef<double>::Leaf def_leaf;
+    def_leaf.a = 'Z';
+    def_leaf.b = 3.5;
     int ok_inst = (iv.first == 7 && iv.second == 2.5 && sizeof(iv) == 16
         && WrapTypeR5<OuterFinalR4<int>::Inner<double>>::sz == 16
         && WrapTypeR5<Outer3R6<int>::Inner3<double>::Leaf>::sz == 16
         && sizeof(Outer3R6<int>::Inner3<double>::Leaf) == 16
+        && sizeof(def_leaf.a) == 1 && sizeof(def_leaf.b) == 8 && sizeof(def_leaf) == 16
+        && WrapTypeR5<OuterDefR7<>::InnerDef<double>::Leaf>::sz == 16
         && alignof(OuterAlignR5<int>::Inner<double>) == 32
         && sizeof(OuterAlignR5<int>::Inner<double>) == 32
         && alignof(DepAlignR6<64>) == 64
@@ -621,8 +679,13 @@ static int test_r2_no_mem_tpl_leak(int mt_leak, int NestedTplR2, int c) {
     int ov_x = 5;
     OolStaticOvR6 ov_obj;
     ov_obj.bias = 20;
+    OolTagOvR7 tag_obj;
+    tag_obj.bias = 30;
     ns_r6::ShadowOwnerR6 sh_obj;
-    int ok_r6_ool = (OolStaticOvR6::f(&ov_x) == 105 && ov_obj.f(7) == 27 && sh_obj.m(1, 5, 0) == 1) ? 1 : 0;
+    short sv_r7 = 4;
+    int ok_r6_ool = (OolStaticOvR6::f(&ov_x) == 105 && ov_obj.f(7) == 27 && sh_obj.m(1, 5, 0) == 1
+        && OolTagOvR7::g(TagR7<1>{}, 7) == 57 && tag_obj.g(TagR7<2>{}, 7) == 37
+        && ov_drv_r7(OvDerR7{}) == 2 && ov_promo_r7(sv_r7) == 20) ? 1 : 0;
     int ok_ool = (OolScopeR5::ool_self<double>(3) == 11 && (ool_self < OolK > (c)) == 1 && ok_r6_ool) ? 1 : 0;
     int ok_box = (BoxValR4<HasMemTplR2::NestedTplR2<int>::value>::k == 4) ? 1 : 0;
     return (ool_fn < NestedTplR2 > (c)) * 10 + HasMemTplR2::mt_leak<int>(3) + ok_inst * 100 + ok_box * 1000
@@ -753,6 +816,19 @@ static int test_r2_cxx_all() {
         } catch (int e) { vc = e; }
         ThrowBaseR6::armed = 0;
         if (vc != 61 || g_vptr_unwind_seen_r6 != 1077) base_unwind_ok = 0;
+    }
+    g_sec_vptr_unw_r7 = 0;
+    ThrowThirdR7::armed = 0;
+    {
+        PolyMultiUnwR7 pm;
+        ThrowThirdR7::armed = 1;
+        int pc = 0;
+        try {
+            PolyMultiUnwR7 dst_pm = copy_poly_multi_r7(pm);
+            (void)dst_pm;
+        } catch (int e) { pc = e; }
+        ThrowThirdR7::armed = 0;
+        if (pc != 73 || g_sec_vptr_unw_r7 <= 0) base_unwind_ok = 0;
     }
 
     ThrowCopyElemR4::fail_id = -1;

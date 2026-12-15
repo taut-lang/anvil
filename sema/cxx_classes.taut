@@ -336,9 +336,12 @@ pub pure fn collect_method_candidates(cu CheckedUnit, rec_id Int, mname Text) Li
 }
 
 /// Ranks implicit conversion from `arg_ty` (with `arg_is_lval` / `arg_is_xval`) to `param_ty`.
-/// Returns: 0 = exact, 1 = const-rval-ref/qual-adj, 2 = const-lval-ref-to-rval,
-/// 3 = promotion/derived-to-base, 4 = standard conv, 5..6 = ref-to-converted-temp,
-/// 7 = user converting ctor, -1 = incompatible.
+/// Strict C++ [over.ics.rank] hierarchy:
+///   0..2  = Exact match (`0` exact/`T&&`, `1` `const T&&` rval / `const T&` lval / `const T*`, `2` `const T&` rval)
+///   4..6  = Integral/FP promotion (`4` value, `5` `const T&&`, `6` `const T&`)
+///   8..10 = Standard conversion & Derived->Base (`8` direct/`B&&`/`B&`, `9` `const B&&`/`const B&` lval, `10` `const B&` rval/`void*`/`bool`)
+///   12..14 = User-defined converting constructor (`12` value, `13` `const T&&`, `14` `const T&`)
+///   -1    = incompatible
 pub pure fn rank_arg_conversion(
     cu CheckedUnit,
     param_ty Int,
@@ -365,10 +368,18 @@ pub pure fn rank_arg_conversion(
             }
             return 0
         }
-        // Derived& -> Base&
+        // Derived -> Base lvalue reference binding (Standard Conversion tier `8..10`)
         if inner_t.rec_id >= 0 && at.rec_id >= 0 {
             let (ok, _) = is_derived_from(cu, at.rec_id, inner_t.rec_id)
-            if ok { return 3 }
+            if ok {
+                if inner_t.is_const && (!arg_is_lval || arg_is_xval) {
+                    return 10 // `B&&` (8) and `const B&&` (9) strictly beat `const B&` (10) on rvalue `D{}`!
+                }
+                if inner_t.is_const && !at.is_const {
+                    return 9 // prefer `B&` (8) over `const B&` (9) for non-const lvalue `D`
+                }
+                return 8
+            }
         }
         if inner_t.is_const {
             let sub = rank_arg_conversion(cu, pt.inner, raw_at_id, arg_is_lval, arg_is_xval)
@@ -384,9 +395,10 @@ pub pure fn rank_arg_conversion(
         if cu.types_equal_unqual(pt.inner, raw_at_id) {
             return if inner_t.is_const && !at.is_const { 1 } else { 0 }
         }
+        // Derived -> Base rvalue reference binding (`B&&` = 8, `const B&&` = 9, both strictly beat `const B&` = 10!)
         if inner_t.rec_id >= 0 && at.rec_id >= 0 {
             let (ok, _) = is_derived_from(cu, at.rec_id, inner_t.rec_id)
-            if ok { return 3 }
+            if ok { return if inner_t.is_const && !at.is_const { 9 } else { 8 } }
         }
         if inner_t.is_const {
             let sub = rank_arg_conversion(cu, pt.inner, raw_at_id, arg_is_lval, arg_is_xval)
@@ -402,26 +414,26 @@ pub pure fn rank_arg_conversion(
     // Array decay to pointer
     if pt.kind == SemaTypeKind.Ptr && at.kind == SemaTypeKind.Array {
         if cu.types_equal_unqual(pt.inner, at.inner) { return 0 }
-        if cu.type_of(pt.inner).kind == SemaTypeKind.Void { return 4 }
+        if cu.type_of(pt.inner).kind == SemaTypeKind.Void { return 10 }
     }
     // Pointer conversions (`nullptr`, `Derived* -> Base*`, `T* -> void*`, `T* -> const T*`)
     if pt.kind == SemaTypeKind.Ptr {
-        if at.kind == SemaTypeKind.NullPtr { return 3 }
+        if at.kind == SemaTypeKind.NullPtr { return 8 }
         if at.kind == SemaTypeKind.Ptr {
             if cu.types_equal_unqual(pt.inner, at.inner) {
                 return if cu.type_of(pt.inner).is_const && !cu.type_of(at.inner).is_const { 1 } else { 0 }
             }
-            if cu.type_of(pt.inner).kind == SemaTypeKind.Void { return 4 }
+            if cu.type_of(pt.inner).kind == SemaTypeKind.Void { return 10 }
             let p_in = cu.type_of(pt.inner)
             let a_in = cu.type_of(at.inner)
             if p_in.rec_id >= 0 && a_in.rec_id >= 0 {
                 let (ok, _) = is_derived_from(cu, a_in.rec_id, p_in.rec_id)
-                if ok { return 3 }
+                if ok { return if p_in.is_const && !a_in.is_const { 9 } else { 8 } }
             }
         }
         // Captureless lambda -> function pointer decay
         if at.rec_id >= 0 && at.rec_id < len(cu.records) && cu.records[at.rec_id].lambda_fn_ptr_fid >= 0 {
-            if cu.type_of(pt.inner).kind == SemaTypeKind.Func { return 3 }
+            if cu.type_of(pt.inner).kind == SemaTypeKind.Func { return 8 }
         }
         // Function to function pointer decay
         if at.kind == SemaTypeKind.Func && cu.type_of(pt.inner).kind == SemaTypeKind.Func {
@@ -429,26 +441,26 @@ pub pure fn rank_arg_conversion(
         }
         return -1
     }
-    // Numeric promotions & standard conversions
+    // Numeric promotions (`4`) & standard conversions (`8`)
     if (cu.is_integer(param_ty) || cu.is_float(param_ty)) && (cu.is_integer(raw_at_id) || cu.is_float(raw_at_id)) {
         if pt.kind == SemaTypeKind.Int
             && (at.kind == SemaTypeKind.Bool || at.kind == SemaTypeKind.Char || at.kind == SemaTypeKind.SChar
             || at.kind == SemaTypeKind.UChar || at.kind == SemaTypeKind.Short || at.kind == SemaTypeKind.UShort)
         {
-            return 3 // integer promotion
+            return 4 // integer promotion (beats standard conversion `8` even through `const int&` = `6`!)
         }
         if pt.kind == SemaTypeKind.Double && at.kind == SemaTypeKind.Float {
-            return 3 // float promotion
+            return 4 // float promotion
         }
-        return 4 // standard arithmetic conversion
+        return 8 // standard arithmetic conversion
     }
     // `T*` -> `bool`
     if pt.kind == SemaTypeKind.Bool && (at.kind == SemaTypeKind.Ptr || at.kind == SemaTypeKind.NullPtr) {
-        return 4
+        return 10
     }
     if pt.rec_id >= 0 && pt.rec_id != at.rec_id {
         if pt.rec_id < len(cu.records) && cu.records[pt.rec_id].orig_tpl_name == "initializer_list" {
-            return 3
+            return 8
         }
         return rank_converting_ctor_conv(cu, pt.rec_id, raw_at_id, arg_is_lval, arg_is_xval)
     }
@@ -509,7 +521,7 @@ pub pure fn resolve_overload_with_score(
                         }
                         score += r * 10
                     } else {
-                        score += 100 // variadic
+                        score += 200 // variadic
                     }
                     ai += 1
                 }

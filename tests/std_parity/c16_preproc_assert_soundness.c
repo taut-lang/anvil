@@ -70,9 +70,11 @@ static int test_f2_prefix(void) {
 static int k_p202_empty = FOPT(EMPTY);
 static int k_p202_one   = FOPT(1);
 #define DECL_OPT(...) int ## __VA_OPT__(32) va_opt_var = 77;
+#define VALUES_R7(a, b, ...) { __VA_OPT__(a,) b }
+static int g_va_order_r7[2] = VALUES_R7(__COUNTER__, __COUNTER__, 1);
 static int test_p202_paste(void) {
     DECL_OPT()
-    return va_opt_var;
+    return va_opt_var + (g_va_order_r7[0] < g_va_order_r7[1] ? 100 : 0);
 }
 
 /* P2-03: token pasting ignores ## coming from macro arguments */

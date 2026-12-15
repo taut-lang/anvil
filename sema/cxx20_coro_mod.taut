@@ -635,7 +635,7 @@ pure fn check_record_default_ctor_trait(
 ) Bool {
     if depth > 16 || rec_id < 0 || rec_id >= len(cu.records) { return false }
     let rec = cu.records[rec_id]
-    if rec.is_abstract { return false }
+    if !allow_protected && rec.is_abstract { return false }
     var viable_cnt = 0
     var found_fid = -1
     var k = 0
@@ -788,6 +788,84 @@ pure fn rank_self_ctor_bind(cu CheckedUnit, rec_id Int, cf SemaFunc, is_rval Boo
     -1
 }
 
+/// Returns true iff type `tid` (unwrapping arrays) has a copy constructor accepting `const T&`
+/// per C++ [class.copy.ctor]/7 (counting declared `const T&` ctors even when `= delete` or inaccessible!).
+pure fn type_has_const_copy_ctor(cu CheckedUnit, tid Int, depth Int) Bool {
+    if depth > 16 { return true }
+    var cur = tid
+    while cur >= 0 {
+        let ct = cu.type_of(cur)
+        if ct.kind == SemaTypeKind.Array && ct.inner >= 0 {
+            cur = ct.inner
+        } else {
+            break
+        }
+    }
+    let t = cu.type_of(cur)
+    if t.rec_id < 0 || t.rec_id >= len(cu.records) { return true }
+    record_has_const_copy_ctor(cu, t.rec_id, depth + 1)
+}
+
+pure fn record_subobjs_have_const_copy_ctor(cu CheckedUnit, rec_id Int, depth Int) Bool {
+    if depth > 16 || rec_id < 0 || rec_id >= len(cu.records) { return true }
+    let rec = cu.records[rec_id]
+    var vi = 0
+    while vi < len(rec.vbases) {
+        if !record_has_const_copy_ctor(cu, rec.vbases[vi].base_rec_id, depth + 1) { return false }
+        vi += 1
+    }
+    var bi = 0
+    while bi < len(rec.bases) {
+        let b = rec.bases[bi]
+        if !b.is_virtual && !record_has_const_copy_ctor(cu, b.base_rec_id, depth + 1) { return false }
+        bi += 1
+    }
+    var fi = 0
+    while fi < len(rec.fields) {
+        let fl = rec.fields[fi]
+        if fl.owner_rec_id == rec_id && fl.name != "__vptr" && !type_has_const_copy_ctor(cu, fl.type_id, depth + 1) {
+            return false
+        }
+        fi += 1
+    }
+    true
+}
+
+pure fn record_has_const_copy_ctor(cu CheckedUnit, rec_id Int, depth Int) Bool {
+    if depth > 16 || rec_id < 0 || rec_id >= len(cu.records) { return true }
+    let rec = cu.records[rec_id]
+    var has_any_copy = false
+    var k = 0
+    while k < len(rec.ctor_ids) {
+        let fid = rec.ctor_ids[k]
+        if fid >= 0 && fid < len(cu.funcs) {
+            let cf = cu.funcs[fid]
+            let n_user = len(cf.param_types) - 1
+            if n_user >= 1 {
+                var rest_default = true
+                var pi = 1
+                while pi < n_user {
+                    if !(pi < len(cf.param_defaults) && cf.param_defaults[pi] >= 0) {
+                        rest_default = false
+                        break
+                    }
+                    pi += 1
+                }
+                if rest_default {
+                    let p0 = cu.type_of(cf.param_types[1])
+                    if p0.kind == SemaTypeKind.Ref && cu.type_of(p0.inner).rec_id == rec_id {
+                        has_any_copy = true
+                        if cu.type_of(p0.inner).is_const { return true }
+                    }
+                }
+            }
+        }
+        k += 1
+    }
+    if has_any_copy { return false }
+    record_subobjs_have_const_copy_ctor(cu, rec_id, depth + 1)
+}
+
 pure fn check_record_copy_move_trait(
     cu CheckedUnit,
     rec_id Int,
@@ -800,7 +878,7 @@ pure fn check_record_copy_move_trait(
 ) Bool {
     if depth > 16 || rec_id < 0 || rec_id >= len(cu.records) { return false }
     let rec = cu.records[rec_id]
-    if rec.is_abstract { return false }
+    if !allow_protected && rec.is_abstract { return false }
 
     // Scan ALL declared constructors (never just one overwritten copy/move slot!) to detect
     // declared copy/move constructors and select the unique best viable overload per [over.match.best]!
@@ -856,8 +934,7 @@ pure fn check_record_copy_move_trait(
         && !cu.funcs[rec.dtor_fn_id].is_synthesized
     var impl_copy_takes_const = true
     if !has_decl_copy {
-        impl_copy_takes_const = has_decl_move
-            || check_record_implicit_copy_move_subobjs(cu, rec_id, false, true, false, false, depth)
+        impl_copy_takes_const = record_subobjs_have_const_copy_ctor(cu, rec_id, depth)
         let impl_copy_score = if impl_copy_takes_const {
             if is_rval { 2 } else if arg_is_const { 0 } else { 1 }
         } else if !is_rval && !arg_is_const {

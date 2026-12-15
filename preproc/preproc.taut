@@ -251,34 +251,16 @@ fn expand_tokens(
         // Reserve this invocation's expansion step up-front before expanding any needed arguments!
         st.expand_steps += 1
 
-        // Split fixed args vs variadic tail; expand arguments LAZILY only when substituted in active
-        // non-#/non-## slots (skipping parameters that appear exclusively inside a discarded `__VA_OPT__`!).
-        let has_va_opt = macro_has_va_opt(m)
-        let body_no_vaopt = if has_va_opt { apply_va_opt(m.body, false, st.opts) } else { m.body }
-        let (fixed_needs_outer, va_needs_outer) = analyze_macro_body_arg_needs(m, body_no_vaopt)
-        let va_needs_exp = va_needs_outer || has_va_opt
+        // Split raw fixed args vs raw variadic tail and record each argument's starting physical line.
         let nfixed = len(m.params)
         var fixed_raw List[List[PpTok]] = []
-        var fixed_exp List[List[PpTok]] = []
         var fixed_start_lines List[Int] = []
-        var fixed_done List[Bool] = []
         var cur_arg_line = arg_start_line
         var ai = 0
         while ai < nfixed {
             let ra_lines = if ai < len(raw_args_lines) { raw_args_lines[ai] } else { [] }
-            let ra_clean = trim_pp_spaces(strip_pp_linesets(ra_lines))
-            fixed_raw.push(ra_clean)
+            fixed_raw.push(trim_pp_spaces(strip_pp_linesets(ra_lines)))
             fixed_start_lines.push(cur_arg_line)
-            if fixed_needs_outer[ai] {
-                fixed_exp.push(
-                    trim_pp_spaces(expand_tokens(ra_lines, cur_file, cur_arg_line, st, ExpandDepth.from(depth.raw() + 1)))
-                )
-                if st.diags.has_errors() { return [] }
-                fixed_done.push(true)
-            } else {
-                fixed_exp.push([])
-                fixed_done.push(false)
-            }
             var rli = 0
             while rli < len(ra_lines) {
                 if ra_lines[rli].kind == PpTokKind.LineSet {
@@ -316,28 +298,43 @@ fn expand_tokens(
                 vi += 1
             }
         }
-        let va_exp = if va_needs_exp && len(va_lines) > 0 {
-            let ve = trim_pp_spaces(expand_tokens(va_lines, cur_file, cur_arg_line, st, ExpandDepth.from(depth.raw() + 1)))
-            if st.diags.has_errors() { return [] }
-            ve
-        } else {
-            []
-        }
-        if has_va_opt && len(trim_pp_spaces(va_exp)) > 0 {
-            let body_with_vaopt = apply_va_opt(m.body, true, st.opts)
-            let (fixed_needs_inner, _) = analyze_macro_body_arg_needs(m, body_with_vaopt)
-            var fai = 0
-            while fai < nfixed {
-                if fixed_needs_inner[fai] && !fixed_done[fai] {
-                    let ra_lines = if fai < len(raw_args_lines) { raw_args_lines[fai] } else { [] }
-                    fixed_exp[fai] = trim_pp_spaces(
-                        expand_tokens(ra_lines, cur_file, fixed_start_lines[fai], st, ExpandDepth.from(depth.raw() + 1))
-                    )
-                    if st.diags.has_errors() { return [] }
-                    fixed_done[fai] = true
-                }
-                fai += 1
+        // Expand arguments LAZILY only when substituted in active non-#/non-## slots.
+        // When `__VA_OPT__` is present, resolve variadic emptiness first so ALL needed fixed args expand
+        // in ONE strict left-to-right `0..nfixed` pass (preserving `__COUNTER__` order AND skipping discarded args!).
+        let has_va_opt = macro_has_va_opt(m)
+        var va_exp List[PpTok] = []
+        var fixed_needs List[Bool] = []
+        var va_needs_exp = false
+        if has_va_opt {
+            if len(va_lines) > 0 {
+                va_exp = trim_pp_spaces(expand_tokens(va_lines, cur_file, cur_arg_line, st, ExpandDepth.from(depth.raw() + 1)))
+                if st.diags.has_errors() { return [] }
             }
+            let body_eff = apply_va_opt(m.body, len(trim_pp_spaces(va_exp)) > 0, st.opts)
+            let (fn_eff, _) = analyze_macro_body_arg_needs(m, body_eff)
+            fixed_needs = fn_eff
+        } else {
+            let (fn_eff, vn_eff) = analyze_macro_body_arg_needs(m, m.body)
+            fixed_needs = fn_eff
+            va_needs_exp = vn_eff
+        }
+        var fixed_exp List[List[PpTok]] = []
+        ai = 0
+        while ai < nfixed {
+            if fixed_needs[ai] {
+                let ra_lines = if ai < len(raw_args_lines) { raw_args_lines[ai] } else { [] }
+                fixed_exp.push(
+                    trim_pp_spaces(expand_tokens(ra_lines, cur_file, fixed_start_lines[ai], st, ExpandDepth.from(depth.raw() + 1)))
+                )
+                if st.diags.has_errors() { return [] }
+            } else {
+                fixed_exp.push([])
+            }
+            ai += 1
+        }
+        if !has_va_opt && va_needs_exp && len(va_lines) > 0 {
+            va_exp = trim_pp_spaces(expand_tokens(va_lines, cur_file, cur_arg_line, st, ExpandDepth.from(depth.raw() + 1)))
+            if st.diags.has_errors() { return [] }
         }
 
         let combined_hs = hide_set_add(hide_set_intersect(t.hide_set, rparen_hs), m.name)
