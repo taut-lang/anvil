@@ -440,6 +440,109 @@ pub pure fn resolve_cxx_type_transform(inout cu CheckedUnit, op Text, inner_ty I
     }
 }
 
+pure fn check_type_copy_move_trait(
+    cu CheckedUnit,
+    tid Int,
+    is_move Bool,
+    arg_is_const_ref Bool,
+    req_nothrow Bool,
+    req_trivial Bool,
+    depth Int
+) Bool {
+    if depth > 16 { return false }
+    var cur = tid
+    while cur >= 0 {
+        let ct = cu.type_of(cur)
+        if ct.kind == SemaTypeKind.Array && ct.inner >= 0 {
+            cur = ct.inner
+        } else {
+            break
+        }
+    }
+    let t = cu.type_of(cur)
+    if t.kind == SemaTypeKind.Void || t.kind == SemaTypeKind.Func { return false }
+    if t.rec_id < 0 || t.rec_id >= len(cu.records) { return true }
+    check_record_copy_move_trait(cu, t.rec_id, is_move, arg_is_const_ref, req_nothrow, req_trivial, depth + 1)
+}
+
+pure fn check_record_copy_move_trait(
+    cu CheckedUnit,
+    rec_id Int,
+    is_move Bool,
+    arg_is_const_ref Bool,
+    req_nothrow Bool,
+    req_trivial Bool,
+    depth Int
+) Bool {
+    if depth > 16 || rec_id < 0 || rec_id >= len(cu.records) { return false }
+    let rec = cu.records[rec_id]
+    if rec.is_abstract { return false }
+    if is_move {
+        if rec.move_ctor_id >= 0 && rec.move_ctor_id < len(cu.funcs) {
+            let mf = cu.funcs[rec.move_ctor_id]
+            if mf.is_deleted || req_trivial { return false }
+            return !req_nothrow || mf.is_noexcept
+        }
+        if rec.copy_ctor_id >= 0 && rec.copy_ctor_id < len(cu.funcs) {
+            let cf = cu.funcs[rec.copy_ctor_id]
+            if cf.is_deleted || req_trivial { return false }
+            if len(cf.param_types) >= 2 {
+                let p0 = cu.type_of(cf.param_types[1])
+                if p0.kind == SemaTypeKind.Ref && !cu.type_of(p0.inner).is_const { return false }
+            }
+            return !req_nothrow || cf.is_noexcept
+        }
+    } else {
+        if rec.copy_ctor_id >= 0 && rec.copy_ctor_id < len(cu.funcs) {
+            let cf = cu.funcs[rec.copy_ctor_id]
+            if cf.is_deleted || req_trivial { return false }
+            if arg_is_const_ref && len(cf.param_types) >= 2 {
+                let p0 = cu.type_of(cf.param_types[1])
+                if p0.kind == SemaTypeKind.Ref && !cu.type_of(p0.inner).is_const { return false }
+            }
+            return !req_nothrow || cf.is_noexcept
+        }
+        if rec.move_ctor_id >= 0 {
+            return false
+        }
+    }
+    if req_trivial && rec.is_polymorphic { return false }
+    var bi = 0
+    while bi < len(rec.bases) {
+        if !check_record_copy_move_trait(
+            cu,
+            rec.bases[bi].base_rec_id,
+            is_move,
+            arg_is_const_ref,
+            req_nothrow,
+            req_trivial,
+            depth + 1
+        ) {
+            return false
+        }
+        bi += 1
+    }
+    var fi = 0
+    while fi < len(rec.fields) {
+        let fl = rec.fields[fi]
+        if fl.owner_rec_id == rec_id {
+            if !check_type_copy_move_trait(
+                cu,
+                fl.type_id,
+                is_move,
+                arg_is_const_ref,
+                req_nothrow,
+                req_trivial,
+                depth + 1
+            ) {
+                return false
+            }
+        }
+        fi += 1
+    }
+    true
+}
+
 /// Evaluates any compiler type-trait intrinsic (`__is_same`, `__is_base_of`, `__is_trivially_copyable`,
 /// `__is_convertible`, `__is_constructible`, etc.) to `0` or `1`.
 pub pure fn eval_cxx_type_trait(inout cu CheckedUnit, expr_id Int) Int {
@@ -495,6 +598,8 @@ pub pure fn eval_cxx_type_trait(inout cu CheckedUnit, expr_id Int) Int {
             }
         }
         "__is_constructible" | "__is_trivially_constructible" | "__is_nothrow_constructible" => {
+            let req_nothrow = e.op == "__is_nothrow_constructible"
+            let req_trivial = e.op == "__is_trivially_constructible"
             if t0.kind == SemaTypeKind.Void {
                 false
             } else if t0.rec_id >= 0 && t0.rec_id < len(cu.records) {
@@ -502,9 +607,28 @@ pub pure fn eval_cxx_type_trait(inout cu CheckedUnit, expr_id Int) Int {
                 if rec.is_abstract {
                     false
                 } else if n == 1 {
-                    len(rec.ctor_ids) == 0 || find_coro_method(cu, t0.rec_id, rec.name, -1) >= 0
+                    if len(rec.ctor_ids) == 0 {
+                        !req_trivial || is_trivially_copyable_type(cu, t0_id)
+                    } else {
+                        let df = find_coro_method(cu, t0.rec_id, rec.name, -1)
+                        df >= 0 && !cu.funcs[df].is_deleted && !req_trivial
+                            && (!req_nothrow || cu.funcs[df].is_noexcept)
+                    }
+                } else if n == 2 && cu.types_equal_unqual(t0_id, cu.strip_ref(r_tys[1])) {
+                    let arg1_t = cu.type_of(r_tys[1])
+                    let is_move = arg1_t.kind != SemaTypeKind.Ref
+                    let arg_is_const_ref = arg1_t.kind == SemaTypeKind.Ref && cu.type_of(arg1_t.inner).is_const
+                    check_record_copy_move_trait(
+                        cu,
+                        t0.rec_id,
+                        is_move,
+                        arg_is_const_ref,
+                        req_nothrow,
+                        req_trivial,
+                        0
+                    )
                 } else if len(rec.ctor_ids) == 0 {
-                    n == 2 && cu.types_equal_unqual(t0_id, cu.strip_ref(r_tys[1]))
+                    false
                 } else {
                     var ccands List[(Int, Int)] = []
                     var k = 0
@@ -523,7 +647,8 @@ pub pure fn eval_cxx_type_trait(inout cu CheckedUnit, expr_id Int) Int {
                         k += 1
                     }
                     let (cfid, _) = resolve_overload(cu, ccands, atys, alvs, axvs, false)
-                    cfid >= 0
+                    cfid >= 0 && (!req_nothrow || cu.funcs[cfid].is_noexcept)
+                        && (!req_trivial || is_trivially_copyable_type(cu, t0_id))
                 }
             } else if n == 1 {
                 true

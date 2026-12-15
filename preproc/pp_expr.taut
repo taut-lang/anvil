@@ -98,21 +98,14 @@ pub pure fn u64_rem(a Int, b Int) Int {
 }
 
 pure fn is_valid_c_int_suffix(suf Text) (Bool, Bool) {
-    let n = suf.len()
-    if n == 0 { return (true, false) }
-    let tb = text.TextBuilder.new()
-    var i = 0
-    while i < n {
-        let c = suf.byte_at(i)
-        let lc = if c >= 65 && c <= 90 { c + 32 } else { c }
-        tb.push_byte(lc)
-        i += 1
-    }
-    let low = tb.finish()
-    match low {
-        "u" => (true, true)
-        "l" | "ll" | "z" | "wb" => (true, false)
-        "ul" | "lu" | "ull" | "llu" | "uz" | "zu" | "uwb" | "wbu" => (true, true)
+    match suf {
+        "" => (true, false)
+        "u" | "U" => (true, true)
+        "l" | "L" | "ll" | "LL" | "z" | "Z" | "wb" | "WB" => (true, false)
+        "ul" | "uL" | "Ul" | "UL" | "lu" | "lU" | "Lu" | "LU"
+            | "ull" | "uLL" | "Ull" | "ULL" | "llu" | "llU" | "LLu" | "LLU"
+            | "uz" | "uZ" | "Uz" | "UZ" | "zu" | "zU" | "Zu" | "ZU"
+            | "uwb" | "uWB" | "Uwb" | "UWB" | "wbu" | "wbU" | "WBu" | "WBU" => (true, true)
         _ => (false, false)
     }
 }
@@ -122,6 +115,7 @@ pub pure fn parse_c_int_literal_checked(s Text) Result[(Int, Bool), Text] {
     let n = s.len()
     if n == 0 { return Err("empty integer literal in preprocessor `#if` expression") }
     var i = 0
+    var ndigits = 0
     var base = 10
     if n >= 2 && s.byte_at(0) == 48 {
         let b1 = s.byte_at(1)
@@ -134,6 +128,7 @@ pub pure fn parse_c_int_literal_checked(s Text) Result[(Int, Bool), Text] {
         } else if pp_is_digit(b1) || b1 == 39 {
             base = 8
             i = 1
+            ndigits = 1
         }
     }
     var acc UInt64 = 0u64
@@ -141,7 +136,6 @@ pub pure fn parse_c_int_literal_checked(s Text) Result[(Int, Bool), Text] {
     let max_u64 = 0u64.wrapping_sub(1u64)
     let max_div = max_u64 / ubase
     let max_rem = max_u64 % ubase
-    var ndigits = 0
     var prev_sep = false
     // Phase 1 (P1-11): parse the maximal digit sequence for `base` FIRST
     // so hex digits `b`/`B` (e.g. `0xB`) are NEVER mistaken for C23 `wb`/`WB` suffixes!
@@ -197,7 +191,34 @@ pub pure fn parse_c_int_literal(s Text) (Int, Bool) {
     }
 }
 
-pure fn parse_char_escape(s Text, inout i Int) Int {
+pure fn pp_decode_utf8_at(s Text, inout i Int) Int {
+    let n = s.len()
+    if i >= n { return 0 }
+    let b0 = s.byte_at(i)
+    if b0 < 128 {
+        i += 1
+        return b0
+    }
+    if (b0 & 224) == 192 && i + 1 < n {
+        let cp = ((b0 & 31) << 6) | (s.byte_at(i + 1) & 63)
+        i += 2
+        return cp
+    }
+    if (b0 & 240) == 224 && i + 2 < n {
+        let cp = ((b0 & 15) << 12) | ((s.byte_at(i + 1) & 63) << 6) | (s.byte_at(i + 2) & 63)
+        i += 3
+        return cp
+    }
+    if (b0 & 248) == 240 && i + 3 < n {
+        let cp = ((b0 & 7) << 18) | ((s.byte_at(i + 1) & 63) << 12) | ((s.byte_at(i + 2) & 63) << 6) | (s.byte_at(i + 3) & 63)
+        i += 4
+        return cp
+    }
+    i += 1
+    b0
+}
+
+pure fn parse_char_escape(s Text, inout i Int, is_wide Bool) Int {
     let n = s.len()
     if i >= n { return 0 }
     let ch = s.byte_at(i)
@@ -221,12 +242,46 @@ pure fn parse_char_escape(s Text, inout i Int) Int {
             }
             acc
         }
-        120 => {   // \xHH
+        117 => {   // \uXXXX (4-digit UCN)
+            var acc = 0
+            var k = 0
+            while k < 4 && i < n {
+                let d = pp_hex_val(s.byte_at(i))
+                if d >= 0 {
+                    acc = acc * 16 + d
+                    i += 1
+                    k += 1
+                } else {
+                    break
+                }
+            }
+            acc
+        }
+        85 => {    // \UXXXXXXXX (8-digit UCN)
+            var acc = 0
+            var k = 0
+            while k < 8 && i < n {
+                let d = pp_hex_val(s.byte_at(i))
+                if d >= 0 {
+                    acc = acc * 16 + d
+                    i += 1
+                    k += 1
+                } else {
+                    break
+                }
+            }
+            acc
+        }
+        120 => {   // \xHH... (wide/UTF preserves full 32-bit value; narrow masks to byte)
             var acc = 0
             while i < n {
                 let d = pp_hex_val(s.byte_at(i))
                 if d >= 0 {
-                    acc = (acc * 16 + d) & 255
+                    if is_wide {
+                        acc = ((acc << 4) | d) & 4294967295
+                    } else {
+                        acc = (acc * 16 + d) & 255
+                    }
                     i += 1
                 } else {
                     break
@@ -279,7 +334,10 @@ pure fn tokenize_pp_expr(src Text) Result[List[PpExprTok], Text] {
             || ((b == 76 || b == 117 || b == 85) && i + 1 < n && src.byte_at(i + 1) == 39)
             || (b == 117 && i + 2 < n && src.byte_at(i + 1) == 56 && src.byte_at(i + 2) == 39)
         {
-            if b == 117 && i + 2 < n && src.byte_at(i + 1) == 56 && src.byte_at(i + 2) == 39 {
+            let is_u8_ch = b == 117 && i + 2 < n && src.byte_at(i + 1) == 56 && src.byte_at(i + 2) == 39
+            let is_wide_ch = !is_u8_ch && b != 39
+            let is_u_ch = b == 117 || b == 85
+            if is_u8_ch {
                 i += 2
             } else if b != 39 {
                 i += 1
@@ -288,16 +346,20 @@ pure fn tokenize_pp_expr(src Text) Result[List[PpExprTok], Text] {
             var cv = 0
             if i < n && src.byte_at(i) == 92 {
                 i += 1
-                cv = parse_char_escape(src, i)
+                cv = parse_char_escape(src, i, is_wide_ch)
             } else if i < n {
-                cv = src.byte_at(i)
-                i += 1
+                if is_wide_ch {
+                    cv = pp_decode_utf8_at(src, i)
+                } else {
+                    cv = src.byte_at(i)
+                    i += 1
+                }
             }
             while i < n && src.byte_at(i) != 39 {
                 i += 1
             }
             if i < n { i += 1 }
-            out.push(PpExprTok { kind = PpExprTokKind.Num, text = "", num = cv, is_u = false })
+            out.push(PpExprTok { kind = PpExprTokKind.Num, text = "", num = cv, is_u = is_u_ch })
             continue
         }
         if pp_is_digit(b) {

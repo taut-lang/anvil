@@ -12,6 +12,37 @@
 #if 0xB + 0b101 != 16
 #error hex+bin failed
 #endif
+/* R2: C23 octal digit separator + wide/UCN char escapes in #if */
+#if 0'7 != 7 || L'\x1234' != 0x1234 || U'\U0001F600' != 0x1F600 || u'\u00E9' != 0xE9
+#error octal sep or wide/UCN pp char escape failed
+#endif
+/* R2: physical __LINE__ inside spliced #if and #elif */
+#line 300
+#if 1 && \
+    __LINE__ == 301
+static int k_r2_if_line = 1;
+#else
+static int k_r2_if_line = 0;
+#endif
+#line 310
+#if 0
+static int k_r2_elif_line = 0;
+#elif 1 && \
+    __LINE__ == 313
+static int k_r2_elif_line = 1;
+#else
+static int k_r2_elif_line = 0;
+#endif
+#define PAIR_LINE_R2(a, b) ((a) * 1000 + (b))
+static int test_r2_arg_lines(void) {
+#line 200
+    int p1 = PAIR_LINE_R2(0 + \
+__LINE__, __LINE__);
+    int p2 = PAIR_LINE_R2(0 + \
+__LINE__, 0 + \
+__LINE__);
+    return (p1 == 201201 ? 10 : 0) + (p2 == 203204 ? 1 : 0);
+}
 
 /* P2-01 / F6: physical line splicing BEFORE comment stripping + physical __LINE__ */
 static int test_p201(void) {
@@ -73,8 +104,9 @@ static int test_p207_on(void) {
 }
 
 int main(void) {
-    printf("P201=%d F2=%d P202=%d,%d,%d P203=[%s] P204=%d P207=%d,%d\n",
+    printf("P201=%d F2=%d P202=%d,%d,%d P203=[%s] P204=%d P207=%d,%d R2=%d,%d,%d\n",
            test_p201(), test_f2_prefix(), k_p202_empty, k_p202_one, test_p202_paste(),
-           p_p203, n_p204, test_p207_off(), test_p207_on());
+           p_p203, n_p204, test_p207_off(), test_p207_on(),
+           k_r2_if_line, k_r2_elif_line, test_r2_arg_lines());
     return 0;
 }

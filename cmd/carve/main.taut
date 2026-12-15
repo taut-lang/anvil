@@ -224,12 +224,20 @@ fn stage_check_and_lower(
 fn compile_single_unit(
     in_path Text,
     raw_opts options.LangOptions,
+    auto_cxx_isystems List[Text],
     emit_data_reloc Bool,
     keep_ir_mod Bool,
     inout pcm_map collections.Map[Text, Text]
 ) Result[CompiledUnit, Text] {
     // P2-08: resolve per-source-file effective language & default standard when `-x`/`-std=` not forced!
-    let opts = raw_opts.for_input_file(in_path)
+    var opts = raw_opts.for_input_file(in_path)
+    if opts.is_cxx && len(auto_cxx_isystems) > 0 {
+        var ai = 0
+        while ai < len(auto_cxx_isystems) {
+            opts.isystem_dirs.push(auto_cxx_isystems[ai])
+            ai += 1
+        }
+    }
     let empty_mod = make_empty_ir_mod(in_path, opts)
     if opts.stop_stage == options.PipelineStop.Preprocess {
         let src = match fs.read(in_path) {
@@ -422,13 +430,15 @@ pub fn main() Int {
             return 1
         }
     }
-    // F7: detect whether ANY input translation unit requires C++ includes & C++ runtime linking
+    // F7: detect whether ANY input translation unit requires C++ includes & C++ runtime linking,
+    // keeping auto-discovered libc++ include directories strictly isolated to C++ TUs (never polluting C TUs!).
     var any_cxx_input = opts.is_cxx
     for _, inp in opts.input_files {
         if opts.for_input_file(inp).is_cxx {
             any_cxx_input = true
         }
     }
+    var auto_cxx_isystems List[Text] = []
     if any_cxx_input && opts.cxx_stdlib == "libc++" && !opts.nostdinc {
         var has_v1 = false
         for _, d in opts.isystem_dirs {
@@ -444,7 +454,7 @@ pub fn main() Int {
             ]
             for _, vc in v1_cands {
                 if fs.exists(f"{vc}/__config") {
-                    opts.isystem_dirs.push(vc)
+                    auto_cxx_isystems.push(vc)
                     has_v1 = true
                     break
                 }
@@ -457,7 +467,7 @@ pub fn main() Int {
             ]
             for _, ma in multiarch_cands {
                 if fs.exists(f"{ma}/bits/libc-header-start.h") {
-                    opts.isystem_dirs.push(ma)
+                    auto_cxx_isystems.push(ma)
                 }
             }
             let sdk_cands List[Text] = [
@@ -467,7 +477,7 @@ pub fn main() Int {
             ]
             for _, sc in sdk_cands {
                 if fs.exists(f"{sc}/stdio.h") {
-                    opts.isystem_dirs.push(sc)
+                    auto_cxx_isystems.push(sc)
                     break
                 }
             }
@@ -633,7 +643,7 @@ pub fn main() Int {
 
     // Handle `-E` / `-M` / `-MM`
     if opts.stop_stage == options.PipelineStop.Preprocess {
-        let cu0 = match compile_single_unit(primary, opts, false, false, pcm_map) {
+        let cu0 = match compile_single_unit(primary, opts, auto_cxx_isystems, false, false, pcm_map) {
             Ok(v) => v
             Err(msg) => {
                 io.eprint(msg)
@@ -666,9 +676,36 @@ pub fn main() Int {
 
     // Handle `-fsyntax-only`
     if opts.stop_stage == options.PipelineStop.SyntaxOnly {
+        if len(src_files) > 1 && opts.dep_mode != options.DepMode.None {
+            if !opts.dep_file.is_empty() {
+                io.eprintln(
+                    "carve: error: cannot specify `-MF` when checking multiple source files with `-fsyntax-only`"
+                )
+                return 1
+            }
+            if opts.dep_mode == options.DepMode.MD || opts.dep_mode == options.DepMode.MMD {
+                var seen_deps = collections.Map[Text, Text].new()
+                var di = 0
+                while di < len(src_files) {
+                    let sf = src_files[di]
+                    let dep_out = if opts.output_path.is_empty() { f"{strip_ext(sf)}.o" } else { out_path }
+                    let df = f"{strip_ext(dep_out)}.d"
+                    match seen_deps.get(df) {
+                        Some(prev) => {
+                            io.eprintln(
+                                f"carve: error: duplicate dependency output path `{df}` for `{prev}` and `{sf}`"
+                            )
+                            return 1
+                        }
+                        None => { seen_deps.set(df, sf) }
+                    }
+                    di += 1
+                }
+            }
+        }
         var si = 0
         while si < len(src_files) {
-            match compile_single_unit(src_files[si], opts, false, false, pcm_map) {
+            match compile_single_unit(src_files[si], opts, auto_cxx_isystems, false, false, pcm_map) {
                 Ok(cu_s) => {
                     let dep_out = if len(src_files) > 1 && opts.output_path.is_empty() {
                         f"{strip_ext(src_files[si])}.o"
@@ -710,10 +747,39 @@ pub fn main() Int {
             io.eprintln("carve: error: cannot specify `-MF` when compiling multiple source files with `-c`")
             return 1
         }
+        var seen_outs = collections.Map[Text, Text].new()
+        var seen_deps = collections.Map[Text, Text].new()
+        var ci = 0
+        while ci < len(src_files) {
+            let sf = src_files[ci]
+            let o_p = default_output_name(sf, opts)
+            match seen_outs.get(o_p) {
+                Some(prev) => {
+                    io.eprintln(
+                        f"carve: error: duplicate object output path `{o_p}` for `{prev}` and `{sf}`"
+                    )
+                    return 1
+                }
+                None => { seen_outs.set(o_p, sf) }
+            }
+            if opts.dep_mode == options.DepMode.MD || opts.dep_mode == options.DepMode.MMD {
+                let df = f"{strip_ext(o_p)}.d"
+                match seen_deps.get(df) {
+                    Some(prev) => {
+                        io.eprintln(
+                            f"carve: error: duplicate dependency output path `{df}` for `{prev}` and `{sf}`"
+                        )
+                        return 1
+                    }
+                    None => { seen_deps.set(df, sf) }
+                }
+            }
+            ci += 1
+        }
         var si = 0
         while si < len(src_files) {
             let sf = src_files[si]
-            let cu_i = match compile_single_unit(sf, opts, true, false, pcm_map) {
+            let cu_i = match compile_single_unit(sf, opts, auto_cxx_isystems, true, false, pcm_map) {
                 Ok(v) => v
                 Err(msg) => {
                     io.eprint(msg)
@@ -756,7 +822,14 @@ pub fn main() Int {
     var compiled List[CompiledUnit] = []
     var si = 0
     while si < len(src_files) {
-        let cu_i = match compile_single_unit(src_files[si], opts, is_obj || is_multi_tu, need_win_weak, pcm_map) {
+        let cu_i = match compile_single_unit(
+            src_files[si],
+            opts,
+            auto_cxx_isystems,
+            is_obj || is_multi_tu,
+            need_win_weak,
+            pcm_map
+        ) {
             Ok(v) => v
             Err(msg) => {
                 io.eprint(msg)

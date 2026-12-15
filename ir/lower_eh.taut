@@ -128,6 +128,14 @@ pub pure fn lc_disarm_raii_temp(inout lc LowerCtx, addr_val Int) {
                 var z = make_ir_inst(0, IrOp.Store, IrTy.Void)
                 z.a0 = ent.guard_slot; z.a1 = lc_const_i64(lc, 0); z.aux = 1
                 discard lc_emit(lc, z)
+            } else {
+                var kept List[RaiiEntry] = []
+                var k = 0
+                while k < len(entries) {
+                    if k != ei { kept.push(entries[k]) }
+                    k += 1
+                }
+                lc.raii_scopes[top] = kept
             }
             return
         }
@@ -258,7 +266,7 @@ pub pure fn lc_intern_str_encoded(inout lc LowerCtx, text_val Text, suf front.In
                 var ci = 0
                 while ci < len(cps) {
                     let cp = cps[ci]
-                    if cp >= 65536 {
+                    if cp >= 65536 && cp <= 1114111 {
                         let u = cp - 65536
                         let hi = 55296 + ((u >> 10) & 1023)
                         let lo = 56320 + (u & 1023)
@@ -947,6 +955,71 @@ pub pure fn lower_cxx_array_construct_in_mode(
 
     var constructed = 0
     lower_cxx_array_init_rec(lc, base_addr, arr_ty, elem_ty, elem_sz, def_ctor, init_expr, count_slot, constructed, 0)
+    true
+}
+
+/// Constructs a C++ object array from explicit constructor member-initializer arguments
+/// (`Owner() : a{} {}` or `Owner() : a{1, 2} {}`) with full partial-unwind tracking (`raii_mode = 2`).
+pub pure fn lower_cxx_array_construct_from_args(
+    inout lc LowerCtx,
+    base_addr Int,
+    arr_ty Int,
+    arg_exprs List[Int],
+    raii_mode Int
+) Bool {
+    if len(arg_exprs) == 0 {
+        return lower_cxx_array_construct_in_mode(lc, base_addr, arr_ty, -1, raii_mode)
+    }
+    if len(arg_exprs) == 1 && arg_exprs[0] >= 0 && arg_exprs[0] < len(lc.cu.unit.exprs)
+        && lc.cu.unit.exprs[arg_exprs[0]].kind == front.ExprKind.InitList
+    {
+        return lower_cxx_array_construct_in_mode(lc, base_addr, arr_ty, arg_exprs[0], raii_mode)
+    }
+    let (total, elem_ty, elem_sz) = unwrap_cxx_object_array(lc.cu, arr_ty)
+    if total <= 0 { return false }
+    let et = lc.cu.type_of(elem_ty)
+    let rec = lc.cu.records[et.rec_id]
+    let def_ctor = find_default_ctor_fid(lc.cu, et.rec_id)
+    let has_dtor = rec.dtor_fn_id >= 0
+
+    var count_slot = -1
+    if raii_mode > 0 && has_dtor {
+        count_slot = lc_alloca(lc, 8, 8)
+        var st0 = make_ir_inst(0, IrOp.Store, IrTy.Void)
+        st0.a0 = count_slot; st0.a1 = lc_const_i64(lc, 0); st0.aux = 8
+        discard lc_emit(lc, st0)
+        lc.raii_array_meta.set(
+            base_addr,
+            RaiiArrayMeta { total_count = total, elem_size = elem_sz, count_slot }
+        )
+        if raii_mode == 2 {
+            register_ctor_subobj_raii(lc, base_addr, et.rec_id, rec.dtor_fn_id)
+        } else {
+            register_local_raii(lc, base_addr, elem_ty)
+        }
+    }
+
+    let at = lc.cu.type_of(arr_ty)
+    let inner_sz = lc.cu.type_of(at.inner).size
+    var constructed = 0
+    var ai = 0
+    while ai < at.array_len {
+        let sub_addr = lc_ptr_add_imm(lc, base_addr, ai * inner_sz)
+        let sub_init = if ai < len(arg_exprs) { arg_exprs[ai] } else { -1 }
+        lower_cxx_array_init_rec(
+            lc,
+            sub_addr,
+            at.inner,
+            elem_ty,
+            elem_sz,
+            def_ctor,
+            sub_init,
+            count_slot,
+            constructed,
+            1
+        )
+        ai += 1
+    }
     true
 }
 

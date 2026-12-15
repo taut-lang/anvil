@@ -113,6 +113,21 @@ pub pure fn lower_cxx_ptr_conv(inout lc LowerCtx, val Int, src_ty Int, dst_ty In
 // =========================================================================
 // 2. Virtual Inheritance C1/C2 Constructor & D1/D2 Destructor Lowering
 // =========================================================================
+/// Computes unified `FnSigAbi` for a virtual-base `C2` constructor
+/// `(this_ptr, vtt_vptr, user_params...)` reusing `compute_fn_abi` so caller and callee match identically.
+pure fn compute_c2_ctor_param_abi(cu sema.CheckedUnit, sf sema.SemaFunc) FnSigAbi {
+    var c2_sf = sf
+    var c2_tys List[Int] = [cu.ty_void_ptr, cu.ty_void_ptr]
+    var k = 1
+    while k < len(sf.param_types) {
+        c2_tys.push(sf.param_types[k])
+        k += 1
+    }
+    c2_sf.param_types = c2_tys
+    c2_sf.ret_type = cu.ty_void
+    compute_fn_abi(cu, c2_sf)
+}
+
 /// Calls a base-subobject constructor `ctor_fid__C2(obj_addr, vtt_vptr, args...)` for a base with `vbases`.
 pub pure fn lower_call_ctor_c2(
     inout lc LowerCtx,
@@ -124,6 +139,7 @@ pub pure fn lower_call_ctor_c2(
     if ctor_fid < 0 || ctor_fid >= len(lc.cu.funcs) { return }
     let cf = lc.cu.funcs[ctor_fid]
     let cabi = lc.fn_abis[ctor_fid]
+    let c2_abi = compute_c2_ctor_param_abi(lc.cu, cf)
     var cargs List[Int] = [obj_addr, vtt_vptr]
     var catys List[IrTy] = [IrTy.Ptr, IrTy.Ptr]
 
@@ -132,6 +148,10 @@ pub pure fn lower_call_ctor_c2(
     while ai < n_user_params {
         let pty = cf.param_types[ai + 1]
         let pa = cabi.param_abis[ai + 1]
+        let ptr = c2_abi.param_trs[ai + 2]
+        if ai + 2 < len(c2_abi.param_reg_pads) {
+            lc_push_abi_reg_pads(lc, c2_abi.param_reg_pads[ai + 2], cargs, catys)
+        }
         let expr_id = if ai < len(arg_exprs) {
             arg_exprs[ai]
         } else if ai < len(cf.param_defaults) {
@@ -140,7 +160,7 @@ pub pure fn lower_call_ctor_c2(
             -1
         }
         if expr_id >= 0 {
-            lower_pass_single_arg(lc, expr_id, pty, pa, cargs, catys)
+            lower_pass_single_arg_tr(lc, expr_id, pty, pa, ptr, cargs, catys)
         } else {
             cargs.push(lc_const_i64(lc, 0))
             catys.push(IrTy.I64)
@@ -395,22 +415,21 @@ pub pure fn emit_cxx_vbase_subobj_variant(inout lc LowerCtx, sf sema.SemaFunc, f
     if !sf.is_ctor && !sf.is_dtor { return }
 
     let variant_name = if sf.is_ctor { f"{sf.mangled_name}__C2" } else { f"{sf.mangled_name}__D2" }
-    var v_ptys List[IrTy] = []
+    var v_trs List[AbiTransfer] = fabi.param_trs
+    var v_ptys List[IrTy] = fabi.param_tys
+    var v_starts List[IrParamIdx] = fabi.param_slot_starts
+    var v_byval List[Int] = fabi.param_byval
     if sf.is_ctor {
-        // `(this_ptr, vtt_vptr, user_params...)`
-        v_ptys.push(IrTy.Ptr)
-        v_ptys.push(IrTy.Ptr)
-        var k = 1
-        while k < len(fabi.param_tys) {
-            v_ptys.push(fabi.param_tys[k])
-            k += 1
-        }
-    } else {
-        v_ptys = fabi.param_tys
+        let c2_abi = compute_c2_ctor_param_abi(lc.cu, sf)
+        v_trs = c2_abi.param_trs
+        v_ptys = c2_abi.param_tys
+        v_starts = c2_abi.param_slot_starts
+        v_byval = c2_abi.param_byval
     }
 
     lc.cur_fn_idx = fi_idx
     lc.cur_f = IrFunc.new_def(variant_name, v_ptys, [])
+    lc.cur_f.param_byval = v_byval
     lc.cur_f.is_local = true
     lc.cur_bb = 0
     lc.cur_sret_val = -1
@@ -438,7 +457,7 @@ pub pure fn emit_cxx_vbase_subobj_variant(inout lc LowerCtx, sf sema.SemaFunc, f
     lc.in_catch_depth = 0
     lc_push_scope(lc)
 
-    // Bind `this` (param 0), optional `vtt_vptr` (param 1 for C2), and remaining params
+    // Bind `this` (param 0), optional `vtt_vptr` (param 1 for C2), and remaining params using unified `v_trs`
     var vtt_vptr = -1
     if sf.is_ctor {
         var p_vtt = make_ir_inst(0, IrOp.Param, IrTy.I64)
@@ -449,20 +468,53 @@ pub pure fn emit_cxx_vbase_subobj_variant(inout lc LowerCtx, sf sema.SemaFunc, f
     while pi < len(sf.param_types) {
         let pty = sf.param_types[pi]
         let pname = sf.param_names[pi]
+        let ti = if sf.is_ctor && pi > 0 { pi + 1 } else { pi }
+        let ptr = v_trs[ti]
+        let pslot0 = v_starts[ti].raw()
         let pt = lc.cu.type_of(pty)
         let sz = if pt.size > 0 { pt.size } else { 8 }
         let al = if pt.align > 0 { pt.align } else { 8 }
-        let slot = lc_alloca(lc, sz, al)
-        let raw_idx = if sf.is_ctor
-            && pi > 0 { fabi.param_slot_starts[pi].raw() + 1 } else { fabi.param_slot_starts[pi].raw() }
-        let pa = fabi.param_abis[pi]
-        var pp = make_ir_inst(0, IrOp.Param, if pa.class == layout.AbiClass.DirectFp { IrTy.F64 } else { IrTy.I64 })
-        pp.int_val = raw_idx
-        let vp = lc_emit(lc, pp)
-        let sw = if sz == 1 || sz == 2 || sz == 4 || sz == 8 { sz } else { 8 }
-        var stp = make_ir_inst(0, IrOp.Store, IrTy.Void)
-        stp.a0 = slot; stp.a1 = vp; stp.aux = sw
-        discard lc_emit(lc, stp)
+        let is_nt_indirect = ptr.kind == AbiPassKind.IndirectPtr && is_cxx_nontrivial_for_abi(lc.cu, pty)
+        var slot = -1
+        if is_nt_indirect {
+            var pp = make_ir_inst(0, IrOp.Param, IrTy.I64)
+            pp.int_val = pslot0
+            slot = lc_emit(lc, pp)
+            if lc.cu.opts.target.is_windows {
+                register_local_raii(lc, slot, pty)
+            }
+        } else {
+            slot = lc_alloca(lc, sz, al)
+            match ptr.kind {
+                AbiPassKind.Ignore => {}
+                AbiPassKind.IndirectPtr | AbiPassKind.ByValStack | AbiPassKind.SRet => {
+                    var pp = make_ir_inst(0, IrOp.Param, IrTy.I64)
+                    pp.int_val = pslot0
+                    let src_ptr = lc_emit(lc, pp)
+                    var mc = make_ir_inst(0, IrOp.Memcpy, IrTy.Void)
+                    mc.a0 = slot; mc.a1 = src_ptr; mc.int_val = sz
+                    discard lc_emit(lc, mc)
+                }
+                AbiPassKind.DirectRegs => {
+                    var k = 0
+                    while k < len(ptr.parts) {
+                        let part = ptr.parts[k]
+                        let prty = if part.ir_ty == IrTy.F32 {
+                            IrTy.F32
+                        } else if part.ir_ty == IrTy.F64 {
+                            IrTy.F64
+                        } else {
+                            IrTy.I64
+                        }
+                        var pk = make_ir_inst(0, IrOp.Param, prty)
+                        pk.int_val = pslot0 + k
+                        let vk = lc_emit(lc, pk)
+                        lc_unpack_abi_part(lc, slot, part, vk)
+                        k += 1
+                    }
+                }
+            }
+        }
         if !pname.is_empty() {
             lc_define_local(
                 lc,

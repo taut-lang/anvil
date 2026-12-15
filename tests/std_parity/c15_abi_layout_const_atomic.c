@@ -141,6 +141,24 @@ static int g_gen_i = _Generic(1, int: 10, double: 20);
 static int g_gen_not = _Generic(!1.0, int: 1, double: 2);
 static int g_gen_cond = _Generic(1 ? 1.0f : 2.0, float: 1, double: 2);
 
+/* R2 regressions: static _Bool bitfield normalization, RHS bitfield promotion, signed __int128 *= double,
+ * local _Static_assert(_Generic(local_var, ...)), and wide U"\x110000" preservation! */
+struct BoolBfR2 { _Bool x : 1; _Bool y : 1; };
+static struct BoolBfR2 g_bbf_r2 = { 2, 0 };
+
+static int test_r2_c_soundness(double local_d) {
+    _Static_assert(_Generic(local_d, double: 1, default: 0), "local _Generic in _Static_assert");
+    struct BfPromo bp;
+    bp.b = 2;
+    int n = -6;
+    n /= bp.b; /* unsigned b:3 promotes to int -> signed division -6 / 2 == -3 */
+    __int128 neg128 = -1;
+    neg128 *= 2.0; /* exact signed __int128 -> double -> __int128 == -2 */
+    const uint32_t *u32_hi = U"\x110000";
+    int hi_ok = (u32_hi[0] == 0x110000u && u32_hi[1] == 0);
+    return (int)g_bbf_r2.x * 1000 + (n == -3 ? 100 : 0) + ((int)neg128 == -2 ? 10 : 0) + hi_ok;
+}
+
 int main(void) {
     struct S3 s3 = mk3((struct S3){1, 2, 3});
     struct S5 s5 = mk5((struct S5){{1, 2, 3, 4, 5}});
@@ -151,7 +169,7 @@ int main(void) {
     struct HfaArr h = mkhfa((struct HfaArr){{1.0f, 2.0f, 3.0f}});
     struct BfPromo bp; bp.b = 5;
     big_bss[0] = 1; big_bss[16777215] = 2;
-    printf("P001=%d ABI=%d,%d,%d,%d,%lld,%.0f P008=%zu,%zu,%zu,%zu P009=%.2f,%.2f,%d,%d,%d P010=%d P101=%d P102=%d,%d,%d,%d,%d P103=%d P104=%d P105=%d P112=%d P116=%d P206=%d,%d,%d,%d\n",
+    printf("P001=%d ABI=%d,%d,%d,%d,%lld,%.0f P008=%zu,%zu,%zu,%zu P009=%.2f,%.2f,%d,%d,%d P010=%d P101=%d P102=%d,%d,%d,%d,%d P103=%d P104=%d P105=%d P112=%d P116=%d P206=%d,%d,%d,%d R2=%d\n",
            test_p001(),
            s3.a + s3.b + s3.c, s5.b[0] + s5.b[4], s7.b[0] + s7.b[6],
            s12.a + s12.b + s12.c, s24.a + s24.b + s24.c,
@@ -162,6 +180,7 @@ int main(void) {
            test_p010(), test_p101(), E_P102_A, E_P102_B, E_P102_HEX, E_P102_COND, E_P102_F32,
            test_p103(bp), test_p104(), test_p105(3), test_p112(),
            (int)big_bss[0] + (int)big_bss[16777215],
-           g_gen_d, g_gen_i, g_gen_not, g_gen_cond);
+           g_gen_d, g_gen_i, g_gen_not, g_gen_cond,
+           test_r2_c_soundness(1.5));
     return 0;
 }

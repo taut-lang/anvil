@@ -171,8 +171,92 @@ pure fn match_raw_str_at(src Text, i Int) Int {
     -1
 }
 
-/// Single-pass Phase 2 (P2-01 / F6): splices `\`+newline BEFORE comment stripping while keeping
-/// C++11 raw strings verbatim and recording sparse `(out_byte_offset, new_phys_line)` transitions.
+/// Skips zero or more Phase-2 line splices (`\` + `\n` or `\` + `\r\n`) at `src[pos..]`.
+/// Returns `(next_pos, spliced_line_count)`.
+pure fn skip_splices_at(src Text, pos Int) (Int, Int) {
+    let n = src.len()
+    var i = pos
+    var nl = 0
+    while i + 1 < n && src.byte_at(i) == 92 {
+        let nx = src.byte_at(i + 1)
+        if nx == 10 {
+            i += 2
+            nl += 1
+        } else if nx == 13 && i + 2 < n && src.byte_at(i + 2) == 10 {
+            i += 3
+            nl += 1
+        } else {
+            break
+        }
+    }
+    (i, nl)
+}
+
+/// Matches a C++11 raw string literal at `src[i..]` even when Phase-2 line splices occur inside
+/// the encoding/raw prefix (`R\\\n"(...)"`, `L\\\nR"(...)"`, `u\\\n8\\\nR\\\n"(...)"`).
+/// Returns `(matched, spliced_prefix_with_quote, body_start_after_quote, end_exclusive, prefix_nl_count)`.
+pure fn match_spliced_raw_str_at(src Text, i Int, prev_byte Int) (Bool, Text, Int, Int, Int) {
+    let n = src.len()
+    if i >= n { return (false, "", -1, -1, 0) }
+    if prev_byte >= 0 && pp_is_alnum(prev_byte) { return (false, "", -1, -1, 0) }
+    let b0 = src.byte_at(i)
+    var pfx = ""
+    var nl_cnt = 0
+    var q_pos = -1
+    if b0 == 82 {
+        let (p1, n1) = skip_splices_at(src, i + 1)
+        if p1 < n && src.byte_at(p1) == 34 {
+            pfx = "R\""
+            nl_cnt = n1
+            q_pos = p1
+        }
+    } else if b0 == 76 || b0 == 85 || b0 == 117 {
+        let (p1, n1) = skip_splices_at(src, i + 1)
+        if p1 < n && src.byte_at(p1) == 82 {
+            let (p2, n2) = skip_splices_at(src, p1 + 1)
+            if p2 < n && src.byte_at(p2) == 34 {
+                pfx = if b0 == 76 { "LR\"" } else if b0 == 85 { "UR\"" } else { "uR\"" }
+                nl_cnt = n1 + n2
+                q_pos = p2
+            }
+        } else if b0 == 117 && p1 < n && src.byte_at(p1) == 56 {
+            let (p2, n2) = skip_splices_at(src, p1 + 1)
+            if p2 < n && src.byte_at(p2) == 82 {
+                let (p3, n3) = skip_splices_at(src, p2 + 1)
+                if p3 < n && src.byte_at(p3) == 34 {
+                    pfx = "u8R\""
+                    nl_cnt = n1 + n2 + n3
+                    q_pos = p3
+                }
+            }
+        }
+    }
+    if q_pos < 0 { return (false, "", -1, -1, 0) }
+    var j = q_pos + 1
+    while j < n {
+        let c = src.byte_at(j)
+        if c == 40 { break }
+        if c == 10 || c == 13 || c == 32 || c == 9 || c == 41 || c == 92 { return (false, "", -1, -1, 0) }
+        j += 1
+    }
+    if j >= n || src.byte_at(j) != 40 { return (false, "", -1, -1, 0) }
+    let delim = src[q_pos + 1..j]
+    let end_seq = f"){delim}\""
+    let elen = end_seq.len()
+    j += 1
+    while j + elen <= n {
+        if src[j..j + elen] == end_seq {
+            return (true, pfx, q_pos + 1, j + elen, nl_cnt)
+        }
+        j += 1
+    }
+    (false, "", -1, -1, 0)
+}
+
+/// Single-pass Phase 2 (P2-01 / F6): splices `\`+newline BEFORE comment stripping while respecting
+/// comment/string literal context (so `// R"(` or `"R\"("` never falsely enters raw-string mode),
+/// assembling spliced raw-string prefixes (`R\\\n"(...)"`), keeping raw-string bodies verbatim,
+/// and recording sparse `(out_byte_offset, new_phys_line)` transitions.
 pure fn splice_phase2(src Text, allow_raw_str Bool) (Text, List[(Int, Int)]) {
     let n = src.len()
     let tb = text.TextBuilder.new()
@@ -180,23 +264,10 @@ pure fn splice_phase2(src Text, allow_raw_str Bool) (Text, List[(Int, Int)]) {
     var i = 0
     var out_len = 0
     var phys_line = 1
+    var last_byte = -1
     while i < n {
-        if allow_raw_str {
-            let rend = match_raw_str_at(src, i)
-            if rend > i {
-                var k = i
-                while k < rend {
-                    let c = src.byte_at(k)
-                    tb.push_byte(c)
-                    out_len += 1
-                    if c == 10 { phys_line += 1 }
-                    k += 1
-                }
-                i = rend
-                continue
-            }
-        }
         let b = src.byte_at(i)
+        // Line splice outside special regions
         if b == 92 && i + 1 < n {
             let nx = src.byte_at(i + 1)
             if nx == 10 {
@@ -212,8 +283,231 @@ pure fn splice_phase2(src Text, allow_raw_str Bool) (Text, List[(Int, Int)]) {
                 continue
             }
         }
+        // Comments (`//` and `/* ... */`, even with spliced `/\\\n/` or `/\\\n*`): splice inside, never enter raw strings!
+        if b == 47 {
+            let (p1, nl1) = skip_splices_at(src, i + 1)
+            if p1 < n && src.byte_at(p1) == 47 {
+                tb.push_byte(47)
+                out_len += 1
+                if nl1 > 0 {
+                    phys_line += nl1
+                    splices.push((out_len, phys_line))
+                }
+                tb.push_byte(47)
+                out_len += 1
+                last_byte = 47
+                i = p1 + 1
+                while i < n {
+                    let c = src.byte_at(i)
+                    if c == 92 && i + 1 < n {
+                        let nx = src.byte_at(i + 1)
+                        if nx == 10 {
+                            i += 2
+                            phys_line += 1
+                            splices.push((out_len, phys_line))
+                            continue
+                        }
+                        if nx == 13 && i + 2 < n && src.byte_at(i + 2) == 10 {
+                            i += 3
+                            phys_line += 1
+                            splices.push((out_len, phys_line))
+                            continue
+                        }
+                    }
+                    tb.push_byte(c)
+                    out_len += 1
+                    last_byte = c
+                    i += 1
+                    if c == 10 {
+                        phys_line += 1
+                        break
+                    }
+                }
+                continue
+            }
+            if p1 < n && src.byte_at(p1) == 42 {
+                tb.push_byte(47)
+                out_len += 1
+                if nl1 > 0 {
+                    phys_line += nl1
+                    splices.push((out_len, phys_line))
+                }
+                tb.push_byte(42)
+                out_len += 1
+                last_byte = 42
+                i = p1 + 1
+                while i < n {
+                    let c = src.byte_at(i)
+                    if c == 92 && i + 1 < n {
+                        let nx = src.byte_at(i + 1)
+                        if nx == 10 {
+                            i += 2
+                            phys_line += 1
+                            splices.push((out_len, phys_line))
+                            continue
+                        }
+                        if nx == 13 && i + 2 < n && src.byte_at(i + 2) == 10 {
+                            i += 3
+                            phys_line += 1
+                            splices.push((out_len, phys_line))
+                            continue
+                        }
+                    }
+                    if c == 42 {
+                        let (p2, nl2) = skip_splices_at(src, i + 1)
+                        if p2 < n && src.byte_at(p2) == 47 {
+                            tb.push_byte(42)
+                            out_len += 1
+                            if nl2 > 0 {
+                                phys_line += nl2
+                                splices.push((out_len, phys_line))
+                            }
+                            tb.push_byte(47)
+                            out_len += 1
+                            last_byte = 47
+                            i = p2 + 1
+                            break
+                        }
+                    }
+                    tb.push_byte(c)
+                    out_len += 1
+                    last_byte = c
+                    if c == 10 { phys_line += 1 }
+                    i += 1
+                }
+                continue
+            }
+        }
+        // C++11 raw string literal (with optional spliced prefix `R\\\n"(...)"`, body kept verbatim!)
+        if allow_raw_str && (b == 82 || b == 76 || b == 85 || b == 117) {
+            let (ok, pfx, bstart, rend, p_nl) = match_spliced_raw_str_at(src, i, last_byte)
+            if ok {
+                tb.push(pfx)
+                out_len += pfx.len()
+                if p_nl > 0 {
+                    phys_line += p_nl
+                    splices.push((out_len, phys_line))
+                }
+                var k = bstart
+                while k < rend {
+                    let c = src.byte_at(k)
+                    tb.push_byte(c)
+                    out_len += 1
+                    last_byte = c
+                    if c == 10 { phys_line += 1 }
+                    k += 1
+                }
+                i = rend
+                continue
+            }
+        }
+        // Numeric literal (so C++14/C23 digit separator `'` like `0'7` does not start a char literal!)
+        if pp_is_digit(b) && !(last_byte >= 0 && pp_is_alnum(last_byte)) {
+            tb.push_byte(b)
+            out_len += 1
+            last_byte = b
+            i += 1
+            while i < n {
+                let c = src.byte_at(i)
+                if c == 92 && i + 1 < n {
+                    let nx = src.byte_at(i + 1)
+                    if nx == 10 {
+                        i += 2
+                        phys_line += 1
+                        splices.push((out_len, phys_line))
+                        continue
+                    }
+                    if nx == 13 && i + 2 < n && src.byte_at(i + 2) == 10 {
+                        i += 3
+                        phys_line += 1
+                        splices.push((out_len, phys_line))
+                        continue
+                    }
+                }
+                if pp_is_alnum(c) || c == 46 || c == 39 {
+                    tb.push_byte(c)
+                    out_len += 1
+                    last_byte = c
+                    i += 1
+                    if c == 101 || c == 69 || c == 112 || c == 80 {
+                        let (pe, nle) = skip_splices_at(src, i)
+                        if pe < n && (src.byte_at(pe) == 43 || src.byte_at(pe) == 45) {
+                            if nle > 0 {
+                                phys_line += nle
+                                splices.push((out_len, phys_line))
+                            }
+                            let sg = src.byte_at(pe)
+                            tb.push_byte(sg)
+                            out_len += 1
+                            last_byte = sg
+                            i = pe + 1
+                        }
+                    }
+                } else {
+                    break
+                }
+            }
+            continue
+        }
+        // Ordinary string / char literal: splice inside, never let `"R\"("` trigger raw-string mode!
+        if b == 34 || b == 39 {
+            let quote = b
+            tb.push_byte(b)
+            out_len += 1
+            last_byte = b
+            i += 1
+            while i < n {
+                let c = src.byte_at(i)
+                if c == 92 && i + 1 < n {
+                    let nx = src.byte_at(i + 1)
+                    if nx == 10 {
+                        i += 2
+                        phys_line += 1
+                        splices.push((out_len, phys_line))
+                        continue
+                    }
+                    if nx == 13 && i + 2 < n && src.byte_at(i + 2) == 10 {
+                        i += 3
+                        phys_line += 1
+                        splices.push((out_len, phys_line))
+                        continue
+                    }
+                    // Escaped char inside string/char (`\"`, `\\`, `\'`, etc.): skip splices after `\` too
+                    tb.push_byte(92)
+                    out_len += 1
+                    let (pe, nle) = skip_splices_at(src, i + 1)
+                    if nle > 0 {
+                        phys_line += nle
+                        splices.push((out_len, phys_line))
+                    }
+                    if pe < n {
+                        let ec = src.byte_at(pe)
+                        tb.push_byte(ec)
+                        out_len += 1
+                        last_byte = ec
+                        if ec == 10 { phys_line += 1 }
+                        i = pe + 1
+                    } else {
+                        last_byte = 92
+                        i = pe
+                    }
+                    continue
+                }
+                tb.push_byte(c)
+                out_len += 1
+                last_byte = c
+                i += 1
+                if c == 10 {
+                    phys_line += 1
+                    break
+                }
+                if c == quote { break }
+            }
+            continue
+        }
         tb.push_byte(b)
         out_len += 1
+        last_byte = b
         if b == 10 { phys_line += 1 }
         i += 1
     }

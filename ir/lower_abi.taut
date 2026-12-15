@@ -905,11 +905,13 @@ pub pure fn collect_virtual_override_syms(lc LowerCtx, base_rec_id Int, vslot In
     out
 }
 
-/// Returns true iff an indirect/virtual workaround dispatch is closed (cannot receive an unmatched
-/// external callback from another TU at runtime).
+/// Returns true iff an indirect/virtual workaround dispatch is genuinely closed (cannot receive
+/// an unmatched external callback or external native virtual object at runtime).
 pub pure fn is_closed_single_tu_build(cu sema.CheckedUnit) Bool {
     let is_obj_export = cu.opts.stop_stage == options.PipelineStop.CompileObj || cu.opts.shared_lib
     !is_obj_export && len(cu.opts.input_files) <= 1
+        && len(cu.opts.libs) == 0 && len(cu.opts.linker_flags) == 0
+        && !tu_has_external_interop(cu)
 }
 
 /// Checks whether ANY `extern` (bodyless) function declaration matches `(arg_tys, ret_tys)`.
@@ -1087,8 +1089,11 @@ pub pure fn lower_return_stmt(inout lc LowerCtx, expr_id Int) {
                         false,
                         cf.is_noexcept,
                     )
+                } else if is_nt {
+                    // Implicit non-trivial copy ctor (inherited from base/member/array): NEVER raw Memcpy!
+                    emit_cxx_memberwise_copy(lc, lc.cur_sret_val, v, lc.cur_ret_ty, 0)
                 } else {
-                    if !is_nt && lc.cu.is_aggregate(lc.cur_ret_ty) && is_live_raii_slot(lc, v) {
+                    if lc.cu.is_aggregate(lc.cur_ret_ty) && is_live_raii_slot(lc, v) {
                         nrvo_skip_addr = v
                     }
                     var mc = make_ir_inst(0, IrOp.Memcpy, IrTy.Void)
@@ -1327,10 +1332,61 @@ pub pure fn find_nrvo_var_name(cu sema.CheckedUnit, sf sema.SemaFunc) Text {
     if matches == 1 { ret_name } else { "" }
 }
 
-/// Performs recursive C++ memberwise copy-construction (`dst <- src`) for records with an implicit
-/// non-trivial copy constructor inherited from base classes or non-static data members (`ImplicitNtWrap`).
+/// Helper to copy-construct a C++ record by `rec_id`, recursing cleanly through bases & own fields.
+pure fn emit_cxx_memberwise_copy_record(inout lc LowerCtx, dst Int, src Int, rec_id Int, depth Int) {
+    if depth > 16 || rec_id < 0 || rec_id >= len(lc.cu.records) { return }
+    let rec = lc.cu.records[rec_id]
+    if rec.copy_ctor_id >= 0 && !lc.cu.funcs[rec.copy_ctor_id].is_deleted {
+        let cf = lc.cu.funcs[rec.copy_ctor_id]
+        discard emit_call_or_invoke(lc, cf.mangled_name, [dst, src], [IrTy.Ptr, IrTy.Ptr], [], false, cf.is_noexcept)
+        return
+    }
+    if rec.size > 0 {
+        var mc = make_ir_inst(0, IrOp.Memcpy, IrTy.Void)
+        mc.a0 = dst; mc.a1 = src; mc.int_val = rec.size
+        discard lc_emit(lc, mc)
+    }
+    if rec.is_union { return }
+    var bi = 0
+    while bi < len(rec.bases) {
+        let b = rec.bases[bi]
+        if !b.is_virtual && b.base_rec_id >= 0 && b.base_rec_id < len(lc.cu.records)
+            && is_cxx_record_nontrivial_for_abi_rec(lc.cu, b.base_rec_id, 0)
+        {
+            let bdst = lc_ptr_add_imm(lc, dst, b.byte_offset)
+            let bsrc = lc_ptr_add_imm(lc, src, b.byte_offset)
+            emit_cxx_memberwise_copy_record(lc, bdst, bsrc, b.base_rec_id, depth + 1)
+        }
+        bi += 1
+    }
+    var fi = 0
+    while fi < len(rec.fields) {
+        let f = rec.fields[fi]
+        if f.owner_rec_id == rec_id && !f.is_bitfield && is_cxx_nontrivial_for_abi(lc.cu, f.type_id) {
+            let fdst = lc_ptr_add_imm(lc, dst, f.byte_offset)
+            let fsrc = lc_ptr_add_imm(lc, src, f.byte_offset)
+            emit_cxx_memberwise_copy(lc, fdst, fsrc, f.type_id, depth + 1)
+        }
+        fi += 1
+    }
+}
+
+/// Performs recursive C++ memberwise copy-construction (`dst <- src`) for records & arrays with
+/// an implicit non-trivial copy constructor inherited from bases, members, or array elements.
 pub pure fn emit_cxx_memberwise_copy(inout lc LowerCtx, dst Int, src Int, ty_id Int, depth Int) {
     let t = lc.cu.type_of(ty_id)
+    if depth <= 16 && t.kind == sema.SemaTypeKind.Array && t.array_len > 0
+        && is_cxx_nontrivial_for_abi(lc.cu, t.inner) {
+        let esz = lc.cu.type_of(t.inner).size
+        var ai = 0
+        while ai < t.array_len {
+            let edst = lc_ptr_add_imm(lc, dst, ai * esz)
+            let esrc = lc_ptr_add_imm(lc, src, ai * esz)
+            emit_cxx_memberwise_copy(lc, edst, esrc, t.inner, depth + 1)
+            ai += 1
+        }
+        return
+    }
     if depth > 16 || (t.kind != sema.SemaTypeKind.Struct && t.kind != sema.SemaTypeKind.Union)
         || t.rec_id < 0 || t.rec_id >= len(lc.cu.records)
     {
@@ -1341,26 +1397,5 @@ pub pure fn emit_cxx_memberwise_copy(inout lc LowerCtx, dst Int, src Int, ty_id 
         }
         return
     }
-    let rec = lc.cu.records[t.rec_id]
-    if rec.copy_ctor_id >= 0 && !lc.cu.funcs[rec.copy_ctor_id].is_deleted {
-        let cf = lc.cu.funcs[rec.copy_ctor_id]
-        discard emit_call_or_invoke(lc, cf.mangled_name, [dst, src], [IrTy.Ptr, IrTy.Ptr], [], false, cf.is_noexcept)
-        return
-    }
-    if t.size > 0 {
-        var mc = make_ir_inst(0, IrOp.Memcpy, IrTy.Void)
-        mc.a0 = dst; mc.a1 = src; mc.int_val = t.size
-        discard lc_emit(lc, mc)
-    }
-    if t.kind == sema.SemaTypeKind.Union { return }
-    var fi = 0
-    while fi < len(rec.fields) {
-        let f = rec.fields[fi]
-        if !f.is_bitfield && is_cxx_nontrivial_for_abi(lc.cu, f.type_id) {
-            let fdst = lc_ptr_add_imm(lc, dst, f.byte_offset)
-            let fsrc = lc_ptr_add_imm(lc, src, f.byte_offset)
-            emit_cxx_memberwise_copy(lc, fdst, fsrc, f.type_id, depth + 1)
-        }
-        fi += 1
-    }
+    emit_cxx_memberwise_copy_record(lc, dst, src, t.rec_id, depth)
 }

@@ -160,11 +160,18 @@ static int test_p110(int a, int b, int c) {
 #pragma clang diagnostic pop
 #endif
 
-// F6: C++11 raw string preserving backslash-newline verbatim
+// F6 / R2: C++11 raw string preserving backslash-newline verbatim + comment/string context + spliced prefix!
 static int test_f6_raw_str() {
+    // R"( comment must not trigger raw-string mode!
+    const char *q = "R\"(";
     const char *s = R"(a\
 b)";
-    return (s[0] == 'a' && s[1] == '\\' && s[2] == '\n' && s[3] == 'b' && s[4] == 0) ? 1 : 0;
+    const char *sp = R\
+"(x\
+y)";
+    return (q[0] == 'R' && q[1] == '"' && q[2] == '(' && q[3] == 0
+        && s[0] == 'a' && s[1] == '\\' && s[2] == '\n' && s[3] == 'b' && s[4] == 0
+        && sp[0] == 'x' && sp[1] == '\\' && sp[2] == '\n' && sp[3] == 'y' && sp[4] == 0) ? 1 : 0;
 }
 
 // P2-05: legal C++ oversized bitfield
@@ -236,6 +243,188 @@ static int test_p113() {
         + (vec_ok && vec_clean ? 10000 : 0) + (deq_ok && deq_clean ? 20000 : 0);
 }
 
+// R2 P0-2: C++ constructor & virtual-base C2 constructor register-pressure ABI!
+struct RegCtorR2 {
+    long long sum;
+    RegCtorR2(int a, int b, int c, int d, P16 p, S24 s)
+        : sum(a + b + c + d + p.a + p.b + s.a + s.b + s.c) {}
+};
+struct VBaseR2 {
+    int vb;
+    VBaseR2(int x = 0) : vb(x) {}
+};
+struct MidVBaseR2 : virtual VBaseR2 {
+    long long ms;
+    MidVBaseR2(int a, int b, int c, int d, P16 p)
+        : VBaseR2(a), ms(b + c + d + p.a + p.b) {}
+};
+struct LeafVBaseR2 : MidVBaseR2 {
+    LeafVBaseR2() : VBaseR2(5), MidVBaseR2(1, 2, 3, 4, P16{10, 20}) {}
+};
+
+// R2 P0-3: Non-trivial derived-to-base by-value slicing must copy-construct Base temporary!
+struct BaseSliceR2 {
+    int v;
+    static int copies;
+    BaseSliceR2(int x) : v(x) {}
+    BaseSliceR2(const BaseSliceR2& o) : v(o.v) { ++copies; }
+    ~BaseSliceR2() {}
+};
+int BaseSliceR2::copies = 0;
+struct DerSliceR2 : BaseSliceR2 {
+    int extra;
+    DerSliceR2(int x, int e) : BaseSliceR2(x), extra(e) {}
+};
+static int mutate_base_byval(BaseSliceR2 b) {
+    b.v += 100;
+    return b.v;
+}
+
+// R2 P0-4: True NRVO (0 copies!) + implicit copy of non-trivial member-array invokes element copy ctors!
+struct NtArrElem {
+    int v;
+    static int copies;
+    static int live;
+    NtArrElem(int x = 0) : v(x) { ++live; }
+    NtArrElem(const NtArrElem& o) : v(o.v + 1) { ++copies; ++live; }
+    ~NtArrElem() { --live; }
+};
+int NtArrElem::copies = 0;
+int NtArrElem::live = 0;
+static NtArrElem make_nrvo_r2(int x) {
+    NtArrElem local(x);
+    return local;
+}
+struct ArrWrapR2 {
+    NtArrElem a[2];
+};
+static ArrWrapR2 make_arr_wrap_copy(const ArrWrapR2& src) {
+    return src;
+}
+
+// R2 P0-6: Explicit member-array ctor initializer (`a{}`) unwinds constructed prefix on throw!
+struct ExplArrItem {
+    int id;
+    static int next_id;
+    static int dtor_log;
+    ExplArrItem() : id(next_id++) {
+        if (id == 2) throw 66;
+    }
+    ~ExplArrItem() { dtor_log = dtor_log * 10 + (id + 1); }
+};
+int ExplArrItem::next_id = 0;
+int ExplArrItem::dtor_log = 0;
+struct ExplArrOwner {
+    ExplArrItem a[3];
+    ExplArrOwner() : a{} {}
+};
+
+// R2 Part 3 #2: Strong exception safety with copyable + throwing-move type (`move_if_noexcept`)!
+struct ThrowMoveElem {
+    int val;
+    static int live;
+    static int copies_left;
+    ThrowMoveElem(int v) : val(v) { ++live; }
+    ThrowMoveElem(const ThrowMoveElem& o) : val(o.val) {
+        if (copies_left == 0) throw 77;
+        if (copies_left > 0) --copies_left;
+        ++live;
+    }
+    ThrowMoveElem(ThrowMoveElem&& o) : val(o.val) {
+        o.val = -999; // poison source if erroneously moved instead of copied!
+        if (copies_left == 0) throw 77;
+        if (copies_left > 0) --copies_left;
+        ++live;
+    }
+    ~ThrowMoveElem() { --live; }
+};
+int ThrowMoveElem::live = 0;
+int ThrowMoveElem::copies_left = -1;
+
+// R2 Part 3 #4: Member-template names MUST NOT leak into unrelated relational expressions!
+struct HasMemTplR2 {
+    template<typename T> static int mt_leak(int x) { return x + (int)sizeof(T); }
+    template<typename U> struct NestedTplR2 { U x; };
+};
+#ifdef __clang__
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wparentheses"
+#endif
+static int test_r2_no_mem_tpl_leak(int mt_leak, int NestedTplR2, int c) {
+    return (mt_leak < NestedTplR2 > (c)) * 10 + HasMemTplR2::mt_leak<int>(3);
+}
+#ifdef __clang__
+#pragma clang diagnostic pop
+#endif
+
+static int test_r2_cxx_all() {
+    RegCtorR2 rc(1, 2, 3, 4, P16{5, 6}, S24{7, 8, 9});
+    LeafVBaseR2 lv;
+    int ctor_ok = (rc.sum == 45 && lv.vb == 5 && lv.ms == 39) ? 1 : 0;
+
+    BaseSliceR2::copies = 0;
+    DerSliceR2 ds(42, 99);
+    int mv = mutate_base_byval(ds);
+    int slice_ok = (mv == 142 && ds.v == 42 && ds.extra == 99 && BaseSliceR2::copies == 1) ? 1 : 0;
+
+    NtArrElem::copies = 0;
+    NtArrElem::live = 0;
+    int nrvo_ok = 0;
+    {
+        NtArrElem r = make_nrvo_r2(17);
+        nrvo_ok = (r.v == 17 && NtArrElem::copies == 0) ? 1 : 0;
+    }
+    int arr_copy_ok = 0;
+    {
+        ArrWrapR2 w1;
+        w1.a[0].v = 10;
+        w1.a[1].v = 20;
+        NtArrElem::copies = 0;
+        ArrWrapR2 w2 = make_arr_wrap_copy(w1);
+        arr_copy_ok = (w2.a[0].v == 11 && w2.a[1].v == 21 && NtArrElem::copies == 2) ? 1 : 0;
+    }
+    int arr_live_ok = (NtArrElem::live == 0) ? 1 : 0;
+
+    ExplArrItem::next_id = 0;
+    ExplArrItem::dtor_log = 0;
+    int expl_caught = 0;
+    try { ExplArrOwner ow; } catch (int e) { expl_caught = e; }
+    int expl_ok = (expl_caught == 66 && ExplArrItem::dtor_log == 21) ? 1 : 0;
+
+    ThrowMoveElem::live = 0;
+    ThrowMoveElem::copies_left = -1;
+    int strong_vec_ok = 0;
+    {
+        std::vector<ThrowMoveElem> sv;
+        sv.reserve(2);
+        sv.push_back(ThrowMoveElem(10));
+        sv.push_back(ThrowMoveElem(20));
+        ThrowMoveElem::copies_left = 2; // new tail + elem 0 copy ok, elem 1 throws!
+        int c = 0;
+        try { sv.push_back(ThrowMoveElem(30)); } catch (int e) { c = e; }
+        ThrowMoveElem::copies_left = -1;
+        // Original elem 0 MUST still be 10 (NOT -999 moved-from)!
+        strong_vec_ok = (c == 77 && sv.size() == 2 && sv[0].val == 10 && sv[1].val == 20 && ThrowMoveElem::live == 2) ? 1 : 0;
+    }
+    int strong_deq_ok = 0;
+    {
+        std::deque<ThrowMoveElem> sd;
+        for (int i = 0; i < 8; ++i) sd.push_back(ThrowMoveElem(10 + i));
+        ThrowMoveElem::copies_left = 2;
+        int c = 0;
+        try {
+            for (int k = 0; k < 6; ++k) sd.push_front(ThrowMoveElem(90 + k));
+        } catch (int e) { c = e; }
+        ThrowMoveElem::copies_left = -1;
+        strong_deq_ok = (c == 77 && sd.size() >= 8 && sd.back().val == 17 && sd[0].val != -999 && ThrowMoveElem::live == (int)sd.size()) ? 1 : 0;
+    }
+    int strong_clean = (ThrowMoveElem::live == 0) ? 1 : 0;
+
+    int leak_ok = (test_r2_no_mem_tpl_leak(1, 5, 0) == 17) ? 1 : 0;
+    return ctor_ok * 1000000 + slice_ok * 100000 + (nrvo_ok && arr_copy_ok && arr_live_ok ? 10000 : 0)
+        + expl_ok * 1000 + (strong_vec_ok && strong_deq_ok && strong_clean ? 100 : 0) + leak_ok;
+}
+
 int main() {
     DerV dv;
     BaseV* b = &dv;
@@ -248,7 +437,7 @@ int main() {
     int r108_end = n_p108;
     int r109 = test_p109();
     int r109_end = n_p109;
-    std::printf("P006=%lld,%.0f,%lld,%d,%d P011=%d P012=%d P106=%d,%d,%d,%d P107=%d,%d,%d,%d P108=%d,%d P109=%d,%d P110=%d F6=%d P205=%d P113=%d\n",
+    std::printf("P006=%lld,%.0f,%lld,%d,%d P011=%d P012=%d P106=%d,%d,%d,%d P107=%d,%d,%d,%d P108=%d,%d P109=%d,%d P110=%d F6=%d P205=%d P113=%d R2=%d\n",
                 p.a + p.b, (double)(h.v[0] + h.v[1] + h.v[2]), s24.a + s24.b + s24.c, nt_v, Nt::live,
                 test_p011(fail_void), test_p012(),
                 tag<double>(), tag<int>(), tag_p<double>(0), tag_p<int>(0),
@@ -258,6 +447,7 @@ int main() {
                 test_p110(1, 8, 1),
                 test_f6_raw_str(),
                 test_p205_cxx_bf(),
-                test_p113());
+                test_p113(),
+                test_r2_cxx_all());
     return 0;
 }

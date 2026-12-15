@@ -26,6 +26,10 @@ pub pure fn lower_call_ctor(
     while ai < n_user_params {
         let pty = cf.param_types[ai + 1]
         let pa = cabi.param_abis[ai + 1]
+        let ptr = cabi.param_trs[ai + 1]
+        if ai + 1 < len(cabi.param_reg_pads) {
+            lc_push_abi_reg_pads(lc, cabi.param_reg_pads[ai + 1], cargs, catys)
+        }
         let expr_id = if ai < len(arg_exprs) {
             arg_exprs[ai]
         } else if ai < len(cf.param_defaults) {
@@ -34,7 +38,7 @@ pub pure fn lower_call_ctor(
             -1
         }
         if expr_id >= 0 {
-            lower_pass_single_arg(lc, expr_id, pty, pa, cargs, catys)
+            lower_pass_single_arg_tr(lc, expr_id, pty, pa, ptr, cargs, catys)
         } else {
             cargs.push(lc_const_i64(lc, 0))
             catys.push(IrTy.I64)
@@ -356,14 +360,24 @@ pub pure fn lower_pass_single_arg_tr(
     }
     let at = lc.cu.type_of(raw_aty)
 
-    // C++ by-value aggregate parameter: construct ONCE into caller temp slot (preserving `this` identity + caller dtor!)
-    if lc.cu.opts.is_cxx && pt.rec_id >= 0 && pt.rec_id < len(lc.cu.records) && at.rec_id == pt.rec_id {
+    // C++ by-value aggregate parameter (same record OR derived-to-base slicing!):
+    // construct ONCE into a fresh caller temp slot (preserving `this` identity, base slicing & single dtor!)
+    let is_same_rec = lc.cu.opts.is_cxx && pt.rec_id >= 0 && pt.rec_id < len(lc.cu.records) && at.rec_id == pt.rec_id
+    let is_der_slice = lc.cu.opts.is_cxx && pt.rec_id >= 0 && pt.rec_id < len(lc.cu.records)
+        && at.rec_id >= 0 && at.rec_id != pt.rec_id && sema.is_derived_from(lc.cu, at.rec_id, pt.rec_id).0
+    if is_same_rec || is_der_slice {
+        let src_ptr = if is_der_slice {
+            lower_adjust_derived_to_base_ptr(lc, av, at.rec_id, pt.rec_id, false)
+        } else {
+            av
+        }
         let prec = lc.cu.records[pt.rec_id]
         let is_xv = sema.is_xvalue_expr(lc.cu, arg_expr) || lc.cu.type_of(aty0).kind == sema.SemaTypeKind.RValueRef
         let is_lv = sema.is_lvalue_expr(lc.cu, arg_expr)
+        let must_copy = is_lv || is_xv || is_der_slice
         let ctor_id = if is_xv && prec.move_ctor_id >= 0 && !lc.cu.funcs[prec.move_ctor_id].is_deleted {
             prec.move_ctor_id
-        } else if !is_xv && is_lv && prec.copy_ctor_id >= 0 && !lc.cu.funcs[prec.copy_ctor_id].is_deleted {
+        } else if must_copy && prec.copy_ctor_id >= 0 && !lc.cu.funcs[prec.copy_ctor_id].is_deleted {
             prec.copy_ctor_id
         } else {
             -1
@@ -373,29 +387,46 @@ pub pure fn lower_pass_single_arg_tr(
             let tal = if pt.align > 0 { pt.align } else { 8 }
             let tmp = lc_alloca(lc, tsz, tal)
             let cf = lc.cu.funcs[ctor_id]
-            discard emit_call_or_invoke(lc, cf.mangled_name, [tmp, av], [IrTy.Ptr, IrTy.Ptr], [], false, cf.is_noexcept)
+            discard emit_call_or_invoke(
+                lc,
+                cf.mangled_name,
+                [tmp, src_ptr],
+                [IrTy.Ptr, IrTy.Ptr],
+                [],
+                false,
+                cf.is_noexcept
+            )
             if is_nt_param && !lc.cu.opts.target.is_windows && lc.in_call_temp_scope {
                 register_local_raii(lc, tmp, param_ty)
             }
-            lc_push_abi_transfer_arg(lc, tmp, raw_aty, param_ty, tr, cargs, catys)
+            lc_push_abi_transfer_arg(lc, tmp, param_ty, param_ty, tr, cargs, catys)
             return
         }
         if is_nt_param {
-            // Non-trivial by-value without user copy/move ctor (e.g. non-trivial dtor or non-trivial member):
-            // lvalue/xvalue memberwise-copy-constructs into a fresh caller temp; prvalue reuses its unique temp slot!
-            let dst_slot = if is_lv || is_xv {
+            // Non-trivial by-value without user copy/move ctor (or derived-to-base slice):
+            // lvalue/xvalue/slice memberwise-copy-constructs into a fresh caller temp; same-type prvalue reuses its slot!
+            let dst_slot = if must_copy {
                 let tsz = if pt.size > 0 { pt.size } else { 8 }
                 let tal = if pt.align > 0 { pt.align } else { 8 }
                 let tmp = lc_alloca(lc, tsz, tal)
-                emit_cxx_memberwise_copy(lc, tmp, av, param_ty, 0)
+                emit_cxx_memberwise_copy(lc, tmp, src_ptr, param_ty, 0)
                 tmp
             } else {
-                av
+                src_ptr
             }
-            if !lc.cu.opts.target.is_windows && lc.in_call_temp_scope {
+            if lc.cu.opts.target.is_windows {
+                // Win64 callee destroys parameter slot -> disarm caller temp if prvalue was already registered!
+                if !must_copy {
+                    lc_disarm_raii_temp(lc, dst_slot)
+                }
+            } else if lc.in_call_temp_scope && !is_live_raii_slot(lc, dst_slot) {
                 register_local_raii(lc, dst_slot, param_ty)
             }
-            lc_push_abi_transfer_arg(lc, dst_slot, raw_aty, param_ty, tr, cargs, catys)
+            lc_push_abi_transfer_arg(lc, dst_slot, param_ty, param_ty, tr, cargs, catys)
+            return
+        }
+        if is_der_slice {
+            lc_push_abi_transfer_arg(lc, src_ptr, param_ty, param_ty, tr, cargs, catys)
             return
         }
     }
@@ -528,6 +559,27 @@ pub pure fn lower_cxx_own_fields_init(
                 var sr = make_ir_inst(0, IrOp.Store, IrTy.Void)
                 sr.a0 = f_addr; sr.a1 = r_addr; sr.aux = psz
                 discard lc_emit(lc, sr)
+            } else if ft.kind == sema.SemaTypeKind.Array {
+                if !lower_cxx_array_construct_from_args(lc, f_addr, fl.type_id, m_args, 2) {
+                    if ft.size > 0 {
+                        var ms = make_ir_inst(0, IrOp.Memset, IrTy.Void)
+                        ms.a0 = f_addr; ms.a1 = lc_const_i64(lc, 0); ms.int_val = ft.size
+                        discard lc_emit(lc, ms)
+                    }
+                    if len(m_args) == 1 && m_args[0] >= 0 && m_args[0] < len(lc.cu.unit.exprs)
+                        && (lc.cu.unit.exprs[m_args[0]].kind == front.ExprKind.InitList
+                        || lc.cu.unit.exprs[m_args[0]].kind == front.ExprKind.StrLit)
+                    {
+                        lower_local_init(lc, f_addr, fl.type_id, m_args[0])
+                    } else {
+                        let esz = lc.cu.type_of(ft.inner).size
+                        var ai = 0
+                        while ai < len(m_args) && ai < ft.array_len {
+                            lower_local_init(lc, lc_ptr_add_imm(lc, f_addr, ai * esz), ft.inner, m_args[ai])
+                            ai += 1
+                        }
+                    }
+                }
             } else if ft.rec_id >= 0 && ft.rec_id < len(lc.cu.records) && len(lc.cu.records[ft.rec_id].ctor_ids) > 0 {
                 let frec = lc.cu.records[ft.rec_id]
                 var catys List[Int] = []

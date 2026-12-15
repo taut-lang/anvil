@@ -23,9 +23,19 @@ static struct S3 caller_cb_s3(struct S3 x) {
     return r;
 }
 
+static struct S7 caller_cb_s7(struct S7 x) {
+    x.d[0] = (uint8_t)(x.d[0] + 10);
+    x.d[6] = (uint8_t)(x.d[6] + 20);
+    return x;
+}
+
 static struct S8 caller_cb_s8(struct S8 x) {
     struct S8 r = { x.a + 500, x.b + 600 };
     return r;
+}
+
+static uint64_t caller_cb_s24_sum(struct S24 x) {
+    return x.a + x.b * 2ULL + x.c * 3ULL;
 }
 
 static int check_canary(const uint8_t *buf, int n, uint8_t expect, const char *label) {
@@ -247,16 +257,23 @@ int main(void) {
 
     /* Indirect function-pointer calls: TRUE external callbacks defined in caller TU + Clang multi-reg caller! */
     struct S3 ir3 = abi_invoke_s3(caller_cb_s3, c3_in.v);
+    struct S7 ir7 = abi_invoke_s7(caller_cb_s7, s7);
     struct S8 ir8 = abi_invoke_s8(caller_cb_s8, s8);
     struct S12 ir12 = abi_clang_invoke_s12(abi_echo_s12, s12);
     struct HfaF4Arr irfa = abi_clang_invoke_hfaf4_arr(abi_echo_hfaf4_arr, (struct HfaF4Arr){ { 2.0f, 4.0f, 6.0f, 8.0f } });
     uint64_t ir24 = abi_clang_invoke_s24_sum(abi_sum_s24, s24);
-    printf("IND=%u,%u,%u|%u,%u|%u,%u,%u|%.1f,%.1f|%llu\n",
-           ir3.a, ir3.b, ir3.c, ir8.a, ir8.b, ir12.a, ir12.b, ir12.c,
-           irfa.v[0], irfa.v[3], (unsigned long long)ir24);
-    if (ir3.c != 39 || ir8.b != 800 || ir12.c != 303 || irfa.v[3] != 48.0f || ir24 != 280) fails++;
+#if !defined(__x86_64__) || defined(_WIN32)
+    uint64_t ir24d = abi_invoke_s24_direct(caller_cb_s24_sum, s24);
+#else
+    uint64_t ir24d = caller_cb_s24_sum(s24);
+#endif
+    printf("IND=%u,%u,%u|%u,%u|%u,%u|%u,%u,%u|%.1f,%.1f|%llu,%llu\n",
+           ir3.a, ir3.b, ir3.c, (unsigned)ir7.d[0], (unsigned)ir7.d[6],
+           ir8.a, ir8.b, ir12.a, ir12.b, ir12.c,
+           irfa.v[0], irfa.v[3], (unsigned long long)ir24, (unsigned long long)ir24d);
+    if (ir3.c != 39 || ir7.d[6] != 90 || ir8.b != 800 || ir12.c != 303 || irfa.v[3] != 48.0f || ir24 != 280 || ir24d != 140) fails++;
 
-    /* Hardware PROT_NONE page-guard read-overrun probe: ANY 1-byte overread triggers immediate SIGSEGV! */
+    /* Hardware PROT_NONE page-guard read-overrun probe: ANY 1-byte overread (caller OR callee copy) triggers immediate SIGSEGV! */
 #if !defined(_WIN32)
     {
         size_t pg = (size_t)getpagesize();
@@ -264,36 +281,51 @@ int main(void) {
         if (arena == (uint8_t *)(intptr_t)-1) {
             printf("MMAP_FAIL\n");
             fails++;
+        } else if (mprotect(arena + pg, pg, ORACLE_PROT_NONE) != 0) {
+            printf("MPROTECT_FAIL\n");
+            fails++;
+            munmap(arena, pg * 2);
         } else {
-            mprotect(arena + pg, pg, ORACLE_PROT_NONE);
             uint8_t *edge = arena + pg;
             struct S3 *p3 = (struct S3 *)(edge - sizeof(struct S3));
             *p3 = c3_in.v;
             struct S3 g3 = abi_echo_s3(*p3);
+            struct S3 e3 = abi_load_edge_s3(p3);
             struct S5 *p5 = (struct S5 *)(edge - sizeof(struct S5));
             *p5 = s5;
             struct S5 g5 = abi_echo_s5(*p5);
+            struct S5 e5 = abi_load_edge_s5(p5);
             struct S7 *p7 = (struct S7 *)(edge - sizeof(struct S7));
             *p7 = s7;
             struct S7 g7 = abi_echo_s7(*p7);
+            struct S7 e7 = abi_load_edge_s7(p7);
             struct S9 *p9 = (struct S9 *)(edge - sizeof(struct S9));
             *p9 = s9;
             struct S9 g9 = abi_echo_s9(*p9);
+            struct S9 e9 = abi_load_edge_s9(p9);
             struct S15 *p15 = (struct S15 *)(edge - sizeof(struct S15));
             *p15 = s15;
             struct S15 g15 = abi_echo_s15(*p15);
+            struct S15 e15 = abi_load_edge_s15(p15);
             struct S17 *p17 = (struct S17 *)(edge - sizeof(struct S17));
             *p17 = s17;
             uint64_t g17 = abi_sum_s17(*p17);
+            uint64_t e17 = abi_load_edge_s17(p17);
             struct S19 *p19 = (struct S19 *)(edge - sizeof(struct S19));
             *p19 = s19;
             uint64_t g19 = abi_sum_s19(*p19);
+            uint64_t e19 = abi_load_edge_s19(p19);
             struct S25 *p25 = (struct S25 *)(edge - sizeof(struct S25));
             *p25 = s25;
             uint64_t g25 = abi_sum_s25(*p25);
-            printf("GUARD=%u,%u,%u,%u,%u,%llu,%llu,%llu\n",
+            uint64_t e25 = abi_load_edge_s25(p25);
+            printf("GUARD=%u,%u,%u,%u,%u,%llu,%llu,%llu|EDGE=%u,%u,%u,%u,%u,%llu,%llu,%llu\n",
                    (unsigned)g3.c, (unsigned)g5.d[4], (unsigned)g7.d[6], (unsigned)g9.d[8], (unsigned)g15.d[14],
-                   (unsigned long long)g17, (unsigned long long)g19, (unsigned long long)g25);
+                   (unsigned long long)g17, (unsigned long long)g19, (unsigned long long)g25,
+                   (unsigned)e3.c, (unsigned)e5.d[4], (unsigned)e7.d[6], (unsigned)e9.d[8], (unsigned)e15.d[14],
+                   (unsigned long long)e17, (unsigned long long)e19, (unsigned long long)e25);
+            if (g3.c != e3.c || g5.d[4] != e5.d[4] || g7.d[6] != e7.d[6] || g9.d[8] != e9.d[8]
+                || g15.d[14] != e15.d[14] || g17 != e17 || g19 != e19 || g25 != e25) fails++;
             if (g3.c != 12 || g5.d[4] != 10 || g7.d[6] != 77 || g9.d[8] != 18 || g15.d[14] != 30
                 || g17 != 1785 || g19 != 2660 || g25 != 5525) fails++;
             munmap(arena, pg * 2);

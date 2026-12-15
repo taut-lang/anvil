@@ -244,6 +244,25 @@ struct S3 abi_invoke_s3(fn_s3_t fn, struct S3 x) {
     return fn(x);
 }
 
+struct S7 abi_invoke_s7(fn_s7_t fn, struct S7 x) {
+    return fn(x);
+}
+
 struct S8 abi_invoke_s8(fn_s8_t fn, struct S8 x) {
     return fn(x);
 }
+
+#if !defined(__x86_64__) || defined(_WIN32)
+uint64_t abi_invoke_s24_direct(fn_s24_sum_t fn, struct S24 x) {
+    return fn(x);
+}
+#endif
+
+struct S3 abi_load_edge_s3(const struct S3 *p) { return abi_echo_s3(*p); }
+struct S5 abi_load_edge_s5(const struct S5 *p) { return abi_echo_s5(*p); }
+struct S7 abi_load_edge_s7(const struct S7 *p) { return abi_echo_s7(*p); }
+struct S9 abi_load_edge_s9(const struct S9 *p) { return abi_echo_s9(*p); }
+struct S15 abi_load_edge_s15(const struct S15 *p) { return abi_echo_s15(*p); }
+uint64_t abi_load_edge_s17(const struct S17 *p) { return abi_sum_s17(*p); }
+uint64_t abi_load_edge_s19(const struct S19 *p) { return abi_sum_s19(*p); }
+uint64_t abi_load_edge_s25(const struct S25 *p) { return abi_sum_s25(*p); }

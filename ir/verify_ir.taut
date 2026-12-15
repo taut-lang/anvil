@@ -53,7 +53,8 @@ pure fn checked_mul_i64(a Int, b Int) (Bool, Int) {
     if a == 0 || b == 0 { return (true, 0) }
     let max_i64 = 9223372036854775807
     let min_i64 = -9223372036854775807 - 1
-    if (a == -1 && b == min_i64) || (b == -1 && a == min_i64) { return (false, 0) }
+    if a == min_i64 { return if b == 1 { (true, min_i64) } else { (false, 0) } }
+    if b == min_i64 { return if a == 1 { (true, min_i64) } else { (false, 0) } }
     let pa = if a < 0 { 0 - a } else { a }
     let pb = if b < 0 { 0 - b } else { b }
     if pa > max_i64 / pb { return (false, 0) }
@@ -192,12 +193,18 @@ pure fn check_range_access(
     }
 }
 
-pure fn check_byval_params(who Text, param_byval List[Int], inout errs List[Text]) {
+pure fn check_byval_params(who Text, param_tys List[IrTy], param_byval List[Int], inout errs List[Text]) {
+    if len(param_byval) > 0 && len(param_byval) != len(param_tys) {
+        errs.push(f"{who}: param_byval length {len(param_byval)} != param_tys length {len(param_tys)}")
+    }
     var pi = 0
     while pi < len(param_byval) {
         let bv = param_byval[pi]
         if bv < 0 || bv > 65535 {
             errs.push(f"{who}: param_byval[{pi}] size {bv} out of valid range [0, 65535]")
+        }
+        if bv > 0 && pi < len(param_tys) && param_tys[pi] != IrTy.Ptr {
+            errs.push(f"{who}: param_byval[{pi}] size {bv} requires Ptr slot")
         }
         pi += 1
     }
@@ -214,7 +221,7 @@ pure fn verify_single_func(
     inout call_ops Int
 ) {
     check_ret_bank_capacity(mod.target, f.ret_tys, f"fn @{f.name}", errs)
-    check_byval_params(f"fn @{f.name}", f.param_byval, errs)
+    check_byval_params(f"fn @{f.name}", f.param_tys, f.param_byval, errs)
     let n_insts = len(f.insts)
     let n_blks = len(f.blocks)
     if n_blks == 0 {
@@ -243,29 +250,21 @@ pure fn verify_single_func(
             }
             IrOp.Add => {
                 if ins.a0 >= 0 && ins.a0 < i && ins.a1 >= 0 && ins.a1 < i && c_known[ins.a0] && c_known[ins.a1] {
-                    let (ok, v) = checked_add_i64(c_vals[ins.a0], c_vals[ins.a1])
-                    if ok {
-                        c_known[i] = true
-                        c_vals[i] = v
-                    }
+                    // Exact 64-bit two's-complement wrap preserves provenance (never erases PtrAdd bounds on overflow!)
+                    c_known[i] = true
+                    c_vals[i] = c_vals[ins.a0].wrapping_add(c_vals[ins.a1])
                 }
             }
             IrOp.Sub => {
                 if ins.a0 >= 0 && ins.a0 < i && ins.a1 >= 0 && ins.a1 < i && c_known[ins.a0] && c_known[ins.a1] {
-                    let (ok, v) = checked_sub_i64(c_vals[ins.a0], c_vals[ins.a1])
-                    if ok {
-                        c_known[i] = true
-                        c_vals[i] = v
-                    }
+                    c_known[i] = true
+                    c_vals[i] = c_vals[ins.a0].wrapping_sub(c_vals[ins.a1])
                 }
             }
             IrOp.Mul => {
                 if ins.a0 >= 0 && ins.a0 < i && ins.a1 >= 0 && ins.a1 < i && c_known[ins.a0] && c_known[ins.a1] {
-                    let (ok, v) = checked_mul_i64(c_vals[ins.a0], c_vals[ins.a1])
-                    if ok {
-                        c_known[i] = true
-                        c_vals[i] = v
-                    }
+                    c_known[i] = true
+                    c_vals[i] = c_vals[ins.a0].wrapping_mul(c_vals[ins.a1])
                 }
             }
             IrOp.Alloca => {
@@ -395,6 +394,9 @@ pure fn verify_single_func(
                 IrOp.AtomicLoad | IrOp.AtomicStore | IrOp.AtomicAdd | IrOp.AtomicXchg
                     | IrOp.AtomicAnd | IrOp.AtomicOr | IrOp.AtomicCas => {
                     mem_ops += 1
+                    if ins.aux != 1 && ins.aux != 2 && ins.aux != 4 && ins.aux != 8 {
+                        errs.push(f"@{f.name} %{iid}: Atomic width {ins.aux} unsupported (must be 1, 2, 4, or 8)")
+                    }
                     if ins.a0 < 0 || ins.a0 >= n_insts {
                         errs.push(f"@{f.name} %{iid}: Atomic addr %{ins.a0} out of range")
                     } else {
@@ -449,6 +451,26 @@ pure fn verify_single_func(
                                         }
                                         pi += 1
                                     }
+                                }
+                            }
+                            if len(callee.param_byval) > 0 {
+                                var bpi = 0
+                                while bpi < len(callee.param_byval) && bpi < len(ins.args) {
+                                    let bv = callee.param_byval[bpi]
+                                    if bv > 0 {
+                                        let arg_id = ins.args[bpi]
+                                        if arg_id >= 0 && arg_id < n_insts {
+                                            check_range_access(
+                                                f.name,
+                                                iid,
+                                                f"Call @{ins.sym_name} byval[{bpi}]",
+                                                provs[arg_id],
+                                                bv,
+                                                errs
+                                            )
+                                        }
+                                    }
+                                    bpi += 1
                                 }
                             }
                             if len(ins.ret_tys) != len(callee.ret_tys) {
@@ -541,7 +563,7 @@ pub pure fn verify_ir_module(mod IrModule) Result[IrVerifyStats, List[Text]] {
     while fi < len(mod.externs) {
         let ef = mod.externs[fi]
         check_ret_bank_capacity(mod.target, ef.ret_tys, f"extern @{ef.name}", errs)
-        check_byval_params(f"extern @{ef.name}", ef.param_byval, errs)
+        check_byval_params(f"extern @{ef.name}", ef.param_tys, ef.param_byval, errs)
         fn_sigs.set(ef.name, ef)
         fi += 1
     }

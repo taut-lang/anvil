@@ -139,18 +139,33 @@ int abi_check_bf_layout(struct BfSysv s, struct BfMulti m);
 union U8 abi_echo_u8(union U8 x);
 union U16 abi_echo_u16(union U16 x);
 
-/* Indirect function-pointer callbacks (1-reg native cross-TU in abi_callee + multi-reg in Clang host) */
+/* Indirect function-pointer callbacks (native cross-TU in abi_callee + multi-reg in Clang host) */
 typedef struct S3 (*fn_s3_t)(struct S3);
+typedef struct S7 (*fn_s7_t)(struct S7);
 typedef struct S8 (*fn_s8_t)(struct S8);
 typedef struct S12 (*fn_s12_t)(struct S12);
 typedef struct HfaF4Arr (*fn_hfaf4_arr_t)(struct HfaF4Arr);
 typedef uint64_t (*fn_s24_sum_t)(struct S24);
 
 struct S3 abi_invoke_s3(fn_s3_t fn, struct S3 x);
+struct S7 abi_invoke_s7(fn_s7_t fn, struct S7 x);
 struct S8 abi_invoke_s8(fn_s8_t fn, struct S8 x);
+#if !defined(__x86_64__) || defined(_WIN32)
+uint64_t abi_invoke_s24_direct(fn_s24_sum_t fn, struct S24 x);
+#endif
 struct S12 abi_clang_invoke_s12(fn_s12_t fn, struct S12 x);
 struct HfaF4Arr abi_clang_invoke_hfaf4_arr(fn_hfaf4_arr_t fn, struct HfaF4Arr x);
 uint64_t abi_clang_invoke_s24_sum(fn_s24_sum_t fn, struct S24 x);
+
+/* Guard-page edge loaders executed inside callee TU (catches Carve intermediate copy overreads!) */
+struct S3 abi_load_edge_s3(const struct S3 *p);
+struct S5 abi_load_edge_s5(const struct S5 *p);
+struct S7 abi_load_edge_s7(const struct S7 *p);
+struct S9 abi_load_edge_s9(const struct S9 *p);
+struct S15 abi_load_edge_s15(const struct S15 *p);
+uint64_t abi_load_edge_s17(const struct S17 *p);
+uint64_t abi_load_edge_s19(const struct S19 *p);
+uint64_t abi_load_edge_s25(const struct S25 *p);
 
 /* External Clang-compiled variadic callee */
 int abi_clang_va_sum(int count, ...);

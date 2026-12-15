@@ -614,6 +614,11 @@ pub pure fn lower_coerce_int128(inout lc LowerCtx, val Int, src_ty Int, dst_ty I
     let src_is128 = lc.cu.is_int128(src_ty)
     let st = lc.cu.type_of(src_ty)
     let dt = lc.cu.type_of(dst_ty)
+    if (src_is128 && st.is_atomic) || (dst_is128 && dt.is_atomic) {
+        lc.mod.lower_errors.push(
+            "error[E_ATOMIC_UNSUPPORTED_SIZE]: _Atomic 128-bit integer access is unsupported (exceeds 8-byte atomic width)"
+        )
+    }
 
     if dst_is128 && src_is128 {
         let (lo, hi) = lc_load128(lc, val)
@@ -660,9 +665,59 @@ pub pure fn lower_coerce_int128(inout lc LowerCtx, val Int, src_ty Int, dst_ty I
         return lc_emit(lc, ne)
     }
     if lc.cu.is_float(dst_ty) {
-        var fhi = make_ir_inst(0, if st.is_signed { IrOp.Sitofp } else { IrOp.Uitofp }, IrTy.F64)
-        fhi.a0 = hi
         let scale_v = lc_const_f64(lc, (18446744073709551616.0).to_bits())
+        if st.is_signed {
+            // Exact branchless signed `__int128 -> double` via unsigned magnitude + sign (avoids `-2^64 + 2^64 == 0` on `-1`!)
+            let z = lc_const_i64(lc, 0)
+            var s_ins = make_ir_inst(0, IrOp.AShr, IrTy.I64)
+            s_ins.a0 = hi; s_ins.a1 = lc_const_i64(lc, 63)
+            let s = lc_emit(lc, s_ins)
+            var not_s = make_ir_inst(0, IrOp.BitXor, IrTy.I64)
+            not_s.a0 = s; not_s.a1 = lc_const_i64(lc, -1)
+            let ns = lc_emit(lc, not_s)
+            var nlo_i = make_ir_inst(0, IrOp.Sub, IrTy.I64)
+            nlo_i.a0 = z; nlo_i.a1 = lo
+            let nlo = lc_emit(lc, nlo_i)
+            var bor_i = make_ir_inst(0, IrOp.CmpNe, IrTy.I64)
+            bor_i.a0 = lo; bor_i.a1 = z
+            let borrow = lc_emit(lc, bor_i)
+            var nh0 = make_ir_inst(0, IrOp.Sub, IrTy.I64)
+            nh0.a0 = z; nh0.a1 = hi
+            var nhi_i = make_ir_inst(0, IrOp.Sub, IrTy.I64)
+            nhi_i.a0 = lc_emit(lc, nh0); nhi_i.a1 = borrow
+            let nhi = lc_emit(lc, nhi_i)
+            var alo1 = make_ir_inst(0, IrOp.BitAnd, IrTy.I64)
+            alo1.a0 = lo; alo1.a1 = ns
+            var alo2 = make_ir_inst(0, IrOp.BitAnd, IrTy.I64)
+            alo2.a0 = nlo; alo2.a1 = s
+            var alo_o = make_ir_inst(0, IrOp.BitOr, IrTy.I64)
+            alo_o.a0 = lc_emit(lc, alo1); alo_o.a1 = lc_emit(lc, alo2)
+            let alo = lc_emit(lc, alo_o)
+            var ahi1 = make_ir_inst(0, IrOp.BitAnd, IrTy.I64)
+            ahi1.a0 = hi; ahi1.a1 = ns
+            var ahi2 = make_ir_inst(0, IrOp.BitAnd, IrTy.I64)
+            ahi2.a0 = nhi; ahi2.a1 = s
+            var ahi_o = make_ir_inst(0, IrOp.BitOr, IrTy.I64)
+            ahi_o.a0 = lc_emit(lc, ahi1); ahi_o.a1 = lc_emit(lc, ahi2)
+            let ahi = lc_emit(lc, ahi_o)
+            var fhi = make_ir_inst(0, IrOp.Uitofp, IrTy.F64)
+            fhi.a0 = ahi
+            var mul = make_ir_inst(0, IrOp.FMul, IrTy.F64)
+            mul.a0 = lc_emit(lc, fhi); mul.a1 = scale_v
+            var flo = make_ir_inst(0, IrOp.Uitofp, IrTy.F64)
+            flo.a0 = alo
+            var mag = make_ir_inst(0, IrOp.FAdd, IrTy.F64)
+            mag.a0 = lc_emit(lc, mul); mag.a1 = lc_emit(lc, flo)
+            var s_one = make_ir_inst(0, IrOp.BitOr, IrTy.I64)
+            s_one.a0 = s; s_one.a1 = lc_const_i64(lc, 1)
+            var fsign = make_ir_inst(0, IrOp.Sitofp, IrTy.F64)
+            fsign.a0 = lc_emit(lc, s_one)
+            var res = make_ir_inst(0, IrOp.FMul, IrTy.F64)
+            res.a0 = lc_emit(lc, mag); res.a1 = lc_emit(lc, fsign)
+            return lc_emit(lc, res)
+        }
+        var fhi = make_ir_inst(0, IrOp.Uitofp, IrTy.F64)
+        fhi.a0 = hi
         var mul = make_ir_inst(0, IrOp.FMul, IrTy.F64)
         mul.a0 = lc_emit(lc, fhi); mul.a1 = scale_v
         var flo = make_ir_inst(0, IrOp.Uitofp, IrTy.F64)
@@ -676,6 +731,11 @@ pub pure fn lower_coerce_int128(inout lc LowerCtx, val Int, src_ty Int, dst_ty I
 
 /// Lowers unary operations (`-`, `+`, `~`, `!`) on a 128-bit integer value slot.
 pub pure fn lower_unary_int128(inout lc LowerCtx, op Text, v Int, sub_ty Int) (Int, Int) {
+    if lc.cu.type_of(sub_ty).is_atomic {
+        lc.mod.lower_errors.push(
+            "error[E_ATOMIC_UNSUPPORTED_SIZE]: _Atomic 128-bit unary operation is unsupported"
+        )
+    }
     let (lo, hi) = lc_load128(lc, v)
     if op == "+" {
         return (v, sub_ty)
@@ -717,6 +777,11 @@ pub pure fn lower_binary_int128(
     rt Int,
     res_ty Int
 ) (Int, Int) {
+    if lc.cu.type_of(lt).is_atomic || lc.cu.type_of(rt).is_atomic {
+        lc.mod.lower_errors.push(
+            "error[E_ATOMIC_UNSUPPORTED_SIZE]: _Atomic 128-bit binary operation is unsupported"
+        )
+    }
     let common_ty = if lc.cu.is_int128(res_ty) { res_ty } else { lc.cu.usual_arith_conv(lt, rt) }
     let ct = lc.cu.type_of(common_ty)
     let la = lower_coerce_int128(lc, lv, lt, common_ty)
@@ -824,6 +889,12 @@ pub pure fn lower_binary_int128(
 
 /// Lowers `++x`, `--x`, `x++`, `x--` on a 128-bit integer lvalue slot.
 pub pure fn lower_inc_dec_int128(inout lc LowerCtx, addr Int, l_ty Int, is_inc Bool, is_post Bool) (Int, Int) {
+    if lc.cu.type_of(l_ty).is_atomic {
+        lc.mod.lower_errors.push(
+            "error[E_ATOMIC_UNSUPPORTED_SIZE]: _Atomic 128-bit inc/dec is unsupported"
+        )
+        return (addr, l_ty)
+    }
     let (olo, ohi) = lc_load128(lc, addr)
     let old_copy = lc_alloca(lc, 16, 16)
     lc_store128(lc, old_copy, olo, ohi)
