@@ -528,6 +528,73 @@ struct OuterAlignR5 {
         U b;
     };
 };
+// R6 Part 1a: Implicit-copy unwind vptr on base with virtual base copied from further-derived source `E : D`!
+int g_vptr_unwind_seen_r6 = 0;
+struct VBaseUnwR6 {
+    int magic;
+    VBaseUnwR6(int m = 77) : magic(m) {}
+    ~VBaseUnwR6() { g_vptr_unwind_seen_r6 += 1000; }
+};
+struct BaseWithVbR6 : virtual VBaseUnwR6 {
+    int tag;
+    BaseWithVbR6() : VBaseUnwR6(77), tag(1) {}
+    virtual int ping() { return 1; }
+    ~BaseWithVbR6() { g_vptr_unwind_seen_r6 += this->magic; }
+};
+struct ThrowBaseR6 {
+    static int armed;
+    ThrowBaseR6() = default;
+    ThrowBaseR6(const ThrowBaseR6&) { if (armed) throw 61; }
+};
+int ThrowBaseR6::armed = 0;
+struct DerSliceUnwR6 : BaseWithVbR6, ThrowBaseR6 {};
+struct FurtherDerR6 : DerSliceUnwR6 {
+    long long pad[8]; // shifts VBaseUnwR6 offset far beyond sizeof(DerSliceUnwR6)!
+    FurtherDerR6() : VBaseUnwR6(77), DerSliceUnwR6() { pad[0] = 0; }
+};
+static DerSliceUnwR6 copy_der_slice_unw_r6(const DerSliceUnwR6& s) { return s; }
+
+// R6 Part 2: Out-of-line `is_static` overload matching, owner scope shadowing, 3-level nested type, dependent `alignas(N)`!
+struct OolStaticOvR6 {
+    int bias;
+    template<class T> static int f(T *p);
+    template<class T> int f(T v);
+};
+template<class T> int OolStaticOvR6::f(T *p) { return (int)(*p) + 100; }
+template<class T> int OolStaticOvR6::f(T v) { return bias + (int)v; }
+
+struct ShadowOwnerR6 {
+    template<class T> struct K { T v; };
+};
+namespace ns_r6 {
+    struct ShadowOwnerR6 {
+        int m(int K, int a, int b);
+    };
+    #ifdef __clang__
+    #pragma clang diagnostic push
+    #pragma clang diagnostic ignored "-Wparentheses"
+    #endif
+    int ShadowOwnerR6::m(int K, int a, int b) { return (K < a > b); }
+    #ifdef __clang__
+    #pragma clang diagnostic pop
+    #endif
+}
+
+template<class T>
+struct Outer3R6 {
+    template<class U>
+    struct Inner3 {
+        struct Leaf {
+            T first;
+            U second;
+        };
+    };
+};
+
+template<int N>
+struct alignas(N) DepAlignR6 {
+    char c;
+};
 #ifdef __clang__
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wparentheses"
@@ -545,9 +612,18 @@ static int test_r2_no_mem_tpl_leak(int mt_leak, int NestedTplR2, int c) {
     (void)wrapped;
     int ok_inst = (iv.first == 7 && iv.second == 2.5 && sizeof(iv) == 16
         && WrapTypeR5<OuterFinalR4<int>::Inner<double>>::sz == 16
+        && WrapTypeR5<Outer3R6<int>::Inner3<double>::Leaf>::sz == 16
+        && sizeof(Outer3R6<int>::Inner3<double>::Leaf) == 16
         && alignof(OuterAlignR5<int>::Inner<double>) == 32
-        && sizeof(OuterAlignR5<int>::Inner<double>) == 32) ? 1 : 0;
-    int ok_ool = (OolScopeR5::ool_self<double>(3) == 11 && (ool_self < OolK > (c)) == 1) ? 1 : 0;
+        && sizeof(OuterAlignR5<int>::Inner<double>) == 32
+        && alignof(DepAlignR6<64>) == 64
+        && sizeof(DepAlignR6<64>) == 64) ? 1 : 0;
+    int ov_x = 5;
+    OolStaticOvR6 ov_obj;
+    ov_obj.bias = 20;
+    ns_r6::ShadowOwnerR6 sh_obj;
+    int ok_r6_ool = (OolStaticOvR6::f(&ov_x) == 105 && ov_obj.f(7) == 27 && sh_obj.m(1, 5, 0) == 1) ? 1 : 0;
+    int ok_ool = (OolScopeR5::ool_self<double>(3) == 11 && (ool_self < OolK > (c)) == 1 && ok_r6_ool) ? 1 : 0;
     int ok_box = (BoxValR4<HasMemTplR2::NestedTplR2<int>::value>::k == 4) ? 1 : 0;
     return (ool_fn < NestedTplR2 > (c)) * 10 + HasMemTplR2::mt_leak<int>(3) + ok_inst * 100 + ok_box * 1000
         + ok_ool * 10000;
@@ -663,6 +739,21 @@ static int test_r2_cxx_all() {
         base_unwind_ok = (bc == 41 && g_base_unwind_r5 == 1) ? 1 : 0;
     }
     if (g_base_unwind_r5 != 2) base_unwind_ok = 0;
+
+    g_vptr_unwind_seen_r6 = 0;
+    ThrowBaseR6::armed = 0;
+    {
+        FurtherDerR6 fd;
+        fd.magic = 77;
+        ThrowBaseR6::armed = 1;
+        int vc = 0;
+        try {
+            DerSliceUnwR6 dst_v = copy_der_slice_unw_r6(fd);
+            (void)dst_v;
+        } catch (int e) { vc = e; }
+        ThrowBaseR6::armed = 0;
+        if (vc != 61 || g_vptr_unwind_seen_r6 != 1077) base_unwind_ok = 0;
+    }
 
     ThrowCopyElemR4::fail_id = -1;
     ThrowCopyElemR4::dtor_log = 0;

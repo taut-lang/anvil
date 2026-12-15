@@ -37,6 +37,49 @@ pure fn install_record_vptrs(inout lc LowerCtx, dst Int, rec sema.SemaRecord) {
     }
 }
 
+/// Installs the destination vptr(s) from complete object `complete_rec_id` (anchored at `complete_dst`)
+/// whose base offset falls within `[sub_off, sub_off + sub_sz)`, returning the number of vptrs written.
+/// Ensures every constructed polymorphic base subobject immediately carries its true destination layout
+/// vptr so a later throwing base/member unwinds via destination virtual-base offsets, never a source object's vptr!
+pure fn install_subobj_vptrs_from_complete(
+    inout lc LowerCtx,
+    complete_dst Int,
+    complete_rec_id Int,
+    sub_off Int,
+    sub_sz Int
+) Int {
+    if complete_rec_id < 0 || complete_rec_id >= len(lc.cu.records) { return 0 }
+    let rec = lc.cu.records[complete_rec_id]
+    if !rec.is_polymorphic || rec.vtable_sym.is_empty() { return 0 }
+    let psz = lc.cu.opts.target.ptr_size
+    let vt_base = lc_global_addr(lc, rec.vtable_sym)
+    let sub_end = sub_off + sub_sz
+    var written = 0
+    if sub_off <= 0 && 0 < sub_end {
+        let prim_hdr = len(rec.vtable_plan.vbase_offsets) + 2
+        let prim_vptr = lc_ptr_add_imm(lc, vt_base, prim_hdr * psz)
+        var st0 = make_ir_inst(0, IrOp.Store, IrTy.Void)
+        st0.a0 = complete_dst; st0.a1 = prim_vptr; st0.aux = psz
+        discard lc_emit(lc, st0)
+        written += 1
+    }
+    var si = 0
+    while si < len(rec.vtable_plan.secondary_tables) {
+        let sv = rec.vtable_plan.secondary_tables[si]
+        if sv.base_offset >= sub_off && sv.base_offset < sub_end {
+            let shdr = len(sv.vbase_offsets) + 2
+            let svptr = lc_ptr_add_imm(lc, vt_base, (sv.vtable_word_off.raw() + shdr) * psz)
+            var sts = make_ir_inst(0, IrOp.Store, IrTy.Void)
+            sts.a0 = lc_ptr_add_imm(lc, complete_dst, sv.base_offset)
+            sts.a1 = svptr; sts.aux = psz
+            discard lc_emit(lc, sts)
+            written += 1
+        }
+        si += 1
+    }
+    written
+}
+
 /// Registers a newly constructed destination subobject into the active top cleanup scope
 /// for LIFO partial-construction unwind if a subsequent base/member/element copy throws.
 pure fn register_copy_subobj_cleanup(
@@ -70,10 +113,16 @@ pure fn emit_cxx_memberwise_copy_record_inner(
     src Int,
     rec_id Int,
     is_complete_obj Bool,
-    depth Int
+    depth Int,
+    complete_dst Int,
+    complete_rec_id Int,
+    cur_off Int
 ) {
     if depth > 16 || rec_id < 0 || rec_id >= len(lc.cu.records) { return }
     let rec = lc.cu.records[rec_id]
+    let eff_complete_dst = if is_complete_obj { dst } else { complete_dst }
+    let eff_complete_rec = if is_complete_obj { rec_id } else { complete_rec_id }
+    let eff_off = if is_complete_obj { 0 } else { cur_off }
     if rec.copy_ctor_id >= 0 && !lc.cu.funcs[rec.copy_ctor_id].is_deleted {
         if !is_complete_obj && len(rec.vbases) > 0 {
             lc.mod.lower_errors.push(
@@ -96,6 +145,12 @@ pure fn emit_cxx_memberwise_copy_record_inner(
     }
     if rec.is_union { return }
 
+    // Immediately replace any copied source vptr(s) in `[eff_off, eff_off + raw_sz)` with destination vptrs!
+    let w0 = install_subobj_vptrs_from_complete(lc, eff_complete_dst, eff_complete_rec, eff_off, raw_sz)
+    if w0 == 0 && rec.is_polymorphic {
+        install_record_vptrs(lc, dst, rec)
+    }
+
     let has_cleanup_scope = can_use_itanium_eh(lc) && len(lc.raii_scopes) > 0
     let sub_mark = if has_cleanup_scope { len(lc.raii_scopes[len(lc.raii_scopes) - 1]) } else { 0 }
 
@@ -107,7 +162,17 @@ pure fn emit_cxx_memberwise_copy_record_inner(
             if vb.base_rec_id >= 0 && vb.base_rec_id < len(lc.cu.records) {
                 let vdst = lc_ptr_add_imm(lc, dst, vb.byte_offset)
                 let vsrc = lower_adjust_derived_to_base_ptr(lc, src, rec_id, vb.base_rec_id, false)
-                emit_cxx_memberwise_copy_record_inner(lc, vdst, vsrc, vb.base_rec_id, false, depth + 1)
+                emit_cxx_memberwise_copy_record_inner(
+                    lc,
+                    vdst,
+                    vsrc,
+                    vb.base_rec_id,
+                    false,
+                    depth + 1,
+                    eff_complete_dst,
+                    eff_complete_rec,
+                    vb.byte_offset,
+                )
             }
             vi += 1
         }
@@ -122,14 +187,30 @@ pure fn emit_cxx_memberwise_copy_record_inner(
         {
             let bdst = lc_ptr_add_imm(lc, dst, b.byte_offset)
             let bsrc = lc_ptr_add_imm(lc, src, b.byte_offset)
-            emit_cxx_memberwise_copy_record_inner(lc, bdst, bsrc, b.base_rec_id, false, depth + 1)
+            emit_cxx_memberwise_copy_record_inner(
+                lc,
+                bdst,
+                bsrc,
+                b.base_rec_id,
+                false,
+                depth + 1,
+                eff_complete_dst,
+                eff_complete_rec,
+                eff_off + b.byte_offset,
+            )
         }
         bi += 1
     }
 
-    // 3. Install destination vptrs (prevents derived-to-base slicing from retaining Derived's vptr!)
+    // 3. Reinstall destination vptrs for this object/subobject before copying own fields or unwinding
+    //    (guards against any sub-base copy ctor or raw copy overwriting vptrs in `[eff_off, eff_off + raw_sz)`).
     if is_complete_obj && rec.is_polymorphic {
         install_record_vptrs(lc, dst, rec)
+    } else if rec.is_polymorphic {
+        let w1 = install_subobj_vptrs_from_complete(lc, eff_complete_dst, eff_complete_rec, eff_off, raw_sz)
+        if w1 == 0 {
+            install_record_vptrs(lc, dst, rec)
+        }
     }
 
     // 4. Own non-static fields & member arrays (each subobject registered for partial unwind!)
@@ -189,7 +270,7 @@ pure fn emit_cxx_memberwise_copy_inner(
         }
         return
     }
-    emit_cxx_memberwise_copy_record_inner(lc, dst, src, t.rec_id, is_complete_obj, depth)
+    emit_cxx_memberwise_copy_record_inner(lc, dst, src, t.rec_id, is_complete_obj, depth, dst, t.rec_id, 0)
 }
 
 /// Top-level entry point for recursive C++ implicit memberwise copy-construction (`dst <- src`).

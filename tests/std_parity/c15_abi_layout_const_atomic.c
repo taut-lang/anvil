@@ -150,6 +150,8 @@ struct NestedBoolBfWrap { struct BoolBfR2 s; };
 static struct NestedBoolBfWrap g_nbf_r4 = { .s.x = 1, .s.y = 2 };
 static struct NestedBoolBfWrap g_nbf_flt_r5 = { .s.x = 0.5, .s.y = 0.0 };
 struct SmallAlR5 { char c; };
+struct U64BfR6 { unsigned long long v : 64; };
+static struct U64BfR6 g_u64bf_r6 = { 9223372036854779904.0 };
 
 static int test_r2_c_soundness(double local_d) {
     _Static_assert(_Generic(local_d, double: 1, default: 0), "local _Generic in _Static_assert");
@@ -196,6 +198,7 @@ static int test_r2_c_soundness(double local_d) {
     aligned_obj.c = 7;
     int nbf_ok = ((int)g_nbf_r4.s.x == 1 && (int)g_nbf_r4.s.y == 1
         && (int)g_nbf_flt_r5.s.x == 1 && (int)g_nbf_flt_r5.s.y == 0
+        && g_u64bf_r6.v == 9223372036854779904ULL
         && _Alignof(aligned_obj) == 32 && aligned_obj.c == 7);
     return (int)g_bbf_r2.x * 100000 + (n == -3 ? 10000 : 0) + ((int)neg128 == -2 ? 1000 : 0)
         + (prod_fp == -0.5 && fp_cmp && exact_ok ? 100 : 0)

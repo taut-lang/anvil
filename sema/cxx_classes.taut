@@ -336,7 +336,9 @@ pub pure fn collect_method_candidates(cu CheckedUnit, rec_id Int, mname Text) Li
 }
 
 /// Ranks implicit conversion from `arg_ty` (with `arg_is_lval` / `arg_is_xval`) to `param_ty`.
-/// Returns: 0 = exact, 1 = ref-const/qual adj, 2 = promotion, 3 = standard conv, 4 = vararg, -1 = incompatible.
+/// Returns: 0 = exact, 1 = const-rval-ref/qual-adj, 2 = const-lval-ref-to-rval,
+/// 3 = promotion/derived-to-base, 4 = standard conv, 5..6 = ref-to-converted-temp,
+/// 7 = user converting ctor, -1 = incompatible.
 pub pure fn rank_arg_conversion(
     cu CheckedUnit,
     param_ty Int,
@@ -355,19 +357,22 @@ pub pure fn rank_arg_conversion(
             return -1 // cannot bind non-const lvalue ref to rvalue/xvalue or const lvalue
         }
         if cu.types_equal_unqual(pt.inner, raw_at_id) {
-            if inner_t.is_const && (!arg_is_lval || arg_is_xval || !at.is_const) {
-                return 1 // prefer `T&&` for rvalue/xvalue and `T&` for non-const lvalue
+            if inner_t.is_const && (!arg_is_lval || arg_is_xval) {
+                return 2 // `T&&` (0) and `const T&&` (1) strictly beat `const T&` (2) for rvalues!
+            }
+            if inner_t.is_const && !at.is_const {
+                return 1 // prefer `T&` (0) over `const T&` (1) for non-const lvalue
             }
             return 0
         }
         // Derived& -> Base&
         if inner_t.rec_id >= 0 && at.rec_id >= 0 {
             let (ok, _) = is_derived_from(cu, at.rec_id, inner_t.rec_id)
-            if ok { return 2 }
+            if ok { return 3 }
         }
         if inner_t.is_const {
             let sub = rank_arg_conversion(cu, pt.inner, raw_at_id, arg_is_lval, arg_is_xval)
-            if sub >= 0 { return sub + 1 }
+            if sub >= 0 { return sub + 2 }
         }
         return -1
     }
@@ -381,7 +386,11 @@ pub pure fn rank_arg_conversion(
         }
         if inner_t.rec_id >= 0 && at.rec_id >= 0 {
             let (ok, _) = is_derived_from(cu, at.rec_id, inner_t.rec_id)
-            if ok { return 2 }
+            if ok { return 3 }
+        }
+        if inner_t.is_const {
+            let sub = rank_arg_conversion(cu, pt.inner, raw_at_id, arg_is_lval, arg_is_xval)
+            if sub >= 0 { return sub + 1 }
         }
         return -1
     }
@@ -393,26 +402,26 @@ pub pure fn rank_arg_conversion(
     // Array decay to pointer
     if pt.kind == SemaTypeKind.Ptr && at.kind == SemaTypeKind.Array {
         if cu.types_equal_unqual(pt.inner, at.inner) { return 0 }
-        if cu.type_of(pt.inner).kind == SemaTypeKind.Void { return 3 }
+        if cu.type_of(pt.inner).kind == SemaTypeKind.Void { return 4 }
     }
     // Pointer conversions (`nullptr`, `Derived* -> Base*`, `T* -> void*`, `T* -> const T*`)
     if pt.kind == SemaTypeKind.Ptr {
-        if at.kind == SemaTypeKind.NullPtr { return 2 }
+        if at.kind == SemaTypeKind.NullPtr { return 3 }
         if at.kind == SemaTypeKind.Ptr {
             if cu.types_equal_unqual(pt.inner, at.inner) {
                 return if cu.type_of(pt.inner).is_const && !cu.type_of(at.inner).is_const { 1 } else { 0 }
             }
-            if cu.type_of(pt.inner).kind == SemaTypeKind.Void { return 3 }
+            if cu.type_of(pt.inner).kind == SemaTypeKind.Void { return 4 }
             let p_in = cu.type_of(pt.inner)
             let a_in = cu.type_of(at.inner)
             if p_in.rec_id >= 0 && a_in.rec_id >= 0 {
                 let (ok, _) = is_derived_from(cu, a_in.rec_id, p_in.rec_id)
-                if ok { return 2 }
+                if ok { return 3 }
             }
         }
         // Captureless lambda -> function pointer decay
         if at.rec_id >= 0 && at.rec_id < len(cu.records) && cu.records[at.rec_id].lambda_fn_ptr_fid >= 0 {
-            if cu.type_of(pt.inner).kind == SemaTypeKind.Func { return 2 }
+            if cu.type_of(pt.inner).kind == SemaTypeKind.Func { return 3 }
         }
         // Function to function pointer decay
         if at.kind == SemaTypeKind.Func && cu.type_of(pt.inner).kind == SemaTypeKind.Func {
@@ -426,20 +435,20 @@ pub pure fn rank_arg_conversion(
             && (at.kind == SemaTypeKind.Bool || at.kind == SemaTypeKind.Char || at.kind == SemaTypeKind.SChar
             || at.kind == SemaTypeKind.UChar || at.kind == SemaTypeKind.Short || at.kind == SemaTypeKind.UShort)
         {
-            return 2 // integer promotion
+            return 3 // integer promotion
         }
         if pt.kind == SemaTypeKind.Double && at.kind == SemaTypeKind.Float {
-            return 2 // float promotion
+            return 3 // float promotion
         }
-        return 3 // standard arithmetic conversion
+        return 4 // standard arithmetic conversion
     }
     // `T*` -> `bool`
     if pt.kind == SemaTypeKind.Bool && (at.kind == SemaTypeKind.Ptr || at.kind == SemaTypeKind.NullPtr) {
-        return 3
+        return 4
     }
     if pt.rec_id >= 0 && pt.rec_id != at.rec_id {
         if pt.rec_id < len(cu.records) && cu.records[pt.rec_id].orig_tpl_name == "initializer_list" {
-            return 2
+            return 3
         }
         return rank_converting_ctor_conv(cu, pt.rec_id, raw_at_id, arg_is_lval, arg_is_xval)
     }
@@ -500,7 +509,7 @@ pub pure fn resolve_overload_with_score(
                         }
                         score += r * 10
                     } else {
-                        score += 40 // variadic
+                        score += 100 // variadic
                     }
                     ai += 1
                 }

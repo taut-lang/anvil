@@ -269,25 +269,49 @@ pub pure fn resolve_ast_type(inout cu CheckedUnit, ast_ty_id Int) Int {
             cu.make_member_ptr(rid, inner)
         }
         front.AstTypeKind.DependentMemberType => {
-            if at.inner >= 0 && at.inner < len(cu.unit.types) {
-                let inner_ast = cu.unit.types[at.inner]
-                if inner_ast.kind == front.AstTypeKind.TemplateSpec {
-                    let nested_rec = f"{inner_ast.tag_name}__{at.tag_name}"
+            // Flatten arbitrarily deep nested template-record chains (`Outer<int>::Inner<int>::Leaf`)
+            // into canonical `Outer__Inner__Leaf` with concatenated template arguments!
+            var chain_names List[Text] = [at.tag_name]
+            var chain_targs List[List[front.TemplateArg]] = [at.template_args]
+            var walk_id = at.inner
+            var walk_d = 0
+            while walk_d < 16 && walk_id >= 0 && walk_id < len(cu.unit.types) {
+                let wt = cu.unit.types[walk_id]
+                if wt.kind == front.AstTypeKind.DependentMemberType {
+                    chain_names.push(wt.tag_name)
+                    chain_targs.push(wt.template_args)
+                    walk_id = wt.inner
+                    walk_d += 1
+                } else if wt.kind == front.AstTypeKind.TemplateSpec {
+                    var nested_rec = wt.tag_name
+                    var ci = len(chain_names) - 1
+                    while ci >= 0 {
+                        nested_rec = f"{nested_rec}__{chain_names[ci]}"
+                        ci -= 1
+                    }
                     if cu.template_records.contains_key(nested_rec) {
                         var combined List[front.TemplateArg] = []
                         var ai = 0
-                        while ai < len(inner_ast.template_args) {
-                            combined.push(inner_ast.template_args[ai])
+                        while ai < len(wt.template_args) {
+                            combined.push(wt.template_args[ai])
                             ai += 1
                         }
-                        ai = 0
-                        while ai < len(at.template_args) {
-                            combined.push(at.template_args[ai])
-                            ai += 1
+                        var ti = len(chain_targs) - 1
+                        while ti >= 0 {
+                            let seg = chain_targs[ti]
+                            var si = 0
+                            while si < len(seg) {
+                                combined.push(seg[si])
+                                si += 1
+                            }
+                            ti -= 1
                         }
                         let fname = cu.unit.filename
                         return instantiate_template_spec_type(cu, nested_rec, combined, fname, 1, 1)
                     }
+                    break
+                } else {
+                    break
                 }
             }
             let base_ty = resolve_ast_type(cu, at.inner)
@@ -296,10 +320,16 @@ pub pure fn resolve_ast_type(inout cu CheckedUnit, ast_ty_id Int) Int {
                 match cu.member_typedefs.get(f"{bt.rec_id}:{at.tag_name}") {
                     Some(tid) => tid
                     None => {
-                        if cu.in_sfinae_probe {
-                            cu.sfinae_failed = true
+                        let nested_rec_nm = f"{cu.records[bt.rec_id].name}__{at.tag_name}"
+                        match cu.rec_by_name.get(nested_rec_nm) {
+                            Some(nrid) => make_record_sema_type(cu, nrid)
+                            None => {
+                                if cu.in_sfinae_probe {
+                                    cu.sfinae_failed = true
+                                }
+                                cu.ty_int
+                            }
                         }
-                        cu.ty_int
                     }
                 }
             } else {
@@ -599,6 +629,88 @@ pure fn detect_hfa(cu CheckedUnit, fields List[SemaField], is_union Bool, rec_si
 
 /// Quick expression type lookup used during `sizeof(expr)` / `typeof(expr)` / `_Generic` before full body check.
 
+pure fn tpl_param_index(tparams List[front.TemplateParam], name Text) Int {
+    var i = 0
+    while i < len(tparams) {
+        if tparams[i].name == name { return i }
+        i += 1
+    }
+    -1
+}
+
+/// Structural AST type equality modulo template-parameter alpha-renaming, used to match an
+/// out-of-line member function template definition against its exact in-class declaration!
+pure fn ast_types_sig_equal(
+    u front.AstUnit,
+    a_id Int,
+    tp_a List[front.TemplateParam],
+    b_id Int,
+    tp_b List[front.TemplateParam],
+    depth Int
+) Bool {
+    if depth > 16 { return false }
+    if a_id < 0 || a_id >= len(u.types) || b_id < 0 || b_id >= len(u.types) {
+        return a_id == b_id
+    }
+    let a = u.types[a_id]
+    let b = u.types[b_id]
+    let ai = if a.kind == front.AstTypeKind.TemplateParamRef || a.kind == front.AstTypeKind.TypedefRef {
+        tpl_param_index(tp_a, a.tag_name)
+    } else {
+        -1
+    }
+    let bi = if b.kind == front.AstTypeKind.TemplateParamRef || b.kind == front.AstTypeKind.TypedefRef {
+        tpl_param_index(tp_b, b.tag_name)
+    } else {
+        -1
+    }
+    if ai >= 0 || bi >= 0 {
+        return ai == bi && a.is_const == b.is_const && a.is_volatile == b.is_volatile
+    }
+    if a.kind != b.kind || a.is_const != b.is_const || a.is_volatile != b.is_volatile
+        || a.is_unsigned != b.is_unsigned || a.tag_name != b.tag_name
+        || a.is_variadic != b.is_variadic || len(a.params) != len(b.params)
+        || len(a.template_args) != len(b.template_args)
+    {
+        return false
+    }
+    if (a.inner >= 0 || b.inner >= 0) && !ast_types_sig_equal(u, a.inner, tp_a, b.inner, tp_b, depth + 1) {
+        return false
+    }
+    var pi = 0
+    while pi < len(a.params) {
+        if !ast_types_sig_equal(u, a.params[pi], tp_a, b.params[pi], tp_b, depth + 1) { return false }
+        pi += 1
+    }
+    var ti = 0
+    while ti < len(a.template_args) {
+        let ta = a.template_args[ti]
+        let tb = b.template_args[ti]
+        if ta.is_type != tb.is_type { return false }
+        if ta.is_type && !ast_types_sig_equal(u, ta.type_id, tp_a, tb.type_id, tp_b, depth + 1) {
+            return false
+        }
+        ti += 1
+    }
+    true
+}
+
+pure fn template_fn_sig_matches(u front.AstUnit, prev_d front.DeclNode, d front.DeclNode) Bool {
+    if len(prev_d.template_params) != len(d.template_params) || len(prev_d.params) != len(d.params)
+        || prev_d.is_variadic != d.is_variadic
+    {
+        return false
+    }
+    var pi = 0
+    while pi < len(d.params) {
+        if !ast_types_sig_equal(u, prev_d.params[pi].type_id, prev_d.template_params, d.params[pi].type_id, d.template_params, 0) {
+            return false
+        }
+        pi += 1
+    }
+    true
+}
+
 /// Registers a concrete `DeclKind.Func` (or stores a template function/method in template tables).
 pub pure fn register_func_decl(inout cu CheckedUnit, d front.DeclNode, di Int) {
     // C++23 P0847R7: desugar `this auto&& self` member functions into template methods
@@ -613,14 +725,18 @@ pub pure fn register_func_decl(inout cu CheckedUnit, d front.DeclNode, di Int) {
             var lst = cu.template_methods.get(mkey).unwrap_or([])
             var is_static_mem = d.is_static
             if !is_static_mem {
+                var matched_static = false
+                var matched_nonstatic = false
                 var li = 0
                 while li < len(lst) {
                     let prev_d = cu.unit.decls[lst[li]]
-                    if prev_d.is_static && len(prev_d.params) == len(d.params) {
-                        is_static_mem = true
-                        break
+                    if template_fn_sig_matches(cu.unit, prev_d, d) {
+                        if prev_d.is_static { matched_static = true } else { matched_nonstatic = true }
                     }
                     li += 1
+                }
+                if matched_static && !matched_nonstatic {
+                    is_static_mem = true
                 }
             }
             if is_static_mem && !d.is_static {

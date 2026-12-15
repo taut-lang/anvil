@@ -400,9 +400,14 @@ fn run_isolated_verifier_and_soundness_checks() {
     ).diags.has_errors()
     assert !preproc.preprocess_source(
         "u_cxx20_basic.cpp",
-        "#if U'\\u0041' == 65\nint x = 1;\n#endif\n",
+        "#if U'\\u0041' == 65 && U'\\u000A' == 10\nint x = 1;\n#endif\n",
         cxx20
     ).diags.has_errors()
+    assert preproc.preprocess_source(
+        "u_c17_ctrl.c",
+        "#if U'\\u000A' == 10\nint x;\n#endif\n",
+        c17
+    ).diags.has_code("E_PP_IF_EXPR")
     assert preproc.preprocess_source(
         "u1.c",
         "#if u'\\u12' == 0x12\nint x;\n#endif\n",
@@ -447,6 +452,14 @@ fn run_isolated_verifier_and_soundness_checks() {
     assert preproc.preprocess_source("budget_id_over.c", exact_id_over, c17).diags.has_code("E_PP_MACRO_LIMIT")
     let exact_over_src = f"{exact_defs}int over = M17 M0 M0;\n"
     assert preproc.preprocess_source("budget_over.c", exact_over_src, c17).diags.has_code("E_PP_MACRO_LIMIT")
+    // Discarded `__VA_OPT__` branch MUST NOT expand unused fixed arguments or burn step budget!
+    let vaopt_defs = f"{exact_defs}#define VA_M(x, ...) 0 __VA_OPT__(+ x)\n#define EMPTY\n"
+    let vaopt_empty_ok = f"{vaopt_defs}int ok = M17; int v = VA_M(E E E E E E E E, );\n"
+    assert !preproc.preprocess_source("budget_vaopt_empty.c", vaopt_empty_ok, c23).diags.has_errors()
+    let vaopt_exp_empty_ok = f"{vaopt_defs}int ok = M16; int v = VA_M(M17, EMPTY);\n"
+    assert !preproc.preprocess_source("budget_vaopt_exp_empty.c", vaopt_exp_empty_ok, c23).diags.has_errors()
+    let vaopt_active_over = f"{vaopt_defs}int ok = M17; int v = VA_M(E, 1);\n"
+    assert preproc.preprocess_source("budget_vaopt_active.c", vaopt_active_over, c23).diags.has_code("E_PP_MACRO_LIMIT")
 
     // 10. Out-of-line member templates & nested class templates MUST NOT leak into global scope!
     let ool_src = "struct A { template<class T> static int f(int); };\ntemplate<class T> int A::f(int x) { return x; }\nint compare(int f, int b, int c) { return f < b > (c); }\n"
@@ -458,4 +471,16 @@ fn run_isolated_verifier_and_soundness_checks() {
     let ns_iso_src = "namespace a { struct Owner { template<class T> struct K { static constexpr int v = 1; }; }; }\nnamespace b { struct Owner { static int K; }; }\nint b::Owner::K = 1;\nint cmp_b(int y, int z) { return b::Owner::K < y > (z); }\n"
     let (_, ns_iso_d) = lower_unit_for_test("ns_iso.cpp", ns_iso_src, cxx20, false)
     assert !ns_iso_d.has_errors()
+
+    // 11. R6 namespaced `extern "C"` stdlib stream interop + constructibility trait soundness checks!
+    let ns_stream_ok = "struct S24 { long long a, b, c; };\nstruct Base { virtual S24 get() { return S24{1,2,3}; } };\nstruct Der : Base { S24 get() override { return S24{4,5,6}; } };\nstruct __sFILE;\nnamespace io { extern \"C\" { extern __sFILE *__stdoutp; } }\nlong long use_it(Base *b) { S24 s = b->get(); return s.a + (io::__stdoutp != 0 ? 1 : 0); }\n"
+    let (ns_ir, ns_d) = lower_unit_for_test("ns_stream_ok.cpp", ns_stream_ok, arm_exe, false)
+    assert !ns_d.has_errors() && len(ns_ir.lower_errors) == 0
+    let ns_stream_bad = "struct S24 { long long a, b, c; };\nstruct Base { virtual S24 get() { return S24{1,2,3}; } };\nnamespace io { extern \"C\" { extern Base *__stdoutp; } }\nlong long use_bad(Base *b) { S24 s = b->get(); return s.a + (io::__stdoutp != 0 ? 1 : 0); }\n"
+    let (nsb_ir, _) = lower_unit_for_test("ns_stream_bad.cpp", ns_stream_bad, arm_exe, false)
+    assert len(nsb_ir.lower_errors) > 0 && nsb_ir.lower_errors[0].contains("E_ABI_AAPCS64_SRET_VIRTUAL")
+
+    let r6_traits_src = "struct RvalOrder1 { RvalOrder1(const int&) noexcept; RvalOrder1(const int&&); };\nstruct RvalOrder2 { RvalOrder2(const int&&); RvalOrder2(const int&) noexcept; };\nstatic_assert(__is_constructible(RvalOrder1, int), \"rval1\");\nstatic_assert(!__is_nothrow_constructible(RvalOrder1, int), \"rval1_nt\");\nstatic_assert(__is_constructible(RvalOrder2, int), \"rval2\");\nstatic_assert(!__is_nothrow_constructible(RvalOrder2, int), \"rval2_nt\");\nstatic_assert(__is_nothrow_constructible(RvalOrder1, const int&), \"lval1_nt\");\nstruct MutCopyM { MutCopyM(MutCopyM&); };\nstruct MutCopyWrap { MutCopyM m; };\nstatic_assert(__is_constructible(MutCopyWrap, MutCopyWrap&), \"mut_copy_lval\");\nstatic_assert(!__is_constructible(MutCopyWrap, const MutCopyWrap&), \"mut_copy_const\");\nstatic_assert(!__is_constructible(MutCopyWrap, MutCopyWrap), \"mut_copy_rval\");\nstruct PrivSelfR6 { private: PrivSelfR6(); public: static_assert(!__is_constructible(PrivSelfR6), \"priv_self\"); };\nstruct ProtBaseR6 { protected: ProtBaseR6() noexcept = default; ProtBaseR6(const ProtBaseR6&) noexcept = default; };\nstruct PubDerR6 : ProtBaseR6 {};\nstatic_assert(!__is_constructible(ProtBaseR6), \"prot_top\");\nstatic_assert(__is_constructible(PubDerR6), \"prot_der\");\nstatic_assert(__is_nothrow_constructible(PubDerR6), \"prot_der_nt\");\nstatic_assert(__is_nothrow_constructible(PubDerR6, const PubDerR6&), \"prot_der_copy_nt\");\nint boom_r6();\nint f_def_r6(int = boom_r6()) noexcept;\nstruct DefArgDmiR6 { int x = f_def_r6(); };\nstatic_assert(__is_constructible(DefArgDmiR6), \"defarg_dmi\");\nstatic_assert(!__is_nothrow_constructible(DefArgDmiR6), \"defarg_dmi_nt\");\nstruct DefArgCtorR6 { DefArgCtorR6(int = boom_r6()) noexcept; };\nstatic_assert(__is_constructible(DefArgCtorR6), \"defarg_ctor\");\nstatic_assert(!__is_nothrow_constructible(DefArgCtorR6), \"defarg_ctor_nt\");\n"
+    let (rt_ir, rt_d) = lower_unit_for_test("r6_traits.cpp", r6_traits_src, cxx20, false)
+    assert !rt_d.has_errors() && len(rt_ir.lower_errors) == 0
 }
