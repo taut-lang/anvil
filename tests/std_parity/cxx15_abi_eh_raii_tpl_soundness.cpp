@@ -160,7 +160,7 @@ static int test_p110(int a, int b, int c) {
 #pragma clang diagnostic pop
 #endif
 
-// F6 / R2: C++11 raw string preserving backslash-newline verbatim + comment/string context + spliced prefix!
+// F6 / R2 / R4: C++11 raw string preserving backslash-newline verbatim + comment/string context + spliced prefix & physical __LINE__!
 static int test_f6_raw_str() {
     // R"( comment must not trigger raw-string mode!
     const char *q = "R\"(";
@@ -169,9 +169,15 @@ b)";
     const char *sp = R\
 "(x\
 y)";
+#line 100
+    const char *rs_ln = R\
+"(a
+b)"; int ln_after_raw = __LINE__;
     return (q[0] == 'R' && q[1] == '"' && q[2] == '(' && q[3] == 0
         && s[0] == 'a' && s[1] == '\\' && s[2] == '\n' && s[3] == 'b' && s[4] == 0
-        && sp[0] == 'x' && sp[1] == '\\' && sp[2] == '\n' && sp[3] == 'y' && sp[4] == 0) ? 1 : 0;
+        && sp[0] == 'x' && sp[1] == '\\' && sp[2] == '\n' && sp[3] == 'y' && sp[4] == 0
+        && rs_ln[0] == 'a' && rs_ln[1] == '\n' && rs_ln[2] == 'b' && rs_ln[3] == 0
+        && ln_after_raw == 102) ? 1 : 0;
 }
 
 // P2-05: legal C++ oversized bitfield
@@ -341,17 +347,117 @@ struct ThrowMoveElem {
 int ThrowMoveElem::live = 0;
 int ThrowMoveElem::copies_left = -1;
 
-// R2 Part 3 #4: Member-template names MUST NOT leak into unrelated relational expressions!
+// R4: Constructor type-trait soundness (default/converting/const-ref/rvalue-ref/trivial/nothrow)
+struct NoDefCtorR4 { NoDefCtorR4(int) {} };
+struct DefTrivR4 { int x; DefTrivR4() = default; };
+struct MoveOnlyR4 {
+    int v;
+    MoveOnlyR4() = default;
+    MoveOnlyR4(MoveOnlyR4&& o) noexcept : v(o.v) {}
+    MoveOnlyR4(const MoveOnlyR4&) = delete;
+};
+struct UserConvR4 { UserConvR4(int) {} };
+static_assert(!__is_constructible(NoDefCtorR4), "A(int) is not default constructible");
+static_assert(__is_trivially_constructible(DefTrivR4), "A()=default is trivially default constructible");
+static_assert(__is_constructible(MoveOnlyR4, MoveOnlyR4&&), "move constructible");
+static_assert(__is_nothrow_constructible(MoveOnlyR4, MoveOnlyR4&&), "nothrow move constructible");
+static_assert(!__is_constructible(MoveOnlyR4, const MoveOnlyR4&&), "const rvalue cannot bind T&&");
+static_assert(!__is_constructible(MoveOnlyR4, const MoveOnlyR4&), "deleted copy ctor");
+static_assert(__is_constructible(UserConvR4, int), "converting ctor constructible");
+static_assert(!__is_trivially_constructible(UserConvR4, int), "user converting ctor is non-trivial");
+
+// R4: Shadowed-local NRVO soundness (MUST NOT reuse outer slot for inner shadowed `x`!)
+struct ShadowNrvoR4 {
+    int v;
+    static int live;
+    ShadowNrvoR4(int x) : v(x) { ++live; }
+    ShadowNrvoR4(const ShadowNrvoR4& o) : v(o.v) { ++live; }
+    ~ShadowNrvoR4() { --live; }
+};
+int ShadowNrvoR4::live = 0;
+static ShadowNrvoR4 make_shadow_nrvo(bool b) {
+    ShadowNrvoR4 x(10);
+    if (b) {
+        ShadowNrvoR4 x(20);
+        return x;
+    }
+    return x;
+}
+
+// R4: Polymorphic derived-to-base by-value slicing MUST install Base vptr!
+struct PolySliceBase {
+    int v;
+    PolySliceBase(int x) : v(x) {}
+    virtual int value() { return v + 1; }
+};
+struct PolySliceDer : PolySliceBase {
+    PolySliceDer(int x) : PolySliceBase(x) {}
+    int value() override { return v + 100; }
+};
+static int consume_poly_base(PolySliceBase b) { return b.value(); }
+
+// R4: Implicit memberwise copy partial unwind on throwing array element!
+struct ThrowCopyElemR4 {
+    int id;
+    static int dtor_log;
+    static int fail_id;
+    ThrowCopyElemR4(int i = 0) : id(i) {}
+    ThrowCopyElemR4(const ThrowCopyElemR4& o) : id(o.id) {
+        if (id == fail_id) throw 55;
+    }
+    ~ThrowCopyElemR4() { dtor_log = dtor_log * 10 + id; }
+};
+int ThrowCopyElemR4::dtor_log = 0;
+int ThrowCopyElemR4::fail_id = -1;
+struct ThrowCopyWrapR4 { ThrowCopyElemR4 items[3]; };
+static ThrowCopyWrapR4 copy_wrap_r4(const ThrowCopyWrapR4& src) { return src; }
+
+// R4: Multidimensional brace-elided explicit member-array init + partial unwind!
+struct MdItemR4 {
+    int id;
+    static int dtor_log;
+    static int fail_val;
+    MdItemR4(int v = 9) : id(v) { if (v == fail_val) throw 88; }
+    ~MdItemR4() { dtor_log = dtor_log * 10 + id; }
+};
+int MdItemR4::dtor_log = 0;
+int MdItemR4::fail_val = -1;
+struct MdOwnerR4 {
+    MdItemR4 a[2][2];
+    MdOwnerR4() : a{1, 2, 3, 4} {}
+};
+
+// R2 & R4 Part 3: Scoped member templates, out-of-line member templates, instantiated nested `final` template,
+// and in-class non-type template value arg `Box<K<int>::value>`!
+template<int N> struct BoxValR4 { static constexpr int k = N; };
 struct HasMemTplR2 {
     template<typename T> static int mt_leak(int x) { return x + (int)sizeof(T); }
-    template<typename U> struct NestedTplR2 { U x; };
+    template<typename T> static int ool_fn(int x);
+    template<typename U> struct NestedTplR2 { static constexpr int value = (int)sizeof(U); U x; };
+    BoxValR4<NestedTplR2<int>::value> boxed;
+};
+template<typename T> int HasMemTplR2::ool_fn(int x) { return x + (int)sizeof(T); }
+template<class T>
+struct OuterFinalR4 {
+    template<class U>
+    struct Inner final {
+        T first;
+        U second;
+    };
 };
 #ifdef __clang__
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wparentheses"
 #endif
 static int test_r2_no_mem_tpl_leak(int mt_leak, int NestedTplR2, int c) {
-    return (mt_leak < NestedTplR2 > (c)) * 10 + HasMemTplR2::mt_leak<int>(3);
+    int ool_fn = mt_leak;
+    NestedTplR2++;
+    OuterFinalR4<int>::Inner<double> iv;
+    iv.first = 7;
+    iv.second = 2.5;
+    int ok_inst = (iv.first == 7 && iv.second == 2.5 && sizeof(iv) == 16) ? 1 : 0;
+    int ok_box = (BoxValR4<HasMemTplR2::NestedTplR2<int>::value>::k == 4) ? 1 : 0;
+    return (ool_fn < NestedTplR2 > (c)) * 10 + HasMemTplR2::mt_leak<int>(3) + ok_inst * 100 + ok_box * 1000;
 }
 #ifdef __clang__
 #pragma clang diagnostic pop
@@ -412,17 +518,73 @@ static int test_r2_cxx_all() {
         for (int i = 0; i < 8; ++i) sd.push_back(ThrowMoveElem(10 + i));
         ThrowMoveElem::copies_left = 2;
         int c = 0;
+        int pushed = 0;
         try {
-            for (int k = 0; k < 6; ++k) sd.push_front(ThrowMoveElem(90 + k));
+            for (int k = 0; k < 6; ++k) {
+                sd.push_front(ThrowMoveElem(90 + k));
+                ++pushed;
+            }
         } catch (int e) { c = e; }
         ThrowMoveElem::copies_left = -1;
-        strong_deq_ok = (c == 77 && sd.size() >= 8 && sd.back().val == 17 && sd[0].val != -999 && ThrowMoveElem::live == (int)sd.size()) ? 1 : 0;
+        int all_intact = (c == 77 && (int)sd.size() == 8 + pushed && ThrowMoveElem::live == (int)sd.size());
+        for (int k = 0; k < pushed && all_intact; ++k) {
+            if (sd[pushed - 1 - k].val != 90 + k) all_intact = 0;
+        }
+        for (int i = 0; i < 8 && all_intact; ++i) {
+            if (sd[pushed + i].val != 10 + i) all_intact = 0;
+        }
+        strong_deq_ok = all_intact;
     }
     int strong_clean = (ThrowMoveElem::live == 0) ? 1 : 0;
 
-    int leak_ok = (test_r2_no_mem_tpl_leak(1, 5, 0) == 17) ? 1 : 0;
-    return ctor_ok * 1000000 + slice_ok * 100000 + (nrvo_ok && arr_copy_ok && arr_live_ok ? 10000 : 0)
-        + expl_ok * 1000 + (strong_vec_ok && strong_deq_ok && strong_clean ? 100 : 0) + leak_ok;
+    // R4 checks: shadowed NRVO, polymorphic slice vptr, memberwise copy partial unwind, 2D brace-elided init!
+    ShadowNrvoR4::live = 0;
+    int shadow_ok = 0;
+    {
+        ShadowNrvoR4 r1 = make_shadow_nrvo(true);
+        ShadowNrvoR4 r2 = make_shadow_nrvo(false);
+        shadow_ok = (r1.v == 20 && r2.v == 10) ? 1 : 0;
+    }
+    if (ShadowNrvoR4::live != 0) shadow_ok = 0;
+
+    PolySliceDer pd(5);
+    int poly_slice_ok = (consume_poly_base(pd) == 6 && pd.value() == 105) ? 1 : 0;
+
+    ThrowCopyElemR4::fail_id = -1;
+    ThrowCopyElemR4::dtor_log = 0;
+    int copy_unwind_ok = 0;
+    {
+        ThrowCopyWrapR4 src = { { ThrowCopyElemR4(1), ThrowCopyElemR4(2), ThrowCopyElemR4(3) } };
+        ThrowCopyElemR4::dtor_log = 0;
+        ThrowCopyElemR4::fail_id = 2;
+        int cc = 0;
+        try {
+            ThrowCopyWrapR4 dst = copy_wrap_r4(src);
+            (void)dst;
+        } catch (int e) { cc = e; }
+        ThrowCopyElemR4::fail_id = -1;
+        copy_unwind_ok = (cc == 55 && ThrowCopyElemR4::dtor_log == 1) ? 1 : 0;
+    }
+
+    MdItemR4::fail_val = -1;
+    MdItemR4::dtor_log = 0;
+    int md_ok = 0;
+    {
+        MdOwnerR4 mo;
+        md_ok = (mo.a[0][0].id == 1 && mo.a[0][1].id == 2 && mo.a[1][0].id == 3 && mo.a[1][1].id == 4) ? 1 : 0;
+    }
+    MdItemR4::dtor_log = 0;
+    MdItemR4::fail_val = 3;
+    int md_caught = 0;
+    try { MdOwnerR4 mo2; (void)mo2; } catch (int e) { md_caught = e; }
+    MdItemR4::fail_val = -1;
+    int md_unwind_ok = (md_ok && md_caught == 88 && MdItemR4::dtor_log == 21) ? 1 : 0;
+
+    int leak_ok = (test_r2_no_mem_tpl_leak(1, 5, 0) == 1117) ? 1 : 0;
+    return ctor_ok * 10000000 + slice_ok * 1000000 + (nrvo_ok && arr_copy_ok && arr_live_ok ? 100000 : 0)
+        + expl_ok * 10000 + (strong_vec_ok && strong_deq_ok && strong_clean ? 1000 : 0)
+        + (shadow_ok && poly_slice_ok ? 100 : 0)
+        + (copy_unwind_ok && md_unwind_ok ? 10 : 0) + leak_ok;
 }
 
 int main() {

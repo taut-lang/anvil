@@ -1,0 +1,338 @@
+// tests/unit_verifier_checks.taut — Isolated Post-Lowering MIR Verifier & Soundness Unit Checks
+//
+// Each invariant is verified in its OWN isolated IrModule or translation unit so no test can
+// spuriously pass due to an unrelated violation bundled into the same module.
+
+import layout
+import options
+import preproc
+import front
+import sema
+import ir
+
+fn must_opts(argv0 Text, args List[Text]) options.LangOptions {
+    match options.parse_cli_args(argv0, args) {
+        Ok(o) => o
+        Err(_) => {
+            assert false
+            options.LangOptions.for_std(options.LangStd.C17, layout.TargetSpec.host())
+        }
+    }
+}
+
+fn make_test_ir_mod(name Text, target layout.TargetSpec) ir.IrModule {
+    ir.IrModule {
+        name,
+        target,
+        emit_data_reloc = false,
+        has_tls = false,
+        has_weak = false,
+        has_custom_section = false,
+        uses_cxx_eh = false,
+        uses_rtti_abi = false,
+        ext_data_syms = [],
+        lower_errors = [],
+        globals = [],
+        funcs = [],
+        externs = [],
+    }
+}
+
+fn lower_unit_for_test(name Text, src Text, opts options.LangOptions, reloc Bool) (ir.IrModule, options.DiagBag) {
+    let pp = preproc.preprocess_source(name, src, opts)
+    var d = pp.diags
+    let toks = front.lex_c_tokens(pp.output, name, opts, d)
+    let (ast, pd) = front.parse_translation_unit(name, toks, opts, d)
+    let cu = sema.check_unit(ast, opts, pd)
+    if cu.diags.has_errors() { return (make_test_ir_mod(name, opts.target), cu.diags) }
+    (ir.lower_unit(cu, reloc), cu.diags)
+}
+
+fn make_byval_check_module(target layout.TargetSpec, alloc_bytes Int, byval_bytes Int) ir.IrModule {
+    var m = make_test_ir_mod("bv_check.c", target)
+    var ext = ir.IrFunc.new_extern("take_bv", [ir.IrTy.Ptr], [], -1)
+    ext.param_byval = [byval_bytes]
+    m.externs.push(ext)
+    var f = ir.IrFunc.new_def("caller_bv", [], [])
+    var a0 = ir.make_ir_inst(0, ir.IrOp.Alloca, ir.IrTy.Ptr)
+    a0.int_val = alloc_bytes
+    a0.aux = 8
+    let p0 = f.emit_in(0, a0)
+    var c0 = ir.make_ir_inst(0, ir.IrOp.Call, ir.IrTy.Void)
+    c0.sym_name = "take_bv"
+    c0.args = [p0]
+    c0.arg_tys = [ir.IrTy.Ptr]
+    discard f.emit_in(0, c0)
+    discard f.emit_in(0, ir.make_ir_inst(0, ir.IrOp.Ret, ir.IrTy.Void))
+    m.funcs.push(f)
+    m
+}
+
+fn verify_err_contains(m ir.IrModule, needle Text) Bool {
+    match ir.verify_ir_module(m) {
+        Ok(_) => false
+        Err(errs) => {
+            var i = 0
+            while i < len(errs) {
+                if errs[i].contains(needle) { return true }
+                i += 1
+            }
+            false
+        }
+    }
+}
+
+fn count_dtor_calls_in_fn(m ir.IrModule, fn_substr Text, dtor_substr Text) Int {
+    var cnt = 0
+    var fi = 0
+    while fi < len(m.funcs) {
+        let f = m.funcs[fi]
+        if f.name.contains(fn_substr) {
+            var ii = 0
+            while ii < len(f.insts) {
+                let ins = f.insts[ii]
+                if (ins.op == ir.IrOp.Call || ins.op == ir.IrOp.Invoke) && ins.sym_name.contains(dtor_substr) {
+                    cnt += 1
+                }
+                ii += 1
+            }
+        }
+        fi += 1
+    }
+    cnt
+}
+
+fn count_normal_ret_dtors_in_fn(m ir.IrModule, fn_substr Text, dtor_substr Text) Int {
+    var cnt = 0
+    var fi = 0
+    while fi < len(m.funcs) {
+        let f = m.funcs[fi]
+        if f.name.contains(fn_substr) {
+            var bi = 0
+            while bi < len(f.blocks) {
+                let blk = f.blocks[bi]
+                var has_ret = false
+                var k = 0
+                while k < len(blk.insts) {
+                    if f.insts[blk.insts[k]].op == ir.IrOp.Ret { has_ret = true }
+                    k += 1
+                }
+                if has_ret {
+                    k = 0
+                    while k < len(blk.insts) {
+                        let ins = f.insts[blk.insts[k]]
+                        if (ins.op == ir.IrOp.Call || ins.op == ir.IrOp.Invoke)
+                            && ins.sym_name.contains(dtor_substr)
+                        {
+                            cnt += 1
+                        }
+                        k += 1
+                    }
+                }
+                bi += 1
+            }
+        }
+        fi += 1
+    }
+    cnt
+}
+
+fn run_isolated_verifier_and_soundness_checks() {
+    let c17 = must_opts("carve", ["-std=c17", "t.c"])
+    let cxx20 = must_opts("carve++", ["-std=c++20", "t.cpp"])
+    let x64_obj = must_opts("carve", ["-c", "-std=c17", "--target=x86_64-unknown-linux-gnu", "bv.c"])
+
+    // 1. Isolated padded `byval(N)` source-bounds verifier checks (17B, 19B, 25B unpadded FAIL; padded PASS!)
+    assert verify_err_contains(make_byval_check_module(x64_obj.target, 17, 17), "byval")
+    assert verify_err_contains(make_byval_check_module(x64_obj.target, 19, 19), "byval")
+    assert verify_err_contains(make_byval_check_module(x64_obj.target, 25, 25), "byval")
+    assert ir.verify_ir_module(make_byval_check_module(x64_obj.target, 24, 17)).is_ok()
+    assert ir.verify_ir_module(make_byval_check_module(x64_obj.target, 24, 19)).is_ok()
+    assert ir.verify_ir_module(make_byval_check_module(x64_obj.target, 32, 25)).is_ok()
+
+    // 2. Isolated `AtomicLoad` width-16 verifier check (NO unrelated violations bundled!)
+    var am = make_test_ir_mod("atom16_only.c", x64_obj.target)
+    var af = ir.IrFunc.new_def("bad_atom16", [], [])
+    var aa0 = ir.make_ir_inst(0, ir.IrOp.Alloca, ir.IrTy.Ptr)
+    aa0.int_val = 16
+    aa0.aux = 16
+    let ap0 = af.emit_in(0, aa0)
+    var al0 = ir.make_ir_inst(0, ir.IrOp.AtomicLoad, ir.IrTy.I64)
+    al0.a0 = ap0
+    al0.aux = 16
+    discard af.emit_in(0, al0)
+    discard af.emit_in(0, ir.make_ir_inst(0, ir.IrOp.Ret, ir.IrTy.Void))
+    am.funcs.push(af)
+    assert verify_err_contains(am, "Atomic width 16")
+
+    // 3. Isolated `INT64_MIN * 2` wrapping `PtrAdd` verifier checks (uses mul result directly as PtrAdd offset!)
+    var mm_ok = make_test_ir_mod("imin_mul_ok.c", layout.TargetSpec.host())
+    var mf_ok = ir.IrFunc.new_def("wrap_mul_zero", [], [ir.IrTy.I64])
+    var ma0 = ir.make_ir_inst(0, ir.IrOp.Alloca, ir.IrTy.Ptr)
+    ma0.int_val = 8
+    ma0.aux = 8
+    let mp0 = mf_ok.emit_in(0, ma0)
+    var mcmin = ir.make_ir_inst(0, ir.IrOp.ConstInt, ir.IrTy.I64)
+    mcmin.int_val = (-9223372036854775807) - 1
+    let cmin_v = mf_ok.emit_in(0, mcmin)
+    var mc2 = ir.make_ir_inst(0, ir.IrOp.ConstInt, ir.IrTy.I64)
+    mc2.int_val = 2
+    let c2_v = mf_ok.emit_in(0, mc2)
+    var mmul = ir.make_ir_inst(0, ir.IrOp.Mul, ir.IrTy.I64)
+    mmul.a0 = cmin_v
+    mmul.a1 = c2_v
+    let mul0 = mf_ok.emit_in(0, mmul)
+    var mpa = ir.make_ir_inst(0, ir.IrOp.PtrAdd, ir.IrTy.Ptr)
+    mpa.a0 = mp0
+    mpa.a1 = mul0
+    let mp1 = mf_ok.emit_in(0, mpa)
+    var mld = ir.make_ir_inst(0, ir.IrOp.Load, ir.IrTy.I64)
+    mld.a0 = mp1
+    mld.aux = 8
+    let mlv = mf_ok.emit_in(0, mld)
+    var mret = ir.make_ir_inst(0, ir.IrOp.Ret, ir.IrTy.Void)
+    mret.args = [mlv]
+    mret.arg_tys = [ir.IrTy.I64]
+    discard mf_ok.emit_in(0, mret)
+    mm_ok.funcs.push(mf_ok)
+    assert ir.verify_ir_module(mm_ok).is_ok()
+
+    // `INT64_MIN * 1 + (-1)` wraps to `INT64_MAX`, which MUST fail OOB when used in PtrAdd!
+    var mm_bad = make_test_ir_mod("imin_mul_oob.c", layout.TargetSpec.host())
+    var mf_bad = ir.IrFunc.new_def("wrap_mul_oob", [], [ir.IrTy.I64])
+    var ba0 = ir.make_ir_inst(0, ir.IrOp.Alloca, ir.IrTy.Ptr)
+    ba0.int_val = 8
+    ba0.aux = 8
+    let bp0 = mf_bad.emit_in(0, ba0)
+    var bcmin = ir.make_ir_inst(0, ir.IrOp.ConstInt, ir.IrTy.I64)
+    bcmin.int_val = (-9223372036854775807) - 1
+    let bcmin_v = mf_bad.emit_in(0, bcmin)
+    var bc1 = ir.make_ir_inst(0, ir.IrOp.ConstInt, ir.IrTy.I64)
+    bc1.int_val = 1
+    let bc1_v = mf_bad.emit_in(0, bc1)
+    var bmul = ir.make_ir_inst(0, ir.IrOp.Mul, ir.IrTy.I64)
+    bmul.a0 = bcmin_v
+    bmul.a1 = bc1_v
+    let bmul_v = mf_bad.emit_in(0, bmul)
+    var bcm1 = ir.make_ir_inst(0, ir.IrOp.ConstInt, ir.IrTy.I64)
+    bcm1.int_val = -1
+    let bcm1_v = mf_bad.emit_in(0, bcm1)
+    var badd = ir.make_ir_inst(0, ir.IrOp.Add, ir.IrTy.I64)
+    badd.a0 = bmul_v
+    badd.a1 = bcm1_v
+    let bmax_v = mf_bad.emit_in(0, badd)
+    var bpa = ir.make_ir_inst(0, ir.IrOp.PtrAdd, ir.IrTy.Ptr)
+    bpa.a0 = bp0
+    bpa.a1 = bmax_v
+    let bp1 = mf_bad.emit_in(0, bpa)
+    var bld = ir.make_ir_inst(0, ir.IrOp.Load, ir.IrTy.I64)
+    bld.a0 = bp1
+    bld.aux = 4
+    let blv = mf_bad.emit_in(0, bld)
+    var bret = ir.make_ir_inst(0, ir.IrOp.Ret, ir.IrTy.Void)
+    bret.args = [blv]
+    bret.arg_tys = [ir.IrTy.I64]
+    discard mf_bad.emit_in(0, bret)
+    mm_bad.funcs.push(mf_bad)
+    assert verify_err_contains(mm_bad, "OOB")
+
+    // 4. External native interop fail-closed: BOTH `extern B *open();` AND `extern "C" B *open();` rejected!
+    let arm_exe = must_opts("carve++", ["-std=c++20", "--target=aarch64-apple-darwin", "ext_open.cpp"])
+    let ext_cpp_open = "struct S24 { long long a, b, c; };\nstruct B { virtual S24 get() { return S24{1,2,3}; } };\nextern B *open();\nint main() { return (int)open()->get().a; }\n"
+    let (eopen1, _) = lower_unit_for_test("ext_open1.cpp", ext_cpp_open, arm_exe, false)
+    assert len(eopen1.lower_errors) > 0 && eopen1.lower_errors[0].contains("E_ABI_AAPCS64_SRET_VIRTUAL")
+
+    let ext_c_open = "struct S24 { long long a, b, c; };\nstruct B { virtual S24 get() { return S24{1,2,3}; } };\nextern \"C\" B *open();\nint main() { return (int)open()->get().a; }\n"
+    let (eopen2, _) = lower_unit_for_test("ext_open2.cpp", ext_c_open, arm_exe, false)
+    assert len(eopen2.lower_errors) > 0 && eopen2.lower_errors[0].contains("E_ABI_AAPCS64_SRET_VIRTUAL")
+
+    // Purely local virtual >16B SRet alongside ordinary `extern "C" int puts(const char*)` STILL passes!
+    let local_puts_src = "extern \"C\" int puts(const char*);\nstruct S24 { long long a, b, c; };\nstruct B { virtual S24 get() { return S24{1,2,3}; } };\nint main() { B b; puts(\"ok\"); B *p = &b; return (int)p->get().a; }\n"
+    let (lputs_ir, lputs_d) = lower_unit_for_test("local_puts.cpp", local_puts_src, arm_exe, false)
+    assert !lputs_d.has_errors() && len(lputs_ir.lower_errors) == 0
+
+    // 5. Win64 destruction ownership: 0 caller dtors AND EXACTLY 1 callee dtor for normal fn + ctor + C2 vbase ctor!
+    let win_cxx = must_opts("carve++", ["-std=c++20", "--target=x86_64-pc-windows-msvc", "win_own.cpp"])
+    let w_fn_src = "struct Nt { int v; Nt(int x):v(x){} ~Nt(){} };\nNt mk() { return Nt(1); }\nvoid sink(Nt x) {}\nvoid caller() { sink(mk()); }\n"
+    let (wfn_ir, wfn_d) = lower_unit_for_test("win_fn.cpp", w_fn_src, win_cxx, false)
+    assert !wfn_d.has_errors() && len(wfn_ir.lower_errors) == 0
+    assert count_dtor_calls_in_fn(wfn_ir, "caller", "NtD1") == 0
+    assert count_dtor_calls_in_fn(wfn_ir, "sink", "NtD1") == 1
+
+    let w_ctor_src = "struct Nt { int v; Nt(int x):v(x){} ~Nt(){} };\nstruct Mem { int m; Mem():m(1){} ~Mem(){} };\nNt mk() { return Nt(1); }\nstruct Holder { Mem m; Holder(Nt x) : m() {} };\nstruct Vb { int vb; Vb(int z=0):vb(z){} };\nstruct Mid : virtual Vb { Mem m; Mid(Nt x) : Vb(1), m() {} };\nstruct Leaf : Mid { Leaf() : Vb(2), Mid(mk()) {} };\nvoid run_h() { Holder h(mk()); Leaf l; }\n"
+    let (wct_ir, wct_d) = lower_unit_for_test("win_ctor.cpp", w_ctor_src, win_cxx, false)
+    assert !wct_d.has_errors() && len(wct_ir.lower_errors) == 0
+    assert count_dtor_calls_in_fn(wct_ir, "run_h", "NtD1") == 0
+    assert count_normal_ret_dtors_in_fn(wct_ir, "HolderC1", "NtD1") == 1
+    assert count_normal_ret_dtors_in_fn(wct_ir, "HolderC1", "MemD1") == 0
+    assert count_dtor_calls_in_fn(wct_ir, "LeafC1", "NtD1") == 0
+    assert count_normal_ret_dtors_in_fn(wct_ir, "__C2", "NtD1") == 1
+    assert count_normal_ret_dtors_in_fn(wct_ir, "__C2", "MemD1") == 0
+
+    // 6. Base subobject with virtual base + user copy ctor fails closed with E_ABI_CXX_VBASE_COPY_SUBOBJ!
+    let vb_copy_src = "struct V { int v; V(int x=0):v(x){} };\nstruct B : virtual V { B() = default; B(const B&) {} };\nstruct D : B {};\nD cp(const D& s) { return s; }\n"
+    let (vbc_ir, _) = lower_unit_for_test("vb_copy.cpp", vb_copy_src, cxx20, false)
+    assert len(vbc_ir.lower_errors) > 0 && vbc_ir.lower_errors[0].contains("E_ABI_CXX_VBASE_COPY_SUBOBJ")
+
+    // 7. `_Atomic __int128` index, pointer-offset, and FP-mixed operands ALL fail closed with E_ATOMIC_UNSUPPORTED_SIZE!
+    let (a128_idx, _) = lower_unit_for_test("a128_idx.c", "_Atomic __int128 gi;\nint f(int *p) { return p[gi]; }\n", c17, false)
+    assert len(a128_idx.lower_errors) > 0 && a128_idx.lower_errors[0].contains("E_ATOMIC_UNSUPPORTED_SIZE")
+    let (a128_ptr, _) = lower_unit_for_test("a128_ptr.c", "_Atomic __int128 gi;\nint *f(int *p) { return p + gi; }\n", c17, false)
+    assert len(a128_ptr.lower_errors) > 0 && a128_ptr.lower_errors[0].contains("E_ATOMIC_UNSUPPORTED_SIZE")
+    let (a128_sub, _) = lower_unit_for_test("a128_sub.c", "_Atomic __int128 gi;\nint *f(int *p) { return p - gi; }\n", c17, false)
+    assert len(a128_sub.lower_errors) > 0 && a128_sub.lower_errors[0].contains("E_ATOMIC_UNSUPPORTED_SIZE")
+    let (a128_fp, _) = lower_unit_for_test("a128_fp.c", "_Atomic __int128 gi;\ndouble f(void) { return gi * 0.5; }\n", c17, false)
+    assert len(a128_fp.lower_errors) > 0 && a128_fp.lower_errors[0].contains("E_ATOMIC_UNSUPPORTED_SIZE")
+
+    // 8. Malformed UCN & UTF character literals in `#if` MUST fail closed with E_PP_IF_EXPR!
+    assert preproc.preprocess_source(
+        "u1.c",
+        "#if u'\\u12' == 0x12\nint x;\n#endif\n",
+        c17
+    ).diags.has_code("E_PP_IF_EXPR")
+    assert preproc.preprocess_source(
+        "u2.c",
+        "#if U'\\U00110000' == 0x110000\nint x;\n#endif\n",
+        c17
+    ).diags.has_code("E_PP_IF_EXPR")
+    assert preproc.preprocess_source(
+        "u3.c",
+        "#if u'\\uD800' == 0xD800\nint x;\n#endif\n",
+        c17
+    ).diags.has_code("E_PP_IF_EXPR")
+    assert preproc.preprocess_source("u4.c", "#if u8'é' == 0xC3\nint x;\n#endif\n", c17).diags.has_code("E_PP_IF_EXPR")
+    assert preproc.preprocess_source(
+        "u5.c",
+        "#if u'\\U0001F600' == 0\nint x;\n#endif\n",
+        c17
+    ).diags.has_code("E_PP_IF_EXPR")
+    assert preproc.preprocess_source(
+        "u6.c",
+        "#if u8'\\u00E9' == 0\nint x;\n#endif\n",
+        c17
+    ).diags.has_code("E_PP_IF_EXPR")
+    assert preproc.preprocess_source("u7.c", "#if '' == 0\nint x;\n#endif\n", c17).diags.has_code("E_PP_IF_EXPR")
+    assert !preproc.preprocess_source(
+        "u8.c",
+        "#if U'\\x110000' == 0x110000 && u8'\\xFF' == 0xFF\nint x = 1;\n#endif\n",
+        c17
+    ).diags.has_errors()
+
+    // 9. Exact macro expansion step budget boundary: 262,144 steps + trailing `;` PASSES; 262,145 steps FAILS!
+    let exact_defs = "#define M0 1\n#define M1 M0 M0\n#define M2 M1 M1\n#define M3 M2 M2\n#define M4 M3 M3\n#define M5 M4 M4\n#define M6 M5 M5\n#define M7 M6 M6\n#define M8 M7 M7\n#define M9 M8 M8\n#define M10 M9 M9\n#define M11 M10 M10\n#define M12 M11 M11\n#define M13 M12 M12\n#define M14 M13 M13\n#define M15 M14 M14\n#define M16 M15 M15\n#define M17 M16 M16\n"
+    let exact_ok_src = f"{exact_defs}#define DROP(x) 0\nint ok = M17 M0; int tail = 1;\n"
+    assert !preproc.preprocess_source("budget_ok.c", exact_ok_src, c17).diags.has_errors()
+    let exact_over_src = f"{exact_defs}int over = M17 M0 M0;\n"
+    assert preproc.preprocess_source("budget_over.c", exact_over_src, c17).diags.has_code("E_PP_MACRO_LIMIT")
+
+    // 10. Out-of-line member templates & nested class templates MUST NOT leak into global scope!
+    let ool_src = "struct A { template<class T> static int f(int); };\ntemplate<class T> int A::f(int x) { return x; }\nint compare(int f, int b, int c) { return f < b > (c); }\n"
+    let (_, ool_d) = lower_unit_for_test("ool_noleak.cpp", ool_src, cxx20, false)
+    assert !ool_d.has_errors()
+    let nest_src = "struct A { template<class T> struct N {}; };\nint increment(int N) { N++; return N; }\n"
+    let (_, nest_d) = lower_unit_for_test("nest_noleak.cpp", nest_src, cxx20, false)
+    assert !nest_d.has_errors()
+    let ns_iso_src = "namespace a { struct Owner { template<class T> struct K { static constexpr int v = 1; }; }; }\nnamespace b { struct Owner { static int K; }; }\nint b::Owner::K = 1;\nint cmp_b(int y, int z) { return b::Owner::K < y > (z); }\n"
+    let (_, ns_iso_d) = lower_unit_for_test("ns_iso.cpp", ns_iso_src, cxx20, false)
+    assert !ns_iso_d.has_errors()
+}

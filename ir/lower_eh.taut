@@ -11,12 +11,13 @@ import front
 import sema
 
 record RaiiEntry {
-    addr_val      IrInstId
-    rec_id        Int
-    dtor_fid      Int
-    is_virtual    Bool
-    coro_flag_off CoroFrameOff
-    guard_slot    Int // >= 0: conditional 1B stack flag (0=unconstructed, 1=live) for `&&`/`||`/`?:` temps!
+    addr_val       IrInstId
+    rec_id         Int
+    dtor_fid       Int
+    is_virtual     Bool
+    coro_flag_off  CoroFrameOff
+    guard_slot     Int  // >= 0: conditional 1B stack flag (0=unconstructed, 1=live) for `&&`/`||`/`?:` temps!
+    is_ctor_subobj Bool // true ONLY for ctor base/member subobjects (unwound on throw, preserved on normal ctor return!)
 }
 
 record RaiiArrayMeta {
@@ -401,6 +402,36 @@ pub pure fn emit_raii_dtors_down_to_except(inout lc LowerCtx, target_depth Int, 
         while ei >= 0 {
             let ent = entries[ei]
             if skip_addr >= 0 && ent.addr_val.raw() == skip_addr {
+                ei -= 1
+                continue
+            }
+            if ent.coro_flag_off.raw() >= 0 && lc.coro.active {
+                var clr = make_ir_inst(0, IrOp.Store, IrTy.Void)
+                clr.a0 = lc_ptr_add_imm(lc, lc.coro.frame_ptr, ent.coro_flag_off.raw())
+                clr.a1 = lc_const_i64(lc, 0)
+                clr.aux = 1
+                discard lc_emit(lc, clr)
+            }
+            emit_single_raii_entry_dtor(lc, ent)
+            ei -= 1
+        }
+        si -= 1
+    }
+}
+
+/// Emits LIFO RAII destructors for a normal function/constructor return across ALL scopes (`top .. 0`),
+/// preserving construction-only subobject entries (`is_ctor_subobj == true`) when `skip_ctor_subobjs`
+/// is true while still destroying callee-owned Win64 by-value parameters!
+pub pure fn emit_raii_dtors_for_normal_return(inout lc LowerCtx, skip_ctor_subobjs Bool, skip_addr Int) {
+    var si = len(lc.raii_scopes) - 1
+    while si >= 0 {
+        let entries = lc.raii_scopes[si]
+        var ei = len(entries) - 1
+        while ei >= 0 {
+            let ent = entries[ei]
+            if (skip_ctor_subobjs && ent.is_ctor_subobj)
+                || (skip_addr >= 0 && ent.addr_val.raw() == skip_addr)
+            {
                 ei -= 1
                 continue
             }
@@ -842,6 +873,82 @@ pure fn construct_one_cxx_array_elem(
 }
 
 /// Dimension-preserving recursive initializer for C++ object arrays (`X a[2][2] = {{1}, {2}}` & brace elision!).
+/// Dimension-aware recursive C++ object-array initializer consuming from a flat expression list with
+/// shared `cursor`, supporting arbitrary N-D brace elision (`a{1, 2, 3, 4}`) AND nested braces (`a{{1}, 2}`).
+pure fn lower_cxx_array_init_from_list(
+    inout lc LowerCtx,
+    base_addr Int,
+    cur_ty Int,
+    elem_ty Int,
+    elem_sz Int,
+    def_ctor Int,
+    args List[Int],
+    inout cursor Int,
+    count_slot Int,
+    inout constructed Int,
+    depth Int
+) {
+    let t = lc.cu.type_of(cur_ty)
+    if t.kind != sema.SemaTypeKind.Array || depth > 16 {
+        let ev = if cursor < len(args) { args[cursor] } else { -1 }
+        if cursor < len(args) { cursor += 1 }
+        construct_one_cxx_array_elem(lc, base_addr, elem_ty, def_ctor, ev, count_slot, constructed)
+        return
+    }
+    let n = t.array_len
+    let inner_ty = t.inner
+    let inner_is_arr = lc.cu.type_of(inner_ty).kind == sema.SemaTypeKind.Array
+    let inner_leaves = count_array_leaf_elems(lc.cu, inner_ty)
+    let inner_bytes = inner_leaves * elem_sz
+
+    var row = 0
+    while row < n && cursor < len(args) {
+        let row_addr = lc_ptr_add_imm(lc, base_addr, row * inner_bytes)
+        let v = args[cursor]
+        if inner_is_arr && v >= 0 && v < len(lc.cu.unit.exprs)
+            && lc.cu.unit.exprs[v].kind == front.ExprKind.InitList
+        {
+            cursor += 1
+            lower_cxx_array_init_rec(
+                lc,
+                row_addr,
+                inner_ty,
+                elem_ty,
+                elem_sz,
+                def_ctor,
+                v,
+                count_slot,
+                constructed,
+                depth + 1
+            )
+        } else if inner_is_arr {
+            lower_cxx_array_init_from_list(
+                lc,
+                row_addr,
+                inner_ty,
+                elem_ty,
+                elem_sz,
+                def_ctor,
+                args,
+                cursor,
+                count_slot,
+                constructed,
+                depth + 1
+            )
+        } else {
+            cursor += 1
+            construct_one_cxx_array_elem(lc, row_addr, elem_ty, def_ctor, v, count_slot, constructed)
+        }
+        row += 1
+    }
+    if row < n {
+        let rem_addr = lc_ptr_add_imm(lc, base_addr, row * inner_bytes)
+        let rem_leaves = (n - row) * inner_leaves
+        emit_cxx_array_default_run(lc, rem_addr, elem_sz, def_ctor, rem_leaves, count_slot, constructed)
+        constructed += rem_leaves
+    }
+}
+
 pure fn lower_cxx_array_init_rec(
     inout lc LowerCtx,
     base_addr Int,
@@ -860,11 +967,7 @@ pure fn lower_cxx_array_init_rec(
         return
     }
     let n = t.array_len
-    let inner_ty = t.inner
-    let inner_is_arr = lc.cu.type_of(inner_ty).kind == sema.SemaTypeKind.Array
-    let inner_leaves = count_array_leaf_elems(lc.cu, inner_ty)
-    let inner_bytes = inner_leaves * elem_sz
-
+    let inner_leaves = count_array_leaf_elems(lc.cu, t.inner)
     if init_expr < 0 || init_expr >= len(lc.cu.unit.exprs)
         || lc.cu.unit.exprs[init_expr].kind != front.ExprKind.InitList
     {
@@ -872,51 +975,27 @@ pure fn lower_cxx_array_init_rec(
         constructed += n * inner_leaves
         return
     }
-
     let elems = lc.cu.unit.exprs[init_expr].init_elems
-    var row = 0
-    var ii = 0
-    while row < n && ii < len(elems) {
-        let row_addr = lc_ptr_add_imm(lc, base_addr, row * inner_bytes)
-        let v = elems[ii].value
-        if inner_is_arr && v >= 0 && v < len(lc.cu.unit.exprs)
-            && lc.cu.unit.exprs[v].kind == front.ExprKind.InitList
-        {
-            lower_cxx_array_init_rec(
-                lc,
-                row_addr,
-                inner_ty,
-                elem_ty,
-                elem_sz,
-                def_ctor,
-                v,
-                count_slot,
-                constructed,
-                depth + 1
-            )
-            ii += 1
-        } else if inner_is_arr {
-            // Brace elision `{1, 2, 3}`: consume up to `inner_leaves` scalar/object elements for this row!
-            var k = 0
-            while k < inner_leaves {
-                let eaddr = lc_ptr_add_imm(lc, row_addr, k * elem_sz)
-                let ev = if ii < len(elems) { elems[ii].value } else { -1 }
-                if ii < len(elems) { ii += 1 }
-                construct_one_cxx_array_elem(lc, eaddr, elem_ty, def_ctor, ev, count_slot, constructed)
-                k += 1
-            }
-        } else {
-            construct_one_cxx_array_elem(lc, row_addr, elem_ty, def_ctor, v, count_slot, constructed)
-            ii += 1
-        }
-        row += 1
+    var flat List[Int] = []
+    var i = 0
+    while i < len(elems) {
+        flat.push(elems[i].value)
+        i += 1
     }
-    if row < n {
-        let rem_addr = lc_ptr_add_imm(lc, base_addr, row * inner_bytes)
-        let rem_leaves = (n - row) * inner_leaves
-        emit_cxx_array_default_run(lc, rem_addr, elem_sz, def_ctor, rem_leaves, count_slot, constructed)
-        constructed += rem_leaves
-    }
+    var cursor = 0
+    lower_cxx_array_init_from_list(
+        lc,
+        base_addr,
+        cur_ty,
+        elem_ty,
+        elem_sz,
+        def_ctor,
+        flat,
+        cursor,
+        count_slot,
+        constructed,
+        depth
+    )
 }
 
 /// Constructs an automatic or class-member C++ object array (`X a[2];`, `X m[2][2] = {{1}, {2}};`)
@@ -959,7 +1038,8 @@ pub pure fn lower_cxx_array_construct_in_mode(
 }
 
 /// Constructs a C++ object array from explicit constructor member-initializer arguments
-/// (`Owner() : a{} {}` or `Owner() : a{1, 2} {}`) with full partial-unwind tracking (`raii_mode = 2`).
+/// (`Owner() : a{} {}`, `Owner() : a{1, 2, 3, 4} {}`, `Owner() : a{{1}, {2}} {}`) with full
+/// multidimensional brace elision and partial-unwind tracking (`raii_mode = 2`).
 pub pure fn lower_cxx_array_construct_from_args(
     inout lc LowerCtx,
     base_addr Int,
@@ -999,27 +1079,21 @@ pub pure fn lower_cxx_array_construct_from_args(
         }
     }
 
-    let at = lc.cu.type_of(arr_ty)
-    let inner_sz = lc.cu.type_of(at.inner).size
     var constructed = 0
-    var ai = 0
-    while ai < at.array_len {
-        let sub_addr = lc_ptr_add_imm(lc, base_addr, ai * inner_sz)
-        let sub_init = if ai < len(arg_exprs) { arg_exprs[ai] } else { -1 }
-        lower_cxx_array_init_rec(
-            lc,
-            sub_addr,
-            at.inner,
-            elem_ty,
-            elem_sz,
-            def_ctor,
-            sub_init,
-            count_slot,
-            constructed,
-            1
-        )
-        ai += 1
-    }
+    var cursor = 0
+    lower_cxx_array_init_from_list(
+        lc,
+        base_addr,
+        arr_ty,
+        elem_ty,
+        elem_sz,
+        def_ctor,
+        arg_exprs,
+        cursor,
+        count_slot,
+        constructed,
+        0
+    )
     true
 }
 

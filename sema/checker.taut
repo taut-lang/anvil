@@ -181,6 +181,22 @@ pure fn ctx_local_consts(ctx CheckCtx) collections.Map[Text, Int] {
     ctx.const_vals
 }
 
+/// Resolves a possibly-nested class/alias template name against explicit scopes or enclosing record.
+pure fn resolve_nested_tpl_name(cu CheckedUnit, scopes List[Text], name Text) Text {
+    if len(scopes) > 0 {
+        let cand = f"{scopes[len(scopes) - 1]}__{name}"
+        if cu.template_records.contains_key(cand) || cu.template_aliases.contains_key(cand) {
+            return cand
+        }
+    } else if cu.cur_owner_rec_id.raw() >= 0 && cu.cur_owner_rec_id.raw() < len(cu.records) {
+        let cand = f"{cu.records[cu.cur_owner_rec_id.raw()].name}__{name}"
+        if cu.template_records.contains_key(cand) || cu.template_aliases.contains_key(cand) {
+            return cand
+        }
+    }
+    name
+}
+
 /// Resolves an `AstType` ID into a canonical `SemaType` ID in `CheckedUnit`.
 pub pure fn resolve_ast_type(inout cu CheckedUnit, ast_ty_id Int) Int {
     if ast_ty_id < 0 || ast_ty_id >= len(cu.unit.types) {
@@ -237,7 +253,8 @@ pub pure fn resolve_ast_type(inout cu CheckedUnit, ast_ty_id Int) Int {
         }
         front.AstTypeKind.TemplateSpec => {
             let fname = cu.unit.filename
-            instantiate_template_spec_type(cu, at.tag_name, at.template_args, fname, 1, 1)
+            let tname = resolve_nested_tpl_name(cu, at.scopes, at.tag_name)
+            instantiate_template_spec_type(cu, tname, at.template_args, fname, 1, 1)
         }
         front.AstTypeKind.DecltypeExpr => {
             infer_expr_type_quick(cu, at.expr_id)
@@ -252,6 +269,27 @@ pub pure fn resolve_ast_type(inout cu CheckedUnit, ast_ty_id Int) Int {
             cu.make_member_ptr(rid, inner)
         }
         front.AstTypeKind.DependentMemberType => {
+            if at.inner >= 0 && at.inner < len(cu.unit.types) {
+                let inner_ast = cu.unit.types[at.inner]
+                if inner_ast.kind == front.AstTypeKind.TemplateSpec {
+                    let nested_rec = f"{inner_ast.tag_name}__{at.tag_name}"
+                    if cu.template_records.contains_key(nested_rec) {
+                        var combined List[front.TemplateArg] = []
+                        var ai = 0
+                        while ai < len(inner_ast.template_args) {
+                            combined.push(inner_ast.template_args[ai])
+                            ai += 1
+                        }
+                        ai = 0
+                        while ai < len(at.template_args) {
+                            combined.push(at.template_args[ai])
+                            ai += 1
+                        }
+                        let fname = cu.unit.filename
+                        return instantiate_template_spec_type(cu, nested_rec, combined, fname, 1, 1)
+                    }
+                }
+            }
             let base_ty = resolve_ast_type(cu, at.inner)
             let bt = cu.type_of(cu.strip_ref(base_ty))
             if bt.rec_id >= 0 {
@@ -353,8 +391,25 @@ pub pure fn resolve_ast_type(inout cu CheckedUnit, ast_ty_id Int) Int {
         }
         front.AstTypeKind.TypedefRef => {
             var resolved_td = -1
+            if len(at.scopes) > 0 {
+                let last_sc = at.scopes[len(at.scopes) - 1]
+                match cu.rec_by_name.get(f"{last_sc}__{at.tag_name}") {
+                    Some(nrid) => { resolved_td = make_record_sema_type(cu, nrid) }
+                    None => {
+                        match cu.rec_by_name.get(last_sc) {
+                            Some(orid) => {
+                                match cu.member_typedefs.get(f"{orid}:{at.tag_name}") {
+                                    Some(mtid) => { resolved_td = mtid }
+                                    None => {}
+                                }
+                            }
+                            None => {}
+                        }
+                    }
+                }
+            }
             let owner_rid = cu.cur_owner_rec_id.raw()
-            if owner_rid >= 0 {
+            if resolved_td < 0 && owner_rid >= 0 {
                 match cu.member_typedefs.get(f"{owner_rid}:{at.tag_name}") {
                     Some(mtid) => { resolved_td = mtid }
                     None => {

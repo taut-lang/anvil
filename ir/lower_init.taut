@@ -29,6 +29,43 @@ pure fn is_str_for_char_array(cu sema.CheckedUnit, expr_id Int, ty_id Int) Bool 
         || et.kind == sema.SemaTypeKind.UShort
 }
 
+/// Packs a single constant static bitfield initializer (with `_Bool` normalization) into `buf`.
+pure fn serialize_static_bitfield(
+    inout lc LowerCtx,
+    f sema.SemaField,
+    base_off Int,
+    val_expr Int,
+    inout buf Bytes
+) {
+    match sema.eval_const_int(lc.cu, val_expr, collections.Map[Text, Int].new()) {
+        Some(cv) => {
+            let mask = if f.bit_width >= 64 { -1 } else { (1 << f.bit_width) - 1 }
+            var cur_u = 0
+            var bk = 0
+            while bk < f.storage_size && base_off + f.byte_offset + bk < buf.len() {
+                cur_u = cur_u | ((buf[base_off + f.byte_offset + bk] as Int) << (bk * 8))
+                bk += 1
+            }
+            let eff_cv = if lc.cu.type_of(f.type_id).kind == sema.SemaTypeKind.Bool {
+                if cv != 0 { 1 } else { 0 }
+            } else {
+                cv
+            }
+            let cleared = cur_u & ((mask << f.bit_offset) ^ -1)
+            let upd = cleared | ((eff_cv & mask) << f.bit_offset)
+            write_le_bytes(buf, base_off + f.byte_offset, upd, f.storage_size)
+        }
+        None => {
+            if !lc.cu.opts.is_cxx && val_expr >= 0 && val_expr < len(lc.cu.unit.exprs) {
+                let ve = lc.cu.unit.exprs[val_expr]
+                lc.mod.lower_errors.push(
+                    f"{ve.file}:{ve.line}:{ve.col}: error[E_STATIC_INIT_NOT_CONST]: bitfield initializer element is not a compile-time constant"
+                )
+            }
+        }
+    }
+}
+
 /// Recursive ISO C 6.7.9 brace-elision cursor serializer for flat aggregate initializers
 /// (e.g. `PT cases[] = { c0, c1, c2, c3, b, e, k, ... }`).
 pure fn serialize_init_cursor(
@@ -76,29 +113,7 @@ pure fn serialize_init_cursor(
                 continue
             }
             if f.is_bitfield && f.bit_width > 0 {
-                match sema.eval_const_int(lc.cu, elems[idx].value, collections.Map[Text, Int].new()) {
-                    Some(cv) => {
-                        let mask = if f.bit_width >= 64 { -1 } else { (1 << f.bit_width) - 1 }
-                        var cur_u = 0
-                        var bk = 0
-                        while bk < f.storage_size && base_off + f.byte_offset + bk < buf.len() {
-                            cur_u = cur_u | ((buf[base_off + f.byte_offset + bk] as Int) << (bk * 8))
-                            bk += 1
-                        }
-                        let eff_cv = if lc.cu.type_of(f.type_id).kind == sema.SemaTypeKind.Bool { if cv != 0 { 1 } else { 0 } } else { cv }
-                        let cleared = cur_u & ((mask << f.bit_offset) ^ -1)
-                        let upd = cleared | ((eff_cv & mask) << f.bit_offset)
-                        write_le_bytes(buf, base_off + f.byte_offset, upd, f.storage_size)
-                    }
-                    None => {
-                        if !lc.cu.opts.is_cxx && elems[idx].value >= 0 && elems[idx].value < len(lc.cu.unit.exprs) {
-                            let ve = lc.cu.unit.exprs[elems[idx].value]
-                            lc.mod.lower_errors.push(
-                                f"{ve.file}:{ve.line}:{ve.col}: error[E_STATIC_INIT_NOT_CONST]: bitfield initializer element is not a compile-time constant"
-                            )
-                        }
-                    }
-                }
+                serialize_static_bitfield(lc, f, base_off, elems[idx].value, buf)
                 idx += 1
             } else {
                 serialize_init_cursor(lc, elems, idx, f.type_id, base_off + f.byte_offset, buf, relocs, depth + 1)
@@ -337,29 +352,7 @@ pure fn serialize_init_into(
                         )
                         i += 1
                     } else if f.is_bitfield && f.bit_width > 0 {
-                        match sema.eval_const_int(lc.cu, ie.value, collections.Map[Text, Int].new()) {
-                            Some(cv) => {
-                                let mask = if f.bit_width >= 64 { -1 } else { (1 << f.bit_width) - 1 }
-                                var cur_u = 0
-                                var bk = 0
-                                while bk < f.storage_size && base_off + f.byte_offset + bk < buf.len() {
-                                    cur_u = cur_u | ((buf[base_off + f.byte_offset + bk] as Int) << (bk * 8))
-                                    bk += 1
-                                }
-                                let eff_cv = if lc.cu.type_of(f.type_id).kind == sema.SemaTypeKind.Bool { if cv != 0 { 1 } else { 0 } } else { cv }
-                                let cleared = cur_u & ((mask << f.bit_offset) ^ -1)
-                                let upd = cleared | ((eff_cv & mask) << f.bit_offset)
-                                write_le_bytes(buf, base_off + f.byte_offset, upd, f.storage_size)
-                            }
-                            None => {
-                                if !lc.cu.opts.is_cxx && ie.value >= 0 && ie.value < len(lc.cu.unit.exprs) {
-                                    let ve = lc.cu.unit.exprs[ie.value]
-                                    lc.mod.lower_errors.push(
-                                        f"{ve.file}:{ve.line}:{ve.col}: error[E_STATIC_INIT_NOT_CONST]: bitfield initializer element is not a compile-time constant"
-                                    )
-                                }
-                            }
-                        }
+                        serialize_static_bitfield(lc, f, base_off, ie.value, buf)
                         i += 1
                     } else if !lc.cu.is_aggregate(f.type_id)
                         && lc.cu.type_of(f.type_id).kind != sema.SemaTypeKind.Array
@@ -721,7 +714,22 @@ pure fn serialize_desig_tail_into(
     let t = lc.cu.type_of(ty_id)
     if dg.is_field && (t.kind == sema.SemaTypeKind.Struct || t.kind == sema.SemaTypeKind.Union) && t.rec_id >= 0 {
         match lc.cu.find_field(t.rec_id, dg.field) {
-            Some(f) => serialize_desig_tail_into(lc, f.type_id, base_off + f.byte_offset, desigs, d_idx + 1, val_expr, buf, relocs)
+            Some(f) => {
+                if d_idx + 1 >= len(desigs) && f.is_bitfield && f.bit_width > 0 {
+                    serialize_static_bitfield(lc, f, base_off, val_expr, buf)
+                } else {
+                    serialize_desig_tail_into(
+                        lc,
+                        f.type_id,
+                        base_off + f.byte_offset,
+                        desigs,
+                        d_idx + 1,
+                        val_expr,
+                        buf,
+                        relocs
+                    )
+                }
+            }
             None => {}
         }
         return
@@ -1003,7 +1011,7 @@ pure fn lower_local_init(inout lc LowerCtx, slot Int, ty_id Int, init_expr Int) 
             var ci = 0
             while ci < len(cps) && u * 2 < t.size {
                 let cp = cps[ci]
-                if cp >= 65536 {
+                if cp >= 65536 && cp <= 1114111 {
                     let v = cp - 65536
                     var st1 = make_ir_inst(0, IrOp.Store, IrTy.Void)
                     st1.a0 = lc_ptr_add_imm(lc, slot, u * 2)

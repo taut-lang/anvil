@@ -306,14 +306,24 @@ pure fn lower_lval_addr(inout lc LowerCtx, expr_id Int) Int {
             let bt_id = lc.cu.strip_ref(lc.cu.expr_types[e.a])
             let it_id = lc.cu.strip_ref(lc.cu.expr_types[e.b])
             let a_is_ptr = lc.cu.is_pointer_like(bt_id)
-            let (base_v, idx_v, ptr_ty) = if a_is_ptr {
+            let (base_v, idx_raw, ptr_ty, idx_ty) = if a_is_ptr {
                 let (bv, _) = lower_expr(lc, e.a)
                 let (iv, _) = lower_expr(lc, e.b)
-                (bv, iv, bt_id)
+                (bv, iv, bt_id, it_id)
             } else {
                 let (iv, _) = lower_expr(lc, e.a)
                 let (bv, _) = lower_expr(lc, e.b)
-                (bv, iv, it_id)
+                (bv, iv, it_id, bt_id)
+            }
+            let idx_v = if lc.cu.is_int128(idx_ty) {
+                if lc.cu.type_of(idx_ty).is_atomic {
+                    lc.mod.lower_errors.push(
+                        "error[E_ATOMIC_UNSUPPORTED_SIZE]: _Atomic 128-bit index operand is unsupported"
+                    )
+                }
+                lc_load128(lc, idx_raw).0
+            } else {
+                idx_raw
             }
             let elem_ty = lc.cu.type_of(ptr_ty).inner
             let stride = lower_runtime_type_size(lc, elem_ty)
@@ -1053,16 +1063,13 @@ pure fn lower_binary_expr(inout lc LowerCtx, e front.ExprNode, ty_id Int) (Int, 
     let (rv_raw, rt_raw) = lower_expr(lc, e.b)
     let lt = lc.cu.decay_type(lt_raw)
     let rt = lc.cu.decay_type(rt_raw)
-    if lc.cu.is_int128(lt) || lc.cu.is_int128(rt) || lc.cu.is_int128(ty_id) {
-        return lower_binary_int128(lc, e.op, lv_raw, lt, rv_raw, rt, ty_id)
-    }
     let l_is_ptr = lc.cu.type_of(lt).kind == sema.SemaTypeKind.Ptr
     let r_is_ptr = lc.cu.type_of(rt).kind == sema.SemaTypeKind.Ptr
     if lc.cu.is_complex(lt) || lc.cu.is_complex(rt) || lc.cu.is_complex(ty_id) {
         return lower_binary_complex(lc, e.op, lv_raw, lt, rv_raw, rt, ty_id)
     }
 
-    // Pointer arithmetic (`ptr + int`, `int + ptr`, `ptr - int`, `ptr - ptr`)
+    // Pointer arithmetic (`ptr + int`, `int + ptr`, `ptr - int`, `ptr - ptr`) — handles `__int128` offsets & rejects `_Atomic __int128`!
     if (e.op == "+" || e.op == "-") && (l_is_ptr || r_is_ptr) {
         if e.op == "-" && l_is_ptr && r_is_ptr {
             var sub = make_ir_inst(0, IrOp.Sub, IrTy.I64)
@@ -1077,7 +1084,17 @@ pure fn lower_binary_expr(inout lc LowerCtx, e front.ExprNode, ty_id Int) (Int, 
             }
             return (diff, ty_id)
         }
-        let (pv, iv, pty) = if l_is_ptr { (lv_raw, rv_raw, lt) } else { (rv_raw, lv_raw, rt) }
+        let (pv, iv_raw, pty, ity) = if l_is_ptr { (lv_raw, rv_raw, lt, rt) } else { (rv_raw, lv_raw, rt, lt) }
+        let iv = if lc.cu.is_int128(ity) {
+            if lc.cu.type_of(ity).is_atomic {
+                lc.mod.lower_errors.push(
+                    "error[E_ATOMIC_UNSUPPORTED_SIZE]: _Atomic 128-bit pointer-offset operand is unsupported"
+                )
+            }
+            lc_load128(lc, iv_raw).0
+        } else {
+            iv_raw
+        }
         let esz = lc.cu.type_of(lc.cu.type_of(pty).inner).size
         let scaled = if esz > 1 {
             let sv = lc_const_i64(lc, esz)
@@ -1097,6 +1114,13 @@ pure fn lower_binary_expr(inout lc LowerCtx, e front.ExprNode, ty_id Int) (Int, 
         var pa = make_ir_inst(0, IrOp.PtrAdd, IrTy.I64)
         pa.a0 = pv; pa.a1 = off
         return (lc_emit(lc, pa), ty_id)
+    }
+
+    // Dispatch pure 128-bit integer ops to `lower_binary_int128`; mixed `__int128` x floating-point
+    // arithmetic and comparisons fall through to IEEE-754 floating-point lowering below!
+    let any_fp = lc.cu.is_float(lt) || lc.cu.is_float(rt) || lc.cu.is_float(ty_id)
+    if !any_fp && (lc.cu.is_int128(lt) || lc.cu.is_int128(rt) || lc.cu.is_int128(ty_id)) {
+        return lower_binary_int128(lc, e.op, lv_raw, lt, rv_raw, rt, ty_id)
     }
 
     // Comparison operators (with narrow bitfield integer promotion `P1-03`!)

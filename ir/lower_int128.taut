@@ -608,6 +608,163 @@ pure fn mask_bitint128(inout lc LowerCtx, lo Int, hi Int, ty_id Int) (Int, Int) 
     (lo, lc_emit(lc, s2))
 }
 
+/// Converts an unsigned 128-bit magnitude `(ahi, alo)` to IEEE-754 `double` (or `float` when `is_f32`)
+/// with EXACT single round-to-nearest-even (zero double rounding across all 2^128 values!).
+pure fn emit_u128_mag_to_fp(inout lc LowerCtx, alo Int, ahi Int, is_f32 Bool) Int {
+    let res_slot = lc_alloca(lc, 8, 8)
+    let z = lc_const_i64(lc, 0)
+    var hi_eq0 = make_ir_inst(0, IrOp.CmpEq, IrTy.I64)
+    hi_eq0.a0 = ahi; hi_eq0.a1 = z
+    let bb_lo = lc.cur_f.add_block()
+    let bb_hi = lc.cur_f.add_block()
+    let bb_hi_sh64 = lc.cur_f.add_block()
+    let bb_hi_sh = lc.cur_f.add_block()
+    let bb_done = lc.cur_f.add_block()
+    lc_br(lc, lc_emit(lc, hi_eq0), bb_lo, bb_hi)
+
+    // ahi == 0: exact single-rounded Uitofp(alo) (or sticky-collapsed for F32 to avoid double rounding!)
+    lc.cur_bb = bb_lo
+    let f_lo_v = if is_f32 {
+        let lo_mask = lc_const_i64(lc, 134217727) // (1 << 27) - 1
+        let hi_mask = lc_const_i64(lc, -134217728)
+        var lo_drop = make_ir_inst(0, IrOp.BitAnd, IrTy.I64)
+        lo_drop.a0 = alo; lo_drop.a1 = lo_mask
+        var lo_stky = make_ir_inst(0, IrOp.CmpNe, IrTy.I64)
+        lo_stky.a0 = lc_emit(lc, lo_drop); lo_stky.a1 = z
+        var lo_hi = make_ir_inst(0, IrOp.BitAnd, IrTy.I64)
+        lo_hi.a0 = alo; lo_hi.a1 = hi_mask
+        var lo_m = make_ir_inst(0, IrOp.BitOr, IrTy.I64)
+        lo_m.a0 = lc_emit(lc, lo_hi); lo_m.a1 = lc_emit(lc, lo_stky)
+        var is_big = make_ir_inst(0, IrOp.CmpUgt, IrTy.I64)
+        is_big.a0 = alo; is_big.a1 = lc_const_i64(lc, 9007199254740991) // 2^53 - 1
+        let big_v = lc_emit(lc, is_big)
+        var neg_big = make_ir_inst(0, IrOp.Sub, IrTy.I64)
+        neg_big.a0 = z; neg_big.a1 = big_v
+        let bm = lc_emit(lc, neg_big)
+        var nbm = make_ir_inst(0, IrOp.BitXor, IrTy.I64)
+        nbm.a0 = bm; nbm.a1 = lc_const_i64(lc, -1)
+        var p1 = make_ir_inst(0, IrOp.BitAnd, IrTy.I64)
+        p1.a0 = lc_emit(lc, lo_m); p1.a1 = bm
+        var p2 = make_ir_inst(0, IrOp.BitAnd, IrTy.I64)
+        p2.a0 = alo; p2.a1 = lc_emit(lc, nbm)
+        var sel_m = make_ir_inst(0, IrOp.BitOr, IrTy.I64)
+        sel_m.a0 = lc_emit(lc, p1); sel_m.a1 = lc_emit(lc, p2)
+        var uf = make_ir_inst(0, IrOp.Uitofp, IrTy.F64)
+        uf.a0 = lc_emit(lc, sel_m)
+        lc_emit(lc, uf)
+    } else {
+        var uf = make_ir_inst(0, IrOp.Uitofp, IrTy.F64)
+        uf.a0 = alo
+        lc_emit(lc, uf)
+    }
+    var st_lo = make_ir_inst(0, IrOp.Store, IrTy.Void)
+    st_lo.a0 = res_slot; st_lo.a1 = f_lo_v; st_lo.aux = 8
+    discard lc_emit(lc, st_lo)
+    lc_jmp(lc, bb_done)
+
+    // ahi != 0: lz = clz64(ahi) in [0..63], sh = 64 - lz in [1..64]
+    lc.cur_bb = bb_hi
+    var clz = make_ir_inst(0, IrOp.IntrinClz, IrTy.I64)
+    clz.a0 = ahi; clz.aux = 64
+    let lz = lc_emit(lc, clz)
+    var lz_eq0 = make_ir_inst(0, IrOp.CmpEq, IrTy.I64)
+    lz_eq0.a0 = lz; lz_eq0.a1 = z
+    lc_br(lc, lc_emit(lc, lz_eq0), bb_hi_sh64, bb_hi_sh)
+
+    // lz == 0 -> sh == 64: m = ahi | (alo != 0), scale = exact 2^64
+    lc.cur_bb = bb_hi_sh64
+    var stky64 = make_ir_inst(0, IrOp.CmpNe, IrTy.I64)
+    stky64.a0 = alo; stky64.a1 = z
+    var m64_raw = make_ir_inst(0, IrOp.BitOr, IrTy.I64)
+    m64_raw.a0 = ahi; m64_raw.a1 = lc_emit(lc, stky64)
+    let m64_base = lc_emit(lc, m64_raw)
+    let m64 = if is_f32 {
+        let f32_lo = lc_const_i64(lc, 549755813887) // (1 << 39) - 1
+        let f32_hi = lc_const_i64(lc, -549755813888)
+        var d39 = make_ir_inst(0, IrOp.BitAnd, IrTy.I64)
+        d39.a0 = m64_base; d39.a1 = f32_lo
+        var s39 = make_ir_inst(0, IrOp.CmpNe, IrTy.I64)
+        s39.a0 = lc_emit(lc, d39); s39.a1 = z
+        var h39 = make_ir_inst(0, IrOp.BitAnd, IrTy.I64)
+        h39.a0 = m64_base; h39.a1 = f32_hi
+        var o39 = make_ir_inst(0, IrOp.BitOr, IrTy.I64)
+        o39.a0 = lc_emit(lc, h39); o39.a1 = lc_emit(lc, s39)
+        lc_emit(lc, o39)
+    } else {
+        m64_base
+    }
+    var fm64 = make_ir_inst(0, IrOp.Uitofp, IrTy.F64)
+    fm64.a0 = m64
+    let p2_64 = lc_const_f64(lc, (18446744073709551616.0).to_bits())
+    var prod64 = make_ir_inst(0, IrOp.FMul, IrTy.F64)
+    prod64.a0 = lc_emit(lc, fm64); prod64.a1 = p2_64
+    var st64 = make_ir_inst(0, IrOp.Store, IrTy.Void)
+    st64.a0 = res_slot; st64.a1 = lc_emit(lc, prod64); st64.aux = 8
+    discard lc_emit(lc, st64)
+    lc_jmp(lc, bb_done)
+
+    // 1 <= lz <= 63 -> 1 <= sh = 64 - lz <= 63:
+    // top64 = (ahi << lz) | (alo >> sh), sticky = ((alo << lz) != 0), scale = exact 2^sh
+    lc.cur_bb = bb_hi_sh
+    var sh_i = make_ir_inst(0, IrOp.Sub, IrTy.I64)
+    sh_i.a0 = lc_const_i64(lc, 64); sh_i.a1 = lz
+    let sh = lc_emit(lc, sh_i)
+    var hi_s = make_ir_inst(0, IrOp.Shl, IrTy.I64)
+    hi_s.a0 = ahi; hi_s.a1 = lz
+    var lo_s = make_ir_inst(0, IrOp.LShr, IrTy.I64)
+    lo_s.a0 = alo; lo_s.a1 = sh
+    var top64 = make_ir_inst(0, IrOp.BitOr, IrTy.I64)
+    top64.a0 = lc_emit(lc, hi_s); top64.a1 = lc_emit(lc, lo_s)
+    var drop_s = make_ir_inst(0, IrOp.Shl, IrTy.I64)
+    drop_s.a0 = alo; drop_s.a1 = lz
+    var stky = make_ir_inst(0, IrOp.CmpNe, IrTy.I64)
+    stky.a0 = lc_emit(lc, drop_s); stky.a1 = z
+    var m_raw = make_ir_inst(0, IrOp.BitOr, IrTy.I64)
+    m_raw.a0 = lc_emit(lc, top64); m_raw.a1 = lc_emit(lc, stky)
+    let m_base = lc_emit(lc, m_raw)
+    let m_fin = if is_f32 {
+        let f32_lo = lc_const_i64(lc, 549755813887)
+        let f32_hi = lc_const_i64(lc, -549755813888)
+        var d39 = make_ir_inst(0, IrOp.BitAnd, IrTy.I64)
+        d39.a0 = m_base; d39.a1 = f32_lo
+        var s39 = make_ir_inst(0, IrOp.CmpNe, IrTy.I64)
+        s39.a0 = lc_emit(lc, d39); s39.a1 = z
+        var h39 = make_ir_inst(0, IrOp.BitAnd, IrTy.I64)
+        h39.a0 = m_base; h39.a1 = f32_hi
+        var o39 = make_ir_inst(0, IrOp.BitOr, IrTy.I64)
+        o39.a0 = lc_emit(lc, h39); o39.a1 = lc_emit(lc, s39)
+        lc_emit(lc, o39)
+    } else {
+        m_base
+    }
+    var fm = make_ir_inst(0, IrOp.Uitofp, IrTy.F64)
+    fm.a0 = m_fin
+    var exp_b = make_ir_inst(0, IrOp.Add, IrTy.I64)
+    exp_b.a0 = sh; exp_b.a1 = lc_const_i64(lc, 1023)
+    var exp_sh = make_ir_inst(0, IrOp.Shl, IrTy.I64)
+    exp_sh.a0 = lc_emit(lc, exp_b); exp_sh.a1 = lc_const_i64(lc, 52)
+    let p2_sh = lc_bits_to_f64(lc, lc_emit(lc, exp_sh), 8)
+    var prod = make_ir_inst(0, IrOp.FMul, IrTy.F64)
+    prod.a0 = lc_emit(lc, fm); prod.a1 = p2_sh
+    var st_sh = make_ir_inst(0, IrOp.Store, IrTy.Void)
+    st_sh.a0 = res_slot; st_sh.a1 = lc_emit(lc, prod); st_sh.aux = 8
+    discard lc_emit(lc, st_sh)
+    lc_jmp(lc, bb_done)
+
+    lc.cur_bb = bb_done
+    var ld = make_ir_inst(0, IrOp.Load, IrTy.F64)
+    ld.a0 = res_slot; ld.aux = 8
+    let f64_v = lc_emit(lc, ld)
+    if is_f32 {
+        var tr = make_ir_inst(0, IrOp.Ftrunc, IrTy.F32)
+        tr.a0 = f64_v
+        var ex = make_ir_inst(0, IrOp.Fext, IrTy.F64)
+        ex.a0 = lc_emit(lc, tr)
+        return lc_emit(lc, ex)
+    }
+    f64_v
+}
+
 /// Coerces any value `(val, src_ty)` into a 16-byte `__int128`/`_BitInt(65..128)` slot address, or converts 128->scalar.
 pub pure fn lower_coerce_int128(inout lc LowerCtx, val Int, src_ty Int, dst_ty Int) Int {
     let dst_is128 = lc.cu.is_int128(dst_ty)
@@ -665,9 +822,9 @@ pub pure fn lower_coerce_int128(inout lc LowerCtx, val Int, src_ty Int, dst_ty I
         return lc_emit(lc, ne)
     }
     if lc.cu.is_float(dst_ty) {
-        let scale_v = lc_const_f64(lc, (18446744073709551616.0).to_bits())
+        let is_f32 = dt.kind == sema.SemaTypeKind.Float
         if st.is_signed {
-            // Exact branchless signed `__int128 -> double` via unsigned magnitude + sign (avoids `-2^64 + 2^64 == 0` on `-1`!)
+            // Exact single-rounded signed `__int128 -> double/float` via unsigned magnitude + sign!
             let z = lc_const_i64(lc, 0)
             var s_ins = make_ir_inst(0, IrOp.AShr, IrTy.I64)
             s_ins.a0 = hi; s_ins.a1 = lc_const_i64(lc, 63)
@@ -700,31 +857,16 @@ pub pure fn lower_coerce_int128(inout lc LowerCtx, val Int, src_ty Int, dst_ty I
             var ahi_o = make_ir_inst(0, IrOp.BitOr, IrTy.I64)
             ahi_o.a0 = lc_emit(lc, ahi1); ahi_o.a1 = lc_emit(lc, ahi2)
             let ahi = lc_emit(lc, ahi_o)
-            var fhi = make_ir_inst(0, IrOp.Uitofp, IrTy.F64)
-            fhi.a0 = ahi
-            var mul = make_ir_inst(0, IrOp.FMul, IrTy.F64)
-            mul.a0 = lc_emit(lc, fhi); mul.a1 = scale_v
-            var flo = make_ir_inst(0, IrOp.Uitofp, IrTy.F64)
-            flo.a0 = alo
-            var mag = make_ir_inst(0, IrOp.FAdd, IrTy.F64)
-            mag.a0 = lc_emit(lc, mul); mag.a1 = lc_emit(lc, flo)
+            let mag = emit_u128_mag_to_fp(lc, alo, ahi, is_f32)
             var s_one = make_ir_inst(0, IrOp.BitOr, IrTy.I64)
             s_one.a0 = s; s_one.a1 = lc_const_i64(lc, 1)
             var fsign = make_ir_inst(0, IrOp.Sitofp, IrTy.F64)
             fsign.a0 = lc_emit(lc, s_one)
             var res = make_ir_inst(0, IrOp.FMul, IrTy.F64)
-            res.a0 = lc_emit(lc, mag); res.a1 = lc_emit(lc, fsign)
+            res.a0 = mag; res.a1 = lc_emit(lc, fsign)
             return lc_emit(lc, res)
         }
-        var fhi = make_ir_inst(0, IrOp.Uitofp, IrTy.F64)
-        fhi.a0 = hi
-        var mul = make_ir_inst(0, IrOp.FMul, IrTy.F64)
-        mul.a0 = lc_emit(lc, fhi); mul.a1 = scale_v
-        var flo = make_ir_inst(0, IrOp.Uitofp, IrTy.F64)
-        flo.a0 = lo
-        var sum = make_ir_inst(0, IrOp.FAdd, IrTy.F64)
-        sum.a0 = lc_emit(lc, mul); sum.a1 = lc_emit(lc, flo)
-        return lc_emit(lc, sum)
+        return emit_u128_mag_to_fp(lc, lo, hi, is_f32)
     }
     lower_coerce(lc, lo, if st.is_signed { lc.cu.ty_llong } else { lc.cu.ty_ullong }, dst_ty)
 }

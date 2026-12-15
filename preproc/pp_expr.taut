@@ -191,43 +191,67 @@ pub pure fn parse_c_int_literal(s Text) (Int, Bool) {
     }
 }
 
-pure fn pp_decode_utf8_at(s Text, inout i Int) Int {
+pure fn pp_decode_utf8_checked(s Text, inout i Int) Result[Int, Text] {
     let n = s.len()
-    if i >= n { return 0 }
+    if i >= n { return Err("unexpected end of character literal") }
     let b0 = s.byte_at(i)
     if b0 < 128 {
         i += 1
-        return b0
+        return Ok(b0)
     }
     if (b0 & 224) == 192 && i + 1 < n {
-        let cp = ((b0 & 31) << 6) | (s.byte_at(i + 1) & 63)
+        let b1 = s.byte_at(i + 1)
+        if (b1 & 192) != 128 { return Err("invalid UTF-8 continuation byte in character literal") }
+        let cp = ((b0 & 31) << 6) | (b1 & 63)
+        if cp < 128 { return Err("overlong UTF-8 sequence in character literal") }
         i += 2
-        return cp
+        return Ok(cp)
     }
     if (b0 & 240) == 224 && i + 2 < n {
-        let cp = ((b0 & 15) << 12) | ((s.byte_at(i + 1) & 63) << 6) | (s.byte_at(i + 2) & 63)
+        let b1 = s.byte_at(i + 1)
+        let b2 = s.byte_at(i + 2)
+        if (b1 & 192) != 128 || (b2 & 192) != 128 {
+            return Err("invalid UTF-8 continuation byte in character literal")
+        }
+        let cp = ((b0 & 15) << 12) | ((b1 & 63) << 6) | (b2 & 63)
+        if cp < 2048 || (cp >= 55296 && cp <= 57343) {
+            return Err("invalid UTF-8 scalar value in character literal")
+        }
         i += 3
-        return cp
+        return Ok(cp)
     }
     if (b0 & 248) == 240 && i + 3 < n {
-        let cp = ((b0 & 7) << 18) | ((s.byte_at(i + 1) & 63) << 12) | ((s.byte_at(i + 2) & 63) << 6) | (s.byte_at(i + 3) & 63)
+        let b1 = s.byte_at(i + 1)
+        let b2 = s.byte_at(i + 2)
+        let b3 = s.byte_at(i + 3)
+        if (b1 & 192) != 128 || (b2 & 192) != 128 || (b3 & 192) != 128 {
+            return Err("invalid UTF-8 continuation byte in character literal")
+        }
+        let cp = ((b0 & 7) << 18) | ((b1 & 63) << 12) | ((b2 & 63) << 6) | (b3 & 63)
+        if cp < 65536 || cp > 1114111 {
+            return Err("UTF-8 code point out of Unicode scalar range in character literal")
+        }
         i += 4
-        return cp
+        return Ok(cp)
     }
-    i += 1
-    b0
+    Err("invalid UTF-8 byte sequence in character literal")
 }
 
-pure fn parse_char_escape(s Text, inout i Int, is_wide Bool) Int {
+pure fn parse_char_escape_checked(
+    s Text,
+    inout i Int,
+    max_num_val Int,
+    max_ucn_val Int
+) Result[Int, Text] {
     let n = s.len()
-    if i >= n { return 0 }
+    if i >= n { return Err("unterminated escape sequence in character literal") }
     let ch = s.byte_at(i)
     i += 1
     match ch {
-        110 => 10  // \n
-        114 => 13  // \r
-        116 => 9   // \t
-        48 => {    // octal \0...
+        110 => Ok(10)  // \n
+        114 => Ok(13)  // \r
+        116 => Ok(9)   // \t
+        48 => {        // octal \0...
             var acc = 0
             var cnt = 0
             while i < n && cnt < 2 {
@@ -240,9 +264,10 @@ pure fn parse_char_escape(s Text, inout i Int, is_wide Bool) Int {
                     break
                 }
             }
-            acc
+            if acc > max_num_val { return Err("octal escape sequence out of range in character literal") }
+            Ok(acc)
         }
-        117 => {   // \uXXXX (4-digit UCN)
+        117 => {       // \uXXXX (exact 4-digit UCN, valid Unicode scalar, representable in prefix)
             var acc = 0
             var k = 0
             while k < 4 && i < n {
@@ -255,9 +280,16 @@ pure fn parse_char_escape(s Text, inout i Int, is_wide Bool) Int {
                     break
                 }
             }
-            acc
+            if k != 4 { return Err("incomplete \\u universal character name (expected 4 hex digits)") }
+            if acc >= 55296 && acc <= 57343 {
+                return Err("universal character name cannot designate a UTF-16 surrogate")
+            }
+            if acc > max_ucn_val {
+                return Err("universal character name not representable in character literal")
+            }
+            Ok(acc)
         }
-        85 => {    // \UXXXXXXXX (8-digit UCN)
+        85 => {        // \UXXXXXXXX (exact 8-digit UCN, valid Unicode scalar, representable in prefix)
             var acc = 0
             var k = 0
             while k < 8 && i < n {
@@ -270,33 +302,46 @@ pure fn parse_char_escape(s Text, inout i Int, is_wide Bool) Int {
                     break
                 }
             }
-            acc
+            if k != 8 { return Err("incomplete \\U universal character name (expected 8 hex digits)") }
+            if acc > 1114111 || (acc >= 55296 && acc <= 57343) {
+                return Err("universal character name out of Unicode scalar value range")
+            }
+            if acc > max_ucn_val {
+                return Err("universal character name not representable in character literal")
+            }
+            Ok(acc)
         }
-        120 => {   // \xHH... (wide/UTF preserves full 32-bit value; narrow masks to byte)
-            var acc = 0
+        120 => {       // \xHH... (at least 1 hex digit; checked against prefix bit-width!)
+            var acc = 0u64
+            var cnt = 0
+            let lim = max_num_val as UInt64
             while i < n {
                 let d = pp_hex_val(s.byte_at(i))
                 if d >= 0 {
-                    if is_wide {
-                        acc = ((acc << 4) | d) & 4294967295
-                    } else {
-                        acc = (acc * 16 + d) & 255
+                    if acc > lim / 16u64 {
+                        return Err("hexadecimal escape sequence out of range in character literal")
+                    }
+                    acc = acc * 16u64 + (d as UInt64)
+                    if acc > lim {
+                        return Err("hexadecimal escape sequence out of range in character literal")
                     }
                     i += 1
+                    cnt += 1
                 } else {
                     break
                 }
             }
-            acc
+            if cnt == 0 { return Err("\\x used with no following hex digits in character literal") }
+            Ok(acc as Int)
         }
-        97 => 7    // \a
-        98 => 8    // \b
-        102 => 12  // \f
-        118 => 11  // \v
-        92 => 92   // \\
-        39 => 39   // \'
-        34 => 34   // \"
-        63 => 63   // \?
+        97 => Ok(7)    // \a
+        98 => Ok(8)    // \b
+        102 => Ok(12)  // \f
+        118 => Ok(11)  // \v
+        92 => Ok(92)   // \\
+        39 => Ok(39)   // \'
+        34 => Ok(34)   // \"
+        63 => Ok(63)   // \?
         _ => {
             if ch >= 49 && ch <= 55 {
                 var acc = ch - 48
@@ -311,9 +356,10 @@ pure fn parse_char_escape(s Text, inout i Int, is_wide Bool) Int {
                         break
                     }
                 }
-                acc
+                if acc > max_num_val { return Err("octal escape sequence out of range in character literal") }
+                Ok(acc)
             } else {
-                ch
+                Ok(ch)
             }
         }
     }
@@ -334,31 +380,73 @@ pure fn tokenize_pp_expr(src Text) Result[List[PpExprTok], Text] {
             || ((b == 76 || b == 117 || b == 85) && i + 1 < n && src.byte_at(i + 1) == 39)
             || (b == 117 && i + 2 < n && src.byte_at(i + 1) == 56 && src.byte_at(i + 2) == 39)
         {
-            let is_u8_ch = b == 117 && i + 2 < n && src.byte_at(i + 1) == 56 && src.byte_at(i + 2) == 39
-            let is_wide_ch = !is_u8_ch && b != 39
-            let is_u_ch = b == 117 || b == 85
-            if is_u8_ch {
+            // prefix kind: 0=narrow, 1=u8, 2=u (UTF-16), 3=U (UTF-32), 4=L (wide)
+            let pfx_kind = if b == 117 && i + 2 < n && src.byte_at(i + 1) == 56 && src.byte_at(i + 2) == 39 {
+                1
+            } else if b == 117 {
+                2
+            } else if b == 85 {
+                3
+            } else if b == 76 {
+                4
+            } else {
+                0
+            }
+            let is_u_ch = pfx_kind == 1 || pfx_kind == 2 || pfx_kind == 3
+            let max_num_val = match pfx_kind {
+                0 | 1 => 255
+                2 => 65535
+                _ => 4294967295
+            }
+            let max_ucn_val = match pfx_kind {
+                1 => 127
+                0 => 255
+                2 => 65535
+                _ => 1114111
+            }
+            if pfx_kind == 1 {
                 i += 2
-            } else if b != 39 {
+            } else if pfx_kind != 0 {
                 i += 1
             }
             i += 1 // skip opening '
+            if i >= n || src.byte_at(i) == 39 {
+                return Err("empty or unterminated character constant in #if expression")
+            }
             var cv = 0
-            if i < n && src.byte_at(i) == 92 {
-                i += 1
-                cv = parse_char_escape(src, i, is_wide_ch)
-            } else if i < n {
-                if is_wide_ch {
-                    cv = pp_decode_utf8_at(src, i)
-                } else {
-                    cv = src.byte_at(i)
+            if pfx_kind != 0 {
+                if src.byte_at(i) == 92 {
                     i += 1
+                    cv = parse_char_escape_checked(src, i, max_num_val, max_ucn_val)?
+                } else {
+                    cv = pp_decode_utf8_checked(src, i)?
+                    if cv > max_ucn_val {
+                        return Err("character not representable in prefixed character literal")
+                    }
                 }
-            }
-            while i < n && src.byte_at(i) != 39 {
+                if i >= n || src.byte_at(i) != 39 {
+                    return Err("multi-character or unterminated prefixed character literal")
+                }
+                i += 1
+            } else {
+                var n_ch = 0
+                while i < n && src.byte_at(i) != 39 {
+                    let elem = if src.byte_at(i) == 92 {
+                        i += 1
+                        parse_char_escape_checked(src, i, max_num_val, max_ucn_val)?
+                    } else {
+                        let ch_b = src.byte_at(i)
+                        i += 1
+                        ch_b
+                    }
+                    cv = if n_ch == 0 { elem } else { (cv << 8) | (elem & 255) }
+                    n_ch += 1
+                }
+                if i >= n || src.byte_at(i) != 39 {
+                    return Err("unterminated character constant in #if expression")
+                }
                 i += 1
             }
-            if i < n { i += 1 }
             out.push(PpExprTok { kind = PpExprTokKind.Num, text = "", num = cv, is_u = is_u_ch })
             continue
         }

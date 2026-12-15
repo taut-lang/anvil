@@ -5,8 +5,10 @@
 
 import std.collections
 import std.os.args
+import std.os.env
 import std.os.fs
 import std.os.io
+import std.os.path
 import std.text
 import layout
 import options
@@ -221,6 +223,55 @@ fn stage_check_and_lower(
     Ok((ir_mod, deps))
 }
 
+/// Computes a normalized filesystem destination key for collision detection across relative aliases
+/// (`foo.c` vs `./foo.cpp`, `sub/../foo.cpp`), symlinks, and mount aliases (`/tmp` vs `/private/tmp`).
+fn canonical_dest_key(raw_path Text, cwd Text) Text {
+    let slash_path = raw_path.replace_all("\\", "/")
+    let abs = if path.Path.is_absolute(slash_path) || cwd.is_empty() {
+        path.Path.normalize(slash_path)
+    } else {
+        path.Path.normalize(f"{cwd}/{slash_path}")
+    }
+    match fs.stat_posix(abs) {
+        Ok(st) => {
+            if st.ino != 0 {
+                return f"ino:{st.dev}:{st.ino}"
+            }
+        }
+        Err(_) => {}
+    }
+    let dir = path.Path.parent(abs)
+    let base = path.Path.file_name(abs)
+    let dir_q = if dir.is_empty() { "." } else { dir }
+    match fs.stat_posix(dir_q) {
+        Ok(dst) => {
+            if dst.ino != 0 && dst.is_dir {
+                return f"dir:{dst.dev}:{dst.ino}/{base}"
+            }
+        }
+        Err(_) => {}
+    }
+    abs
+}
+
+/// Resolves effective per-input language options and appends auto-discovered C++ system headers
+/// strictly for C++ translation units when neither `-nostdinc` nor `-nostdinc++` is set.
+pure fn effective_unit_opts(
+    raw_opts options.LangOptions,
+    in_path Text,
+    auto_cxx_isystems List[Text]
+) options.LangOptions {
+    var opts = raw_opts.for_input_file(in_path)
+    if opts.is_cxx && !opts.nostdinc && !opts.nostdincxx && len(auto_cxx_isystems) > 0 {
+        var ai = 0
+        while ai < len(auto_cxx_isystems) {
+            opts.isystem_dirs.push(auto_cxx_isystems[ai])
+            ai += 1
+        }
+    }
+    opts
+}
+
 fn compile_single_unit(
     in_path Text,
     raw_opts options.LangOptions,
@@ -230,14 +281,7 @@ fn compile_single_unit(
     inout pcm_map collections.Map[Text, Text]
 ) Result[CompiledUnit, Text] {
     // P2-08: resolve per-source-file effective language & default standard when `-x`/`-std=` not forced!
-    var opts = raw_opts.for_input_file(in_path)
-    if opts.is_cxx && len(auto_cxx_isystems) > 0 {
-        var ai = 0
-        while ai < len(auto_cxx_isystems) {
-            opts.isystem_dirs.push(auto_cxx_isystems[ai])
-            ai += 1
-        }
-    }
+    let opts = effective_unit_opts(raw_opts, in_path, auto_cxx_isystems)
     let empty_mod = make_empty_ir_mod(in_path, opts)
     if opts.stop_stage == options.PipelineStop.Preprocess {
         let src = match fs.read(in_path) {
@@ -439,7 +483,7 @@ pub fn main() Int {
         }
     }
     var auto_cxx_isystems List[Text] = []
-    if any_cxx_input && opts.cxx_stdlib == "libc++" && !opts.nostdinc {
+    if any_cxx_input && opts.cxx_stdlib == "libc++" && !opts.nostdinc && !opts.nostdincxx {
         var has_v1 = false
         for _, d in opts.isystem_dirs {
             if d.contains("c++/v1") { has_v1 = true }
@@ -553,7 +597,8 @@ pub fn main() Int {
 
     // Handle C++20 `--precompile` (emit deterministic `.pcm` BMI after full syntax+sema check!)
     if opts.precompile_pcm {
-        if !opts.is_cxx || !opts.cxx_modules {
+        let p_opts = effective_unit_opts(opts, primary, auto_cxx_isystems)
+        if !p_opts.is_cxx || !p_opts.cxx_modules {
             io.eprintln("carve: error: `--precompile` requires `-std=c++20` with `-fmodules`")
             return 1
         }
@@ -564,12 +609,12 @@ pub fn main() Int {
                 return 1
             }
         }
-        let pp = preproc.preprocess_source(primary, src, opts)
+        let pp = preproc.preprocess_source(primary, src, p_opts)
         if pp.diags.has_errors() {
             io.eprint(pp.diags.format_all())
             return 1
         }
-        let (eff_src, pmu, full_bmi) = match prepare_cxx20_module_source(pp.output, opts, pcm_map) {
+        let (eff_src, pmu, full_bmi) = match prepare_cxx20_module_source(pp.output, p_opts, pcm_map) {
             Ok(v) => v
             Err(msg) => {
                 io.eprintln(f"carve: module error: {msg}")
@@ -581,22 +626,22 @@ pub fn main() Int {
             return 1
         }
         var diags = pp.diags
-        let toks = front.lex_c_tokens(eff_src, primary, opts, diags)
+        let toks = front.lex_c_tokens(eff_src, primary, p_opts, diags)
         if diags.has_errors() {
             io.eprint(diags.format_all())
             return 1
         }
-        let (ast_u, p_diags) = front.parse_translation_unit(primary, toks, opts, diags)
+        let (ast_u, p_diags) = front.parse_translation_unit(primary, toks, p_opts, diags)
         if p_diags.has_errors() {
             io.eprint(p_diags.format_all())
             return 1
         }
-        let checked = sema.check_unit(ast_u, opts, p_diags)
+        let checked = sema.check_unit(ast_u, p_opts, p_diags)
         if checked.diags.has_errors() {
             io.eprint(checked.diags.format_all())
             return 1
         }
-        let payload = front.serialize_pcm(pmu.module_name, opts.std_year, opts.target.triple, full_bmi)
+        let payload = front.serialize_pcm(pmu.module_name, p_opts.std_year, p_opts.target.triple, full_bmi)
         match fs.write(out_path, payload) {
             Ok(_) => { return 0 }
             Err(e) => {
@@ -610,6 +655,7 @@ pub fn main() Int {
 
     // Handle `--verify-c` (pre-optimization pure-C UB & contract verification directly on typed AST/Sema!)
     if opts.verify_c_mode {
+        let v_opts = effective_unit_opts(opts, primary, auto_cxx_isystems)
         let src = match fs.read(primary) {
             Ok(s) => s
             Err(e) => {
@@ -617,28 +663,28 @@ pub fn main() Int {
                 return 1
             }
         }
-        let pp = preproc.preprocess_source(primary, src, opts)
+        let pp = preproc.preprocess_source(primary, src, v_opts)
         if pp.diags.has_errors() {
             io.eprint(pp.diags.format_all())
             return 1
         }
         var diags = pp.diags
-        let toks = front.lex_c_tokens(pp.output, primary, opts, diags)
+        let toks = front.lex_c_tokens(pp.output, primary, v_opts, diags)
         if diags.has_errors() {
             io.eprint(diags.format_all())
             return 1
         }
-        let (ast_u, p_diags) = front.parse_translation_unit(primary, toks, opts, diags)
+        let (ast_u, p_diags) = front.parse_translation_unit(primary, toks, v_opts, diags)
         if p_diags.has_errors() {
             io.eprint(p_diags.format_all())
             return 1
         }
-        let checked = sema.check_unit(ast_u, opts, p_diags)
+        let checked = sema.check_unit(ast_u, v_opts, p_diags)
         if checked.diags.has_errors() {
             io.eprint(checked.diags.format_all())
             return 1
         }
-        return verify_c.run_verify_c(checked, primary, opts)
+        return verify_c.run_verify_c(checked, primary, v_opts)
     }
 
     // Handle `-E` / `-M` / `-MM`
@@ -684,20 +730,22 @@ pub fn main() Int {
                 return 1
             }
             if opts.dep_mode == options.DepMode.MD || opts.dep_mode == options.DepMode.MMD {
+                let cwd = env.Env.cwd()
                 var seen_deps = collections.Map[Text, Text].new()
                 var di = 0
                 while di < len(src_files) {
                     let sf = src_files[di]
                     let dep_out = if opts.output_path.is_empty() { f"{strip_ext(sf)}.o" } else { out_path }
                     let df = f"{strip_ext(dep_out)}.d"
-                    match seen_deps.get(df) {
+                    let dk = canonical_dest_key(df, cwd)
+                    match seen_deps.get(dk) {
                         Some(prev) => {
                             io.eprintln(
                                 f"carve: error: duplicate dependency output path `{df}` for `{prev}` and `{sf}`"
                             )
                             return 1
                         }
-                        None => { seen_deps.set(df, sf) }
+                        None => { seen_deps.set(dk, sf) }
                     }
                     di += 1
                 }
@@ -747,31 +795,34 @@ pub fn main() Int {
             io.eprintln("carve: error: cannot specify `-MF` when compiling multiple source files with `-c`")
             return 1
         }
+        let cwd = env.Env.cwd()
         var seen_outs = collections.Map[Text, Text].new()
         var seen_deps = collections.Map[Text, Text].new()
         var ci = 0
         while ci < len(src_files) {
             let sf = src_files[ci]
             let o_p = default_output_name(sf, opts)
-            match seen_outs.get(o_p) {
+            let ok = canonical_dest_key(o_p, cwd)
+            match seen_outs.get(ok) {
                 Some(prev) => {
                     io.eprintln(
                         f"carve: error: duplicate object output path `{o_p}` for `{prev}` and `{sf}`"
                     )
                     return 1
                 }
-                None => { seen_outs.set(o_p, sf) }
+                None => { seen_outs.set(ok, sf) }
             }
             if opts.dep_mode == options.DepMode.MD || opts.dep_mode == options.DepMode.MMD {
                 let df = f"{strip_ext(o_p)}.d"
-                match seen_deps.get(df) {
+                let dk = canonical_dest_key(df, cwd)
+                match seen_deps.get(dk) {
                     Some(prev) => {
                         io.eprintln(
                             f"carve: error: duplicate dependency output path `{df}` for `{prev}` and `{sf}`"
                         )
                         return 1
                     }
-                    None => { seen_deps.set(df, sf) }
+                    None => { seen_deps.set(dk, sf) }
                 }
             }
             ci += 1

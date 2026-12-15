@@ -854,15 +854,60 @@ pure fn classify_indirect_vararg_abi(
 
 /// Returns true iff `name` is a known standard C/libc/Itanium-runtime symbol that cannot supply
 /// an external user virtual object or external multi-reg/byval callback.
-pure fn is_known_stdlib_extern_name(name Text) Bool {
-    if name.starts_with("__cxa_") || name.starts_with("__gxx_") || name.starts_with("_Unwind_")
-        || name.starts_with("__carve_") || name.starts_with("__assert") || name.starts_with("__stack_chk")
-        || name.starts_with("pthread_") || name.starts_with("__std") || name.starts_with("__acrt_")
-        || name.starts_with("_Zn") || name.starts_with("_Zd") || name.starts_with("__builtin_")
-    {
-        return true
+/// Returns true iff `ty_id` (or its pointee/ref target) is a user-defined record/class type
+/// (i.e. NOT `void`, scalar, `FILE`/`_CarveFile`, or standard C struct like `div_t`/`timespec`).
+pure fn is_user_record_interop_type(cu sema.CheckedUnit, ty_id Int) Bool {
+    var cur = cu.strip_ref(ty_id)
+    var d = 0
+    while cur >= 0 && d < 8 {
+        let t = cu.type_of(cur)
+        if t.kind == sema.SemaTypeKind.Ptr || t.kind == sema.SemaTypeKind.Array {
+            cur = t.inner
+            d += 1
+        } else {
+            break
+        }
     }
-    match name {
+    let bt = cu.type_of(cur)
+    if (bt.kind == sema.SemaTypeKind.Struct || bt.kind == sema.SemaTypeKind.Union)
+        && bt.rec_id >= 0 && bt.rec_id < len(cu.records)
+    {
+        let r = cu.records[bt.rec_id]
+        if r.is_polymorphic { return true }
+        return match r.name {
+            "_CarveFile" | "__sFILE" | "_IO_FILE" | "FILE" | "div_t" | "ldiv_t" | "lldiv_t"
+                | "timespec" | "timeval" | "tm" | "stat" => false
+            _ => true
+        }
+    }
+    false
+}
+
+/// Returns true iff `sf` is an exact, verified standard C/libc/Itanium-runtime declaration
+/// whose link symbol AND signature cannot introduce an external user virtual object or callback.
+pure fn is_verified_stdlib_extern_fn(cu sema.CheckedUnit, sf sema.SemaFunc) Bool {
+    let m = sf.mangled_name
+    // Exact C++ global allocator / Itanium EH runtime symbols
+    match m {
+        "_Znwm" | "_Znam" | "_ZdlPv" | "_ZdaPv" | "_ZdlPvm" | "_ZdaPvm"
+            | "__gxx_personality_v0" | "_Unwind_Resume"
+            | "__cxa_allocate_exception" | "__cxa_throw" | "__cxa_rethrow"
+            | "__cxa_begin_catch" | "__cxa_end_catch" | "__cxa_pure_virtual"
+            | "__cxa_guard_acquire" | "__cxa_guard_release" | "__cxa_guard_abort"
+            | "__cxa_demangle" | "__cxa_atexit" | "__cxa_throw_bad_array_new_length" => { return true }
+        _ => {}
+    }
+    if m.starts_with("__carve_") || m.starts_with("__builtin_") { return true }
+    // For C libc/POSIX symbols: MUST have unmangled `extern "C"` linkage (`m == sf.name`) AND
+    // NEVER return/accept a user-defined record/class type (blocks `extern B *open();` & `extern "C" B *open();`!).
+    if m != sf.name { return false }
+    if is_user_record_interop_type(cu, sf.ret_type) { return false }
+    var pi = 0
+    while pi < len(sf.param_types) {
+        if is_user_record_interop_type(cu, sf.param_types[pi]) { return false }
+        pi += 1
+    }
+    match m {
         "printf" | "fprintf" | "sprintf" | "snprintf" | "vprintf" | "vfprintf" | "vsprintf" | "vsnprintf"
             | "puts" | "putchar" | "fputs" | "fputc" | "putc" | "fgetc" | "getc" | "ungetc" | "getchar"
             | "fwrite" | "fread" | "fopen" | "freopen" | "fclose" | "fflush" | "fseek" | "ftell"
@@ -880,7 +925,14 @@ pure fn is_known_stdlib_extern_name(name Text) Bool {
             | "exp" | "log" | "log10" | "pow" | "fabs" | "fabsf" | "floor" | "ceil" | "round" | "fmod"
             | "qsort" | "bsearch" | "mmap" | "munmap" | "mprotect" | "getpagesize" | "usleep" | "sleep"
             | "open" | "close" | "read" | "write" | "lseek" | "clock_gettime" | "gettimeofday"
-            | "stdin" | "stdout" | "stderr" | "errno" => true
+            | "__assert_rtn" | "__assert_fail" | "__acrt_iob_func" | "__error" | "__errno_location" => true
+        _ => false
+    }
+}
+
+pure fn is_verified_stdlib_extern_global(name Text) Bool {
+    match name {
+        "stdin" | "stdout" | "stderr" | "__stdinp" | "__stdoutp" | "__stderrp" | "errno" => true
         _ => false
     }
 }
@@ -893,7 +945,7 @@ pub pure fn tu_has_external_interop(cu sema.CheckedUnit) Bool {
     while di < len(cu.unit.decls) {
         let d = cu.unit.decls[di]
         if d.kind == front.DeclKind.GlobalVar && d.is_extern
-            && !d.file.starts_with("<builtin>/") && !is_known_stdlib_extern_name(d.name)
+            && !d.file.starts_with("<builtin>/") && !is_verified_stdlib_extern_global(d.name)
         {
             return true
         }
@@ -905,7 +957,7 @@ pub pure fn tu_has_external_interop(cu sema.CheckedUnit) Bool {
         let is_builtin_hdr = sf.decl_id >= 0 && sf.decl_id < len(cu.unit.decls)
             && cu.unit.decls[sf.decl_id].file.starts_with("<builtin>/")
         if !sf.has_body && !sf.is_deleted && !sf.is_pure_virtual && !is_builtin_hdr
-            && !is_known_stdlib_extern_name(sf.name) && !is_known_stdlib_extern_name(sf.mangled_name)
+            && !is_verified_stdlib_extern_fn(cu, sf)
         {
             let rt = cu.type_of(sf.ret_type)
             if rt.kind == sema.SemaTypeKind.Ptr || rt.kind == sema.SemaTypeKind.Ref

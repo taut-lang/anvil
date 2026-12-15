@@ -1146,7 +1146,7 @@ pub pure fn lower_return_stmt(inout lc LowerCtx, expr_id Int) {
     }
     let cur_sf = lc.cu.funcs[lc.cur_fn_idx]
     lower_cxx26_return_post_contracts(lc, cur_sf, rvals)
-    emit_raii_dtors_down_to_except(lc, if cur_sf.is_ctor { 1 } else { 0 }, nrvo_skip_addr)
+    emit_raii_dtors_for_normal_return(lc, cur_sf.is_ctor, nrvo_skip_addr)
     if ret_temps && len(lc.raii_scopes) > prev_ret_td {
         discard lc.raii_scopes.pop()
     }
@@ -1268,20 +1268,22 @@ pure fn collect_return_ident_rec(cu sema.CheckedUnit, stmt_id Int, inout ret_nam
                 i += 1
             }
         }
-        front.StmtKind.If => {
+        front.StmtKind.If | front.StmtKind.IfConstexpr | front.StmtKind.IfConsteval => {
             collect_return_ident_rec(cu, s.stmt_a, ret_name, ok, depth + 1)
             collect_return_ident_rec(cu, s.stmt_b, ret_name, ok, depth + 1)
         }
         front.StmtKind.While | front.StmtKind.DoWhile | front.StmtKind.For | front.StmtKind.RangeFor
-            | front.StmtKind.Switch | front.StmtKind.Label | front.StmtKind.Case | front.StmtKind.Default => {
+            | front.StmtKind.TemplateFor | front.StmtKind.Switch | front.StmtKind.Label
+            | front.StmtKind.Case | front.StmtKind.Default => {
             collect_return_ident_rec(cu, s.stmt_a, ret_name, ok, depth + 1)
+            collect_return_ident_rec(cu, s.stmt_b, ret_name, ok, depth + 1)
         }
         front.StmtKind.TryCatch => {
             collect_return_ident_rec(cu, s.stmt_a, ret_name, ok, depth + 1)
             collect_return_ident_rec(cu, s.stmt_b, ret_name, ok, depth + 1)
             var ci = 0
-            while ci < len(s.stmts) && ok {
-                collect_return_ident_rec(cu, s.stmts[ci], ret_name, ok, depth + 1)
+            while ci < len(s.catches) && ok {
+                collect_return_ident_rec(cu, s.catches[ci].body_stmt, ret_name, ok, depth + 1)
                 ci += 1
             }
         }
@@ -1289,7 +1291,70 @@ pure fn collect_return_ident_rec(cu sema.CheckedUnit, stmt_id Int, inout ret_nam
     }
 }
 
-/// Identifies a unique top-level local variable eligible for true zero-copy NRVO directly in `cur_sret_val`.
+/// Counts ALL local variable / catch-variable declarations named `target_name` anywhere inside `stmt_id`,
+/// rejecting NRVO conservatively whenever an inner scope shadows the candidate name!
+pure fn count_all_local_decls_named(
+    cu sema.CheckedUnit,
+    stmt_id Int,
+    target_name Text,
+    inout cnt Int,
+    depth Int
+) {
+    if depth > 32 || stmt_id < 0 || stmt_id >= len(cu.unit.stmts) { return }
+    let s = cu.unit.stmts[stmt_id]
+    match s.kind {
+        front.StmtKind.VarDecl | front.StmtKind.StructBind => {
+            var di = 0
+            while di < len(s.decls) {
+                if s.decls[di].name == target_name { cnt += 1 }
+                di += 1
+            }
+            var bi = 0
+            while bi < len(s.bind_names) {
+                if s.bind_names[bi] == target_name { cnt += 1 }
+                bi += 1
+            }
+        }
+        front.StmtKind.Block => {
+            var i = 0
+            while i < len(s.stmts) {
+                count_all_local_decls_named(cu, s.stmts[i], target_name, cnt, depth + 1)
+                i += 1
+            }
+        }
+        front.StmtKind.If | front.StmtKind.IfConstexpr | front.StmtKind.IfConsteval => {
+            count_all_local_decls_named(cu, s.init_stmt, target_name, cnt, depth + 1)
+            count_all_local_decls_named(cu, s.stmt_a, target_name, cnt, depth + 1)
+            count_all_local_decls_named(cu, s.stmt_b, target_name, cnt, depth + 1)
+        }
+        front.StmtKind.While | front.StmtKind.DoWhile | front.StmtKind.For | front.StmtKind.RangeFor
+            | front.StmtKind.TemplateFor | front.StmtKind.Switch | front.StmtKind.Label
+            | front.StmtKind.Case | front.StmtKind.Default => {
+            count_all_local_decls_named(cu, s.init_stmt, target_name, cnt, depth + 1)
+            if (s.kind == front.StmtKind.RangeFor || s.kind == front.StmtKind.TemplateFor)
+                && s.label_name == target_name
+            {
+                cnt += 1
+            }
+            count_all_local_decls_named(cu, s.stmt_a, target_name, cnt, depth + 1)
+            count_all_local_decls_named(cu, s.stmt_b, target_name, cnt, depth + 1)
+        }
+        front.StmtKind.TryCatch => {
+            count_all_local_decls_named(cu, s.stmt_a, target_name, cnt, depth + 1)
+            if s.label_name == target_name { cnt += 1 }
+            count_all_local_decls_named(cu, s.stmt_b, target_name, cnt, depth + 1)
+            var ci = 0
+            while ci < len(s.catches) {
+                if s.catches[ci].var_name == target_name { cnt += 1 }
+                count_all_local_decls_named(cu, s.catches[ci].body_stmt, target_name, cnt, depth + 1)
+                ci += 1
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Identifies a unique, unshadowed top-level local variable eligible for true zero-copy NRVO directly in `cur_sret_val`.
 pub pure fn find_nrvo_var_name(cu sema.CheckedUnit, sf sema.SemaFunc) Text {
     if !cu.opts.is_cxx || sf.body_stmt < 0 || sf.body_stmt >= len(cu.unit.stmts) { return "" }
     let rt = cu.type_of(sf.ret_type)
@@ -1306,10 +1371,21 @@ pub pure fn find_nrvo_var_name(cu sema.CheckedUnit, sf sema.SemaFunc) Text {
     }
     let body = cu.unit.stmts[sf.body_stmt]
     if body.kind != front.StmtKind.Block { return "" }
+    // Reject if ANY nested scope, init-stmt, range-for, or catch clause ALSO declares `ret_name`!
+    var total_decls = 0
+    count_all_local_decls_named(cu, sf.body_stmt, ret_name, total_decls, 0)
+    if total_decls != 1 { return "" }
+    // Also reject if any return statement precedes the top-level declaration of `ret_name`!
     var matches = 0
     var si = 0
     while si < len(body.stmts) {
         let sid = body.stmts[si]
+        if matches == 0 {
+            var pre_ret = ""
+            var pre_ok = true
+            collect_return_ident_rec(cu, sid, pre_ret, pre_ok, 0)
+            if !pre_ret.is_empty() || !pre_ok { return "" }
+        }
         if sid >= 0 && sid < len(cu.unit.stmts) && cu.unit.stmts[sid].kind == front.StmtKind.VarDecl {
             let vd = cu.unit.stmts[sid]
             var di = 0
@@ -1330,72 +1406,4 @@ pub pure fn find_nrvo_var_name(cu sema.CheckedUnit, sf sema.SemaFunc) Text {
         si += 1
     }
     if matches == 1 { ret_name } else { "" }
-}
-
-/// Helper to copy-construct a C++ record by `rec_id`, recursing cleanly through bases & own fields.
-pure fn emit_cxx_memberwise_copy_record(inout lc LowerCtx, dst Int, src Int, rec_id Int, depth Int) {
-    if depth > 16 || rec_id < 0 || rec_id >= len(lc.cu.records) { return }
-    let rec = lc.cu.records[rec_id]
-    if rec.copy_ctor_id >= 0 && !lc.cu.funcs[rec.copy_ctor_id].is_deleted {
-        let cf = lc.cu.funcs[rec.copy_ctor_id]
-        discard emit_call_or_invoke(lc, cf.mangled_name, [dst, src], [IrTy.Ptr, IrTy.Ptr], [], false, cf.is_noexcept)
-        return
-    }
-    if rec.size > 0 {
-        var mc = make_ir_inst(0, IrOp.Memcpy, IrTy.Void)
-        mc.a0 = dst; mc.a1 = src; mc.int_val = rec.size
-        discard lc_emit(lc, mc)
-    }
-    if rec.is_union { return }
-    var bi = 0
-    while bi < len(rec.bases) {
-        let b = rec.bases[bi]
-        if !b.is_virtual && b.base_rec_id >= 0 && b.base_rec_id < len(lc.cu.records)
-            && is_cxx_record_nontrivial_for_abi_rec(lc.cu, b.base_rec_id, 0)
-        {
-            let bdst = lc_ptr_add_imm(lc, dst, b.byte_offset)
-            let bsrc = lc_ptr_add_imm(lc, src, b.byte_offset)
-            emit_cxx_memberwise_copy_record(lc, bdst, bsrc, b.base_rec_id, depth + 1)
-        }
-        bi += 1
-    }
-    var fi = 0
-    while fi < len(rec.fields) {
-        let f = rec.fields[fi]
-        if f.owner_rec_id == rec_id && !f.is_bitfield && is_cxx_nontrivial_for_abi(lc.cu, f.type_id) {
-            let fdst = lc_ptr_add_imm(lc, dst, f.byte_offset)
-            let fsrc = lc_ptr_add_imm(lc, src, f.byte_offset)
-            emit_cxx_memberwise_copy(lc, fdst, fsrc, f.type_id, depth + 1)
-        }
-        fi += 1
-    }
-}
-
-/// Performs recursive C++ memberwise copy-construction (`dst <- src`) for records & arrays with
-/// an implicit non-trivial copy constructor inherited from bases, members, or array elements.
-pub pure fn emit_cxx_memberwise_copy(inout lc LowerCtx, dst Int, src Int, ty_id Int, depth Int) {
-    let t = lc.cu.type_of(ty_id)
-    if depth <= 16 && t.kind == sema.SemaTypeKind.Array && t.array_len > 0
-        && is_cxx_nontrivial_for_abi(lc.cu, t.inner) {
-        let esz = lc.cu.type_of(t.inner).size
-        var ai = 0
-        while ai < t.array_len {
-            let edst = lc_ptr_add_imm(lc, dst, ai * esz)
-            let esrc = lc_ptr_add_imm(lc, src, ai * esz)
-            emit_cxx_memberwise_copy(lc, edst, esrc, t.inner, depth + 1)
-            ai += 1
-        }
-        return
-    }
-    if depth > 16 || (t.kind != sema.SemaTypeKind.Struct && t.kind != sema.SemaTypeKind.Union)
-        || t.rec_id < 0 || t.rec_id >= len(lc.cu.records)
-    {
-        if t.size > 0 {
-            var mc = make_ir_inst(0, IrOp.Memcpy, IrTy.Void)
-            mc.a0 = dst; mc.a1 = src; mc.int_val = t.size
-            discard lc_emit(lc, mc)
-        }
-        return
-    }
-    emit_cxx_memberwise_copy_record(lc, dst, src, t.rec_id, depth)
 }

@@ -768,25 +768,79 @@ pure fn parse_num_token(
     }
 }
 
-pure fn push_or_concat_str_tok(inout out List[Token], tok Token, suf IntSuffix) {
-    if len(out) > 0 && out[len(out) - 1].kind == TokKind.StrLit {
-        let last_idx = len(out) - 1
-        var prev = out[last_idx]
-        prev.text = f"{prev.text}{tok.text}"
-        if prev.int_suf == IntSuffix.None && suf != IntSuffix.None {
-            prev.int_suf = suf
+record PendingStrGroup {
+    active Bool
+    frags  List[(Text, Bool)] // (raw_text, is_raw_str)
+    suf    IntSuffix
+    file   Text
+    line   Int
+    col    Int
+}
+
+pure fn flush_pending_str_group(inout out List[Token], inout grp PendingStrGroup) {
+    if !grp.active { return }
+    let is_wide = grp.suf == IntSuffix.StrWide
+        || grp.suf == IntSuffix.StrUtf16
+        || grp.suf == IntSuffix.StrUtf32
+    let tb = text.TextBuilder.new()
+    var fi = 0
+    while fi < len(grp.frags) {
+        let (raw_s, is_raw) = grp.frags[fi]
+        if is_raw {
+            tb.push(raw_s)
+        } else {
+            tb.push(unescape_c_string_encoded(raw_s, is_wide))
         }
-        out[last_idx] = prev
+        fi += 1
+    }
+    out.push(Token {
+            kind = TokKind.StrLit,
+            text = tb.finish(),
+            int_val = 0,
+            is_unsigned = false,
+            int_suf = grp.suf,
+            float_bits = 0,
+            is_f32 = false,
+            file = grp.file,
+            line = grp.line,
+            col = grp.col,
+    })
+    grp.active = false
+    grp.frags = []
+    grp.suf = IntSuffix.None
+}
+
+pure fn push_str_frag(
+    inout grp PendingStrGroup,
+    raw_text Text,
+    is_raw Bool,
+    suf IntSuffix,
+    file Text,
+    line Int,
+    col Int
+) {
+    if !grp.active {
+        grp.active = true
+        grp.frags = [(raw_text, is_raw)]
+        grp.suf = suf
+        grp.file = file
+        grp.line = line
+        grp.col = col
     } else {
-        out.push(tok)
+        grp.frags.push((raw_text, is_raw))
+        if grp.suf == IntSuffix.None && suf != IntSuffix.None {
+            grp.suf = suf
+        }
     }
 }
 
-pure fn push_tok(inout out List[Token], tok Token) {
+pure fn push_tok(inout out List[Token], inout grp PendingStrGroup, tok Token) {
+    flush_pending_str_group(out, grp)
     out.push(tok)
 }
 
-/// Lexes preprocessed C/C++ text into a token stream with adjacent string concatenation (Phase 6).
+/// Lexes preprocessed C/C++ text into a token stream with Phase-6 adjacent string concatenation
+/// resolving combined wide/UTF encoding prefixes BEFORE decoding numeric escapes (`U"" "\x1234"`).
 pub pure fn lex_c_tokens(
     src Text,
     initial_file Text,
@@ -794,6 +848,14 @@ pub pure fn lex_c_tokens(
     inout diags options.DiagBag
 ) List[Token] {
     var out List[Token] = []
+    var str_grp = PendingStrGroup {
+        active = false,
+        frags = [],
+        suf = IntSuffix.None,
+        file = initial_file,
+        line = 1,
+        col = 1,
+    }
     let n = src.len()
     var i = 0
     var file = initial_file
@@ -874,22 +936,7 @@ pub pure fn lex_c_tokens(
                     while j + elen <= n {
                         if src[j..j + elen] == end_seq {
                             let content = src[content_st..j]
-                            push_or_concat_str_tok(
-                                out,
-                                Token {
-                                    kind = TokKind.StrLit,
-                                    text = content,
-                                    int_val = 0,
-                                    is_unsigned = false,
-                                    int_suf = raw_suf,
-                                    float_bits = 0,
-                                    is_f32 = false,
-                                    file,
-                                    line,
-                                    col = start_col,
-                                },
-                                raw_suf,
-                            )
+                            push_str_frag(str_grp, content, true, raw_suf, file, line, start_col)
                             j += elen
                             found = true
                             break
@@ -922,9 +969,6 @@ pub pure fn lex_c_tokens(
             } else {
                 IntSuffix.None
             }
-            let is_wide_str = str_suf == IntSuffix.StrWide
-                || str_suf == IntSuffix.StrUtf16
-                || str_suf == IntSuffix.StrUtf32
             while i < n && src.byte_at(i) != 34 {
                 i += 1
                 col += 1
@@ -941,28 +985,12 @@ pub pure fn lex_c_tokens(
                 if c == 10 { line += 1; col = 1 } else { col += 1 }
                 i += 1
             }
-            let decoded = unescape_c_string_encoded(src[st..i], is_wide_str)
+            let raw_slice = src[st..i]
             if i < n && src.byte_at(i) == 34 {
                 i += 1
                 col += 1
             }
-            // Phase 6: concatenate with immediately preceding StrLit
-            push_or_concat_str_tok(
-                out,
-                Token {
-                    kind = TokKind.StrLit,
-                    text = decoded,
-                    int_val = 0,
-                    is_unsigned = false,
-                    int_suf = str_suf,
-                    float_bits = 0,
-                    is_f32 = false,
-                    file,
-                    line,
-                    col = start_col,
-                },
-                str_suf,
-            )
+            push_str_frag(str_grp, raw_slice, false, str_suf, file, line, start_col)
             continue
         }
 
@@ -998,6 +1026,7 @@ pub pure fn lex_c_tokens(
             if i < n && src.byte_at(i) == 39 { i += 1 }
             push_tok(
                 out,
+                str_grp,
                 Token {
                     kind = TokKind.CharLit,
                     text = "",
@@ -1036,7 +1065,7 @@ pub pure fn lex_c_tokens(
                     break
                 }
             }
-            out.push(parse_num_token(src[st..i], file, line, start_col, opts, diags))
+            push_tok(out, str_grp, parse_num_token(src[st..i], file, line, start_col, opts, diags))
             continue
         }
 
@@ -1069,7 +1098,7 @@ pub pure fn lex_c_tokens(
                         i += 1; col += 1
                     }
                 }
-                out.push(Token {
+                push_tok(out, str_grp, Token {
                         kind = TokKind.PragmaPack,
                         text = src[pst..i],
                         int_val = 0,
@@ -1084,7 +1113,7 @@ pub pure fn lex_c_tokens(
                 continue
             }
             let kw = classify_keyword(word, opts)
-            out.push(Token {
+            push_tok(out, str_grp, Token {
                     kind = kw,
                     text = word,
                     int_val = 0,
@@ -1274,7 +1303,7 @@ pub pure fn lex_c_tokens(
             _ => {}
         }
         if p_kind != TokKind.Eof {
-            out.push(Token {
+            push_tok(out, str_grp, Token {
                     kind = p_kind,
                     text = p_text,
                     int_val = 0,
@@ -1304,7 +1333,7 @@ pub pure fn lex_c_tokens(
         i += 1; col += 1
     }
 
-    out.push(Token {
+    push_tok(out, str_grp, Token {
             kind = TokKind.Eof,
             text = "",
             int_val = 0,

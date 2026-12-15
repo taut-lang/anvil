@@ -1,0 +1,197 @@
+// ir/lower_cxx_copy.taut — Complete vs Base-Subobject Implicit Memberwise Copy Construction
+//
+// Implements ISO C++ [class.copy.ctor] implicit copy construction for non-trivial classes:
+//   - Virtual bases constructed EXACTLY ONCE for complete objects (using dynamic vptr lookup
+//     on `src` so derived-to-base slicing finds the true virtual base subobject!).
+//   - Direct non-virtual bases copied as base subobjects (skipping nested virtual bases).
+//   - Primary & secondary Itanium vptrs installed for the destination record type (so slicing
+//     `Derived` into `Base` NEVER retains `Derived`'s vptr!).
+//   - Own non-static fields & nested arrays copied recursively.
+//   - Dedicated partial-construction RAII cleanup scope tracks every constructed subobject so
+//     an exception mid-copy destroys all previously constructed destination subobjects in LIFO
+//     order, then disarms on full completion without double destruction.
+
+import front
+import sema
+
+/// Installs primary and secondary Itanium vptrs of `rec` into complete object `dst`.
+pure fn install_record_vptrs(inout lc LowerCtx, dst Int, rec sema.SemaRecord) {
+    if !rec.is_polymorphic || rec.vtable_sym.is_empty() { return }
+    let psz = lc.cu.opts.target.ptr_size
+    let vt_base = lc_global_addr(lc, rec.vtable_sym)
+    let prim_hdr = len(rec.vtable_plan.vbase_offsets) + 2
+    let prim_vptr = lc_ptr_add_imm(lc, vt_base, prim_hdr * psz)
+    var st0 = make_ir_inst(0, IrOp.Store, IrTy.Void)
+    st0.a0 = dst; st0.a1 = prim_vptr; st0.aux = psz
+    discard lc_emit(lc, st0)
+    var si = 0
+    while si < len(rec.vtable_plan.secondary_tables) {
+        let sv = rec.vtable_plan.secondary_tables[si]
+        let shdr = len(sv.vbase_offsets) + 2
+        let svptr = lc_ptr_add_imm(lc, vt_base, (sv.vtable_word_off.raw() + shdr) * psz)
+        var sts = make_ir_inst(0, IrOp.Store, IrTy.Void)
+        sts.a0 = lc_ptr_add_imm(lc, dst, sv.base_offset)
+        sts.a1 = svptr; sts.aux = psz
+        discard lc_emit(lc, sts)
+        si += 1
+    }
+}
+
+/// Registers a newly constructed destination subobject into the active top cleanup scope
+/// for LIFO partial-construction unwind if a subsequent base/member/element copy throws.
+pure fn register_copy_subobj_cleanup(inout lc LowerCtx, slot Int, rec_id Int, dtor_fid Int) {
+    if !can_use_itanium_eh(lc) || dtor_fid < 0 || len(lc.raii_scopes) == 0 { return }
+    let top = len(lc.raii_scopes) - 1
+    var ent = lc.raii_scopes[top]
+    ent.push(RaiiEntry {
+            addr_val = IrInstId.from(slot),
+            rec_id,
+            dtor_fid,
+            is_virtual = false,
+            coro_flag_off = NO_CORO_OFF,
+            guard_slot = -1,
+            is_ctor_subobj = false,
+    })
+    lc.raii_scopes[top] = ent
+}
+
+/// Recursively copy-constructs a C++ record (`is_complete_obj == true` for complete objects/fields,
+/// `false` for base subobjects so virtual bases are never constructed twice).
+pure fn emit_cxx_memberwise_copy_record_inner(
+    inout lc LowerCtx,
+    dst Int,
+    src Int,
+    rec_id Int,
+    is_complete_obj Bool,
+    depth Int
+) {
+    if depth > 16 || rec_id < 0 || rec_id >= len(lc.cu.records) { return }
+    let rec = lc.cu.records[rec_id]
+    if rec.copy_ctor_id >= 0 && !lc.cu.funcs[rec.copy_ctor_id].is_deleted {
+        if !is_complete_obj && len(rec.vbases) > 0 {
+            lc.mod.lower_errors.push(
+                f"error[E_ABI_CXX_VBASE_COPY_SUBOBJ]: implicit copy of base subobject `{rec.name}` with virtual bases and user copy constructor is unsupported"
+            )
+            return
+        }
+        let cf = lc.cu.funcs[rec.copy_ctor_id]
+        discard emit_call_or_invoke(lc, cf.mangled_name, [dst, src], [IrTy.Ptr, IrTy.Ptr], [], false, cf.is_noexcept)
+        register_copy_subobj_cleanup(lc, dst, rec_id, rec.dtor_fn_id)
+        return
+    }
+
+    // Copy raw storage for POD/bitfield/trivial data members (complete vs non-vbase subobject size!)
+    let raw_sz = if is_complete_obj || rec.non_vbase_size <= 0 { rec.size } else { rec.non_vbase_size }
+    if raw_sz > 0 {
+        var mc = make_ir_inst(0, IrOp.Memcpy, IrTy.Void)
+        mc.a0 = dst; mc.a1 = src; mc.int_val = raw_sz
+        discard lc_emit(lc, mc)
+    }
+    if rec.is_union { return }
+
+    let has_cleanup_scope = can_use_itanium_eh(lc) && len(lc.raii_scopes) > 0
+    let sub_mark = if has_cleanup_scope { len(lc.raii_scopes[len(lc.raii_scopes) - 1]) } else { 0 }
+
+    // 1. Complete object ONLY: construct virtual bases exactly once (using dynamic vptr lookup on `src`!)
+    if is_complete_obj {
+        var vi = 0
+        while vi < len(rec.vbases) {
+            let vb = rec.vbases[vi]
+            if vb.base_rec_id >= 0 && vb.base_rec_id < len(lc.cu.records) {
+                let vdst = lc_ptr_add_imm(lc, dst, vb.byte_offset)
+                let vsrc = lower_adjust_derived_to_base_ptr(lc, src, rec_id, vb.base_rec_id, false)
+                emit_cxx_memberwise_copy_record_inner(lc, vdst, vsrc, vb.base_rec_id, false, depth + 1)
+            }
+            vi += 1
+        }
+    }
+
+    // 2. Direct non-virtual bases as base subobjects
+    var bi = 0
+    while bi < len(rec.bases) {
+        let b = rec.bases[bi]
+        if !b.is_virtual && b.base_rec_id >= 0 && b.base_rec_id < len(lc.cu.records)
+            && is_cxx_record_nontrivial_for_abi_rec(lc.cu, b.base_rec_id, 0)
+        {
+            let bdst = lc_ptr_add_imm(lc, dst, b.byte_offset)
+            let bsrc = lc_ptr_add_imm(lc, src, b.byte_offset)
+            emit_cxx_memberwise_copy_record_inner(lc, bdst, bsrc, b.base_rec_id, false, depth + 1)
+        }
+        bi += 1
+    }
+
+    // 3. Install destination vptrs (prevents derived-to-base slicing from retaining Derived's vptr!)
+    if is_complete_obj && rec.is_polymorphic {
+        install_record_vptrs(lc, dst, rec)
+    }
+
+    // 4. Own non-static fields & member arrays (each subobject registered for partial unwind!)
+    var fi = 0
+    while fi < len(rec.fields) {
+        let f = rec.fields[fi]
+        if f.owner_rec_id == rec_id && !f.is_bitfield && f.name != "__vptr"
+            && is_cxx_nontrivial_for_abi(lc.cu, f.type_id)
+        {
+            let fdst = lc_ptr_add_imm(lc, dst, f.byte_offset)
+            let fsrc = lc_ptr_add_imm(lc, src, f.byte_offset)
+            emit_cxx_memberwise_copy_inner(lc, fdst, fsrc, f.type_id, true, depth + 1)
+        }
+        fi += 1
+    }
+
+    // 5. Once this complete subobject is fully constructed, collapse its partial entries into one complete dtor!
+    if is_complete_obj && depth > 0 && has_cleanup_scope && rec.dtor_fn_id >= 0 {
+        let top = len(lc.raii_scopes) - 1
+        var ent = lc.raii_scopes[top]
+        while len(ent) > sub_mark { discard ent.pop() }
+        lc.raii_scopes[top] = ent
+        register_copy_subobj_cleanup(lc, dst, rec_id, rec.dtor_fn_id)
+    }
+}
+
+pure fn emit_cxx_memberwise_copy_inner(
+    inout lc LowerCtx,
+    dst Int,
+    src Int,
+    ty_id Int,
+    is_complete_obj Bool,
+    depth Int
+) {
+    let t = lc.cu.type_of(ty_id)
+    if depth <= 16 && t.kind == sema.SemaTypeKind.Array && t.array_len > 0
+        && is_cxx_nontrivial_for_abi(lc.cu, t.inner)
+    {
+        let esz = lc.cu.type_of(t.inner).size
+        var ai = 0
+        while ai < t.array_len {
+            let edst = lc_ptr_add_imm(lc, dst, ai * esz)
+            let esrc = lc_ptr_add_imm(lc, src, ai * esz)
+            emit_cxx_memberwise_copy_inner(lc, edst, esrc, t.inner, true, depth + 1)
+            ai += 1
+        }
+        return
+    }
+    if depth > 16 || (t.kind != sema.SemaTypeKind.Struct && t.kind != sema.SemaTypeKind.Union)
+        || t.rec_id < 0 || t.rec_id >= len(lc.cu.records)
+    {
+        if t.size > 0 {
+            var mc = make_ir_inst(0, IrOp.Memcpy, IrTy.Void)
+            mc.a0 = dst; mc.a1 = src; mc.int_val = t.size
+            discard lc_emit(lc, mc)
+        }
+        return
+    }
+    emit_cxx_memberwise_copy_record_inner(lc, dst, src, t.rec_id, is_complete_obj, depth)
+}
+
+/// Top-level entry point for recursive C++ implicit memberwise copy-construction (`dst <- src`).
+/// Pushes a dedicated partial-construction unwind scope so any exception thrown mid-copy destroys
+/// already-constructed destination subobjects in LIFO order, then pops/disarms on full success!
+pub pure fn emit_cxx_memberwise_copy(inout lc LowerCtx, dst Int, src Int, ty_id Int, depth Int) {
+    let prev_d = len(lc.raii_scopes)
+    lc.raii_scopes.push([])
+    emit_cxx_memberwise_copy_inner(lc, dst, src, ty_id, true, depth)
+    if len(lc.raii_scopes) > prev_d {
+        discard lc.raii_scopes.pop()
+    }
+}

@@ -141,10 +141,13 @@ static int g_gen_i = _Generic(1, int: 10, double: 20);
 static int g_gen_not = _Generic(!1.0, int: 1, double: 2);
 static int g_gen_cond = _Generic(1 ? 1.0f : 2.0, float: 1, double: 2);
 
-/* R2 regressions: static _Bool bitfield normalization, RHS bitfield promotion, signed __int128 *= double,
- * local _Static_assert(_Generic(local_var, ...)), and wide U"\x110000" preservation! */
+/* R2 & R4 regressions: static _Bool bitfield normalization (incl. nested designators), RHS bitfield promotion,
+ * mixed signed __int128 x float/double arithmetic/comparison/exact single-rounding, __int128 indexing,
+ * local _Static_assert(_Generic(local_var, ...)), and wide/concatenated U"\x110000" / U"" "\x1234"! */
 struct BoolBfR2 { _Bool x : 1; _Bool y : 1; };
 static struct BoolBfR2 g_bbf_r2 = { 2, 0 };
+struct NestedBoolBfWrap { struct BoolBfR2 s; };
+static struct NestedBoolBfWrap g_nbf_r4 = { .s.x = 1, .s.y = 2 };
 
 static int test_r2_c_soundness(double local_d) {
     _Static_assert(_Generic(local_d, double: 1, default: 0), "local _Generic in _Static_assert");
@@ -154,9 +157,25 @@ static int test_r2_c_soundness(double local_d) {
     n /= bp.b; /* unsigned b:3 promotes to int -> signed division -6 / 2 == -3 */
     __int128 neg128 = -1;
     neg128 *= 2.0; /* exact signed __int128 -> double -> __int128 == -2 */
+    __int128 nx = -1;
+    double prod_fp = nx * 0.5;
+    int fp_cmp = (nx < 0.5) && (nx > -2.0) && !(nx > 0.5);
+    __int128 exact_rnd = -(((__int128)1 << 117) + ((__int128)1 << 64) + 1);
+    double exact_d = (double)exact_rnd;
+    int exact_ok = (exact_d == -0x1.0000000000001p+117);
+    int arr4[4] = { 10, 20, 30, 40 };
+    __int128 idx128 = 2;
+    int idx_ok = (arr4[idx128] == 30 && *(arr4 + idx128) == 30 && *(arr4 + 3 - (__int128)1) == 30);
     const uint32_t *u32_hi = U"\x110000";
-    int hi_ok = (u32_hi[0] == 0x110000u && u32_hi[1] == 0);
-    return (int)g_bbf_r2.x * 1000 + (n == -3 ? 100 : 0) + ((int)neg128 == -2 ? 10 : 0) + hi_ok;
+    const uint32_t *u32_cat1 = U"" "\x1234";
+    const uint32_t *u32_cat2 = "\x1234" U"";
+    int hi_ok = (u32_hi[0] == 0x110000u && u32_hi[1] == 0
+        && u32_cat1[0] == 0x1234u && u32_cat1[1] == 0
+        && u32_cat2[0] == 0x1234u && u32_cat2[1] == 0);
+    int nbf_ok = ((int)g_nbf_r4.s.x == 1 && (int)g_nbf_r4.s.y == 1);
+    return (int)g_bbf_r2.x * 100000 + (n == -3 ? 10000 : 0) + ((int)neg128 == -2 ? 1000 : 0)
+        + (prod_fp == -0.5 && fp_cmp && exact_ok ? 100 : 0)
+        + (idx_ok && nbf_ok ? 10 : 0) + hi_ok;
 }
 
 int main(void) {
