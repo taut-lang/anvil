@@ -39,6 +39,9 @@ pure fn lower_to_bool_i64(inout lc LowerCtx, val Int, src_ty Int) Int {
     if lc.cu.is_int128(raw_st) {
         return lower_coerce_int128(lc, v0, raw_st, lc.cu.ty_bool)
     }
+    if lc.cu.is_complex(raw_st) {
+        return lower_coerce_complex(lc, v0, raw_st, lc.cu.ty_bool)
+    }
     if lc.cu.is_float(raw_st) {
         let z = lc_const_f64(lc, 0)
         var cmp = make_ir_inst(0, IrOp.FCmpNe, IrTy.I64)
@@ -65,7 +68,61 @@ pure fn lower_coerce(inout lc LowerCtx, val Int, src_ty Int, dst_ty Int) Int {
     if lc.cu.is_int128(dst_ty) || lc.cu.is_int128(src_ty) {
         return lower_coerce_int128(lc, val, src_ty, dst_ty)
     }
+    if lc.cu.is_complex(dst_ty) || lc.cu.is_complex(src_ty) {
+        return lower_coerce_complex(lc, val, src_ty, dst_ty)
+    }
     if dt.kind == sema.SemaTypeKind.Void || lc.cu.is_aggregate(dst_ty) { return val }
+    // C++ user-defined conversion operator (`operator int()`, `operator double()`, `operator bool()`, etc.)
+    if lc.cu.opts.is_cxx && st.rec_id >= 0 && !lc.cu.is_aggregate(dst_ty) {
+        if dt.kind == sema.SemaTypeKind.Bool {
+            return lower_to_bool_i64(lc, val, src_ty)
+        }
+        let pref_op = match dt.kind {
+            sema.SemaTypeKind.Double | sema.SemaTypeKind.LDouble => "operator double"
+            sema.SemaTypeKind.Float => "operator float"
+            sema.SemaTypeKind.Long => "operator long"
+            sema.SemaTypeKind.LLong => "operator long long"
+            sema.SemaTypeKind.UInt => "operator unsigned"
+            sema.SemaTypeKind.Char | sema.SemaTypeKind.SChar => "operator char"
+            _ => "operator int"
+        }
+        var conv_fid = sema.resolve_operator_overload(lc.cu, pref_op, src_ty, lc.cu.ty_int, true, false, false, true).0
+        if conv_fid < 0 {
+            // Fallback: find any non-explicit scalar conversion operator on `st.rec_id`
+            var fi = 0
+            while fi < len(lc.cu.funcs) {
+                let cf = lc.cu.funcs[fi]
+                if cf.is_method && cf.owner_rec_id == st.rec_id && len(cf.param_types) == 1
+                    && cf.name.starts_with("operator ") && cf.name != "operator bool"
+                    && !lc.cu.is_aggregate(cf.ret_type)
+                {
+                    conv_fid = fi
+                    break
+                }
+                fi += 1
+            }
+        }
+        if conv_fid >= 0 {
+            let cf = lc.cu.funcs[conv_fid]
+            let r = emit_call_or_invoke(
+                lc,
+                cf.mangled_name,
+                [val],
+                [IrTy.Ptr],
+                [scalar_ir_ty(lc.cu, cf.ret_type)],
+                lc.cu.type_of(cf.ret_type).is_signed,
+                cf.is_noexcept,
+            )
+            let r_val = if lc.cu.type_of(cf.ret_type).kind == sema.SemaTypeKind.Float {
+                var fext = make_ir_inst(0, IrOp.Fext, IrTy.F64)
+                fext.a0 = r
+                lc_emit(lc, fext)
+            } else {
+                r
+            }
+            return lower_coerce(lc, r_val, cf.ret_type, dst_ty)
+        }
+    }
     if st.kind == sema.SemaTypeKind.Ptr && dt.kind == sema.SemaTypeKind.Ptr {
         return lower_cxx_ptr_conv(lc, val, src_ty, dst_ty)
     }
@@ -456,6 +513,9 @@ pure fn lower_expr(inout lc LowerCtx, expr_id Int) (Int, Int) {
             } else {
                 e.float_bits
             }
+            if e.int_suf == front.IntSuffix.ImagF32 || e.int_suf == front.IntSuffix.ImagF64 {
+                return lower_imag_lit(lc, bits, ty_id)
+            }
             (lc_const_f64(lc, bits), ty_id)
         }
         front.ExprKind.StrLit => {
@@ -534,8 +594,17 @@ pure fn lower_expr(inout lc LowerCtx, expr_id Int) (Int, Int) {
             let v = sema.eval_const_int(lc.cu, expr_id, collections.Map[Text, Int].new()).unwrap_or(0)
             (lc_const_i64(lc, v), ty_id)
         }
-        front.ExprKind.Offsetof | front.ExprKind.SizeofType
-            | front.ExprKind.AlignofType | front.ExprKind.AlignofExpr => {
+        front.ExprKind.SizeofType => {
+            match sema.eval_const_int(lc.cu, expr_id, collections.Map[Text, Int].new()) {
+                Some(v) => (lc_const_i64(lc, v), ty_id)
+                None => {
+                    // ISO C99 6.5.3.4p2: `sizeof(VLA type)` MUST evaluate the VLA size expression(s) at runtime!
+                    let vty = sema.resolve_ast_type(lc.cu, e.type_id)
+                    (lower_runtime_type_size(lc, vty), ty_id)
+                }
+            }
+        }
+        front.ExprKind.Offsetof | front.ExprKind.AlignofType | front.ExprKind.AlignofExpr => {
             let v = sema.eval_const_int(lc.cu, expr_id, collections.Map[Text, Int].new()).unwrap_or(0)
             (lc_const_i64(lc, v), ty_id)
         }
@@ -680,12 +749,19 @@ pure fn lower_expr(inout lc LowerCtx, expr_id Int) (Int, Int) {
             } else {
                 -1
             }
+            let cond_copy_fid = if !is_void && lc.cu.opts.is_cxx && lc.cu.is_aggregate(ty_id) {
+                find_cxx_copy_ctor(lc.cu, ty_id)
+            } else {
+                -1
+            }
             lc_br(lc, cond, t_bb, f_bb)
 
             lc.cur_bb = t_bb
             if e.b < 0 {
                 // GNU Elvis `a ?: c`: reuse already-evaluated `cv` (ZERO double side-effects!)
                 if !is_void { lc_store_ty(lc, res_slot, cv, ct, ty_id) }
+            } else if cond_copy_fid >= 0 && sema.is_lvalue_expr(lc.cu, e.b) {
+                lower_call_ctor(lc, res_slot, cond_copy_fid, [e.b])
             } else {
                 let (tv, tt) = lower_expr(lc, e.b)
                 if !is_void { lc_store_ty(lc, res_slot, tv, tt, ty_id) }
@@ -693,8 +769,12 @@ pure fn lower_expr(inout lc LowerCtx, expr_id Int) (Int, Int) {
             lc_jmp(lc, end_bb)
 
             lc.cur_bb = f_bb
-            let (fv, ft) = lower_expr(lc, e.c)
-            if !is_void { lc_store_ty(lc, res_slot, fv, ft, ty_id) }
+            if cond_copy_fid >= 0 && sema.is_lvalue_expr(lc.cu, e.c) {
+                lower_call_ctor(lc, res_slot, cond_copy_fid, [e.c])
+            } else {
+                let (fv, ft) = lower_expr(lc, e.c)
+                if !is_void { lc_store_ty(lc, res_slot, fv, ft, ty_id) }
+            }
             lc_jmp(lc, end_bb)
 
             lc.cur_bb = end_bb
@@ -832,6 +912,9 @@ pure fn lower_unary_expr(inout lc LowerCtx, e front.ExprNode, ty_id Int) (Int, I
     }
 
     let (v, vt) = lower_expr(lc, e.a)
+    if e.op == "__real__" || e.op == "__imag__" || lc.cu.is_complex(vt) || lc.cu.is_complex(ty_id) {
+        return lower_unary_complex(lc, e.op, v, vt, ty_id)
+    }
     if lc.cu.is_int128(vt) || lc.cu.is_int128(ty_id) {
         let cv = if lc.cu.is_int128(ty_id) { lower_coerce_int128(lc, v, vt, ty_id) } else { v }
         return lower_unary_int128(lc, e.op, cv, if lc.cu.is_int128(ty_id) { ty_id } else { vt })
@@ -900,6 +983,9 @@ pure fn lower_binary_expr(inout lc LowerCtx, e front.ExprNode, ty_id Int) (Int, 
     }
     let l_is_ptr = lc.cu.type_of(lt).kind == sema.SemaTypeKind.Ptr
     let r_is_ptr = lc.cu.type_of(rt).kind == sema.SemaTypeKind.Ptr
+    if lc.cu.is_complex(lt) || lc.cu.is_complex(rt) || lc.cu.is_complex(ty_id) {
+        return lower_binary_complex(lc, e.op, lv_raw, lt, rv_raw, rt, ty_id)
+    }
 
     // Pointer arithmetic (`ptr + int`, `int + ptr`, `ptr - int`, `ptr - ptr`)
     if (e.op == "+" || e.op == "-") && (l_is_ptr || r_is_ptr) {
@@ -1046,6 +1132,12 @@ pure fn lower_assign_expr(inout lc LowerCtx, e front.ExprNode, ty_id Int) (Int, 
         return (if lc.cu.is_aggregate(l_ty) { addr } else { lower_coerce(lc, rv, rt, l_ty) }, l_ty)
     }
 
+    if lc.cu.is_complex(l_ty) {
+        let base_op = e.op[0..e.op.len() - 1]
+        let (nv, _) = lower_binary_complex(lc, base_op, addr, l_ty, rv, rt, l_ty)
+        lc_store_ty(lc, addr, nv, l_ty, l_ty)
+        return (addr, l_ty)
+    }
     let old_v = if lc.cu.is_int128(l_ty) { addr } else { lc_load_ty(lc, addr, l_ty) }
     let new_v = lower_compound_op(lc, e.op, old_v, l_ty, rv, rt)
     lc_store_ty(lc, addr, new_v, l_ty, l_ty)

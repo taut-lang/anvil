@@ -98,6 +98,8 @@ pub enum SemaTypeKind {
     RValueRef = 25
     MemberPtr = 26
     Char8 = 27
+    ComplexFloat = 28
+    ComplexDouble = 29
 }
 
 pub record SemaType {
@@ -107,6 +109,7 @@ pub record SemaType {
     pub is_signed    Bool
     is_const     Bool
     is_volatile  Bool
+    pub ref_qual front.RefQual
     is_atomic    Bool
     pub inner        Int         // pointee / elem / ret type
     pub array_len    Int         // -1 if incomplete / flexible array, -2 if VLA
@@ -215,6 +218,7 @@ pub record SemaFunc {
     pub is_ctor         Bool
     pub is_dtor         Bool
     is_const_method Bool
+    pub ref_qual    front.RefQual
     pub is_virtual      Bool
     pub vtable_slot     Int
     is_override     Bool
@@ -272,9 +276,10 @@ pub record DynCastInfo {
 }
 
 pub record LambdaCaptureInfo {
-    pub name   Text
-    pub by_ref Bool
-    ty_id  Int
+    pub name      Text
+    pub by_ref    Bool
+    ty_id         Int
+    pub init_expr Int
 }
 
 pub record LambdaSemaInfo {
@@ -311,6 +316,9 @@ pub record CheckedUnit {
     pub opts             options.LangOptions
     pub diags            options.DiagBag
     types            List[SemaType]
+    ptr_cache        collections.Map[Int, Int]
+    rec_type_ids     collections.Map[Int, List[Int]]
+    array_type_ids   List[Int]
     pub records          List[SemaRecord]
     enums            List[SemaEnum]
     pub funcs            List[SemaFunc]
@@ -404,8 +412,8 @@ pub record CheckedUnit {
     ty_ulong         Int
     pub ty_llong         Int
     pub ty_ullong        Int
-    ty_float         Int
-    pub ty_double        Int
+    pub ty_float     Int
+    pub ty_double    Int
     ty_ldouble       Int
     ty_nullptr       Int
     pub ty_void_ptr      Int
@@ -414,6 +422,8 @@ pub record CheckedUnit {
     ty_char8_ptr     Int
     ty_int128        Int
     ty_uint128       Int
+    pub ty_cfloat    Int
+    pub ty_cdouble   Int
 }
 
 pure fn make_sema_type(k SemaTypeKind, sz Int, al Int, signed Bool) SemaType {
@@ -424,6 +434,7 @@ pure fn make_sema_type(k SemaTypeKind, sz Int, al Int, signed Bool) SemaType {
         is_signed = signed,
         is_const = false,
         is_volatile = false,
+        ref_qual = front.RefQual.None,
         is_atomic = false,
         inner = -1,
         array_len = -1,
@@ -479,6 +490,9 @@ impl CheckedUnit {
         u128_t.bit_width = 128
         let ty_uint128 = len(types); types.push(u128_t)
 
+        let ty_cfloat = len(types); types.push(make_sema_type(SemaTypeKind.ComplexFloat, 8, 4, true))
+        let ty_cdouble = len(types); types.push(make_sema_type(SemaTypeKind.ComplexDouble, 16, 8, true))
+
         var etys List[Int] = []
         var gsel List[Int] = []
         var ctfn List[Int] = []
@@ -504,6 +518,9 @@ impl CheckedUnit {
             opts,
             diags,
             types,
+            ptr_cache = collections.Map[Int, Int].new(),
+            rec_type_ids = collections.Map[Int, List[Int]].new(),
+            array_type_ids = [],
             records = [],
             enums = [],
             funcs = [],
@@ -601,12 +618,21 @@ impl CheckedUnit {
             ty_char8_ptr,
             ty_int128,
             ty_uint128,
+            ty_cfloat,
+            ty_cdouble,
         }
     }
 
     pub pure fn add_type(inout self, ty SemaType) Int {
         let id = len(self.types)
         self.types.push(ty)
+        if (ty.kind == SemaTypeKind.Struct || ty.kind == SemaTypeKind.Union) && ty.rec_id >= 0 {
+            var lst = self.rec_type_ids.get(ty.rec_id).unwrap_or([])
+            lst.push(id)
+            self.rec_type_ids.set(ty.rec_id, lst)
+        } else if ty.kind == SemaTypeKind.Array {
+            self.array_type_ids.push(id)
+        }
         id
     }
 
@@ -619,10 +645,16 @@ impl CheckedUnit {
     }
 
     pub pure fn make_ptr(inout self, pointee Int) Int {
+        match self.ptr_cache.get(pointee) {
+            Some(cached) => { return cached }
+            None => {}
+        }
         let psz = self.opts.target.ptr_size
         var pt = make_sema_type(SemaTypeKind.Ptr, psz, psz, false)
         pt.inner = pointee
-        self.add_type(pt)
+        let tid = self.add_type(pt)
+        self.ptr_cache.set(pointee, tid)
+        tid
     }
 
     pub pure fn make_ref(inout self, referent Int, is_rvalue Bool) Int {
@@ -729,6 +761,11 @@ impl CheckedUnit {
         k == SemaTypeKind.Float || k == SemaTypeKind.Double || k == SemaTypeKind.LDouble
     }
 
+    pub pure fn is_complex(self, id Int) Bool {
+        let k = self.type_of(id).kind
+        k == SemaTypeKind.ComplexFloat || k == SemaTypeKind.ComplexDouble
+    }
+
     pub pure fn is_integer(self, id Int) Bool {
         match self.type_of(id).kind {
             SemaTypeKind.Bool | SemaTypeKind.Char | SemaTypeKind.SChar | SemaTypeKind.UChar
@@ -751,7 +788,8 @@ impl CheckedUnit {
 
     pub pure fn is_aggregate(self, id Int) Bool {
         let k = self.type_of(id).kind
-        k == SemaTypeKind.Struct || k == SemaTypeKind.Union || self.is_memptr_func(id) || self.is_int128(id)
+        k == SemaTypeKind.Struct || k == SemaTypeKind.Union || self.is_memptr_func(id)
+            || self.is_int128(id) || self.is_complex(id)
     }
 
     /// Array-to-pointer and function-to-pointer decay.
@@ -800,6 +838,17 @@ impl CheckedUnit {
     pub pure fn usual_arith_conv(self, a Int, b Int) Int {
         let ta = self.type_of(a)
         let tb = self.type_of(b)
+        if ta.kind == SemaTypeKind.ComplexDouble || tb.kind == SemaTypeKind.ComplexDouble {
+            return self.ty_cdouble
+        }
+        if ta.kind == SemaTypeKind.ComplexFloat || tb.kind == SemaTypeKind.ComplexFloat {
+            if ta.kind == SemaTypeKind.Double || tb.kind == SemaTypeKind.Double
+                || ta.kind == SemaTypeKind.LDouble || tb.kind == SemaTypeKind.LDouble
+            {
+                return self.ty_cdouble
+            }
+            return self.ty_cfloat
+        }
         if ta.kind == SemaTypeKind.LDouble || tb.kind == SemaTypeKind.LDouble { return self.ty_ldouble }
         if ta.kind == SemaTypeKind.Double || tb.kind == SemaTypeKind.Double { return self.ty_double }
         if ta.kind == SemaTypeKind.Float || tb.kind == SemaTypeKind.Float { return self.ty_float }
@@ -872,6 +921,9 @@ impl CheckedUnit {
             SemaTypeKind.BitInt => ta.bit_width == tb.bit_width && ta.is_signed == tb.is_signed
             SemaTypeKind.MemberPtr => ta.rec_id == tb.rec_id && self.types_equal_unqual(ta.inner, tb.inner)
             SemaTypeKind.Func => {
+                if ta.is_const != tb.is_const || ta.is_volatile != tb.is_volatile || ta.ref_qual != tb.ref_qual {
+                    return false
+                }
                 if !self.types_equal_unqual(ta.inner, tb.inner) || len(ta.param_tys) != len(tb.param_tys) {
                     return false
                 }
@@ -958,7 +1010,10 @@ impl CheckedUnit {
             }
             SemaTypeKind.Array => f"A{t.array_len}_{self.mangle_type(t.inner)}"
             SemaTypeKind.Func => {
-                var out = f"F{self.mangle_type(t.inner)}"
+                var qpref = ""
+                if t.is_const { qpref = f"{qpref}K" }
+                if t.is_volatile { qpref = f"{qpref}V" }
+                var out = f"{qpref}F{self.mangle_type(t.inner)}"
                 if len(t.param_tys) == 0 {
                     out = f"{out}v"
                 } else {
@@ -968,7 +1023,12 @@ impl CheckedUnit {
                         pi += 1
                     }
                 }
-                f"{out}E"
+                let rqs = match t.ref_qual {
+                    front.RefQual.LVal => "R"
+                    front.RefQual.RVal => "O"
+                    _ => ""
+                }
+                f"{out}{rqs}E"
             }
             _ => "i"
         }
@@ -997,7 +1057,15 @@ impl CheckedUnit {
         var is_hfa = false
         var raw_lanes = 0
         var raw_lb = 0
-        if is_agg && t.rec_id >= 0 && t.rec_id < len(self.records) {
+        if t.kind == SemaTypeKind.ComplexFloat {
+            is_hfa = true
+            raw_lanes = 2
+            raw_lb = 4
+        } else if t.kind == SemaTypeKind.ComplexDouble {
+            is_hfa = true
+            raw_lanes = 2
+            raw_lb = 8
+        } else if is_agg && t.rec_id >= 0 && t.rec_id < len(self.records) {
             let r = self.records[t.rec_id]
             is_hfa = r.is_hfa
             raw_lanes = r.hfa_lanes
@@ -1017,7 +1085,15 @@ impl CheckedUnit {
         var is_hfa = false
         var raw_lanes = 0
         var raw_lb = 0
-        if is_agg && t.rec_id >= 0 && t.rec_id < len(self.records) {
+        if t.kind == SemaTypeKind.ComplexFloat {
+            is_hfa = true
+            raw_lanes = 2
+            raw_lb = 4
+        } else if t.kind == SemaTypeKind.ComplexDouble {
+            is_hfa = true
+            raw_lanes = 2
+            raw_lb = 8
+        } else if is_agg && t.rec_id >= 0 && t.rec_id < len(self.records) {
             let r = self.records[t.rec_id]
             is_hfa = r.is_hfa
             raw_lanes = r.hfa_lanes

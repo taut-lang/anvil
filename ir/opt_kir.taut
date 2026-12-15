@@ -96,6 +96,43 @@ pure fn is_pure_dce_op(op IrOp) Bool {
     }
 }
 
+pure fn rewrite_inst_uses_flat(inout f IrFunc, repl List[Int]) {
+    let nr = len(repl)
+    var i = 0
+    while i < len(f.insts) {
+        var ins = f.insts[i]
+        var ch = false
+        if ins.a0 >= 0 && ins.a0 < nr && ins.op != IrOp.Jump && ins.op != IrOp.Invoke {
+            let nv = repl[ins.a0]
+            if nv >= 0 {
+                ins.a0 = nv
+                ch = true
+            }
+        }
+        if ins.a1 >= 0 && ins.a1 < nr && ins.op != IrOp.Branch && ins.op != IrOp.Switch && ins.op != IrOp.Invoke {
+            let nv = repl[ins.a1]
+            if nv >= 0 {
+                ins.a1 = nv
+                ch = true
+            }
+        }
+        var ak = 0
+        while ak < len(ins.args) {
+            let av = ins.args[ak]
+            if av >= 0 && av < nr {
+                let nv = repl[av]
+                if nv >= 0 {
+                    ins.args[ak] = nv
+                    ch = true
+                }
+            }
+            ak += 1
+        }
+        if ch { f.insts[i] = ins }
+        i += 1
+    }
+}
+
 pure fn rewrite_inst_uses(inout f IrFunc, repl collections.Map[IrInstId, IrInstId]) {
     var i = 0
     while i < len(f.insts) {
@@ -133,7 +170,6 @@ pure fn rewrite_inst_uses(inout f IrFunc, repl collections.Map[IrInstId, IrInstI
         if ch { f.insts[i] = ins }
         i += 1
     }
-    dce_pure_insts(f)
 }
 
 /// Promotes read-only `Param` stack slots (especially C++ `this`, pointers, refs, `i64`, `f64`, signed `i32`)
@@ -214,6 +250,7 @@ pure fn promote_readonly_param_slots(inout f IrFunc, ptr_size Int) {
                                 IrTy.Ptr => ld.res_ty == IrTy.I64 && ld.aux == ptr_size
                                 IrTy.I64 => ld.res_ty == IrTy.I64 && ld.aux == 8
                                 IrTy.F64 => ld.res_ty == IrTy.F64
+                                IrTy.F32 => ld.res_ty == IrTy.F32
                                 IrTy.I32 => ld.res_ty == IrTy.I64 && ld.aux == 4 && ld.int_val != 0
                                 _ => false
                             }
@@ -258,27 +295,48 @@ pure fn promote_readonly_param_slots(inout f IrFunc, ptr_size Int) {
 }
 
 pure fn dce_pure_insts(inout f IrFunc) {
+    let n = len(f.insts)
+    if n == 0 { return }
+    var used List[Bool] = []
+    var ui = 0
+    while ui < n {
+        used.push(false)
+        ui += 1
+    }
     var pass = 0
     while pass < 3 {
-        var used = collections.Set[IrInstId].new()
-        for _, ins in f.insts {
+        if pass > 0 {
+            ui = 0
+            while ui < n {
+                used[ui] = false
+                ui += 1
+            }
+        }
+        var j = 0
+        while j < n {
+            let ins = f.insts[j]
             if ins.op != IrOp.Nop {
-                if ins.a0 >= 0 && ins.op != IrOp.Jump && ins.op != IrOp.Invoke {
-                    used.insert(IrInstId.from(ins.a0))
+                if ins.a0 >= 0 && ins.a0 < n && ins.op != IrOp.Jump && ins.op != IrOp.Invoke {
+                    used[ins.a0] = true
                 }
-                if ins.a1 >= 0 && ins.op != IrOp.Branch && ins.op != IrOp.Switch && ins.op != IrOp.Invoke {
-                    used.insert(IrInstId.from(ins.a1))
+                if ins.a1 >= 0 && ins.a1 < n && ins.op != IrOp.Branch && ins.op != IrOp.Switch
+                    && ins.op != IrOp.Invoke {
+                    used[ins.a1] = true
                 }
-                for _, arg_raw in ins.args {
-                    if arg_raw >= 0 { used.insert(IrInstId.from(arg_raw)) }
+                var ak = 0
+                while ak < len(ins.args) {
+                    let av = ins.args[ak]
+                    if av >= 0 && av < n { used[av] = true }
+                    ak += 1
                 }
             }
+            j += 1
         }
         var removed = false
         var i = 0
-        while i < len(f.insts) {
+        while i < n {
             let ins = f.insts[i]
-            if is_pure_dce_op(ins.op) && !used.contains(IrInstId.from(ins.id)) {
+            if is_pure_dce_op(ins.op) && ins.id >= 0 && ins.id < n && !used[ins.id] {
                 var ni = ins
                 ni.op = IrOp.Nop
                 ni.a0 = -1; ni.a1 = -1; ni.args = []
@@ -292,12 +350,110 @@ pure fn dce_pure_insts(inout f IrFunc) {
     }
 }
 
+pure fn is_known_u32_val(f IrFunc, id Int, depth Int) Bool {
+    if depth > 4 || id < 0 || id >= len(f.insts) { return false }
+    let ins = f.insts[id]
+    match ins.op {
+        IrOp.ConstInt => ins.int_val >= 0 && ins.int_val <= 4294967295
+        IrOp.Load => ins.res_ty == IrTy.I64 && (ins.aux == 1 || ins.aux == 2 || ins.aux == 4) && ins.int_val == 0
+        IrOp.BitAnd => {
+            let (ok0, c0) = is_const_int(f, ins.a0)
+            let (ok1, c1) = is_const_int(f, ins.a1)
+            (ok0 && c0 >= 0 && c0 <= 4294967295) || (ok1 && c1 >= 0 && c1 <= 4294967295)
+        }
+        IrOp.LShr => {
+            let (ok1, sh) = is_const_int(f, ins.a1)
+            (ok1 && sh >= 32 && sh < 64) || is_known_u32_val(f, ins.a0, depth + 1)
+        }
+        IrOp.Call => {
+            len(ins.ret_tys) == 1 && ins.aux == 0
+                && (ins.ret_tys[0] == IrTy.I8 || ins.ret_tys[0] == IrTy.I16 || ins.ret_tys[0] == IrTy.I32)
+        }
+        _ => is_bool_producing_op(ins.op)
+    }
+}
+
+pure fn is_known_i32_val(f IrFunc, id Int, depth Int) Bool {
+    if depth > 4 || id < 0 || id >= len(f.insts) { return false }
+    let ins = f.insts[id]
+    match ins.op {
+        IrOp.ConstInt => ins.int_val >= -2147483648 && ins.int_val <= 2147483647
+        IrOp.Load => {
+            ins.res_ty == IrTy.I64
+                && (((ins.aux == 1 || ins.aux == 2 || ins.aux == 4) && ins.int_val != 0)
+                || ((ins.aux == 1 || ins.aux == 2) && ins.int_val == 0))
+        }
+        IrOp.Param => {
+            let pi = ins.int_val
+            pi >= 0 && pi < len(f.param_tys)
+                && (f.param_tys[pi] == IrTy.I8 || f.param_tys[pi] == IrTy.I16 || f.param_tys[pi] == IrTy.I32)
+        }
+        IrOp.BitAnd => {
+            let (ok0, c0) = is_const_int(f, ins.a0)
+            let (ok1, c1) = is_const_int(f, ins.a1)
+            (ok0 && c0 >= 0 && c0 <= 2147483647) || (ok1 && c1 >= 0 && c1 <= 2147483647)
+        }
+        IrOp.AShr => {
+            let (ok_r, cr) = is_const_int(f, ins.a1)
+            if ok_r && cr >= 32 && cr < 64 && ins.a0 >= 0 && ins.a0 < len(f.insts) {
+                let shl_i = f.insts[ins.a0]
+                let (ok_l, cl) = is_const_int(f, shl_i.a1)
+                shl_i.op == IrOp.Shl && ok_l && cl == cr
+            } else {
+                false
+            }
+        }
+        IrOp.Call => {
+            len(ins.ret_tys) == 1 && ins.aux != 0
+                && (ins.ret_tys[0] == IrTy.I8 || ins.ret_tys[0] == IrTy.I16 || ins.ret_tys[0] == IrTy.I32)
+        }
+        _ => is_bool_producing_op(ins.op)
+    }
+}
+
+pure fn get_or_add_bb0_const(
+    inout f IrFunc,
+    val Int,
+    inout c_map collections.Map[Int, Int],
+    inout prepend_ids List[Int]
+) Int {
+    match c_map.get(val) {
+        Some(id) => id
+        None => {
+            var ci = make_ir_inst(len(f.insts), IrOp.ConstInt, IrTy.I64)
+            ci.int_val = val
+            let nid = ci.id
+            f.insts.push(ci)
+            c_map.set(val, nid)
+            prepend_ids.push(nid)
+            nid
+        }
+    }
+}
+
 pure fn peephole_func(inout f IrFunc, ptr_size Int) {
     promote_readonly_param_slots(f, ptr_size)
-    // 1. Constant-fold pure `ConstInt op ConstInt` in-place (preserves instruction IDs & SSA dominance!)
+    var bb0_consts = collections.Map[Int, Int].new()
+    var bb0_prepend List[Int] = []
+
+    // 1. Constant-fold pure `ConstInt op ConstInt` + reassociate `PtrAddImm` / `Mul` chains in-place
     var i = 0
     while i < len(f.insts) {
         let ins = f.insts[i]
+        if ins.op == IrOp.PtrAddImm && ins.a0 >= 0 && ins.a0 < len(f.insts) {
+            let base = f.insts[ins.a0]
+            if base.op == IrOp.PtrAddImm && base.a0 >= 0
+                && base.int_val >= -1073741824 && base.int_val <= 1073741824
+                && ins.int_val >= -1073741824 && ins.int_val <= 1073741824
+            {
+                var np = ins
+                np.a0 = base.a0
+                np.int_val = base.int_val + ins.int_val
+                f.insts[i] = np
+            }
+            i += 1
+            continue
+        }
         match ins.op {
             IrOp.Add | IrOp.Sub | IrOp.Mul | IrOp.BitAnd | IrOp.BitOr | IrOp.BitXor
                 | IrOp.Shl | IrOp.AShr => {
@@ -355,11 +511,132 @@ pure fn peephole_func(inout f IrFunc, ptr_size Int) {
                         ni.a1 = -1
                         f.insts[i] = ni
                     }
+                } else if ins.op == IrOp.Mul && len(f.blocks) > 0 {
+                    // Fold `mul(mul(x, c1), c2)` -> `mul(x, c1 * c2)`!
+                    let (inner_id, c2_ok, c2) = if ok1 {
+                        (ins.a0, true, v1)
+                    } else if ok0 {
+                        (ins.a1, true, v0)
+                    } else {
+                        (-1, false, 0)
+                    }
+                    if c2_ok && c2 >= -65536 && c2 <= 65536 && inner_id >= 0 && inner_id < len(f.insts) {
+                        let inner = f.insts[inner_id]
+                        if inner.op == IrOp.Mul {
+                            let (iok0, ic0) = is_const_int(f, inner.a0)
+                            let (iok1, ic1) = is_const_int(f, inner.a1)
+                            let (x_id, c1_ok, c1) = if iok1 && !iok0 {
+                                (inner.a0, true, ic1)
+                            } else if iok0 && !iok1 {
+                                (inner.a1, true, ic0)
+                            } else {
+                                (-1, false, 0)
+                            }
+                            if c1_ok && x_id >= 0 && c1 >= -65536 && c1 <= 65536 {
+                                let cid = get_or_add_bb0_const(f, c1 * c2, bb0_consts, bb0_prepend)
+                                var nm = ins
+                                nm.a0 = x_id
+                                nm.a1 = cid
+                                nm.aux = if ins.aux == 1 && inner.aux == 1 { 1 } else { 0 }
+                                f.insts[i] = nm
+                            }
+                        }
+                    }
                 }
             }
             _ => {}
         }
         i += 1
+    }
+    if len(bb0_prepend) > 0 && len(f.blocks) > 0 {
+        var new_bb0 List[Int] = []
+        var pi = 0
+        while pi < len(bb0_prepend) {
+            new_bb0.push(bb0_prepend[pi])
+            pi += 1
+        }
+        var oi = 0
+        while oi < len(f.blocks[0].insts) {
+            new_bb0.push(f.blocks[0].insts[oi])
+            oi += 1
+        }
+        var b0 = f.blocks[0]
+        b0.insts = new_bb0
+        f.blocks[0] = b0
+    }
+
+    // 1.5. Identity & redundant width-extension elimination (known-u32 `and 0xFFFFFFFF`, known-i32 `ashr(shl(x, 32), 32)`)
+    let n_insts = len(f.insts)
+    var repl List[Int] = []
+    var ri = 0
+    while ri < n_insts {
+        repl.push(-1)
+        ri += 1
+    }
+    var any_repl = false
+    i = 0
+    while i < n_insts {
+        let ins = f.insts[i]
+        var target_id = -1
+        match ins.op {
+            IrOp.Add | IrOp.BitOr | IrOp.BitXor => {
+                let (ok0, c0) = is_const_int(f, ins.a0)
+                let (ok1, c1) = is_const_int(f, ins.a1)
+                if ok1 && c1 == 0 && ins.a0 >= 0 { target_id = ins.a0 }
+                else if ok0 && c0 == 0 && ins.a1 >= 0 { target_id = ins.a1 }
+            }
+            IrOp.Sub | IrOp.Shl | IrOp.AShr | IrOp.LShr => {
+                let (ok1, c1) = is_const_int(f, ins.a1)
+                if ok1 && c1 == 0 && ins.a0 >= 0 {
+                    target_id = ins.a0
+                } else if ins.op == IrOp.AShr && ok1 && c1 == 32 && ins.a0 >= 0 && ins.a0 < n_insts {
+                    let shl_i = f.insts[ins.a0]
+                    if shl_i.op == IrOp.Shl {
+                        let (okl, cl) = is_const_int(f, shl_i.a1)
+                        if okl && cl == 32 && shl_i.a0 >= 0 && is_known_i32_val(f, shl_i.a0, 0) {
+                            target_id = shl_i.a0
+                        }
+                    }
+                }
+            }
+            IrOp.Mul => {
+                let (ok0, c0) = is_const_int(f, ins.a0)
+                let (ok1, c1) = is_const_int(f, ins.a1)
+                if ok1 && c1 == 1 && ins.a0 >= 0 { target_id = ins.a0 }
+                else if ok0 && c0 == 1 && ins.a1 >= 0 { target_id = ins.a1 }
+            }
+            IrOp.BitAnd => {
+                let (ok0, c0) = is_const_int(f, ins.a0)
+                let (ok1, c1) = is_const_int(f, ins.a1)
+                if ok1 && c1 == 4294967295 && ins.a0 >= 0 && is_known_u32_val(f, ins.a0, 0) {
+                    target_id = ins.a0
+                } else if ok0 && c0 == 4294967295 && ins.a1 >= 0 && is_known_u32_val(f, ins.a1, 0) {
+                    target_id = ins.a1
+                }
+            }
+            IrOp.PtrAddImm => {
+                if ins.int_val == 0 && ins.a0 >= 0 { target_id = ins.a0 }
+            }
+            IrOp.PtrAdd => {
+                let (ok1, c1) = is_const_int(f, ins.a1)
+                if ok1 && c1 == 0 && ins.a0 >= 0 { target_id = ins.a0 }
+            }
+            _ => {}
+        }
+        if target_id >= 0 && target_id != ins.id && ins.id >= 0 && ins.id < n_insts {
+            var cur = target_id
+            var hops = 0
+            while hops < 8 && cur >= 0 && cur < n_insts {
+                let nx = repl[cur]
+                if nx >= 0 { cur = nx; hops += 1 } else { break }
+            }
+            repl[ins.id] = cur
+            any_repl = true
+        }
+        i += 1
+    }
+    if any_repl {
+        rewrite_inst_uses_flat(f, repl)
     }
 
     // 2. Simplify `Store` redundant narrow extensions & `Branch(CmpNe(cmp, 0))`!

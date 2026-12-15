@@ -56,11 +56,7 @@ pure fn push_escaped_bytes(tb text.TextBuilder, raw Bytes) {
             9 => tb.push("\\t")
             34 => tb.push("\\\"")
             92 => tb.push("\\\\")
-            32..=126 => {
-                var one = Bytes.new(0)
-                one.push(b as UInt8)
-                tb.push(one.to_text())
-            }
+            32..=126 => tb.push_byte(b)
             _ => {
                 tb.push("\\x")
                 tb.push(hex_nib(b >> 4))
@@ -509,6 +505,9 @@ pure fn emit_kir_func(
         }
     }
 
+    let n_insts = len(f.insts)
+    let needs_i64 = compute_needs_i64(f, reachable)
+
     let direct_ptr = find_direct_ptr_allocas(f, ptr_size)
     var tmp_id = KirTempId.from(0)
     var param_aliases = collections.Map[Int, Text].new()
@@ -576,7 +575,8 @@ pure fn emit_kir_func(
                 ii += 1
                 continue
             }
-            emit_kir_inst(tb, ins, f, direct_ptr, param_aliases, cmp_i1, tmp_id)
+            let nval = ins.id >= 0 && ins.id < n_insts && needs_i64[ins.id]
+            emit_kir_inst(tb, ins, f, direct_ptr, param_aliases, cmp_i1, nval, tmp_id)
             if ir.ir_op_is_terminator(ins.op) {
                 terminated = true
                 break
@@ -619,6 +619,7 @@ pure fn emit_kir_inst(
     direct_ptr collections.Set[Int],
     inout aliases collections.Map[Int, Text],
     inout cmp_i1 collections.Map[Int, Int],
+    needs_val Bool,
     inout tmp_id_ref KirTempId
 ) {
     var tmp_id = tmp_id_ref.raw()
@@ -923,7 +924,7 @@ pure fn emit_kir_inst(
             let z = tmp_id; let c = tmp_id + 1; tmp_id += 2
             tb.push(f"    %t{z} = const.i64 0\n")
             tb.push(f"    %t{c} = icmp.eq.i1 {vref(ins.a0, aliases)}, %t{z}\n")
-            tb.push(f"    %v{vid} = zext.i64 %t{c}\n")
+            if needs_val { tb.push(f"    %v{vid} = zext.i64 %t{c}\n") }
             cmp_i1.set(vid, c)
         }
         ir.IrOp.CmpEq | ir.IrOp.CmpNe | ir.IrOp.CmpSlt | ir.IrOp.CmpSle
@@ -943,7 +944,7 @@ pure fn emit_kir_inst(
             }
             let c = tmp_id; tmp_id += 1
             tb.push(f"    %t{c} = icmp.{pred}.i1 {vref(ins.a0, aliases)}, {vref(ins.a1, aliases)}\n")
-            tb.push(f"    %v{vid} = zext.i64 %t{c}\n")
+            if needs_val { tb.push(f"    %v{vid} = zext.i64 %t{c}\n") }
             cmp_i1.set(vid, c)
         }
         ir.IrOp.FAdd => tb.push(f"    %v{vid} = fadd.f64 {vref(ins.a0, aliases)}, {vref(ins.a1, aliases)}\n")
@@ -978,7 +979,7 @@ pure fn emit_kir_inst(
                 }
                 let c = tmp_id; tmp_id += 1
                 tb.push(f"    %t{c} = fcmp.{pred}.i1 {vref(ins.a0, aliases)}, {vref(ins.a1, aliases)}\n")
-                tb.push(f"    %v{vid} = zext.i64 %t{c}\n")
+                if needs_val { tb.push(f"    %v{vid} = zext.i64 %t{c}\n") }
                 cmp_i1.set(vid, c)
             }
         }
@@ -1167,11 +1168,16 @@ pure fn emit_kir_inst(
             tb.push("    unreachable\n")
         }
         ir.IrOp.Assume => {
-            let tz = tmp_id; tmp_id += 1
-            let tc = tmp_id; tmp_id += 1
-            tb.push(f"    %t{tz} = const.i64 0\n")
-            tb.push(f"    %t{tc} = icmp.ne.i1 %v{ins.a0}, %t{tz}\n")
-            tb.push(f"    assume %t{tc}\n")
+            match cmp_i1.get(ins.a0) {
+                Some(ci) => tb.push(f"    assume %t{ci}\n")
+                None => {
+                    let tz = tmp_id; tmp_id += 1
+                    let tc = tmp_id; tmp_id += 1
+                    tb.push(f"    %t{tz} = const.i64 0\n")
+                    tb.push(f"    %t{tc} = icmp.ne.i1 %v{ins.a0}, %t{tz}\n")
+                    tb.push(f"    assume %t{tc}\n")
+                }
+            }
         }
         ir.IrOp.AtomicLoad => {
             let ord_s = kir_mem_ord(ins.int_val)
@@ -1205,7 +1211,6 @@ pure fn emit_kir_inst(
             }
         }
         ir.IrOp.AtomicAdd | ir.IrOp.AtomicXchg | ir.IrOp.AtomicAnd | ir.IrOp.AtomicOr => {
-            let hname = atomic_helper_name(ins.op, ins.int_val, ins.aux)
             let w = ins.aux
             let is_sgn = len(ins.sw_vals) > 0 && ins.sw_vals[0] != 0
             let ext = if is_sgn { "sext" } else { "zext" }
@@ -1213,17 +1218,20 @@ pure fn emit_kir_inst(
             tb.push(f"    %t{pt} = bitcast.ptr<as0> {vref(ins.a0, aliases)}\n")
             let a1 = vref(ins.a1, aliases)
             if w == 8 {
-                tb.push(f"    %v{vid} = call.i64 @{hname}(%t{pt}, {a1})\n")
+                tb.push(f"    %v{vid} = call.i64 @")
+                push_atomic_helper_name(tb, ins.op, ins.int_val, w)
+                tb.push(f"(%t{pt}, {a1})\n")
             } else {
                 let it = if w == 1 { "i8" } else if w == 2 { "i16" } else { "i32" }
                 let tv = tmp_id; let r = tmp_id + 1; tmp_id += 2
                 tb.push(f"    %t{tv} = trunc.{it} {a1}\n")
-                tb.push(f"    %t{r} = call.{it} @{hname}(%t{pt}, %t{tv})\n")
+                tb.push(f"    %t{r} = call.{it} @")
+                push_atomic_helper_name(tb, ins.op, ins.int_val, w)
+                tb.push(f"(%t{pt}, %t{tv})\n")
                 tb.push(f"    %v{vid} = {ext}.i64 %t{r}\n")
             }
         }
         ir.IrOp.AtomicCas => {
-            let hname = atomic_helper_name(ins.op, ins.int_val, ins.aux)
             let w = ins.aux
             let is_sgn = len(ins.sw_vals) > 0 && ins.sw_vals[0] != 0
             let ext = if is_sgn { "sext" } else { "zext" }
@@ -1232,13 +1240,17 @@ pure fn emit_kir_inst(
             let exp_r = vref(ins.a1, aliases)
             let des_r = if len(ins.args) > 0 { vref(ins.args[0], aliases) } else { exp_r }
             if w == 8 {
-                tb.push(f"    %v{vid} = call.i64 @{hname}(%t{pt}, {exp_r}, {des_r})\n")
+                tb.push(f"    %v{vid} = call.i64 @")
+                push_atomic_helper_name(tb, ins.op, ins.int_val, w)
+                tb.push(f"(%t{pt}, {exp_r}, {des_r})\n")
             } else {
                 let it = if w == 1 { "i8" } else if w == 2 { "i16" } else { "i32" }
                 let te = tmp_id; let td = tmp_id + 1; let r = tmp_id + 2; tmp_id += 3
                 tb.push(f"    %t{te} = trunc.{it} {exp_r}\n")
                 tb.push(f"    %t{td} = trunc.{it} {des_r}\n")
-                tb.push(f"    %t{r} = call.{it} @{hname}(%t{pt}, %t{te}, %t{td})\n")
+                tb.push(f"    %t{r} = call.{it} @")
+                push_atomic_helper_name(tb, ins.op, ins.int_val, w)
+                tb.push(f"(%t{pt}, %t{te}, %t{td})\n")
                 tb.push(f"    %v{vid} = {ext}.i64 %t{r}\n")
             }
         }

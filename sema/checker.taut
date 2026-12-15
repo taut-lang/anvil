@@ -29,28 +29,73 @@ record LocalVarInfo {
 }
 
 record CheckCtx {
-    scopes         List[collections.Map[Text, LocalVarInfo]]
-    cur_ret_ty     Int
-    cur_rec_id     Int   // >= 0 inside a C++ member method
-    fn_scopes      List[Text]
-    using_ns       List[List[Text]]
-    deduced_ret_ty Int
+    vars            collections.Map[Text, LocalVarInfo]
+    var_depth       collections.Map[Text, Int]
+    const_vals      collections.Map[Text, Int]
+    scope_marks     List[Int]
+    undo_names      List[Text]
+    undo_has_prev   List[Bool]
+    undo_prev       List[LocalVarInfo]
+    undo_prev_depth List[Int]
+    cur_ret_ty      Int
+    cur_rec_id      Int   // >= 0 inside a C++ member method
+    fn_scopes       List[Text]
+    using_ns        List[List[Text]]
+    deduced_ret_ty  Int
+}
+
+pure fn make_check_ctx(
+    cur_ret_ty Int,
+    cur_rec_id Int,
+    fn_scopes List[Text],
+    using_ns List[List[Text]]
+) CheckCtx {
+    CheckCtx {
+        vars = collections.Map[Text, LocalVarInfo].new(),
+        var_depth = collections.Map[Text, Int].new(),
+        const_vals = collections.Map[Text, Int].new(),
+        scope_marks = [],
+        undo_names = [],
+        undo_has_prev = [],
+        undo_prev = [],
+        undo_prev_depth = [],
+        cur_ret_ty,
+        cur_rec_id,
+        fn_scopes,
+        using_ns,
+        deduced_ret_ty = -1,
+    }
 }
 
 pure fn ctx_push(inout ctx CheckCtx) {
-    ctx.scopes.push(collections.Map[Text, LocalVarInfo].new())
+    ctx.scope_marks.push(len(ctx.undo_names))
+}
+
+pure fn ctx_cur_scope_contains(ctx CheckCtx, name Text) Bool {
+    let cur_d = len(ctx.scope_marks)
+    cur_d > 0 && ctx.var_depth.get(name).unwrap_or(-1) == cur_d
 }
 
 pure fn ctx_pop(inout ctx CheckCtx, inout cu CheckedUnit) {
-    if len(ctx.scopes) == 0 { return }
-    // Check unused local variables if -Wall is enabled!
-    if cu.opts.warn_all {
-        let top = ctx.scopes[len(ctx.scopes) - 1]
-        let keys = top.keys()
-        var ki = 0
-        while ki < len(keys) {
-            let k = keys[ki]
-            match top.get(k) {
+    if len(ctx.scope_marks) == 0 { return }
+    let mark = ctx.scope_marks.pop().unwrap_or(0)
+    while len(ctx.undo_names) > mark {
+        let k = ctx.undo_names.pop().unwrap_or("")
+        let hp = ctx.undo_has_prev.pop().unwrap_or(false)
+        let pv = ctx.undo_prev.pop().unwrap_or(LocalVarInfo {
+                type_id = -1,
+                is_const = false,
+                has_cval = false,
+                cval = 0,
+                used = true,
+                name = "",
+                file = "",
+                line = 0,
+                col = 0,
+        })
+        let pd = ctx.undo_prev_depth.pop().unwrap_or(0)
+        if cu.opts.warn_all {
+            match ctx.vars.get(k) {
                 Some(lv) => {
                     if !lv.used && lv.name != "this" && !lv.name.starts_with("_") {
                         cu.diags.warning(
@@ -66,60 +111,74 @@ pure fn ctx_pop(inout ctx CheckCtx, inout cu CheckedUnit) {
                 }
                 None => {}
             }
-            ki += 1
+        }
+        if hp {
+            ctx.vars.set(k, pv)
+            ctx.var_depth.set(k, pd)
+            if pv.has_cval && pv.is_const {
+                ctx.const_vals.set(k, pv.cval)
+            } else {
+                discard ctx.const_vals.remove(k)
+            }
+        } else {
+            discard ctx.vars.remove(k)
+            discard ctx.var_depth.remove(k)
+            discard ctx.const_vals.remove(k)
         }
     }
-    discard ctx.scopes.pop()
 }
 
 pure fn ctx_define(inout ctx CheckCtx, name Text, info LocalVarInfo) {
-    if len(ctx.scopes) == 0 || name.is_empty() { return }
-    let idx = len(ctx.scopes) - 1
-    var sc = ctx.scopes[idx]
-    sc.set(name, info)
-    ctx.scopes[idx] = sc
+    let cur_d = len(ctx.scope_marks)
+    if cur_d == 0 || name.is_empty() { return }
+    var final_info = info
+    match ctx.vars.get(name) {
+        Some(prev) => {
+            let prev_d = ctx.var_depth.get(name).unwrap_or(0)
+            if prev_d == cur_d {
+                // Re-defining/updating same-scope entry (e.g. pre-init -> post-init VarDecl):
+                // keep the single original undo record and preserve `used` flag if already referenced!
+                if prev.used { final_info.used = true }
+            } else {
+                ctx.undo_names.push(name)
+                ctx.undo_has_prev.push(true)
+                ctx.undo_prev.push(prev)
+                ctx.undo_prev_depth.push(prev_d)
+            }
+        }
+        None => {
+            ctx.undo_names.push(name)
+            ctx.undo_has_prev.push(false)
+            ctx.undo_prev.push(info)
+            ctx.undo_prev_depth.push(0)
+        }
+    }
+    ctx.vars.set(name, final_info)
+    ctx.var_depth.set(name, cur_d)
+    if final_info.has_cval && final_info.is_const {
+        ctx.const_vals.set(name, final_info.cval)
+    } else {
+        discard ctx.const_vals.remove(name)
+    }
 }
 
 pure fn ctx_lookup_mark_used(inout ctx CheckCtx, name Text) Option[LocalVarInfo] {
-    var i = len(ctx.scopes) - 1
-    while i >= 0 {
-        match ctx.scopes[i].get(name) {
-            Some(info) => {
+    match ctx.vars.get(name) {
+        Some(info) => {
+            if !info.used {
                 var upd = info
                 upd.used = true
-                var sc = ctx.scopes[i]
-                sc.set(name, upd)
-                ctx.scopes[i] = sc
+                ctx.vars.set(name, upd)
                 return Some(upd)
             }
-            None => {}
+            Some(info)
         }
-        i -= 1
+        None => None
     }
-    None
 }
 
 pure fn ctx_local_consts(ctx CheckCtx) collections.Map[Text, Int] {
-    var m = collections.Map[Text, Int].new()
-    var i = 0
-    while i < len(ctx.scopes) {
-        let ks = ctx.scopes[i].keys()
-        var j = 0
-        while j < len(ks) {
-            let k = ks[j]
-            match ctx.scopes[i].get(k) {
-                Some(lv) => {
-                    if lv.has_cval && lv.is_const {
-                        m.set(k, lv.cval)
-                    }
-                }
-                None => {}
-            }
-            j += 1
-        }
-        i += 1
-    }
-    m
+    ctx.const_vals
 }
 
 /// Resolves an `AstType` ID into a canonical `SemaType` ID in `CheckedUnit`.
@@ -145,6 +204,8 @@ pub pure fn resolve_ast_type(inout cu CheckedUnit, ast_ty_id Int) Int {
         front.AstTypeKind.Float => cu.ty_float
         front.AstTypeKind.Double => cu.ty_double
         front.AstTypeKind.LDouble => cu.ty_ldouble
+        front.AstTypeKind.ComplexFloat => cu.ty_cfloat
+        front.AstTypeKind.ComplexDouble => cu.ty_cdouble
         front.AstTypeKind.NullPtrType => cu.ty_nullptr
         front.AstTypeKind.Auto => cu.ty_int
         front.AstTypeKind.Char8 => cu.ty_char8
@@ -261,6 +322,9 @@ pub pure fn resolve_ast_type(inout cu CheckedUnit, ast_ty_id Int) Int {
             ft.inner = ret
             ft.param_tys = ptys
             ft.is_variadic = at.is_variadic
+            ft.is_const = at.is_const
+            ft.is_volatile = at.is_volatile
+            ft.ref_qual = at.ref_qual
             cu.add_type(ft)
         }
         front.AstTypeKind.StructRef | front.AstTypeKind.UnionRef => {
@@ -530,6 +594,7 @@ pub pure fn register_func_decl(inout cu CheckedUnit, d front.DeclNode, di Int) {
         sf.is_ctor = d.is_ctor
         sf.is_dtor = d.is_dtor
         sf.is_const_method = d.is_const_meth
+        sf.ref_qual = d.ref_qual
         sf.is_virtual = d.is_virtual || d.is_pure_virtual
         sf.is_override = d.is_override
         sf.is_final = d.is_final_fn
@@ -667,14 +732,8 @@ pub pure fn check_unit(
         match d.kind {
             front.DeclKind.GlobalVar => {
                 var gty = if d.type_id >= 0 && d.type_id < len(cu.unit.types) && cu.unit.types[d.type_id].is_ctad {
-                    var tmp_ctx = CheckCtx {
-                        scopes = [collections.Map[Text, LocalVarInfo].new()],
-                        cur_ret_ty = cu.ty_int,
-                        cur_rec_id = -1,
-                        fn_scopes = [],
-                        using_ns = [],
-                        deduced_ret_ty = -1,
-                    }
+                    var tmp_ctx = make_check_ctx(cu.ty_int, -1, [], [])
+                    ctx_push(tmp_ctx)
                     deduce_ctad_record_type(cu, tmp_ctx, d.type_id, d.init_expr)
                 } else {
                     resolve_ast_type(cu, d.type_id)
@@ -810,14 +869,7 @@ pub pure fn check_unit(
     while gi < len(cu.globals) {
         let g = cu.globals[gi]
         if g.init_expr >= 0 {
-            var gctx = CheckCtx {
-                scopes = [],
-                cur_ret_ty = cu.ty_void,
-                cur_rec_id = -1,
-                fn_scopes = g.scopes,
-                using_ns = cu.using_namespaces,
-                deduced_ret_ty = -1,
-            }
+            var gctx = make_check_ctx(cu.ty_void, -1, g.scopes, cu.using_namespaces)
             discard check_expr(cu, gctx, g.init_expr)
         }
         gi += 1

@@ -265,39 +265,44 @@ pure fn subst_ast_expr(inout cu CheckedUnit, eid Int, sm SubstMap) Int {
     }
 
     // C++ template type-parameter scoped access `Extents::rank` -> `<concrete_rec>::rank`!
+    // NOTE: when `len(e.template_args) > 0`, the final scope segment is a template-id like
+    // `StripPtr<T>::depth`, NOT the injected-class-name `StripPtr` — never replace it with
+    // `self_ast_id`, and always continue down so `e.template_args` gets substituted too!
+    var sub_scoped_names List[Text] = e.scopes
     if e.kind == front.ExprKind.ScopedIdent && len(e.scopes) > 0 {
         var did_sub_sc = false
         var nscopes List[Text] = []
         var sci = 0
         while sci < len(e.scopes) {
             let seg = e.scopes[sci]
-            match sm.type_map.get(seg) {
-                Some(rep_ty) => {
-                    did_sub_sc = true
-                    let resolved = resolve_ast_type(cu, rep_ty)
-                    let rt = cu.type_of(cu.strip_ref(resolved))
-                    if rt.rec_id >= 0 && rt.rec_id < len(cu.records) {
-                        let rec = cu.records[rt.rec_id]
-                        var rsci = 0
-                        while rsci < len(rec.scopes) {
-                            nscopes.push(rec.scopes[rsci])
-                            rsci += 1
+            let is_tpl_id_seg = len(e.template_args) > 0 && sci == len(e.scopes) - 1
+            if !is_tpl_id_seg {
+                match sm.type_map.get(seg) {
+                    Some(rep_ty) => {
+                        did_sub_sc = true
+                        let resolved = resolve_ast_type(cu, rep_ty)
+                        let rt = cu.type_of(cu.strip_ref(resolved))
+                        if rt.rec_id >= 0 && rt.rec_id < len(cu.records) {
+                            let rec = cu.records[rt.rec_id]
+                            var rsci = 0
+                            while rsci < len(rec.scopes) {
+                                nscopes.push(rec.scopes[rsci])
+                                rsci += 1
+                            }
+                            nscopes.push(rec.name)
+                        } else {
+                            nscopes.push(seg)
                         }
-                        nscopes.push(rec.name)
-                    } else {
-                        nscopes.push(seg)
                     }
+                    None => { nscopes.push(seg) }
                 }
-                None => { nscopes.push(seg) }
+            } else {
+                nscopes.push(seg)
             }
             sci += 1
         }
         if did_sub_sc {
-            var ne_sc = e
-            ne_sc.scopes = nscopes
-            let sc_id = cu.unit.add_expr(ne_sc)
-            cu.sync_expr_arrays()
-            return sc_id
+            sub_scoped_names = nscopes
         }
     }
 
@@ -335,6 +340,7 @@ pure fn subst_ast_expr(inout cu CheckedUnit, eid Int, sm SubstMap) Int {
     }
 
     var ne = e
+    ne.scopes = sub_scoped_names
     ne.a = subst_ast_expr(cu, e.a, sm)
     ne.b = subst_ast_expr(cu, e.b, sm)
     ne.c = subst_ast_expr(cu, e.c, sm)
@@ -1377,6 +1383,7 @@ pub pure fn instantiate_func_template(
     sf.owner_rec_id = owner_rec_id
     sf.is_method = owner_rec_id >= 0 && !conc_d.is_static
     sf.is_const_method = conc_d.is_const_meth
+    sf.ref_qual = conc_d.ref_qual
     sf.is_static = conc_d.is_static
     sf.is_inline = true
     sf.is_constexpr = conc_d.is_constexpr
@@ -1396,14 +1403,7 @@ pub pure fn instantiate_func_template(
 
     // If return type is `auto` (e.g. generic lambda `[](auto x)` or C++14 auto return), check body now to deduce!
     if ret_is_auto && sf.has_body && sf.body_stmt >= 0 {
-        var fctx = CheckCtx {
-            scopes = [],
-            cur_ret_ty = cu.ty_int,
-            cur_rec_id = owner_rec_id,
-            fn_scopes = sf.scopes,
-            using_ns = cu.using_namespaces,
-            deduced_ret_ty = -1,
-        }
+        var fctx = make_check_ctx(cu.ty_int, owner_rec_id, sf.scopes, cu.using_namespaces)
         ctx_push(fctx)
         var j = 0
         while j < len(pnames) {

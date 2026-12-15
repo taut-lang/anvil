@@ -506,33 +506,160 @@ pure fn bind_one_struct_elem(
     }
 }
 
-pure fn prescan_labels_in_expr(inout lc LowerCtx, expr_id Int) {
+pure fn prescan_labels_in_expr(
+    inout lc LowerCtx,
+    expr_id Int,
+    depth Int,
+    inout label_order List[(Text, Int)],
+    inout uses_addr Bool
+) {
     if expr_id < 0 || expr_id >= len(lc.cu.unit.exprs) { return }
     let e = lc.cu.unit.exprs[expr_id]
-    if e.kind == front.ExprKind.StmtExpr {
-        prescan_labels(lc, e.stmt_id)
+    if e.kind == front.ExprKind.AddrOfLabel {
+        uses_addr = true
         return
     }
-    if e.a >= 0 { prescan_labels_in_expr(lc, e.a) }
-    if e.b >= 0 { prescan_labels_in_expr(lc, e.b) }
-    if e.c >= 0 { prescan_labels_in_expr(lc, e.c) }
+    if e.kind == front.ExprKind.StmtExpr {
+        prescan_labels_at(lc, e.stmt_id, depth, label_order, uses_addr)
+        return
+    }
+    if e.a >= 0 { prescan_labels_in_expr(lc, e.a, depth, label_order, uses_addr) }
+    if e.b >= 0 { prescan_labels_in_expr(lc, e.b, depth, label_order, uses_addr) }
+    if e.c >= 0 { prescan_labels_in_expr(lc, e.c, depth, label_order, uses_addr) }
     var ai = 0
     while ai < len(e.args) {
-        prescan_labels_in_expr(lc, e.args[ai])
+        prescan_labels_in_expr(lc, e.args[ai], depth, label_order, uses_addr)
         ai += 1
+    }
+    var ii = 0
+    while ii < len(e.init_elems) {
+        prescan_labels_in_expr(lc, e.init_elems[ii].value, depth, label_order, uses_addr)
+        ii += 1
+    }
+}
+
+/// Pre-scans all `case` and `default` labels belonging to the enclosing `switch`
+/// (even nested inside `do { ... } while(...)` for Duff's device!), stopping at nested switches.
+pure fn prescan_switch_cases(inout lc LowerCtx, stmt_id Int, inout sw SwitchCtx) {
+    if stmt_id < 0 || stmt_id >= len(lc.cu.unit.stmts) { return }
+    let s = lc.cu.unit.stmts[stmt_id]
+    match s.kind {
+        front.StmtKind.Switch => {
+            return
+        }
+        front.StmtKind.Case => {
+            let bb = lc.cur_f.add_block()
+            lc.stmt_case_bbs.set(stmt_id, bb)
+            let empty_c = collections.Map[Text, Int].new()
+            match sema.eval_const_int(lc.cu, s.expr_a, empty_c) {
+                Some(lo_v) => {
+                    if s.expr_b >= 0 {
+                        match sema.eval_const_int(lc.cu, s.expr_b, empty_c) {
+                            Some(hi_v) if hi_v >= lo_v && hi_v - lo_v <= 4096 => {
+                                var cv = lo_v
+                                while cv <= hi_v {
+                                    sw.case_bbs.set(cv, bb)
+                                    sw.case_vals.push(cv)
+                                    sw.case_targs.push(bb)
+                                    cv += 1
+                                }
+                            }
+                            _ => {
+                                sw.case_bbs.set(lo_v, bb)
+                                sw.case_vals.push(lo_v)
+                                sw.case_targs.push(bb)
+                            }
+                        }
+                    } else {
+                        sw.case_bbs.set(lo_v, bb)
+                        sw.case_vals.push(lo_v)
+                        sw.case_targs.push(bb)
+                    }
+                }
+                None => {}
+            }
+            prescan_switch_cases(lc, s.stmt_a, sw)
+        }
+        front.StmtKind.Default => {
+            let bb = lc.cur_f.add_block()
+            lc.stmt_case_bbs.set(stmt_id, bb)
+            sw.default_bb = IrBlockId.from(bb)
+            prescan_switch_cases(lc, s.stmt_a, sw)
+        }
+        front.StmtKind.Block => {
+            var i = 0
+            while i < len(s.stmts) {
+                prescan_switch_cases(lc, s.stmts[i], sw)
+                i += 1
+            }
+        }
+        front.StmtKind.If | front.StmtKind.For | front.StmtKind.TryCatch => {
+            prescan_switch_cases(lc, s.stmt_a, sw)
+            prescan_switch_cases(lc, s.stmt_b, sw)
+        }
+        front.StmtKind.While | front.StmtKind.DoWhile | front.StmtKind.Label => {
+            prescan_switch_cases(lc, s.stmt_a, sw)
+        }
+        _ => {}
     }
 }
 
 pure fn prescan_labels(inout lc LowerCtx, stmt_id Int) {
+    lc.label_depths = collections.Map[Text, Int].new()
+    var label_order List[(Text, Int)] = []
+    var uses_addr = false
+    prescan_labels_at(lc, stmt_id, len(lc.raii_scopes), label_order, uses_addr)
+    if uses_addr {
+        var li = 0
+        while li < len(label_order) {
+            let (lname, lbb) = label_order[li]
+            let tag_id = len(lc.label_tag_vals) + 1
+            let tag_sym = f"__carve_lbl_{lc.cur_f.name}_{lname}_{tag_id}"
+            lc.label_tag_syms.set(lname, tag_sym)
+            lc.label_tag_vals.push(tag_id)
+            lc.label_tag_bbs.push(lbb)
+            var tb = Bytes.with_capacity(4)
+            tb.push((tag_id & 255) as UInt8)
+            tb.push(((tag_id >> 8) & 255) as UInt8)
+            tb.push(((tag_id >> 16) & 255) as UInt8)
+            tb.push(((tag_id >> 24) & 255) as UInt8)
+            lc.mod.globals.push(IrGlobal {
+                    name = tag_sym,
+                    kind = IrGlobalKind.Rodata,
+                    size = 4,
+                    align = 4,
+                    data = tb,
+                    is_local = true,
+                    is_weak = false,
+                    is_hidden = false,
+                    is_common = false,
+                    section_name = "",
+                    relocs = [],
+            })
+            li += 1
+        }
+    }
+}
+
+pure fn prescan_labels_at(
+    inout lc LowerCtx,
+    stmt_id Int,
+    depth Int,
+    inout label_order List[(Text, Int)],
+    inout uses_addr Bool
+) {
     if stmt_id < 0 || stmt_id >= len(lc.cu.unit.stmts) { return }
     let s = lc.cu.unit.stmts[stmt_id]
-    if s.expr_a >= 0 { prescan_labels_in_expr(lc, s.expr_a) }
-    if s.expr_b >= 0 { prescan_labels_in_expr(lc, s.expr_b) }
-    if s.expr_c >= 0 { prescan_labels_in_expr(lc, s.expr_c) }
+    if s.kind == front.StmtKind.IndirectGoto { uses_addr = true }
+    if s.expr_a >= 0 { prescan_labels_in_expr(lc, s.expr_a, depth, label_order, uses_addr) }
+    if s.expr_b >= 0 { prescan_labels_in_expr(lc, s.expr_b, depth, label_order, uses_addr) }
+    if s.expr_c >= 0 { prescan_labels_in_expr(lc, s.expr_c, depth, label_order, uses_addr) }
     if s.kind == front.StmtKind.VarDecl {
         var di = 0
         while di < len(s.decls) {
-            if s.decls[di].init_expr >= 0 { prescan_labels_in_expr(lc, s.decls[di].init_expr) }
+            if s.decls[di].init_expr >= 0 {
+                prescan_labels_in_expr(lc, s.decls[di].init_expr, depth, label_order, uses_addr)
+            }
             di += 1
         }
     }
@@ -540,7 +667,7 @@ pure fn prescan_labels(inout lc LowerCtx, stmt_id Int) {
         front.StmtKind.Block => {
             var i = 0
             while i < len(s.stmts) {
-                prescan_labels(lc, s.stmts[i])
+                prescan_labels_at(lc, s.stmts[i], depth + 1, label_order, uses_addr)
                 i += 1
             }
         }
@@ -548,39 +675,22 @@ pure fn prescan_labels(inout lc LowerCtx, stmt_id Int) {
             if !s.label_name.is_empty() && lc.labels.get(s.label_name).is_none() {
                 let lbb = lc.cur_f.add_block()
                 lc.labels.set(s.label_name, lbb)
-                let tag_id = len(lc.label_tag_vals) + 1
-                let tag_sym = f"__carve_lbl_{lc.cur_f.name}_{s.label_name}_{tag_id}"
-                lc.label_tag_syms.set(s.label_name, tag_sym)
-                lc.label_tag_vals.push(tag_id)
-                lc.label_tag_bbs.push(lbb)
-                var tb = Bytes.with_capacity(4)
-                tb.push((tag_id & 255) as UInt8)
-                tb.push(((tag_id >> 8) & 255) as UInt8)
-                tb.push(((tag_id >> 16) & 255) as UInt8)
-                tb.push(((tag_id >> 24) & 255) as UInt8)
-                lc.mod.globals.push(IrGlobal {
-                        name = tag_sym,
-                        kind = IrGlobalKind.Rodata,
-                        size = 4,
-                        align = 4,
-                        data = tb,
-                        is_local = true,
-                        is_weak = false,
-                        is_hidden = false,
-                        is_common = false,
-                        section_name = "",
-                        relocs = [],
-                })
+                lc.label_depths.set(s.label_name, depth)
+                label_order.push((s.label_name, lbb))
             }
-            prescan_labels(lc, s.stmt_a)
+            prescan_labels_at(lc, s.stmt_a, depth, label_order, uses_addr)
         }
-        front.StmtKind.If | front.StmtKind.For | front.StmtKind.TryCatch => {
-            prescan_labels(lc, s.stmt_a)
-            prescan_labels(lc, s.stmt_b)
+        front.StmtKind.For | front.StmtKind.RangeFor => {
+            prescan_labels_at(lc, s.stmt_a, depth + 1, label_order, uses_addr)
+            prescan_labels_at(lc, s.stmt_b, depth + 1, label_order, uses_addr)
+        }
+        front.StmtKind.If | front.StmtKind.TryCatch => {
+            prescan_labels_at(lc, s.stmt_a, depth, label_order, uses_addr)
+            prescan_labels_at(lc, s.stmt_b, depth, label_order, uses_addr)
         }
         front.StmtKind.While | front.StmtKind.DoWhile | front.StmtKind.Switch
             | front.StmtKind.Case | front.StmtKind.Default => {
-            prescan_labels(lc, s.stmt_a)
+            prescan_labels_at(lc, s.stmt_a, depth, label_order, uses_addr)
         }
         _ => {}
     }

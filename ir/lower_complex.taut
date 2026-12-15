@@ -1,0 +1,185 @@
+// ir/lower_complex.taut — ISO C99 `_Complex float` / `_Complex double` & Imaginary Literal Lowering
+//
+// Lowers C99 `_Complex double` (16B, 2x f64 HFA) and `_Complex float` (8B, 2x f32 HFA):
+//   - Imaginary literals (`4.0i`, `4.0fi`), `__real__`, `__imag__`, GNU `~` conjugate
+//   - Arithmetic (`+`, `-`, `*`, `/`), unary `-`/`+`/`!`, equality (`==`, `!=`), compound assignment
+//   - ISO C99 6.3.1.7 real <-> complex conversions & `_Bool` truthiness (`re != 0 || im != 0`)
+
+import sema
+
+pure fn complex_fbin(inout lc LowerCtx, op IrOp, a Int, b Int) Int {
+    var ins = make_ir_inst(0, op, IrTy.F64)
+    ins.a0 = a
+    ins.a1 = b
+    lc_emit(lc, ins)
+}
+
+pure fn complex_fneg(inout lc LowerCtx, a Int) Int {
+    var ins = make_ir_inst(0, IrOp.FNeg, IrTy.F64)
+    ins.a0 = a
+    lc_emit(lc, ins)
+}
+
+/// Extracts `(re_f64, im_f64)` from any complex slot or real scalar value.
+pub pure fn lower_complex_parts(inout lc LowerCtx, val Int, ty_id Int) (Int, Int) {
+    let raw = lc.cu.strip_ref(ty_id)
+    let k = lc.cu.type_of(raw).kind
+    if k == sema.SemaTypeKind.ComplexFloat {
+        let re = lc_load_ty(lc, val, lc.cu.ty_float)
+        let im = lc_load_ty(lc, lc_ptr_add_imm(lc, val, 4), lc.cu.ty_float)
+        return (re, im)
+    }
+    if k == sema.SemaTypeKind.ComplexDouble {
+        let re = lc_load_ty(lc, val, lc.cu.ty_double)
+        let im = lc_load_ty(lc, lc_ptr_add_imm(lc, val, 8), lc.cu.ty_double)
+        return (re, im)
+    }
+    let re = lower_coerce(lc, val, raw, lc.cu.ty_double)
+    (re, lc_const_f64(lc, 0))
+}
+
+/// Stores `(re_f64, im_f64)` into a complex slot of type `dst_ty`.
+pub pure fn store_complex_parts(inout lc LowerCtx, slot Int, re Int, im Int, dst_ty Int) {
+    let k = lc.cu.type_of(dst_ty).kind
+    if k == sema.SemaTypeKind.ComplexFloat {
+        lc_store_ty(lc, slot, re, lc.cu.ty_double, lc.cu.ty_float)
+        lc_store_ty(lc, lc_ptr_add_imm(lc, slot, 4), im, lc.cu.ty_double, lc.cu.ty_float)
+    } else {
+        lc_store_ty(lc, slot, re, lc.cu.ty_double, lc.cu.ty_double)
+        lc_store_ty(lc, lc_ptr_add_imm(lc, slot, 8), im, lc.cu.ty_double, lc.cu.ty_double)
+    }
+}
+
+pure fn alloc_complex_parts(inout lc LowerCtx, re Int, im Int, dst_ty Int) Int {
+    let is_cf = lc.cu.type_of(dst_ty).kind == sema.SemaTypeKind.ComplexFloat
+    let slot = lc_alloca(lc, if is_cf { 8 } else { 16 }, if is_cf { 4 } else { 8 })
+    store_complex_parts(lc, slot, re, im, dst_ty)
+    slot
+}
+
+/// Lowers an imaginary literal (`4.0i` / `4.0fi`) to a complex slot `(0.0, bits)`.
+pub pure fn lower_imag_lit(inout lc LowerCtx, bits Int, ty_id Int) (Int, Int) {
+    let z = lc_const_f64(lc, 0)
+    let im = lc_const_f64(lc, bits)
+    (alloc_complex_parts(lc, z, im, ty_id), ty_id)
+}
+
+/// Coerces between complex types and real/boolean scalars per ISO C99 6.3.1.7.
+pub pure fn lower_coerce_complex(inout lc LowerCtx, val Int, src_ty Int, dst_ty Int) Int {
+    if src_ty == dst_ty { return val }
+    let (re, im) = lower_complex_parts(lc, val, src_ty)
+    if lc.cu.is_complex(dst_ty) {
+        return alloc_complex_parts(lc, re, im, dst_ty)
+    }
+    let dt = lc.cu.type_of(dst_ty)
+    if dt.kind == sema.SemaTypeKind.Bool {
+        let z = lc_const_f64(lc, 0)
+        var cr = make_ir_inst(0, IrOp.FCmpNe, IrTy.I64)
+        cr.a0 = re; cr.a1 = z
+        let r_nz = lc_emit(lc, cr)
+        var ci = make_ir_inst(0, IrOp.FCmpNe, IrTy.I64)
+        ci.a0 = im; ci.a1 = z
+        let i_nz = lc_emit(lc, ci)
+        var bor = make_ir_inst(0, IrOp.BitOr, IrTy.I64)
+        bor.a0 = r_nz; bor.a1 = i_nz
+        return lc_emit(lc, bor)
+    }
+    lower_coerce(lc, re, lc.cu.ty_double, dst_ty)
+}
+
+/// Lowers unary operations on complex values (`__real__`, `__imag__`, `+`, `-`, `~`, `!`).
+pub pure fn lower_unary_complex(inout lc LowerCtx, op Text, val Int, vt Int, ty_id Int) (Int, Int) {
+    let (re, im) = lower_complex_parts(lc, val, vt)
+    match op {
+        "__real__" => (lower_coerce(lc, re, lc.cu.ty_double, ty_id), ty_id)
+        "__imag__" => (lower_coerce(lc, im, lc.cu.ty_double, ty_id), ty_id)
+        "+" => (alloc_complex_parts(lc, re, im, ty_id), ty_id)
+        "-" => (alloc_complex_parts(lc, complex_fneg(lc, re), complex_fneg(lc, im), ty_id), ty_id)
+        "~" => (alloc_complex_parts(lc, re, complex_fneg(lc, im), ty_id), ty_id)
+        "!" => {
+            let z = lc_const_f64(lc, 0)
+            var cr = make_ir_inst(0, IrOp.FCmpEq, IrTy.I64)
+            cr.a0 = re; cr.a1 = z
+            let r_z = lc_emit(lc, cr)
+            var ci = make_ir_inst(0, IrOp.FCmpEq, IrTy.I64)
+            ci.a0 = im; ci.a1 = z
+            let i_z = lc_emit(lc, ci)
+            var band = make_ir_inst(0, IrOp.BitAnd, IrTy.I64)
+            band.a0 = r_z; band.a1 = i_z
+            (lc_emit(lc, band), ty_id)
+        }
+        _ => (val, ty_id)
+    }
+}
+
+/// Lowers binary complex operations (`+`, `-`, `*`, `/`, `==`, `!=`).
+pub pure fn lower_binary_complex(
+    inout lc LowerCtx,
+    op Text,
+    lv Int,
+    lt Int,
+    rv Int,
+    rt Int,
+    ty_id Int
+) (Int, Int) {
+    let (a, b) = lower_complex_parts(lc, lv, lt)
+    let (c, d) = lower_complex_parts(lc, rv, rt)
+    match op {
+        "+" => {
+            let re = complex_fbin(lc, IrOp.FAdd, a, c)
+            let im = complex_fbin(lc, IrOp.FAdd, b, d)
+            (alloc_complex_parts(lc, re, im, ty_id), ty_id)
+        }
+        "-" => {
+            let re = complex_fbin(lc, IrOp.FSub, a, c)
+            let im = complex_fbin(lc, IrOp.FSub, b, d)
+            (alloc_complex_parts(lc, re, im, ty_id), ty_id)
+        }
+        "*" => {
+            let ac = complex_fbin(lc, IrOp.FMul, a, c)
+            let bd = complex_fbin(lc, IrOp.FMul, b, d)
+            let ad = complex_fbin(lc, IrOp.FMul, a, d)
+            let bc = complex_fbin(lc, IrOp.FMul, b, c)
+            let re = complex_fbin(lc, IrOp.FSub, ac, bd)
+            let im = complex_fbin(lc, IrOp.FAdd, ad, bc)
+            (alloc_complex_parts(lc, re, im, ty_id), ty_id)
+        }
+        "/" => {
+            let ac = complex_fbin(lc, IrOp.FMul, a, c)
+            let bd = complex_fbin(lc, IrOp.FMul, b, d)
+            let bc = complex_fbin(lc, IrOp.FMul, b, c)
+            let ad = complex_fbin(lc, IrOp.FMul, a, d)
+            let cc = complex_fbin(lc, IrOp.FMul, c, c)
+            let dd = complex_fbin(lc, IrOp.FMul, d, d)
+            let denom = complex_fbin(lc, IrOp.FAdd, cc, dd)
+            let num_re = complex_fbin(lc, IrOp.FAdd, ac, bd)
+            let num_im = complex_fbin(lc, IrOp.FSub, bc, ad)
+            let re = complex_fbin(lc, IrOp.FDiv, num_re, denom)
+            let im = complex_fbin(lc, IrOp.FDiv, num_im, denom)
+            (alloc_complex_parts(lc, re, im, ty_id), ty_id)
+        }
+        "==" => {
+            var er = make_ir_inst(0, IrOp.FCmpEq, IrTy.I64)
+            er.a0 = a; er.a1 = c
+            let r_eq = lc_emit(lc, er)
+            var ei = make_ir_inst(0, IrOp.FCmpEq, IrTy.I64)
+            ei.a0 = b; ei.a1 = d
+            let i_eq = lc_emit(lc, ei)
+            var band = make_ir_inst(0, IrOp.BitAnd, IrTy.I64)
+            band.a0 = r_eq; band.a1 = i_eq
+            (lc_emit(lc, band), ty_id)
+        }
+        "!=" => {
+            var nr = make_ir_inst(0, IrOp.FCmpNe, IrTy.I64)
+            nr.a0 = a; nr.a1 = c
+            let r_ne = lc_emit(lc, nr)
+            var ni = make_ir_inst(0, IrOp.FCmpNe, IrTy.I64)
+            ni.a0 = b; ni.a1 = d
+            let i_ne = lc_emit(lc, ni)
+            var bor = make_ir_inst(0, IrOp.BitOr, IrTy.I64)
+            bor.a0 = r_ne; bor.a1 = i_ne
+            (lc_emit(lc, bor), ty_id)
+        }
+        _ => (lv, ty_id)
+    }
+}

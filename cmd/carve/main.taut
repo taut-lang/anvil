@@ -113,13 +113,8 @@ record CompiledUnit {
     deps           List[Text]
 }
 
-fn compile_single_unit(
-    in_path Text,
-    opts options.LangOptions,
-    emit_data_reloc Bool,
-    inout pcm_map collections.Map[Text, Text]
-) Result[CompiledUnit, Text] {
-    let empty_mod = ir.IrModule {
+pure fn make_empty_ir_mod(in_path Text, opts options.LangOptions) ir.IrModule {
+    ir.IrModule {
         name = in_path,
         target = opts.target,
         emit_data_reloc = false,
@@ -133,17 +128,90 @@ fn compile_single_unit(
         funcs = [],
         externs = [],
     }
+}
+
+fn stage_preproc_and_lex(
+    in_path Text,
+    opts options.LangOptions,
+    inout pcm_map collections.Map[Text, Text]
+) Result[(List[front.Token], options.DiagBag, List[Text]), Text] {
     let src = match fs.read(in_path) {
         Ok(s) => s
         Err(e) => { return Err(f"cannot open `{in_path}`: {e.message()}") }
     }
-
-    // 1. 8-Phase Preprocessor
     let pp = preproc.preprocess_source(in_path, src, opts)
     if pp.diags.has_errors() {
         return Err(pp.diags.format_all())
     }
+    let (eff_src, _, _) = match prepare_cxx20_module_source(pp.output, opts, pcm_map) {
+        Ok(v) => v
+        Err(msg) => { return Err(f"carve: module error in `{in_path}`: {msg}\n") }
+    }
+    var diags = pp.diags
+    let toks = front.lex_c_tokens(eff_src, in_path, opts, diags)
+    if diags.has_errors() {
+        return Err(diags.format_all())
+    }
+    Ok((toks, diags, pp.deps))
+}
+
+fn stage_parse_unit(
+    in_path Text,
+    opts options.LangOptions,
+    inout pcm_map collections.Map[Text, Text]
+) Result[(front.AstUnit, options.DiagBag, List[Text]), Text] {
+    let (toks, diags, deps) = match stage_preproc_and_lex(in_path, opts, pcm_map) {
+        Ok(v) => v
+        Err(msg) => { return Err(msg) }
+    }
+    let (ast_u, p_diags) = front.parse_translation_unit(in_path, toks, opts, diags)
+    if p_diags.has_errors() {
+        return Err(p_diags.format_all())
+    }
+    Ok((ast_u, p_diags, deps))
+}
+
+fn stage_check_and_lower(
+    in_path Text,
+    opts options.LangOptions,
+    emit_data_reloc Bool,
+    inout pcm_map collections.Map[Text, Text]
+) Result[(ir.IrModule, List[Text]), Text] {
+    let (ast_u, p_diags, deps) = match stage_parse_unit(in_path, opts, pcm_map) {
+        Ok(v) => v
+        Err(msg) => { return Err(msg) }
+    }
+    let checked = sema.check_unit(ast_u, opts, p_diags)
+    if checked.diags.has_errors() {
+        return Err(checked.diags.format_all())
+    }
+    if checked.diags.has_warnings() {
+        io.eprint(checked.diags.format_all())
+    }
+    if opts.stop_stage == options.PipelineStop.SyntaxOnly {
+        return Ok((make_empty_ir_mod(in_path, opts), deps))
+    }
+    let ir_mod = ir.lower_unit(checked, emit_data_reloc)
+    Ok((ir_mod, deps))
+}
+
+fn compile_single_unit(
+    in_path Text,
+    opts options.LangOptions,
+    emit_data_reloc Bool,
+    keep_ir_mod Bool,
+    inout pcm_map collections.Map[Text, Text]
+) Result[CompiledUnit, Text] {
+    let empty_mod = make_empty_ir_mod(in_path, opts)
     if opts.stop_stage == options.PipelineStop.Preprocess {
+        let src = match fs.read(in_path) {
+            Ok(s) => s
+            Err(e) => { return Err(f"cannot open `{in_path}`: {e.message()}") }
+        }
+        let pp = preproc.preprocess_source(in_path, src, opts)
+        if pp.diags.has_errors() {
+            return Err(pp.diags.format_all())
+        }
         return Ok(CompiledUnit {
                 kir_text = pp.output,
                 ir_mod = empty_mod,
@@ -153,30 +221,10 @@ fn compile_single_unit(
         })
     }
 
-    // 1.5 C++20 Modules BMI extraction & import prepending (strictly gated on `opts.cxx_modules`)
-    let (eff_src, _, _) = match prepare_cxx20_module_source(pp.output, opts, pcm_map) {
+    // Staged pipeline: `src`, `pp`, `toks`, `ast_u`, and `checked` are freed by Perceus between stages!
+    var (ir_mod, deps) = match stage_check_and_lower(in_path, opts, emit_data_reloc, pcm_map) {
         Ok(v) => v
-        Err(msg) => { return Err(f"carve: module error in `{in_path}`: {msg}\n") }
-    }
-
-    // 2. Lex & Parse
-    var diags = pp.diags
-    let toks = front.lex_c_tokens(eff_src, in_path, opts, diags)
-    if diags.has_errors() {
-        return Err(diags.format_all())
-    }
-    let (ast_u, p_diags) = front.parse_translation_unit(in_path, toks, opts, diags)
-    if p_diags.has_errors() {
-        return Err(p_diags.format_all())
-    }
-
-    // 3. Semantic Analysis & Layout Verification
-    let checked = sema.check_unit(ast_u, opts, p_diags)
-    if checked.diags.has_errors() {
-        return Err(checked.diags.format_all())
-    }
-    if checked.diags.has_warnings() {
-        io.eprint(checked.diags.format_all())
+        Err(msg) => { return Err(msg) }
     }
     if opts.stop_stage == options.PipelineStop.SyntaxOnly {
         return Ok(CompiledUnit {
@@ -184,19 +232,18 @@ fn compile_single_unit(
                 ir_mod = empty_mod,
                 has_externs = false,
                 needs_obj_link = false,
-                deps = pp.deps,
+                deps,
         })
     }
 
-    // 4. Lower to Carve IR, Optimize for Kova Wave 15B & Emit Kova KIR v0.1
-    var ir_mod = ir.lower_unit(checked, emit_data_reloc)
     let single_tu_exe = !emit_data_reloc && opts.stop_stage == options.PipelineStop.LinkExe && !opts.shared_lib
     ir.optimize_ir_module(ir_mod, single_tu_exe)
     let has_externs = len(ir_mod.externs) > 0
     let needs_obj_link = ir_mod.has_tls || ir_mod.has_weak || ir_mod.has_custom_section
         || ir_mod.uses_cxx_eh || ir_mod.uses_rtti_abi || len(ir_mod.ext_data_syms) > 0
     let kir_text = kova.emit_kir_module(ir_mod)
-    Ok(CompiledUnit { kir_text, ir_mod, has_externs, needs_obj_link, deps = pp.deps })
+    let out_mod = if keep_ir_mod { ir_mod } else { empty_mod }
+    Ok(CompiledUnit { kir_text, ir_mod = out_mod, has_externs, needs_obj_link, deps })
 }
 
 /// On Windows PE-COFF (where COFF weak externals require aux records), resolves multi-TU weak
@@ -527,7 +574,7 @@ pub fn main() Int {
 
     // Handle `-E` / `-M` / `-MM`
     if opts.stop_stage == options.PipelineStop.Preprocess {
-        let cu0 = match compile_single_unit(primary, opts, false, pcm_map) {
+        let cu0 = match compile_single_unit(primary, opts, false, false, pcm_map) {
             Ok(v) => v
             Err(msg) => {
                 io.eprint(msg)
@@ -556,7 +603,7 @@ pub fn main() Int {
     if opts.stop_stage == options.PipelineStop.SyntaxOnly {
         var si = 0
         while si < len(src_files) {
-            match compile_single_unit(src_files[si], opts, false, pcm_map) {
+            match compile_single_unit(src_files[si], opts, false, false, pcm_map) {
                 Ok(cu_s) => {
                     emit_depfile_if_requested(src_files[si], out_path, cu_s.deps, opts)
                 }
@@ -586,7 +633,7 @@ pub fn main() Int {
         var si = 0
         while si < len(src_files) {
             let sf = src_files[si]
-            let cu_i = match compile_single_unit(sf, opts, true, pcm_map) {
+            let cu_i = match compile_single_unit(sf, opts, true, false, pcm_map) {
                 Ok(v) => v
                 Err(msg) => {
                     io.eprint(msg)
@@ -611,10 +658,11 @@ pub fn main() Int {
     }
 
     // Compile all `.c`/`.cpp` translation units
+    let need_win_weak = opts.target.is_windows && len(src_files) > 1
     var compiled List[CompiledUnit] = []
     var si = 0
     while si < len(src_files) {
-        let cu_i = match compile_single_unit(src_files[si], opts, is_obj || is_multi_tu, pcm_map) {
+        let cu_i = match compile_single_unit(src_files[si], opts, is_obj || is_multi_tu, need_win_weak, pcm_map) {
             Ok(v) => v
             Err(msg) => {
                 io.eprint(msg)

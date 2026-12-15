@@ -16,7 +16,7 @@ pure fn kir_mem_ord(ord Int) Text {
     }
 }
 
-pure fn atomic_helper_name(op ir.IrOp, ord Int, w Int) Text {
+pure fn push_atomic_helper_name(tb text.TextBuilder, op ir.IrOp, ord Int, w Int) {
     let op_s = match op {
         ir.IrOp.AtomicXchg => "xchg"
         ir.IrOp.AtomicAnd => "and"
@@ -26,25 +26,43 @@ pure fn atomic_helper_name(op ir.IrOp, ord Int, w Int) Text {
     }
     let ord_s = kir_mem_ord(ord)
     let it = if w == 1 { "i8" } else if w == 2 { "i16" } else if w == 4 { "i32" } else { "i64" }
-    f"__carve_atom_{op_s}_{ord_s}_{it}"
+    tb.push("__carve_atom_")
+    tb.push(op_s)
+    tb.push("_")
+    tb.push(ord_s)
+    tb.push("_")
+    tb.push(it)
+}
+
+pure fn atomic_helper_key(op ir.IrOp, ord Int, w Int) Int {
+    let tag = match op {
+        ir.IrOp.AtomicXchg => 1
+        ir.IrOp.AtomicAnd => 2
+        ir.IrOp.AtomicOr => 3
+        ir.IrOp.AtomicCas => 4
+        _ => 0
+    }
+    tag * 256 + ord * 16 + w
 }
 
 pure fn emit_atomic_helpers(tb text.TextBuilder, m ir.IrModule, cc_name Text) {
-    var emitted = collections.Set[Text].new()
+    var emitted = collections.Set[Int].new()
     for _, f in m.funcs {
         for _, ins in f.insts {
             match ins.op {
                 ir.IrOp.AtomicAdd | ir.IrOp.AtomicXchg | ir.IrOp.AtomicAnd
                     | ir.IrOp.AtomicOr | ir.IrOp.AtomicCas => {
-                    let hname = atomic_helper_name(ins.op, ins.int_val, ins.aux)
-                    if !emitted.contains(hname) {
-                        emitted.insert(hname)
+                    let hkey = atomic_helper_key(ins.op, ins.int_val, ins.aux)
+                    if !emitted.contains(hkey) {
+                        emitted.insert(hkey)
                         let ord_s = kir_mem_ord(ins.int_val)
                         let w = ins.aux
                         let it = if w == 1 { "i8" } else if w == 2 { "i16" } else if w == 4 { "i32" } else { "i64" }
                         if ins.op == ir.IrOp.AtomicCas {
                             // Dual return `-> (it, it)` preserves clean `%p0/%p1/%p2` ABI registers!
-                            tb.push(f"\nlocal fn @{hname}(ptr<as0>, {it}, {it}) -> ({it}, {it}) cc({cc_name}) {{\n")
+                            tb.push("\nlocal fn @")
+                            push_atomic_helper_name(tb, ins.op, ins.int_val, w)
+                            tb.push(f"(ptr<as0>, {it}, {it}) -> ({it}, {it}) cc({cc_name}) {{\n")
                             tb.push(f"bb0(ptr<as0> %p0, {it} %p1, {it} %p2):\n")
                             tb.push(f"    %r0 = atomic_cas.{ord_s}.{it} %p0, %p1, %p2\n")
                             tb.push("    ret %r0, %r0\n}\n")
@@ -55,7 +73,9 @@ pure fn emit_atomic_helpers(tb text.TextBuilder, m ir.IrModule, cc_name Text) {
                                 ir.IrOp.AtomicOr => "atomic_or"
                                 _ => "atomic_add"
                             }
-                            tb.push(f"\nlocal fn @{hname}(ptr<as0>, {it}) -> ({it}, {it}) cc({cc_name}) {{\n")
+                            tb.push("\nlocal fn @")
+                            push_atomic_helper_name(tb, ins.op, ins.int_val, w)
+                            tb.push(f"(ptr<as0>, {it}) -> ({it}, {it}) cc({cc_name}) {{\n")
                             tb.push(f"bb0(ptr<as0> %p0, {it} %p1):\n")
                             tb.push(f"    %r0 = {op_s}.{ord_s}.{it} %p0, %p1\n")
                             tb.push("    ret %r0, %r0\n}\n")
@@ -182,4 +202,74 @@ pure fn emit_mem_helpers(tb text.TextBuilder, m ir.IrModule, cc_name Text) {
         tb.push("bb4():\n")
         tb.push("    ret %z0\n}\n")
     }
+}
+
+/// Computes which SSA values are consumed as materialized `i64` values (so same-block
+/// `icmp`/`fcmp` feeding only `Branch`/`Assume` can skip dead `zext.i64` instructions!).
+pure fn compute_needs_i64(f ir.IrFunc, reachable List[Bool]) List[Bool] {
+    let nb = len(f.blocks)
+    let n_insts = len(f.insts)
+    var def_bb List[Int] = []
+    var needs_i64 List[Bool] = []
+    var di = 0
+    while di < n_insts {
+        def_bb.push(-1)
+        needs_i64.push(false)
+        di += 1
+    }
+    var bi = 0
+    while bi < nb {
+        if reachable[bi] {
+            let blk = f.blocks[bi]
+            var k = 0
+            var done = false
+            while k < len(blk.insts) && !done {
+                let id = blk.insts[k]
+                if id >= 0 && id < n_insts {
+                    def_bb[id] = bi
+                    let op_k = f.insts[id].op
+                    if ir.ir_op_is_terminator(op_k) { done = true }
+                }
+                k += 1
+            }
+        }
+        bi += 1
+    }
+    bi = 0
+    while bi < nb {
+        if reachable[bi] {
+            let blk = f.blocks[bi]
+            var k = 0
+            var done = false
+            while k < len(blk.insts) && !done {
+                let ins = f.insts[blk.insts[k]]
+                if ins.op == ir.IrOp.Branch || ins.op == ir.IrOp.Assume {
+                    if ins.a0 >= 0 && ins.a0 < n_insts && def_bb[ins.a0] != bi {
+                        needs_i64[ins.a0] = true
+                    }
+                } else if ins.op != ir.IrOp.Jump && ins.op != ir.IrOp.Nop && ins.op != ir.IrOp.Alloca
+                    && ins.op != ir.IrOp.Param && ins.op != ir.IrOp.ConstInt && ins.op != ir.IrOp.ConstFloat
+                    && ins.op != ir.IrOp.SymAddr && ins.op != ir.IrOp.Trap && ins.op != ir.IrOp.Unreachable
+                {
+                    if ins.a0 >= 0 && ins.a0 < n_insts && ins.op != ir.IrOp.Invoke {
+                        needs_i64[ins.a0] = true
+                    }
+                    if ins.a1 >= 0 && ins.a1 < n_insts && ins.op != ir.IrOp.Switch && ins.op != ir.IrOp.Invoke {
+                        needs_i64[ins.a1] = true
+                    }
+                    var ak = 0
+                    while ak < len(ins.args) {
+                        if ins.args[ak] >= 0 && ins.args[ak] < n_insts {
+                            needs_i64[ins.args[ak]] = true
+                        }
+                        ak += 1
+                    }
+                }
+                if ir.ir_op_is_terminator(ins.op) { done = true }
+                k += 1
+            }
+        }
+        bi += 1
+    }
+    needs_i64
 }

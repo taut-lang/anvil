@@ -131,6 +131,9 @@ pub enum TokKind {
     KwBitInt = 118
     KwInt128 = 119
     KwUInt128 = 120
+    KwComplex = 121
+    KwRealPart = 122
+    KwImagPart = 123
 
     // C++ Keywords
     KwNamespace = 130
@@ -179,6 +182,8 @@ pub enum IntSuffix {
     Size = 3
     CharU8 = 8
     CharPlain = 9
+    ImagF64 = 10
+    ImagF32 = 11
 }
 
 @distinct
@@ -260,6 +265,11 @@ pure fn classify_keyword(s Text, opts options.LangOptions) TokKind {
     // C99+ keywords
     if opts.is_cxx || opts.std_year >= 1999 || opts.gnu_keywords {
         if s == "inline" { return TokKind.KwInline }
+    }
+    if (!opts.is_cxx && (opts.std_year >= 1999 || opts.gnu_extensions)) || opts.gnu_extensions {
+        if s == "_Complex" || s == "__complex__" { return TokKind.KwComplex }
+        if s == "__real__" { return TokKind.KwRealPart }
+        if s == "__imag__" { return TokKind.KwImagPart }
     }
     if !opts.is_cxx && opts.std_year >= 1999 {
         if s == "restrict" { return TokKind.KwRestrict }
@@ -493,23 +503,40 @@ pure fn parse_num_token(
         diags.pedantic_ext(opts, "E_DIGIT_SEP", file, line, col, "digit separators (`'`) require C23 or C++14")
     }
 
+    var is_imag = false
+    if n >= 2 {
+        let last_c = raw.byte_at(n - 1)
+        if last_c == 105 || last_c == 73 || last_c == 106 || last_c == 74 {
+            is_imag = true
+            is_float = true
+        }
+    }
+
     if is_float {
-        // Strip digit separators & trailing f/F/l/L suffix
+        // Strip digit separators & trailing f/F/l/L/i/I/j/J suffix
         let tb = text.TextBuilder.new()
         var is_f32 = false
+        var end_n = n
+        while end_n > 0 {
+            let ec = raw.byte_at(end_n - 1)
+            if ec == 105 || ec == 73 || ec == 106 || ec == 74 {
+                is_imag = true
+                end_n -= 1
+            } else if ec == 102 || ec == 70 {
+                is_f32 = true
+                end_n -= 1
+            } else if ec == 108 || ec == 76 {
+                end_n -= 1
+            } else {
+                break
+            }
+        }
         var j = 0
-        while j < n {
+        while j < end_n {
             let c = raw.byte_at(j)
             if c == 39 {
                 j += 1
                 continue
-            }
-            if j == n - 1 && (c == 102 || c == 70) {
-                is_f32 = true
-                break
-            }
-            if j == n - 1 && (c == 108 || c == 76) {
-                break
             }
             tb.push_byte(c)
             j += 1
@@ -526,12 +553,17 @@ pure fn parse_num_token(
                 Err(_) => 0
             }
         }
+        let suf = if is_imag {
+            if is_f32 { IntSuffix.ImagF32 } else { IntSuffix.ImagF64 }
+        } else {
+            IntSuffix.None
+        }
         return Token {
             kind = TokKind.FloatLit,
             text = clean,
             int_val = 0,
             is_unsigned = false,
-            int_suf = IntSuffix.None,
+            int_suf = suf,
             float_bits = bits,
             is_f32,
             file,
@@ -619,6 +651,22 @@ pure fn parse_num_token(
         line,
         col,
     }
+}
+
+pure fn push_or_concat_str_tok(inout out List[Token], tok Token, is_u8_str Bool) {
+    if len(out) > 0 && out[len(out) - 1].kind == TokKind.StrLit {
+        let last_idx = len(out) - 1
+        var prev = out[last_idx]
+        prev.text = f"{prev.text}{tok.text}"
+        if is_u8_str { prev.int_suf = IntSuffix.CharU8 }
+        out[last_idx] = prev
+    } else {
+        out.push(tok)
+    }
+}
+
+pure fn push_tok(inout out List[Token], tok Token) {
+    out.push(tok)
 }
 
 /// Lexes preprocessed C/C++ text into a token stream with adjacent string concatenation (Phase 6).
@@ -749,26 +797,22 @@ pub pure fn lex_c_tokens(
                 col += 1
             }
             // Phase 6: concatenate with immediately preceding StrLit
-            if len(out) > 0 && out[len(out) - 1].kind == TokKind.StrLit {
-                let last_idx = len(out) - 1
-                var prev = out[last_idx]
-                prev.text = f"{prev.text}{decoded}"
-                if is_u8_str { prev.int_suf = IntSuffix.CharU8 }
-                out[last_idx] = prev
-            } else {
-                out.push(Token {
-                        kind = TokKind.StrLit,
-                        text = decoded,
-                        int_val = 0,
-                        is_unsigned = false,
-                        int_suf = if is_u8_str { IntSuffix.CharU8 } else { IntSuffix.None },
-                        float_bits = 0,
-                        is_f32 = false,
-                        file,
-                        line,
-                        col = start_col,
-                })
-            }
+            push_or_concat_str_tok(
+                out,
+                Token {
+                    kind = TokKind.StrLit,
+                    text = decoded,
+                    int_val = 0,
+                    is_unsigned = false,
+                    int_suf = if is_u8_str { IntSuffix.CharU8 } else { IntSuffix.None },
+                    float_bits = 0,
+                    is_f32 = false,
+                    file,
+                    line,
+                    col = start_col,
+                },
+                is_u8_str,
+            )
             continue
         }
 
@@ -796,7 +840,9 @@ pub pure fn lex_c_tokens(
             }
             while i < n && src.byte_at(i) != 39 && src.byte_at(i) != 10 { i += 1 }
             if i < n && src.byte_at(i) == 39 { i += 1 }
-            out.push(Token {
+            push_tok(
+                out,
+                Token {
                     kind = TokKind.CharLit,
                     text = "",
                     int_val = cv,
@@ -807,7 +853,8 @@ pub pure fn lex_c_tokens(
                     file,
                     line,
                     col = start_col,
-            })
+                },
+            )
             continue
         }
 
@@ -896,114 +943,184 @@ pub pure fn lex_c_tokens(
             continue
         }
 
-        // 3-char operators
+        // Zero-allocation byte-dispatched 1/2/3-char operators & punctuators
         let start_col = col
-        if i + 2 < n {
-            let tri = src[i..i + 3]
-            let tk3 = match tri {
-                "..." => TokKind.Ellipsis
-                "<<=" => TokKind.ShlEq
-                ">>=" => TokKind.ShrEq
-                "<=>" => if opts.cxx_spaceship { TokKind.Spaceship } else { TokKind.Eof }
-                "->*" => if opts.is_cxx { TokKind.ArrowStar } else { TokKind.Eof }
-                _ => TokKind.Eof
+        let b1 = if i + 1 < n { src.byte_at(i + 1) } else { 0 }
+        let b2 = if i + 2 < n { src.byte_at(i + 2) } else { 0 }
+        var p_kind = TokKind.Eof
+        var p_text = ""
+        var p_len = 1
+        match b {
+            40 => {
+                p_kind = TokKind.LParen
+                p_text = "("
             }
-            if tk3 != TokKind.Eof {
-                out.push(Token {
-                        kind = tk3,
-                        text = tri,
-                        int_val = 0,
-                        is_unsigned = false,
-                        int_suf = IntSuffix.None,
-                        float_bits = 0,
-                        is_f32 = false,
-                        file,
-                        line,
-                        col = start_col,
-                })
-                i += 3; col += 3
-                continue
+            41 => {
+                p_kind = TokKind.RParen
+                p_text = ")"
             }
+            123 => {
+                p_kind = TokKind.LBrace
+                p_text = "{"
+            }
+            125 => {
+                p_kind = TokKind.RBrace
+                p_text = "}"
+            }
+            91 => {
+                p_kind = TokKind.LBracket
+                p_text = "["
+            }
+            93 => {
+                p_kind = TokKind.RBracket
+                p_text = "]"
+            }
+            59 => {
+                p_kind = TokKind.Semi
+                p_text = ";"
+            }
+            44 => {
+                p_kind = TokKind.Comma
+                p_text = ","
+            }
+            63 => {
+                p_kind = TokKind.QMark
+                p_text = "?"
+            }
+            126 => {
+                p_kind = TokKind.Tilde
+                p_text = "~"
+            }
+            46 => {
+                if b1 == 46 && b2 == 46 {
+                    p_kind = TokKind.Ellipsis; p_text = "..."; p_len = 3
+                } else if b1 == 42 && opts.is_cxx {
+                    p_kind = TokKind.DotStar; p_text = ".*"; p_len = 2
+                } else {
+                    p_kind = TokKind.Dot; p_text = "."
+                }
+            }
+            58 => {
+                if b1 == 58 {
+                    p_kind = TokKind.ColonColon; p_text = "::"; p_len = 2
+                } else {
+                    p_kind = TokKind.Colon; p_text = ":"
+                }
+            }
+            43 => {
+                if b1 == 43 {
+                    p_kind = TokKind.PlusPlus; p_text = "++"; p_len = 2
+                } else if b1 == 61 {
+                    p_kind = TokKind.PlusEq; p_text = "+="; p_len = 2
+                } else {
+                    p_kind = TokKind.Plus; p_text = "+"
+                }
+            }
+            45 => {
+                if b1 == 62 && b2 == 42 && opts.is_cxx {
+                    p_kind = TokKind.ArrowStar; p_text = "->*"; p_len = 3
+                } else if b1 == 62 {
+                    p_kind = TokKind.Arrow; p_text = "->"; p_len = 2
+                } else if b1 == 45 {
+                    p_kind = TokKind.MinusMinus; p_text = "--"; p_len = 2
+                } else if b1 == 61 {
+                    p_kind = TokKind.MinusEq; p_text = "-="; p_len = 2
+                } else {
+                    p_kind = TokKind.Minus; p_text = "-"
+                }
+            }
+            42 => {
+                if b1 == 61 {
+                    p_kind = TokKind.StarEq; p_text = "*="; p_len = 2
+                } else {
+                    p_kind = TokKind.Star; p_text = "*"
+                }
+            }
+            47 => {
+                if b1 == 61 {
+                    p_kind = TokKind.SlashEq; p_text = "/="; p_len = 2
+                } else {
+                    p_kind = TokKind.Slash; p_text = "/"
+                }
+            }
+            37 => {
+                if b1 == 61 {
+                    p_kind = TokKind.PercentEq; p_text = "%="; p_len = 2
+                } else {
+                    p_kind = TokKind.Percent; p_text = "%"
+                }
+            }
+            38 => {
+                if b1 == 38 {
+                    p_kind = TokKind.AmpAmp; p_text = "&&"; p_len = 2
+                } else if b1 == 61 {
+                    p_kind = TokKind.AmpEq; p_text = "&="; p_len = 2
+                } else {
+                    p_kind = TokKind.Amp; p_text = "&"
+                }
+            }
+            124 => {
+                if b1 == 124 {
+                    p_kind = TokKind.PipePipe; p_text = "||"; p_len = 2
+                } else if b1 == 61 {
+                    p_kind = TokKind.PipeEq; p_text = "|="; p_len = 2
+                } else {
+                    p_kind = TokKind.Pipe; p_text = "|"
+                }
+            }
+            94 => {
+                if b1 == 61 {
+                    p_kind = TokKind.CaretEq; p_text = "^="; p_len = 2
+                } else if b1 == 94 && opts.is_cxx {
+                    p_kind = TokKind.CaretCaret; p_text = "^^"; p_len = 2
+                } else {
+                    p_kind = TokKind.Caret; p_text = "^"
+                }
+            }
+            33 => {
+                if b1 == 61 {
+                    p_kind = TokKind.Ne; p_text = "!="; p_len = 2
+                } else {
+                    p_kind = TokKind.Bang; p_text = "!"
+                }
+            }
+            61 => {
+                if b1 == 61 {
+                    p_kind = TokKind.Eq; p_text = "=="; p_len = 2
+                } else {
+                    p_kind = TokKind.Assign; p_text = "="
+                }
+            }
+            60 => {
+                if b1 == 60 && b2 == 61 {
+                    p_kind = TokKind.ShlEq; p_text = "<<="; p_len = 3
+                } else if b1 == 61 && b2 == 62 && opts.cxx_spaceship {
+                    p_kind = TokKind.Spaceship; p_text = "<=>"; p_len = 3
+                } else if b1 == 60 {
+                    p_kind = TokKind.Shl; p_text = "<<"; p_len = 2
+                } else if b1 == 61 {
+                    p_kind = TokKind.Le; p_text = "<="; p_len = 2
+                } else {
+                    p_kind = TokKind.Lt; p_text = "<"
+                }
+            }
+            62 => {
+                if b1 == 62 && b2 == 61 {
+                    p_kind = TokKind.ShrEq; p_text = ">>="; p_len = 3
+                } else if b1 == 62 {
+                    p_kind = TokKind.Shr; p_text = ">>"; p_len = 2
+                } else if b1 == 61 {
+                    p_kind = TokKind.Ge; p_text = ">="; p_len = 2
+                } else {
+                    p_kind = TokKind.Gt; p_text = ">"
+                }
+            }
+            _ => {}
         }
-
-        // 2-char operators
-        if i + 1 < n {
-            let two = src[i..i + 2]
-            let tk2 = match two {
-                "->" => TokKind.Arrow
-                "::" => TokKind.ColonColon
-                "++" => TokKind.PlusPlus
-                "--" => TokKind.MinusMinus
-                "<<" => TokKind.Shl
-                ">>" => TokKind.Shr
-                "<=" => TokKind.Le
-                ">=" => TokKind.Ge
-                "==" => TokKind.Eq
-                "!=" => TokKind.Ne
-                "&&" => TokKind.AmpAmp
-                "||" => TokKind.PipePipe
-                "+=" => TokKind.PlusEq
-                "-=" => TokKind.MinusEq
-                "*=" => TokKind.StarEq
-                "/=" => TokKind.SlashEq
-                "%=" => TokKind.PercentEq
-                "&=" => TokKind.AmpEq
-                "|=" => TokKind.PipeEq
-                "^=" => TokKind.CaretEq
-                "^^" => if opts.is_cxx { TokKind.CaretCaret } else { TokKind.Eof }
-                ".*" => if opts.is_cxx { TokKind.DotStar } else { TokKind.Eof }
-                _ => TokKind.Eof
-            }
-            if tk2 != TokKind.Eof {
-                out.push(Token {
-                        kind = tk2,
-                        text = two,
-                        int_val = 0,
-                        is_unsigned = false,
-                        int_suf = IntSuffix.None,
-                        float_bits = 0,
-                        is_f32 = false,
-                        file,
-                        line,
-                        col = start_col,
-                })
-                i += 2; col += 2
-                continue
-            }
-        }
-
-        // 1-char punctuators
-        let tk1 = match b {
-            40 => TokKind.LParen
-            41 => TokKind.RParen
-            123 => TokKind.LBrace
-            125 => TokKind.RBrace
-            91 => TokKind.LBracket
-            93 => TokKind.RBracket
-            59 => TokKind.Semi
-            44 => TokKind.Comma
-            46 => TokKind.Dot
-            58 => TokKind.Colon
-            63 => TokKind.QMark
-            43 => TokKind.Plus
-            45 => TokKind.Minus
-            42 => TokKind.Star
-            47 => TokKind.Slash
-            37 => TokKind.Percent
-            38 => TokKind.Amp
-            124 => TokKind.Pipe
-            94 => TokKind.Caret
-            126 => TokKind.Tilde
-            33 => TokKind.Bang
-            61 => TokKind.Assign
-            60 => TokKind.Lt
-            62 => TokKind.Gt
-            _ => TokKind.Eof
-        }
-        if tk1 != TokKind.Eof {
+        if p_kind != TokKind.Eof {
             out.push(Token {
-                    kind = tk1,
-                    text = src[i..i + 1],
+                    kind = p_kind,
+                    text = p_text,
                     int_val = 0,
                     is_unsigned = false,
                     int_suf = IntSuffix.None,
@@ -1013,7 +1130,10 @@ pub pure fn lex_c_tokens(
                     line,
                     col = start_col,
             })
-        } else if b >= 0 && b <= 127
+            i += p_len; col += p_len
+            continue
+        }
+        if b >= 0 && b <= 127
             && spec.basic_charset_cxx26_ok(b, if opts.is_cxx && opts.std_year >= 2026 { 1 } else { 0 }) == 1 {
             diags.error(
                 "E_LEX_CHAR",

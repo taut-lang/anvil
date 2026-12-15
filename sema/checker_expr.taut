@@ -12,7 +12,17 @@ pure fn check_expr(inout cu CheckedUnit, inout ctx CheckCtx, expr_id Int) Int {
     let e = cu.unit.exprs[expr_id]
     let ty = match e.kind {
         front.ExprKind.IntLit => int_lit_type(cu, e)
-        front.ExprKind.FloatLit => if e.is_f32 { cu.ty_float } else { cu.ty_double }
+        front.ExprKind.FloatLit => {
+            if e.int_suf == front.IntSuffix.ImagF32 {
+                cu.ty_cfloat
+            } else if e.int_suf == front.IntSuffix.ImagF64 {
+                cu.ty_cdouble
+            } else if e.is_f32 {
+                cu.ty_float
+            } else {
+                cu.ty_double
+            }
+        }
         front.ExprKind.StrLit => {
             let elem_t = if e.int_suf == front.IntSuffix.CharU8
                 && cu.opts.cxx_char8_t { cu.ty_char8 } else { cu.ty_char }
@@ -281,10 +291,19 @@ pure fn check_expr(inout cu CheckedUnit, inout ctx CheckCtx, expr_id Int) Int {
                 if dt.kind == SemaTypeKind.Ptr && dt.inner >= 0 { dt.inner } else { cu.ty_int }
             } else if e.op == "!" {
                 if cu.opts.is_cxx { cu.ty_bool } else { cu.ty_int }
+            } else if e.op == "__real__" || e.op == "__imag__" {
+                let sk = cu.type_of(sub).kind
+                if sk == SemaTypeKind.ComplexFloat {
+                    cu.ty_float
+                } else if sk == SemaTypeKind.ComplexDouble {
+                    cu.ty_double
+                } else {
+                    sub
+                }
             } else if e.op == "++pre" || e.op == "--pre" || e.op == "++post" || e.op == "--post" {
                 sub
             } else {
-                if cu.is_float(sub) { sub } else { cu.promote_integer(sub) }
+                if cu.is_float(sub) || cu.is_complex(sub) { sub } else { cu.promote_integer(sub) }
             }
         }
         front.ExprKind.Binary => {
@@ -910,7 +929,17 @@ pure fn check_expr(inout cu CheckedUnit, inout ctx CheckCtx, expr_id Int) Int {
             target_ty
         }
         front.ExprKind.CompoundLit => {
-            let ct = resolve_ast_type(cu, e.type_id)
+            let ct = if cu.opts.is_cxx && e.type_id >= 0 && e.type_id < len(cu.unit.types)
+                && (cu.unit.types[e.type_id].is_ctad
+                || ((cu.unit.types[e.type_id].kind == front.AstTypeKind.TypedefRef
+                        || cu.unit.types[e.type_id].kind == front.AstTypeKind.TemplateSpec)
+                    && len(cu.unit.types[e.type_id].template_args) == 0
+                    && cu.template_records.contains_key(cu.unit.types[e.type_id].tag_name)))
+            {
+                deduce_ctad_record_type(cu, ctx, e.type_id, e.a)
+            } else {
+                resolve_ast_type(cu, e.type_id)
+            }
             let it = check_expr(cu, ctx, e.a)
             let final_ct = deduce_array_or_auto_type(cu, e.type_id, ct, e.a, it)
             let fct = cu.type_of(final_ct)
@@ -970,7 +999,19 @@ pure fn check_expr(inout cu CheckedUnit, inout ctx CheckCtx, expr_id Int) Int {
             cu.ty_int
         }
         front.ExprKind.SizeofType | front.ExprKind.AlignofType => {
-            discard resolve_ast_type(cu, e.type_id)
+            var cur_ty = resolve_ast_type(cu, e.type_id)
+            if e.kind == front.ExprKind.SizeofType {
+                var depth = 0
+                while depth < 8 {
+                    let vt = cu.type_of(cur_ty)
+                    if vt.kind != SemaTypeKind.Array { break }
+                    if vt.vla_len_expr >= 0 {
+                        discard check_expr(cu, ctx, vt.vla_len_expr)
+                    }
+                    cur_ty = vt.inner
+                    depth += 1
+                }
+            }
             size_t_sema_type(cu)
         }
         front.ExprKind.SizeofExpr | front.ExprKind.AlignofExpr => {
