@@ -648,6 +648,16 @@ struct OuterDefR7 {
         };
     };
 };
+
+// R8: dependent call-expression NTTP out-of-line overload matching & `typename Outer<>::Inner<double>::Leaf`!
+constexpr int add_r8(int a, int b) { return a + b; }
+struct OolCallArgOvR8 {
+    int bias;
+    template<int N> static int h(TagR7<add_r8(N, 1)>);
+    template<int N> int h(TagR7<add_r8(N, 2)>);
+};
+template<int N> int OolCallArgOvR8::h(TagR7<add_r8(N, 1)>) { return N * 10 + 1; }
+template<int N> int OolCallArgOvR8::h(TagR7<add_r8(N, 2)>) { return bias + N; }
 #ifdef __clang__
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wparentheses"
@@ -666,11 +676,15 @@ static int test_r2_no_mem_tpl_leak(int mt_leak, int NestedTplR2, int c) {
     OuterDefR7<>::InnerDef<double>::Leaf def_leaf;
     def_leaf.a = 'Z';
     def_leaf.b = 3.5;
+    typename OuterDefR7<>::InnerDef<double>::Leaf tn_leaf;
+    tn_leaf.a = 'Y';
+    tn_leaf.b = 2.25;
     int ok_inst = (iv.first == 7 && iv.second == 2.5 && sizeof(iv) == 16
         && WrapTypeR5<OuterFinalR4<int>::Inner<double>>::sz == 16
         && WrapTypeR5<Outer3R6<int>::Inner3<double>::Leaf>::sz == 16
         && sizeof(Outer3R6<int>::Inner3<double>::Leaf) == 16
         && sizeof(def_leaf.a) == 1 && sizeof(def_leaf.b) == 8 && sizeof(def_leaf) == 16
+        && sizeof(tn_leaf.a) == 1 && sizeof(tn_leaf.b) == 8 && sizeof(tn_leaf) == 16
         && WrapTypeR5<OuterDefR7<>::InnerDef<double>::Leaf>::sz == 16
         && alignof(OuterAlignR5<int>::Inner<double>) == 32
         && sizeof(OuterAlignR5<int>::Inner<double>) == 32
@@ -681,10 +695,13 @@ static int test_r2_no_mem_tpl_leak(int mt_leak, int NestedTplR2, int c) {
     ov_obj.bias = 20;
     OolTagOvR7 tag_obj;
     tag_obj.bias = 30;
+    OolCallArgOvR8 call_ov;
+    call_ov.bias = 22;
     ns_r6::ShadowOwnerR6 sh_obj;
     short sv_r7 = 4;
     int ok_r6_ool = (OolStaticOvR6::f(&ov_x) == 105 && ov_obj.f(7) == 27 && sh_obj.m(1, 5, 0) == 1
         && OolTagOvR7::g(TagR7<1>{}, 7) == 57 && tag_obj.g(TagR7<2>{}, 7) == 37
+        && OolCallArgOvR8::h<3>(TagR7<4>{}) == 31 && call_ov.h<3>(TagR7<5>{}) == 25
         && ov_drv_r7(OvDerR7{}) == 2 && ov_promo_r7(sv_r7) == 20) ? 1 : 0;
     int ok_ool = (OolScopeR5::ool_self<double>(3) == 11 && (ool_self < OolK > (c)) == 1 && ok_r6_ool) ? 1 : 0;
     int ok_box = (BoxValR4<HasMemTplR2::NestedTplR2<int>::value>::k == 4) ? 1 : 0;

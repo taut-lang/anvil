@@ -66,6 +66,151 @@ record PpState {
     expand_steps  Int
 }
 
+/// Expands macro arguments lazily in exact left-to-right replacement-body scan order:
+/// - Non-`#`/non-`##` occurrences of fixed params expand `fixed_exp[pidx]` on first use.
+/// - `__VA_ARGS__` (non-`#`/non-`##`), GNU `, ## __VA_ARGS__`, and `__VA_OPT__(...)` expand `va_exp` on first use.
+/// - `__VA_OPT__(...)` recursively scans its inner body ONLY when `va_exp` is non-empty (0 steps on discarded branch!).
+fn expand_macro_args_in_body_order(
+    body List[PpTok],
+    m PpMacro,
+    raw_args_lines List[List[PpTok]],
+    fixed_start_lines List[Int],
+    va_lines List[PpTok],
+    cur_file Text,
+    cur_arg_line Int,
+    inout st PpState,
+    depth ExpandDepth,
+    inout fixed_exp List[List[PpTok]],
+    inout fixed_done List[Bool],
+    inout va_exp List[PpTok],
+    inout va_done Bool
+) {
+    let n = len(body)
+    var i = 0
+    while i < n {
+        let t = body[i]
+        if m.is_variadic && t.kind == PpTokKind.Ident && t.text == "__VA_OPT__" {
+            var j = i + 1
+            while j < n && body[j].kind == PpTokKind.Space { j += 1 }
+            if j < n && body[j].kind == PpTokKind.Punct && body[j].text == "(" {
+                var pdep = 1
+                var k = j + 1
+                var opt_body List[PpTok] = []
+                while k < n && pdep > 0 {
+                    let bt = body[k]
+                    if bt.kind == PpTokKind.Punct && bt.text == "(" {
+                        pdep += 1
+                        opt_body.push(bt)
+                    } else if bt.kind == PpTokKind.Punct && bt.text == ")" {
+                        pdep -= 1
+                        if pdep > 0 { opt_body.push(bt) }
+                    } else {
+                        opt_body.push(bt)
+                    }
+                    k += 1
+                }
+                if !va_done {
+                    va_done = true
+                    if len(va_lines) > 0 {
+                        va_exp = trim_pp_spaces(
+                            expand_tokens(va_lines, cur_file, cur_arg_line, st, ExpandDepth.from(depth.raw() + 1))
+                        )
+                        if st.diags.has_errors() { return }
+                    }
+                }
+                if len(trim_pp_spaces(va_exp)) > 0 {
+                    expand_macro_args_in_body_order(
+                        opt_body,
+                        m,
+                        raw_args_lines,
+                        fixed_start_lines,
+                        va_lines,
+                        cur_file,
+                        cur_arg_line,
+                        st,
+                        depth,
+                        fixed_exp,
+                        fixed_done,
+                        va_exp,
+                        va_done,
+                    )
+                    if st.diags.has_errors() { return }
+                }
+                i = k
+                continue
+            }
+        }
+        if t.kind == PpTokKind.Punct && t.text == "," && m.is_variadic {
+            var j = i + 1
+            while j < n && body[j].kind == PpTokKind.Space { j += 1 }
+            if j < n && body[j].kind == PpTokKind.Punct && body[j].text == "##" {
+                var k = j + 1
+                while k < n && body[k].kind == PpTokKind.Space { k += 1 }
+                if k < n && body[k].kind == PpTokKind.Ident && body[k].text == m.va_param {
+                    if !va_done {
+                        va_done = true
+                        if len(va_lines) > 0 {
+                            va_exp = trim_pp_spaces(
+                                expand_tokens(va_lines, cur_file, cur_arg_line, st, ExpandDepth.from(depth.raw() + 1))
+                            )
+                            if st.diags.has_errors() { return }
+                        }
+                    }
+                    i = k + 1
+                    continue
+                }
+            }
+        }
+        if t.kind == PpTokKind.Punct && t.text == "#" {
+            var j = i + 1
+            while j < n && body[j].kind == PpTokKind.Space { j += 1 }
+            if j < n && body[j].kind == PpTokKind.Ident {
+                i = j + 1
+                continue
+            }
+        }
+        if t.kind == PpTokKind.Ident {
+            var adj_paste = false
+            var p = i - 1
+            while p >= 0 && body[p].kind == PpTokKind.Space { p -= 1 }
+            if p >= 0 && body[p].kind == PpTokKind.Punct && body[p].text == "##" { adj_paste = true }
+            var q = i + 1
+            while q < n && body[q].kind == PpTokKind.Space { q += 1 }
+            if q < n && body[q].kind == PpTokKind.Punct && body[q].text == "##" { adj_paste = true }
+            if !adj_paste {
+                if m.is_variadic && t.text == m.va_param {
+                    if !va_done {
+                        va_done = true
+                        if len(va_lines) > 0 {
+                            va_exp = trim_pp_spaces(
+                                expand_tokens(va_lines, cur_file, cur_arg_line, st, ExpandDepth.from(depth.raw() + 1))
+                            )
+                            if st.diags.has_errors() { return }
+                        }
+                    }
+                } else {
+                    let pidx = find_param_idx(m.params, t.text)
+                    if pidx >= 0 && pidx < len(fixed_done) && !fixed_done[pidx] {
+                        fixed_done[pidx] = true
+                        let ra_lines = if pidx < len(raw_args_lines) { raw_args_lines[pidx] } else { [] }
+                        fixed_exp[pidx] = trim_pp_spaces(
+                            expand_tokens(
+                                ra_lines,
+                                cur_file,
+                                fixed_start_lines[pidx],
+                                st,
+                                ExpandDepth.from(depth.raw() + 1)
+                            )
+                        )
+                        if st.diags.has_errors() { return }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+}
+
 /// Hide-set blue-paint macro expander (terminates unconditionally on cyclic/self-referential macros!).
 /// Uses an O(N) reversed token stack for Dave Prosser tail-splicing (zero quadratic tail copies; P1-15),
 /// shares a single cumulative step budget across recursive argument expansions on the same logical line (P2-04),
@@ -298,44 +443,34 @@ fn expand_tokens(
                 vi += 1
             }
         }
-        // Expand arguments LAZILY only when substituted in active non-#/non-## slots.
-        // When `__VA_OPT__` is present, resolve variadic emptiness first so ALL needed fixed args expand
-        // in ONE strict left-to-right `0..nfixed` pass (preserving `__COUNTER__` order AND skipping discarded args!).
-        let has_va_opt = macro_has_va_opt(m)
-        var va_exp List[PpTok] = []
-        var fixed_needs List[Bool] = []
-        var va_needs_exp = false
-        if has_va_opt {
-            if len(va_lines) > 0 {
-                va_exp = trim_pp_spaces(expand_tokens(va_lines, cur_file, cur_arg_line, st, ExpandDepth.from(depth.raw() + 1)))
-                if st.diags.has_errors() { return [] }
-            }
-            let body_eff = apply_va_opt(m.body, len(trim_pp_spaces(va_exp)) > 0, st.opts)
-            let (fn_eff, _) = analyze_macro_body_arg_needs(m, body_eff)
-            fixed_needs = fn_eff
-        } else {
-            let (fn_eff, vn_eff) = analyze_macro_body_arg_needs(m, m.body)
-            fixed_needs = fn_eff
-            va_needs_exp = vn_eff
-        }
+        // Expand arguments lazily in exact left-to-right replacement-body order (skipping `#`/`##` and
+        // discarded `__VA_OPT__` branches so both `__COUNTER__` ordering and step budgets stay exact!).
         var fixed_exp List[List[PpTok]] = []
+        var fixed_done List[Bool] = []
         ai = 0
         while ai < nfixed {
-            if fixed_needs[ai] {
-                let ra_lines = if ai < len(raw_args_lines) { raw_args_lines[ai] } else { [] }
-                fixed_exp.push(
-                    trim_pp_spaces(expand_tokens(ra_lines, cur_file, fixed_start_lines[ai], st, ExpandDepth.from(depth.raw() + 1)))
-                )
-                if st.diags.has_errors() { return [] }
-            } else {
-                fixed_exp.push([])
-            }
+            fixed_exp.push([])
+            fixed_done.push(false)
             ai += 1
         }
-        if !has_va_opt && va_needs_exp && len(va_lines) > 0 {
-            va_exp = trim_pp_spaces(expand_tokens(va_lines, cur_file, cur_arg_line, st, ExpandDepth.from(depth.raw() + 1)))
-            if st.diags.has_errors() { return [] }
-        }
+        var va_exp List[PpTok] = []
+        var va_done = false
+        expand_macro_args_in_body_order(
+            m.body,
+            m,
+            raw_args_lines,
+            fixed_start_lines,
+            va_lines,
+            cur_file,
+            cur_arg_line,
+            st,
+            depth,
+            fixed_exp,
+            fixed_done,
+            va_exp,
+            va_done,
+        )
+        if st.diags.has_errors() { return [] }
 
         let combined_hs = hide_set_add(hide_set_intersect(t.hide_set, rparen_hs), m.name)
         let sub_toks = subst_macro_body(m, fixed_raw, fixed_exp, va_raw, va_exp, st.opts)
