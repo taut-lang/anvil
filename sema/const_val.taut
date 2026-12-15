@@ -1,0 +1,400 @@
+// sema/const_val.taut — Typed ISO C/C++ Constant Evaluator (`P0-09`, `P1-02`)
+//
+// Evaluates compile-time constant expressions preserving exact integer bit width & signedness
+// (fixing `(-1 < 1u) == 0`, `(~0u >> 31) == 1`, unsigned 64-bit comparisons/div/rem/shift) AND
+// exact IEEE-754 floating-point arithmetic/negation/casts (fixing `double d = -1.5;`, `int i = 1.5;`).
+
+import std.collections
+import std.ffi
+import spec
+import front
+
+@ffi.repr(UInt8)
+@derive(FromRepr, Name)
+pub enum ConstKind {
+    Int = 0
+    Float = 1
+}
+
+pub record ConstVal {
+    pub kind      ConstKind
+    pub int_val   Int
+    pub flt_val   Float
+    pub bit_width Int   // 1..=64 for Int; 32 or 64 for Float
+    pub is_signed Bool
+}
+
+pub pure fn make_const_int(val Int, bit_width Int, is_signed Bool) ConstVal {
+    let bw = if bit_width >= 1 && bit_width <= 64 { bit_width } else { 32 }
+    let norm = mask_extend_int(val, bw, is_signed)
+    ConstVal { kind = ConstKind.Int, int_val = norm, flt_val = 0.0, bit_width = bw, is_signed }
+}
+
+pub pure fn make_const_flt(val Float, is_f32 Bool) ConstVal {
+    let eff = if is_f32 { (val as Float32) as Float } else { val }
+    ConstVal {
+        kind = ConstKind.Float,
+        int_val = 0,
+        flt_val = eff,
+        bit_width = if is_f32 { 32 } else { 64 },
+        is_signed = true,
+    }
+}
+
+pub pure fn mask_extend_int(val Int, bit_width Int, is_signed Bool) Int {
+    if bit_width == 1 {
+        return if val != 0 { 1 } else { 0 }
+    }
+    if bit_width >= 64 {
+        return val
+    }
+    let mask = (1 << bit_width) - 1
+    let u = val & mask
+    if is_signed {
+        let sign_bit = 1 << (bit_width - 1)
+        if (u & sign_bit) != 0 {
+            return u | (mask ^ -1)
+        }
+    }
+    u
+}
+
+pure fn u64_lt(a Int, b Int) Bool {
+    (a as UInt64) < (b as UInt64)
+}
+
+pure fn u64_le(a Int, b Int) Bool {
+    (a as UInt64) <= (b as UInt64)
+}
+
+pure fn u64_lshr(a Int, sh Int) Int {
+    let s = sh & 63
+    ((a as UInt64) >> (s as UInt64)) as Int
+}
+
+pure fn u64_div(a Int, b Int) Option[Int] {
+    let ub = b as UInt64
+    if ub == 0u64 { return None }
+    Some(((a as UInt64) / ub) as Int)
+}
+
+pure fn u64_rem(a Int, b Int) Option[Int] {
+    let ub = b as UInt64
+    if ub == 0u64 { return None }
+    Some(((a as UInt64) % ub) as Int)
+}
+
+pure fn const_val_to_float(v ConstVal) Float {
+    if v.kind == ConstKind.Float {
+        return v.flt_val
+    }
+    if !v.is_signed && v.bit_width >= 64 {
+        (v.int_val as UInt64) as Float
+    } else {
+        v.int_val as Float
+    }
+}
+
+/// Converts a `ConstVal` to a target `SemaType` (exact int/uint/float/double/bool conversion!).
+pub pure fn cast_const_val(v ConstVal, ty SemaType) ConstVal {
+    match ty.kind {
+        SemaTypeKind.Bool => {
+            let nz = if v.kind == ConstKind.Float { v.flt_val != 0.0 } else { v.int_val != 0 }
+            make_const_int(if nz { 1 } else { 0 }, 1, false)
+        }
+        SemaTypeKind.Float => make_const_flt(const_val_to_float(v), true)
+        SemaTypeKind.Double | SemaTypeKind.LDouble => make_const_flt(const_val_to_float(v), false)
+        _ => {
+            let bw = if ty.kind == SemaTypeKind.BitInt && ty.bit_width > 0 && ty.bit_width <= 64 {
+                ty.bit_width
+            } else if ty.size > 0 && ty.size <= 8 {
+                ty.size * 8
+            } else {
+                64
+            }
+            let raw_i = if v.kind == ConstKind.Float {
+                if !ty.is_signed && bw >= 64 && v.flt_val >= 9223372036854775808.0 {
+                    ((v.flt_val - 9223372036854775808.0) as Int) | (-9223372036854775807 - 1)
+                } else {
+                    v.flt_val as Int
+                }
+            } else {
+                v.int_val
+            }
+            make_const_int(raw_i, bw, ty.is_signed)
+        }
+    }
+}
+
+pure fn promote_const_int(v ConstVal) ConstVal {
+    if v.kind != ConstKind.Int { return v }
+    if v.bit_width < 32 {
+        make_const_int(v.int_val, 32, true)
+    } else {
+        v
+    }
+}
+
+pure fn common_const_int_type_raw(a_bw Int, a_sgn Bool, b_bw Int, b_sgn Bool) (Int, Bool) {
+    let pa_bw = if a_bw < 32 { 32 } else { a_bw }
+    let pa_sgn = if a_bw < 32 { true } else { a_sgn }
+    let pb_bw = if b_bw < 32 { 32 } else { b_bw }
+    let pb_sgn = if b_bw < 32 { true } else { b_sgn }
+    if pa_bw == pb_bw {
+        return (pa_bw, pa_sgn && pb_sgn)
+    }
+    if pa_bw > pb_bw {
+        (pa_bw, pa_sgn)
+    } else {
+        (pb_bw, pb_sgn)
+    }
+}
+
+pure fn eval_binary_const_step(lv ConstVal, rv ConstVal, op Text) Option[ConstVal] {
+    let lk = lv.kind
+    let li = lv.int_val
+    let lf0 = lv.flt_val
+    let lbw = lv.bit_width
+    let lsgn = lv.is_signed
+    let rk = rv.kind
+    let ri = rv.int_val
+    let rf0 = rv.flt_val
+    let rbw = rv.bit_width
+    let rsgn = rv.is_signed
+
+    if lk == ConstKind.Float || rk == ConstKind.Float {
+        let lf = if lk == ConstKind.Float {
+            lf0
+        } else if !lsgn && lbw >= 64 {
+            (li as UInt64) as Float
+        } else {
+            li as Float
+        }
+        let rf = if rk == ConstKind.Float {
+            rf0
+        } else if !rsgn && rbw >= 64 {
+            (ri as UInt64) as Float
+        } else {
+            ri as Float
+        }
+        let res_f32 = lk == ConstKind.Float && rk == ConstKind.Float && lbw == 32 && rbw == 32
+        return match op {
+            "+" => Some(make_const_flt(lf + rf, res_f32))
+            "-" => Some(make_const_flt(lf - rf, res_f32))
+            "*" => Some(make_const_flt(lf * rf, res_f32))
+            "/" => Some(make_const_flt(lf / rf, res_f32))
+            "==" => Some(make_const_int(if lf == rf { 1 } else { 0 }, 32, true))
+            "!=" => Some(make_const_int(if lf != rf { 1 } else { 0 }, 32, true))
+            "<" => Some(make_const_int(if lf < rf { 1 } else { 0 }, 32, true))
+            "<=" => Some(make_const_int(if lf <= rf { 1 } else { 0 }, 32, true))
+            ">" => Some(make_const_int(if lf > rf { 1 } else { 0 }, 32, true))
+            ">=" => Some(make_const_int(if lf >= rf { 1 } else { 0 }, 32, true))
+            _ => None
+        }
+    }
+    if op == "<<" || op == ">>" {
+        let pbw = if lbw < 32 { 32 } else { lbw }
+        let psgn = if lbw < 32 { true } else { lsgn }
+        let pi = mask_extend_int(li, pbw, psgn)
+        let sh = ri & 63
+        if op == "<<" {
+            return Some(make_const_int(pi << sh, pbw, psgn))
+        }
+        if psgn {
+            return Some(make_const_int(pi >> sh, pbw, true))
+        }
+        return Some(make_const_int(u64_lshr(pi, sh), pbw, false))
+    }
+    let (cw, csgn) = common_const_int_type_raw(lbw, lsgn, rbw, rsgn)
+    let a = mask_extend_int(li, cw, csgn)
+    let b = mask_extend_int(ri, cw, csgn)
+    match op {
+        "+" => Some(make_const_int(a.wrapping_add(b), cw, csgn))
+        "-" => Some(make_const_int(a.wrapping_sub(b), cw, csgn))
+        "*" => Some(make_const_int(a.wrapping_mul(b), cw, csgn))
+        "/" => {
+            if b == 0 { return None }
+            if csgn { Some(make_const_int(a / b, cw, true)) }
+            else { Some(make_const_int(u64_div(a, b)?, cw, false)) }
+        }
+        "%" => {
+            if b == 0 { return None }
+            if csgn { Some(make_const_int(a % b, cw, true)) }
+            else { Some(make_const_int(u64_rem(a, b)?, cw, false)) }
+        }
+        "&" => Some(make_const_int(a & b, cw, csgn))
+        "|" => Some(make_const_int(a | b, cw, csgn))
+        "^" => Some(make_const_int(a ^ b, cw, csgn))
+        "==" => Some(make_const_int(if a == b { 1 } else { 0 }, 32, true))
+        "!=" => Some(make_const_int(if a != b { 1 } else { 0 }, 32, true))
+        "<" => Some(make_const_int(if csgn { if a < b { 1 } else { 0 } } else { if u64_lt(a, b) { 1 } else { 0 } }, 32, true))
+        "<=" => Some(make_const_int(if csgn { if a <= b { 1 } else { 0 } } else { if u64_le(a, b) { 1 } else { 0 } }, 32, true))
+        ">" => Some(make_const_int(if csgn { if a > b { 1 } else { 0 } } else { if u64_lt(b, a) { 1 } else { 0 } }, 32, true))
+        ">=" => Some(make_const_int(if csgn { if a >= b { 1 } else { 0 } } else { if u64_le(b, a) { 1 } else { 0 } }, 32, true))
+        "<=>" => Some(make_const_int(spec.spaceship_cmp3_int(a, b), 32, true))
+        _ => None
+    }
+}
+
+pure fn const_val_from_int_lit(cu CheckedUnit, e front.ExprNode) ConstVal {
+    let long_bits = cu.opts.target.long_size * 8
+    let (bw, sgn) = match e.int_suf {
+        front.IntSuffix.Long => (long_bits, !e.is_unsigned)
+        front.IntSuffix.LLong => (64, !e.is_unsigned)
+        front.IntSuffix.Size => (cu.opts.target.size_t_size * 8, !e.is_unsigned)
+        _ => {
+            if e.is_unsigned {
+                if e.int_val < 0 || e.int_val > 4294967295 { (64, false) } else { (32, false) }
+            } else if e.int_val < -2147483648 || e.int_val > 2147483647 {
+                if e.int_val < 0 { (64, false) } else { (64, true) }
+            } else {
+                (32, true)
+            }
+        }
+    }
+    make_const_int(e.int_val, bw, sgn)
+}
+
+pure fn const_val_from_float_lit(e front.ExprNode) ConstVal {
+    let fv = match Float.parse(e.text_val) {
+        Ok(v) => v
+        Err(_) => {
+            if e.is_f32 {
+                (Float32.from_bits((e.float_bits & 4294967295) as UInt32)) as Float
+            } else {
+                Float.from_bits(e.float_bits)
+            }
+        }
+    }
+    make_const_flt(fv, e.is_f32)
+}
+
+/// Evaluates any ISO C/C++ scalar constant expression (signed/unsigned int OR IEEE-754 float/double).
+pub pure fn eval_const_val(
+    inout cu CheckedUnit,
+    expr_id Int,
+    local_consts collections.Map[Text, Int]
+) Option[ConstVal] {
+    if expr_id < 0 || expr_id >= len(cu.unit.exprs) {
+        return None
+    }
+    let e = cu.unit.exprs[expr_id]
+    match e.kind {
+        front.ExprKind.IntLit => Some(const_val_from_int_lit(cu, e))
+        front.ExprKind.BoolLit => Some(make_const_int(if e.int_val != 0 { 1 } else { 0 }, 1, false))
+        front.ExprKind.NullPtr => Some(make_const_int(0, 64, false))
+        front.ExprKind.FloatLit => Some(const_val_from_float_lit(e))
+        front.ExprKind.Ident => {
+            // Check const/constexpr global with float/typed init first
+            match cu.global_by_name.get(e.text_val) {
+                Some(gid) => {
+                    let g = cu.globals[gid]
+                    let gt = cu.type_of(g.type_id)
+                    if (g.is_const || g.is_constexpr) && cu.is_float(g.type_id) && g.init_expr >= 0 {
+                        let iv = eval_const_val(cu, g.init_expr, local_consts)?
+                        return Some(cast_const_val(iv, gt))
+                    }
+                    if g.has_const_val && (g.is_const || g.is_constexpr) {
+                        let bw = if gt.size > 0 && gt.size <= 8 { gt.size * 8 } else { 32 }
+                        return Some(make_const_int(g.const_val, bw, gt.is_signed))
+                    }
+                }
+                None => {}
+            }
+            let iv = eval_const_int_leaf(cu, expr_id, local_consts)?
+            Some(make_const_int(iv, if iv < -2147483648 || iv > 2147483647 { 64 } else { 32 }, true))
+        }
+        front.ExprKind.SizeofType | front.ExprKind.SizeofExpr | front.ExprKind.AlignofType
+            | front.ExprKind.AlignofExpr | front.ExprKind.Offsetof | front.ExprKind.SizeofPack => {
+            let iv = eval_const_int_leaf(cu, expr_id, local_consts)?
+            Some(make_const_int(iv, cu.opts.target.size_t_size * 8, false))
+        }
+        front.ExprKind.Cast => {
+            match try_eval_offsetof(cu, expr_id) {
+                Some(off) => { return Some(make_const_int(off, cu.opts.target.size_t_size * 8, false)) }
+                None => {}
+            }
+            let inner = eval_const_val(cu, e.a, local_consts)?
+            let tid = resolve_ast_type(cu, e.type_id)
+            Some(cast_const_val(inner, cu.type_of(tid)))
+        }
+        front.ExprKind.Unary => {
+            if e.op == "&" {
+                let off = try_eval_offsetof(cu, expr_id)?
+                return Some(make_const_int(off, cu.opts.target.size_t_size * 8, false))
+            }
+            let v = eval_const_val(cu, e.a, local_consts)?
+            if v.kind == ConstKind.Float {
+                return match e.op {
+                    "+" => Some(v)
+                    "-" => Some(make_const_flt(0.0 - v.flt_val, v.bit_width == 32))
+                    "!" => Some(make_const_int(if v.flt_val == 0.0 { 1 } else { 0 }, 32, true))
+                    _ => None
+                }
+            }
+            let pv = promote_const_int(v)
+            match e.op {
+                "+" => Some(pv)
+                "-" => Some(make_const_int(0.wrapping_sub(pv.int_val), pv.bit_width, pv.is_signed))
+                "~" => Some(make_const_int(pv.int_val ^ -1, pv.bit_width, pv.is_signed))
+                "!" => Some(make_const_int(if pv.int_val == 0 { 1 } else { 0 }, 32, true))
+                _ => None
+            }
+        }
+        front.ExprKind.Binary => {
+            // Unwind left-associative binary spine iteratively (O(1) call stack even for 4096+ terms; P2-04)!
+            var spine List[Int] = []
+            var cur = expr_id
+            while cur >= 0 && cur < len(cu.unit.exprs) && cu.unit.exprs[cur].kind == front.ExprKind.Binary {
+                spine.push(cur)
+                cur = cu.unit.exprs[cur].a
+            }
+            var acc = eval_const_val(cu, cur, local_consts)?
+            var si = len(spine) - 1
+            while si >= 0 {
+                let be = cu.unit.exprs[spine[si]]
+                if be.op == "&&" {
+                    let lnz = if acc.kind == ConstKind.Float { acc.flt_val != 0.0 } else { acc.int_val != 0 }
+                    if !lnz {
+                        acc = make_const_int(0, 32, true)
+                    } else {
+                        let rv = eval_const_val(cu, be.b, local_consts)?
+                        let rnz = if rv.kind == ConstKind.Float { rv.flt_val != 0.0 } else { rv.int_val != 0 }
+                        acc = make_const_int(if rnz { 1 } else { 0 }, 32, true)
+                    }
+                } else if be.op == "||" {
+                    let lnz = if acc.kind == ConstKind.Float { acc.flt_val != 0.0 } else { acc.int_val != 0 }
+                    if lnz {
+                        acc = make_const_int(1, 32, true)
+                    } else {
+                        let rv = eval_const_val(cu, be.b, local_consts)?
+                        let rnz = if rv.kind == ConstKind.Float { rv.flt_val != 0.0 } else { rv.int_val != 0 }
+                        acc = make_const_int(if rnz { 1 } else { 0 }, 32, true)
+                    }
+                } else {
+                    let rv = eval_const_val(cu, be.b, local_consts)?
+                    acc = eval_binary_const_step(acc, rv, be.op)?
+                }
+                si -= 1
+            }
+            Some(acc)
+        }
+        front.ExprKind.Cond => {
+            let cv = eval_const_val(cu, e.a, local_consts)?
+            let nz = if cv.kind == ConstKind.Float { cv.flt_val != 0.0 } else { cv.int_val != 0 }
+            if nz {
+                if e.b < 0 { Some(cv) } else { eval_const_val(cu, e.b, local_consts) }
+            } else {
+                eval_const_val(cu, e.c, local_consts)
+            }
+        }
+        front.ExprKind.GenericSel => {
+            let sel = resolve_generic_selection(cu, expr_id)
+            if sel >= 0 { eval_const_val(cu, sel, local_consts) } else { None }
+        }
+        _ => {
+            let iv = eval_const_int_leaf(cu, expr_id, local_consts)?
+            Some(make_const_int(iv, if iv < -2147483648 || iv > 2147483647 { 64 } else { 32 }, true))
+        }
+    }
+}

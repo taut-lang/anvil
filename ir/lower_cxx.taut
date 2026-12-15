@@ -364,57 +364,7 @@ pub pure fn lower_pass_single_arg(
         }
     }
 
-    if pa.class == layout.AbiClass.Indirect {
-        let sz = if pt.size > 0 { pt.size } else { 8 }
-        let al = if pt.align > 0 { pt.align } else { 8 }
-        let copy = lc_alloca(lc, sz, al)
-        var mc = make_ir_inst(0, IrOp.Memcpy, IrTy.Void)
-        mc.a0 = copy; mc.a1 = adj_av; mc.int_val = sz
-        discard lc_emit(lc, mc)
-        cargs.push(copy)
-        catys.push(IrTy.Ptr)
-    } else if pa.class == layout.AbiClass.DirectPairInt {
-        var ld0 = make_ir_inst(0, IrOp.Load, IrTy.I64)
-        ld0.a0 = adj_av; ld0.aux = 8
-        cargs.push(lc_emit(lc, ld0)); catys.push(IrTy.I64)
-        let p1 = lc_ptr_add_imm(lc, adj_av, 8)
-        var ld1 = make_ir_inst(0, IrOp.Load, IrTy.I64)
-        ld1.a0 = p1; ld1.aux = 8
-        cargs.push(lc_emit(lc, ld1)); catys.push(IrTy.I64)
-    } else if pa.class == layout.AbiClass.DirectHfa {
-        let lb = pa.lane_bytes
-        var k = 0
-        while k < pa.reg_slots {
-            let sw = hfa_slot_width(lb, pa.byte_size, k)
-            let pk = lc_ptr_add_imm(lc, adj_av, k * lb)
-            let l_ty = if sw == 4 { IrTy.F32 } else { IrTy.F64 }
-            var ld = make_ir_inst(0, IrOp.Load, l_ty)
-            ld.a0 = pk; ld.aux = sw
-            cargs.push(lc_emit(lc, ld))
-            catys.push(l_ty)
-            k += 1
-        }
-    } else if pa.class == layout.AbiClass.DirectFp {
-        let cv = lower_coerce(lc, adj_av, raw_aty, param_ty)
-        if pa.lane_bytes == 4 {
-            var tr = make_ir_inst(0, IrOp.Ftrunc, IrTy.F32)
-            tr.a0 = cv
-            cargs.push(lc_emit(lc, tr)); catys.push(IrTy.F32)
-        } else {
-            cargs.push(cv); catys.push(IrTy.F64)
-        }
-    } else if pa.class == layout.AbiClass.DirectInt {
-        if lc.cu.is_aggregate(param_ty) {
-            let sz = pt.size
-            let lw = if sz == 1 || sz == 2 || sz == 4 || sz == 8 { sz } else { 8 }
-            var ld = make_ir_inst(0, IrOp.Load, IrTy.I64)
-            ld.a0 = adj_av; ld.aux = lw; ld.int_val = 0
-            cargs.push(lc_emit(lc, ld)); catys.push(IrTy.I64)
-        } else {
-            cargs.push(lower_coerce(lc, adj_av, raw_aty, param_ty))
-            catys.push(scalar_ir_ty(lc.cu, param_ty))
-        }
-    }
+    push_abi_arg(lc, adj_av, raw_aty, param_ty, pa, cargs, catys)
 }
 
 /// Adjusts a pointer `p` by `off` bytes only if `p != nullptr` (preserves `nullptr` across base casts!).
@@ -551,7 +501,11 @@ pub pure fn lower_cxx_own_fields_init(
                 lc_store_ty(lc, f_addr, v, vt, fl.type_id)
             }
         } else if fl.init_expr >= 0 {
-            lower_local_init(lc, f_addr, fl.type_id, fl.init_expr)
+            if !lower_cxx_array_construct_and_register(lc, f_addr, fl.type_id, fl.init_expr, false) {
+                lower_local_init(lc, f_addr, fl.type_id, fl.init_expr)
+            }
+        } else if lower_cxx_array_construct_and_register(lc, f_addr, fl.type_id, -1, false) {
+            // Class member array of C++ objects default-constructed in forward order (`P0-12`)!
         } else if ft.rec_id >= 0 && ft.rec_id < len(lc.cu.records) && len(lc.cu.records[ft.rec_id].ctor_ids) > 0 {
             let frec = lc.cu.records[ft.rec_id]
             var ccands List[(Int, Int)] = []
@@ -586,6 +540,7 @@ pub pure fn lower_cxx_dtor_epilogue(inout lc LowerCtx, sf sema.SemaFunc) {
 pub pure fn lower_cxx_thunk_func(inout lc LowerCtx, sf sema.SemaFunc, fabi FnSigAbi) IrFunc {
     let tf = lc.cu.funcs[sf.thunk_target_id]
     var f = IrFunc.new_def(sf.mangled_name, fabi.param_tys, fabi.ret_tys)
+    f.param_byval = fabi.param_byval
     f.is_local = false
     var args List[Int] = []
     var pi = 0
@@ -1172,7 +1127,7 @@ pub pure fn register_ctor_subobj_raii(inout lc LowerCtx, slot Int, rec_id Int, d
 
 /// Registers a local object slot for deterministic LIFO RAII destruction if its class has a destructor.
 pub pure fn register_local_raii(inout lc LowerCtx, slot Int, ty_id Int) {
-    if !lc.cu.opts.is_cxx || len(lc.raii_scopes) == 0 { return }
+    if !lc.cu.opts.is_cxx || len(lc.raii_scopes) == 0 || is_live_raii_slot(lc, slot) { return }
     let t = lc.cu.type_of(ty_id)
     if (t.kind == sema.SemaTypeKind.Struct || t.kind == sema.SemaTypeKind.Union)
         && t.rec_id >= 0 && t.rec_id < len(lc.cu.records)
@@ -1328,43 +1283,41 @@ pub pure fn lower_cxx_virtual_call(
         ai += 1
     }
 
-    let r0 = if can_devirt {
-        emit_call_or_invoke(
+    let is_signed_narrow = lc.cu.type_of(sf.ret_type).is_signed
+    let rvals = if can_devirt {
+        emit_call_or_invoke_vals(
             lc,
             sf.mangled_name,
             kir_args,
             kir_arg_tys,
             fabi.ret_tys,
-            lc.cu.type_of(sf.ret_type).is_signed,
+            is_signed_narrow,
             sf.is_noexcept,
         )
+    } else if len(fabi.ret_tys) > 1 {
+        let cands = collect_virtual_override_syms(lc, sf.owner_rec_id, vslot, fabi)
+        lc_emit_multiret_dispatch(
+            lc,
+            fn_ptr,
+            cands,
+            kir_args,
+            kir_arg_tys,
+            fabi.ret_tys,
+            is_signed_narrow,
+            sf.is_noexcept,
+            f"virtual call `{sf.name}`"
+        )
     } else {
-        emit_indirect_call_or_invoke(
+        let r0 = emit_indirect_call_or_invoke(
             lc,
             fn_ptr,
             kir_args,
             kir_arg_tys,
             fabi.ret_tys,
-            lc.cu.type_of(sf.ret_type).is_signed,
+            is_signed_narrow,
             sf.is_noexcept,
         )
+        if len(fabi.ret_tys) == 0 { [] } else { [r0] }
     }
-    if fabi.has_sret {
-        return (sret_slot, sf.ret_type)
-    }
-    if fabi.ret_abi.class == layout.AbiClass.DirectInt && lc.cu.is_aggregate(sf.ret_type) {
-        let rt = lc.cu.type_of(sf.ret_type)
-        let slot = lc_alloca(lc, if rt.size > 0 { rt.size } else { 8 }, if rt.align > 0 { rt.align } else { 8 })
-        let sw = if rt.size == 1 || rt.size == 2 || rt.size == 4 || rt.size == 8 { rt.size } else { 8 }
-        var st = make_ir_inst(0, IrOp.Store, IrTy.Void)
-        st.a0 = slot; st.a1 = r0; st.aux = sw
-        discard lc_emit(lc, st)
-        return (slot, sf.ret_type)
-    }
-    if len(fabi.ret_tys) > 0 && fabi.ret_tys[0] == IrTy.F32 {
-        var ext = make_ir_inst(0, IrOp.Fext, IrTy.F64)
-        ext.a0 = r0
-        return (lc_emit(lc, ext), sf.ret_type)
-    }
-    (r0, sf.ret_type)
+    lc_unpack_abi_return_vals(lc, sf.ret_type, fabi.ret_tr, sret_slot, rvals)
 }

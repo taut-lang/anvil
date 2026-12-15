@@ -23,11 +23,7 @@ pure fn check_expr(inout cu CheckedUnit, inout ctx CheckCtx, expr_id Int) Int {
                 cu.ty_double
             }
         }
-        front.ExprKind.StrLit => {
-            let elem_t = if e.int_suf == front.IntSuffix.CharU8
-                && cu.opts.cxx_char8_t { cu.ty_char8 } else { cu.ty_char }
-            cu.make_array(elem_t, e.text_val.len() + 1)
-        }
+        front.ExprKind.StrLit => str_lit_sema_type(cu, e.text_val, e.int_suf)
         front.ExprKind.BoolLit => if cu.opts.bool_keyword { cu.ty_bool } else { cu.ty_int }
         front.ExprKind.NullPtr => cu.ty_nullptr
         front.ExprKind.This => {
@@ -277,7 +273,7 @@ pure fn check_expr(inout cu CheckedUnit, inout ctx CheckCtx, expr_id Int) Int {
                             f"attempt to use deleted operator `{op_nm}`"
                         )
                     }
-                    cu.call_target_fn[expr_id] = op_fid
+                    cu.call_target_fn.set(expr_id, op_fid)
                     cu.expr_is_member_op.set(expr_id, is_mem)
                     let rty = cu.funcs[op_fid].ret_type
                     cu.expr_types[expr_id] = rty
@@ -307,80 +303,102 @@ pure fn check_expr(inout cu CheckedUnit, inout ctx CheckCtx, expr_id Int) Int {
             }
         }
         front.ExprKind.Binary => {
-            let lt_raw = cu.strip_ref(check_expr(cu, ctx, e.a))
-            let rt_raw = cu.strip_ref(check_expr(cu, ctx, e.b))
-            if cu.opts.is_cxx && (e.op == ".*" || e.op == "->*") {
-                let mty = check_mptr_deref(cu, rt_raw, e.file, e.line, e.col)
-                cu.expr_types[expr_id] = mty
-                return mty
+            // Unwind left-associative binary chains iteratively so 4096+ term sums use O(1) call stack (P2-04)!
+            var spine List[Int] = []
+            var cur_b = expr_id
+            while cur_b >= 0 && cur_b < len(cu.unit.exprs) && cu.unit.exprs[cur_b].kind == front.ExprKind.Binary {
+                spine.push(cur_b)
+                cur_b = cu.unit.exprs[cur_b].a
             }
-            if cu.opts.is_cxx && (cu.is_aggregate(lt_raw) || cu.is_aggregate(rt_raw)) {
-                let op_nm = f"operator{e.op}"
-                let (op_fid0, is_mem0) = resolve_operator_overload(
-                    cu,
-                    op_nm,
-                    lt_raw,
-                    rt_raw,
-                    is_lvalue_expr(cu, e.a),
-                    is_lvalue_expr(cu, e.b),
-                    is_xvalue_expr(cu, e.b),
-                    false,
-                )
-                let (op_fid, is_mem) = if op_fid0 >= 0 {
-                    (op_fid0, is_mem0)
-                } else {
-                    try_resolve_template_binary_op(
-                        cu, op_nm, lt_raw, rt_raw, is_lvalue_expr(cu, e.a), is_lvalue_expr(cu, e.b), is_xvalue_expr(cu, e.b), e.file, e.line, e.col
-                    )
+            var acc_lt = check_expr(cu, ctx, cur_b)
+            var si = len(spine) - 1
+            while si >= 0 {
+                let bid = spine[si]
+                let be = cu.unit.exprs[bid]
+                let lt_raw = cu.strip_ref(acc_lt)
+                let rt_raw = cu.strip_ref(check_expr(cu, ctx, be.b))
+                var res_t = cu.ty_int
+                var done_b = false
+                if cu.opts.is_cxx && (be.op == ".*" || be.op == "->*") {
+                    res_t = check_mptr_deref(cu, rt_raw, be.file, be.line, be.col)
+                    done_b = true
                 }
-                if op_fid >= 0 {
-                    if cu.funcs[op_fid].is_deleted {
-                        cu.diags.error(
-                            "E_CXX_DELETED_FN",
-                            e.file,
-                            e.line,
-                            e.col,
-                            f"attempt to use deleted operator `{op_nm}`"
+                if !done_b && cu.opts.is_cxx && (cu.is_aggregate(lt_raw) || cu.is_aggregate(rt_raw)) {
+                    let op_nm = f"operator{be.op}"
+                    let (op_fid0, is_mem0) = resolve_operator_overload(
+                        cu,
+                        op_nm,
+                        lt_raw,
+                        rt_raw,
+                        is_lvalue_expr(cu, be.a),
+                        is_lvalue_expr(cu, be.b),
+                        is_xvalue_expr(cu, be.b),
+                        false,
+                    )
+                    let (op_fid, is_mem) = if op_fid0 >= 0 {
+                        (op_fid0, is_mem0)
+                    } else {
+                        try_resolve_template_binary_op(
+                            cu, op_nm, lt_raw, rt_raw, is_lvalue_expr(cu, be.a), is_lvalue_expr(cu, be.b), is_xvalue_expr(cu, be.b), be.file, be.line, be.col
                         )
                     }
-                    cu.call_target_fn[expr_id] = op_fid
-                    cu.expr_is_member_op.set(expr_id, is_mem)
-                    let rty = cu.funcs[op_fid].ret_type
-                    cu.expr_types[expr_id] = rty
-                    return rty
+                    if op_fid >= 0 {
+                        if cu.funcs[op_fid].is_deleted {
+                            cu.diags.error(
+                                "E_CXX_DELETED_FN",
+                                be.file,
+                                be.line,
+                                be.col,
+                                f"attempt to use deleted operator `{op_nm}`"
+                            )
+                        }
+                        cu.call_target_fn.set(bid, op_fid)
+                        cu.expr_is_member_op.set(bid, is_mem)
+                        res_t = cu.funcs[op_fid].ret_type
+                        done_b = true
+                    }
                 }
-            }
-            if cu.opts.cxx_spaceship
-                && (e.op == "<=>" || e.op == "==" || e.op == "!=" || e.op == "<" || e.op == "<=" || e.op == ">" || e.op == ">=")
-            {
-                let r_sp = try_resolve_cxx20_cmp_op(cu, expr_id, e, lt_raw, rt_raw)
-                if r_sp >= 0 {
-                    return r_sp
+                if !done_b && cu.opts.cxx_spaceship
+                    && (be.op == "<=>" || be.op == "==" || be.op == "!=" || be.op == "<" || be.op == "<=" || be.op == ">" || be.op == ">=")
+                {
+                    let r_sp = try_resolve_cxx20_cmp_op(cu, bid, be, lt_raw, rt_raw)
+                    if r_sp >= 0 {
+                        res_t = r_sp
+                        done_b = true
+                    }
                 }
-            }
-            let lt = cu.decay_type(lt_raw)
-            let rt = cu.decay_type(rt_raw)
-            if e.op == "==" || e.op == "!=" || e.op == "<" || e.op == "<="
-                || e.op == ">" || e.op == ">=" || e.op == "&&" || e.op == "||"
-            {
-                if cu.opts.is_cxx { cu.ty_bool } else { cu.ty_int }
-            } else if e.op == "+" {
-                if cu.type_of(lt).kind == SemaTypeKind.Ptr { lt }
-                else if cu.type_of(rt).kind == SemaTypeKind.Ptr { rt }
-                else { cu.usual_arith_conv(lt, rt) }
-            } else if e.op == "-" {
-                if cu.type_of(lt).kind == SemaTypeKind.Ptr && cu.type_of(rt).kind == SemaTypeKind.Ptr {
-                    if cu.opts.target.ptr_size == 8 { cu.ty_llong } else { cu.ty_int }
-                } else if cu.type_of(lt).kind == SemaTypeKind.Ptr {
-                    lt
-                } else {
-                    cu.usual_arith_conv(lt, rt)
+                if !done_b {
+                    let lt = cu.decay_type(lt_raw)
+                    let rt = cu.decay_type(rt_raw)
+                    let lt_p = cu.promote_expr_type(be.a, lt)
+                    let rt_p = cu.promote_expr_type(be.b, rt)
+                    res_t = if be.op == "==" || be.op == "!=" || be.op == "<" || be.op == "<="
+                        || be.op == ">" || be.op == ">=" || be.op == "&&" || be.op == "||"
+                    {
+                        if cu.opts.is_cxx { cu.ty_bool } else { cu.ty_int }
+                    } else if be.op == "+" {
+                        if cu.type_of(lt).kind == SemaTypeKind.Ptr { lt }
+                        else if cu.type_of(rt).kind == SemaTypeKind.Ptr { rt }
+                        else { cu.usual_arith_conv(lt_p, rt_p) }
+                    } else if be.op == "-" {
+                        if cu.type_of(lt).kind == SemaTypeKind.Ptr && cu.type_of(rt).kind == SemaTypeKind.Ptr {
+                            if cu.opts.target.ptr_size == 8 { cu.ty_llong } else { cu.ty_int }
+                        } else if cu.type_of(lt).kind == SemaTypeKind.Ptr {
+                            lt
+                        } else {
+                            cu.usual_arith_conv(lt_p, rt_p)
+                        }
+                    } else if be.op == "<<" || be.op == ">>" {
+                        lt_p
+                    } else {
+                        cu.usual_arith_conv(lt_p, rt_p)
+                    }
                 }
-            } else if e.op == "<<" || e.op == ">>" {
-                cu.promote_integer(lt)
-            } else {
-                cu.usual_arith_conv(lt, rt)
+                cu.expr_types[bid] = res_t
+                acc_lt = res_t
+                si -= 1
             }
+            acc_lt
         }
         front.ExprKind.Assign => {
             let lt = cu.strip_ref(check_expr(cu, ctx, e.a))
@@ -401,7 +419,7 @@ pure fn check_expr(inout cu CheckedUnit, inout ctx CheckCtx, expr_id Int) Int {
                     if cu.funcs[op_fid].is_deleted {
                         cu.diags.error("E_CXX_DELETED_FN", e.file, e.line, e.col, f"attempt to use deleted `{op_nm}`")
                     }
-                    cu.call_target_fn[expr_id] = op_fid
+                    cu.call_target_fn.set(expr_id, op_fid)
                     cu.expr_is_member_op.set(expr_id, is_mem)
                     let rty = cu.funcs[op_fid].ret_type
                     cu.expr_types[expr_id] = rty
@@ -447,7 +465,7 @@ pure fn check_expr(inout cu CheckedUnit, inout ctx CheckCtx, expr_id Int) Int {
                 let mcands = collect_method_candidates(cu, rid, "operator[]")
                 let (bfid, _) = resolve_overload(cu, mcands, iatys, ialvs, iaxvs, cu.type_of(bt_raw).is_const)
                 if bfid >= 0 {
-                    cu.call_target_fn[expr_id] = bfid
+                    cu.call_target_fn.set(expr_id, bfid)
                     cu.expr_is_member_op.set(expr_id, !cu.funcs[bfid].is_static)
                     let rty = cu.funcs[bfid].ret_type
                     cu.expr_types[expr_id] = rty
@@ -467,7 +485,7 @@ pure fn check_expr(inout cu CheckedUnit, inout ctx CheckCtx, expr_id Int) Int {
                     false,
                 )
                 if op_fid >= 0 {
-                    cu.call_target_fn[expr_id] = op_fid
+                    cu.call_target_fn.set(expr_id, op_fid)
                     cu.expr_is_member_op.set(expr_id, is_mem && !cu.funcs[op_fid].is_static)
                     let rty = cu.funcs[op_fid].ret_type
                     cu.expr_types[expr_id] = rty
@@ -491,7 +509,7 @@ pure fn check_expr(inout cu CheckedUnit, inout ctx CheckCtx, expr_id Int) Int {
             if cu.opts.is_cxx && e.op == "->" && base_t.rec_id >= 0 {
                 let (op_fid, _) = resolve_operator_overload(cu, "operator->", bt, cu.ty_int, true, false, false, true)
                 if op_fid >= 0 {
-                    cu.call_target_fn[expr_id] = op_fid
+                    cu.call_target_fn.set(expr_id, op_fid)
                     cu.expr_is_member_op.set(expr_id, true)
                     base_t = cu.type_of(cu.funcs[op_fid].ret_type)
                 }
@@ -503,7 +521,12 @@ pure fn check_expr(inout cu CheckedUnit, inout ctx CheckCtx, expr_id Int) Int {
             }
             if rec_t.rec_id >= 0 {
                 match cu.find_field(rec_t.rec_id, e.text_val) {
-                    Some(f) => cu.strip_ref(f.type_id)
+                    Some(f) => {
+                        if f.is_bitfield && f.bit_width > 0 {
+                            cu.expr_bitfield_bits.set(expr_id, (f.bit_width << 1) | (if f.is_signed { 1 } else { 0 }))
+                        }
+                        cu.strip_ref(f.type_id)
+                    }
                     None => {
                         let cands = collect_method_candidates(cu, rec_t.rec_id, e.text_val)
                         if len(cands) > 0 {
@@ -561,7 +584,7 @@ pure fn check_expr(inout cu CheckedUnit, inout ctx CheckCtx, expr_id Int) Int {
                 if cu.opts.is_cxx && ce.op == "->" && base_t.rec_id >= 0 {
                     let (op_fid, _) = resolve_operator_overload(cu, "operator->", bt, cu.ty_int, true, false, false, true)
                     if op_fid >= 0 {
-                        cu.call_target_fn[e.a] = op_fid
+                        cu.call_target_fn.set(e.a, op_fid)
                         cu.expr_is_member_op.set(e.a, true)
                         base_t = cu.type_of(cu.funcs[op_fid].ret_type)
                     }
@@ -606,25 +629,56 @@ pure fn check_expr(inout cu CheckedUnit, inout ctx CheckCtx, expr_id Int) Int {
                             e.col,
                         )
                     }
+                    var best_ord_score = 999999
                     if resolved_fid < 0 {
                         let mcands = collect_method_candidates(cu, target_rid, mname)
-                        let (bfid, badj) = resolve_overload(cu, mcands, arg_tys, arg_lvals, arg_xvals, rec_t.is_const)
-                        resolved_fid = bfid
-                        resolved_adj += badj
-                    }
-                    if resolved_fid < 0 && cu.template_methods.contains_key(tm_key) {
-                        resolved_fid = instantiate_func_template(
+                        let (bfid, badj, bscore) = resolve_overload_with_score(
                             cu,
-                            cu.template_methods.get(tm_key).unwrap_or([]),
-                            target_rid,
-                            e.template_args,
+                            mcands,
                             arg_tys,
                             arg_lvals,
                             arg_xvals,
-                            e.file,
-                            e.line,
-                            e.col,
+                            rec_t.is_const,
                         )
+                        resolved_fid = bfid
+                        resolved_adj += badj
+                        best_ord_score = bscore
+                    }
+                    if cu.template_methods.contains_key(tm_key)
+                        && (resolved_fid < 0 || (len(e.template_args) == 0 && best_ord_score > 0))
+                    {
+                        let tm_cands = cu.template_methods.get(tm_key).unwrap_or([])
+                        let tpl_score = if resolved_fid >= 0 {
+                            probe_best_func_template_conv_score(
+                                cu,
+                                tm_cands,
+                                e.template_args,
+                                arg_tys,
+                                arg_lvals,
+                                arg_xvals,
+                                true,
+                                rec_t.is_const,
+                            )
+                        } else {
+                            0
+                        }
+                        if resolved_fid < 0 || tpl_score < best_ord_score {
+                            let tfid = instantiate_func_template(
+                                cu,
+                                tm_cands,
+                                target_rid,
+                                e.template_args,
+                                arg_tys,
+                                arg_lvals,
+                                arg_xvals,
+                                e.file,
+                                e.line,
+                                e.col,
+                            )
+                            if tfid >= 0 {
+                                resolved_fid = tfid
+                            }
+                        }
                     }
                     if resolved_fid < 0 {
                         resolved_fid = try_instantiate_deducing_this_method(
@@ -651,7 +705,7 @@ pure fn check_expr(inout cu CheckedUnit, inout ctx CheckCtx, expr_id Int) Int {
                                 format_deleted_diag(f"call to deleted member function `{mname}`", rf.delete_reason),
                             )
                         }
-                        cu.call_target_fn[expr_id] = resolved_fid
+                        cu.call_target_fn.set(expr_id, resolved_fid)
                         discard check_consteval_call(cu, ctx, expr_id, resolved_fid, e.file, e.line, e.col)
                         if resolved_adj != 0 {
                             cu.expr_call_this_adj.set(expr_id, abi.ThisAdjBytes.from(resolved_adj))
@@ -701,6 +755,7 @@ pure fn check_expr(inout cu CheckedUnit, inout ctx CheckCtx, expr_id Int) Int {
                             e.col,
                         )
                     }
+                    var best_ord_score = 999999
                     if resolved_f < 0 {
                         var fcands = collect_visible_fn_cands(cu, ctx, ce.text_val)
                         if cu.opts.is_cxx {
@@ -713,23 +768,51 @@ pure fn check_expr(inout cu CheckedUnit, inout ctx CheckCtx, expr_id Int) Int {
                             }
                             append_adl_fn_cands(cu, ce.text_val, arg_tys, adl_seen, fcands)
                         }
-                        let (bfid, badj) = resolve_overload(cu, fcands, arg_tys, arg_lvals, arg_xvals, false)
-                        resolved_f = bfid
-                        resolved_adj = badj
-                    }
-                    if resolved_f < 0 && len(tpl_cands) > 0 {
-                        resolved_f = instantiate_func_template(
+                        let (bfid, badj, bscore) = resolve_overload_with_score(
                             cu,
-                            tpl_cands,
-                            -1,
-                            e.template_args,
+                            fcands,
                             arg_tys,
                             arg_lvals,
                             arg_xvals,
-                            e.file,
-                            e.line,
-                            e.col,
+                            false,
                         )
+                        resolved_f = bfid
+                        resolved_adj = badj
+                        best_ord_score = bscore
+                    }
+                    if len(tpl_cands) > 0 && (resolved_f < 0 || (len(e.template_args) == 0 && best_ord_score > 0)) {
+                        let tpl_score = if resolved_f >= 0 {
+                            probe_best_func_template_conv_score(
+                                cu,
+                                tpl_cands,
+                                e.template_args,
+                                arg_tys,
+                                arg_lvals,
+                                arg_xvals,
+                                false,
+                                false,
+                            )
+                        } else {
+                            0
+                        }
+                        if resolved_f < 0 || tpl_score < best_ord_score {
+                            let tfid = instantiate_func_template(
+                                cu,
+                                tpl_cands,
+                                -1,
+                                e.template_args,
+                                arg_tys,
+                                arg_lvals,
+                                arg_xvals,
+                                e.file,
+                                e.line,
+                                e.col,
+                            )
+                            if tfid >= 0 {
+                                resolved_f = tfid
+                                resolved_adj = 0
+                            }
+                        }
                     }
                     if resolved_f >= 0 {
                         let rf = cu.funcs[resolved_f]
@@ -742,7 +825,7 @@ pure fn check_expr(inout cu CheckedUnit, inout ctx CheckCtx, expr_id Int) Int {
                                 format_deleted_diag(f"call to deleted function `{ce.text_val}`", rf.delete_reason),
                             )
                         }
-                        cu.call_target_fn[expr_id] = resolved_f
+                        cu.call_target_fn.set(expr_id, resolved_f)
                         discard check_consteval_call(cu, ctx, expr_id, resolved_f, e.file, e.line, e.col)
                         if resolved_adj != 0 {
                             cu.expr_call_this_adj.set(expr_id, abi.ThisAdjBytes.from(resolved_adj))
@@ -870,7 +953,7 @@ pure fn check_expr(inout cu CheckedUnit, inout ctx CheckCtx, expr_id Int) Int {
                             format_deleted_diag(f"call to deleted function `{qn}`", rf.delete_reason),
                         )
                     }
-                    cu.call_target_fn[expr_id] = resolved_f
+                    cu.call_target_fn.set(expr_id, resolved_f)
                     discard check_consteval_call(cu, ctx, expr_id, resolved_f, e.file, e.line, e.col)
                     if cu.type_of(rf.ret_type).kind == SemaTypeKind.RValueRef {
                         cu.expr_is_xvalue.set(expr_id, true)
@@ -906,7 +989,7 @@ pure fn check_expr(inout cu CheckedUnit, inout ctx CheckCtx, expr_id Int) Int {
                     )
                 }
                 if op_fid >= 0 {
-                    cu.call_target_fn[expr_id] = op_fid
+                    cu.call_target_fn.set(expr_id, op_fid)
                     cu.expr_is_member_op.set(expr_id, !cu.funcs[op_fid].is_static)
                     let rty = cu.funcs[op_fid].ret_type
                     cu.expr_types[expr_id] = rty

@@ -110,7 +110,7 @@ pub record SemaType {
     is_const     Bool
     is_volatile  Bool
     pub ref_qual front.RefQual
-    is_atomic    Bool
+    pub is_atomic    Bool
     pub inner        Int         // pointee / elem / ret type
     pub array_len    Int         // -1 if incomplete / flexible array, -2 if VLA
     pub vla_len_expr Int         // >= 0 AST ExprId for runtime VLA bound, -1 otherwise
@@ -317,6 +317,7 @@ pub record CheckedUnit {
     pub diags            options.DiagBag
     types            List[SemaType]
     ptr_cache        collections.Map[Int, Int]
+    array_cache      collections.Map[Text, Int]
     rec_type_ids     collections.Map[Int, List[Int]]
     array_type_ids   List[Int]
     pub records          List[SemaRecord]
@@ -330,9 +331,10 @@ pub record CheckedUnit {
     pub fn_by_name       collections.Map[Text, Int]
     pub method_map       collections.Map[Text, Int] // key: "{rec_id}:{method_name}" -> func_id
     pub global_by_name   collections.Map[Text, Int]
-    pub expr_types       List[Int]                  // parallel to unit.exprs
-    pub generic_selected List[Int]                  // parallel to unit.exprs (-1 unless GenericSel)
-    pub call_target_fn   List[Int]                  // parallel to unit.exprs (-1 unless direct/method call)
+    pub expr_types       List[Int]                  // parallel to unit.exprs (-1 = unchecked sentinel!)
+    pub generic_selected collections.Map[Int, Int]  // sparse: GenericSel expr_id -> chosen branch expr_id
+    pub call_target_fn   collections.Map[Int, Int]  // sparse: direct/method/op call expr_id -> func_id (P1-14)
+    pub expr_bitfield_bits collections.Map[Int, Int] // sparse: bitfield Member/Ident expr_id -> (bw << 1) | is_signed
     pub local_var_types  collections.Map[Text, Int] // key: "{stmt_id}:{idx}" -> resolved SemaType ID
     // M2 C++98-C++17 semantic resolution tables
     fn_overloads         collections.Map[Text, List[Int]]
@@ -494,13 +496,9 @@ impl CheckedUnit {
         let ty_cdouble = len(types); types.push(make_sema_type(SemaTypeKind.ComplexDouble, 16, 8, true))
 
         var etys List[Int] = []
-        var gsel List[Int] = []
-        var ctfn List[Int] = []
         var i = 0
         while i < len(unit.exprs) {
-            etys.push(ty_int)
-            gsel.push(-1)
-            ctfn.push(-1)
+            etys.push(-1)
             i += 1
         }
 
@@ -519,6 +517,7 @@ impl CheckedUnit {
             diags,
             types,
             ptr_cache = collections.Map[Int, Int].new(),
+            array_cache = collections.Map[Text, Int].new(),
             rec_type_ids = collections.Map[Int, List[Int]].new(),
             array_type_ids = [],
             records = [],
@@ -533,8 +532,9 @@ impl CheckedUnit {
             method_map = collections.Map[Text, Int].new(),
             global_by_name = collections.Map[Text, Int].new(),
             expr_types = etys,
-            generic_selected = gsel,
-            call_target_fn = ctfn,
+            generic_selected = collections.Map[Int, Int].new(),
+            call_target_fn = collections.Map[Int, Int].new(),
+            expr_bitfield_bits = collections.Map[Int, Int].new(),
             local_var_types = collections.Map[Text, Int].new(),
             fn_overloads = collections.Map[Text, List[Int]].new(),
             method_overloads = collections.Map[Text, List[Int]].new(),
@@ -638,9 +638,7 @@ impl CheckedUnit {
 
     pub pure fn sync_expr_arrays(inout self) {
         while len(self.expr_types) < len(self.unit.exprs) {
-            self.expr_types.push(self.ty_int)
-            self.generic_selected.push(-1)
-            self.call_target_fn.push(-1)
+            self.expr_types.push(-1)
         }
     }
 
@@ -713,12 +711,68 @@ impl CheckedUnit {
     }
 
     pub pure fn make_array(inout self, elem Int, count Int) Int {
+        // Canonical fixed-array interning (`P1-17`; VLAs and arrays-of-VLA are never interned)
+        if count >= 0 && !self.is_vla_type(elem) {
+            let key = f"{elem}:{count}"
+            match self.array_cache.get(key) {
+                Some(cached) => { return cached }
+                None => {}
+            }
+            let et = self.types[elem]
+            let sz = et.size * count
+            var at = make_sema_type(SemaTypeKind.Array, sz, et.align, false)
+            at.inner = elem
+            at.array_len = count
+            let tid = self.add_type(at)
+            self.array_cache.set(key, tid)
+            return tid
+        }
         let et = self.types[elem]
-        let sz = if count >= 0 { et.size * count } else { 0 }
-        var at = make_sema_type(SemaTypeKind.Array, sz, et.align, false)
+        var at = make_sema_type(SemaTypeKind.Array, 0, et.align, false)
         at.inner = elem
         at.array_len = count
         self.add_type(at)
+    }
+
+    /// Recursively checks whether `ty_id` is a variably-modified array type (including fixed outer dims
+    /// wrapping an inner VLA, e.g. `int a[2][n]` — fixes `P1-05`!).
+    pub pure fn is_vla_type(self, ty_id Int) Bool {
+        var cur = ty_id
+        var depth = 0
+        while depth < 16 {
+            let t = self.type_of(cur)
+            if t.kind != SemaTypeKind.Array {
+                return false
+            }
+            if t.vla_len_expr >= 0 {
+                return true
+            }
+            if t.inner < 0 {
+                return false
+            }
+            cur = t.inner
+            depth += 1
+        }
+        false
+    }
+
+    /// ISO C 6.3.1.1p2 integer promotion with narrow bitfield awareness (`P1-03`):
+    /// a bitfield with width < 32 (even `unsigned b:3`) promotes to signed `int` because all values fit in `int`!
+    pub pure fn promote_expr_type(self, expr_id Int, ty_id Int) Int {
+        match self.expr_bitfield_bits.get(expr_id) {
+            Some(code) => {
+                let bw = code >> 1
+                let is_s = (code & 1) != 0
+                if bw > 0 && bw < 32 {
+                    return self.ty_int
+                }
+                if bw == 32 {
+                    return if is_s { self.ty_int } else { self.ty_uint }
+                }
+            }
+            None => {}
+        }
+        self.promote_integer(ty_id)
     }
 
     pub pure fn type_of(self, id Int) SemaType {

@@ -15,6 +15,7 @@ pub enum PpTokKind {
     Punct = 5
     Space = 6
     Place = 7
+    PasteOp = 8  // `##` originating strictly from macro replacement list (P2-03)
 }
 
 pub record PpTok {
@@ -120,6 +121,75 @@ pub pure fn apply_trigraphs(src Text, enabled Bool) Text {
         }
         tb.push_byte(b)
         i += 1
+    }
+    tb.finish()
+}
+
+/// Phase 2 (P2-01): Physical `\`+newline splicing BEFORE comment stripping,
+/// preserving exact physical line numbers by deferring spliced newlines to the end of each logical line.
+pure fn splice_preserving_newlines(src Text, allow_raw_str Bool) Text {
+    let n = src.len()
+    let tb = text.TextBuilder.new()
+    var i = 0
+    var pending_nl = 0
+    while i < n {
+        let b = src.byte_at(i)
+        // Preserve C++11 raw string literals verbatim without splicing inside R"delim(...)delim"
+        if allow_raw_str && b == 82 && i + 1 < n && src.byte_at(i + 1) == 34 {
+            let st = i
+            var j = i + 2
+            while j < n && src.byte_at(j) != 40 && src.byte_at(j) != 10 && src.byte_at(j) != 32 {
+                j += 1
+            }
+            if j < n && src.byte_at(j) == 40 {
+                let delim = src[i + 2..j]
+                let end_seq = f"){delim}\""
+                let elen = end_seq.len()
+                j += 1
+                var found = false
+                while j + elen <= n {
+                    if src[j..j + elen] == end_seq {
+                        j += elen
+                        found = true
+                        break
+                    }
+                    j += 1
+                }
+                if found {
+                    tb.push(src[st..j])
+                    i = j
+                    continue
+                }
+            }
+        }
+        if b == 92 && i + 1 < n {
+            let nx = src.byte_at(i + 1)
+            if nx == 10 {
+                i += 2
+                pending_nl += 1
+                continue
+            }
+            if nx == 13 && i + 2 < n && src.byte_at(i + 2) == 10 {
+                i += 3
+                pending_nl += 1
+                continue
+            }
+        }
+        if b == 10 {
+            tb.push_byte(10)
+            while pending_nl > 0 {
+                tb.push_byte(10)
+                pending_nl -= 1
+            }
+            i += 1
+            continue
+        }
+        tb.push_byte(b)
+        i += 1
+    }
+    while pending_nl > 0 {
+        tb.push_byte(10)
+        pending_nl -= 1
     }
     tb.finish()
 }
@@ -330,6 +400,7 @@ pure fn strip_comments(
 /// Tokenizes a logical line into preprocessor tokens (`PpTok`), applying digraphs when `opts.digraphs`.
 pub pure fn lex_pp_tokens(line_src Text, opts options.LangOptions) List[PpTok] {
     var out List[PpTok] = []
+    let no_hs List[Text] = []
     let n = line_src.len()
     var i = 0
     while i < n {
@@ -341,7 +412,7 @@ pub pure fn lex_pp_tokens(line_src Text, opts options.LangOptions) List[PpTok] {
             {
                 i += 1
             }
-            out.push(PpTok { kind = PpTokKind.Space, text = " ", hide_set = [] })
+            out.push(PpTok { kind = PpTokKind.Space, text = " ", hide_set = no_hs })
             continue
         }
         // C++11 raw string `R"d(...)d"`
@@ -366,7 +437,7 @@ pub pure fn lex_pp_tokens(line_src Text, opts options.LangOptions) List[PpTok] {
                     j += 1
                 }
                 if found {
-                    out.push(PpTok { kind = PpTokKind.Str, text = line_src[st..j], hide_set = [] })
+                    out.push(PpTok { kind = PpTokKind.Str, text = line_src[st..j], hide_set = no_hs })
                     i = j
                     continue
                 }
@@ -387,7 +458,7 @@ pub pure fn lex_pp_tokens(line_src Text, opts options.LangOptions) List[PpTok] {
                 if c == q { break }
             }
             let k = if q == 34 { PpTokKind.Str } else { PpTokKind.Char }
-            out.push(PpTok { kind = k, text = line_src[st..i], hide_set = [] })
+            out.push(PpTok { kind = k, text = line_src[st..i], hide_set = no_hs })
             continue
         }
         // Identifier
@@ -397,7 +468,7 @@ pub pure fn lex_pp_tokens(line_src Text, opts options.LangOptions) List[PpTok] {
             while i < n && pp_is_alnum(line_src.byte_at(i)) {
                 i += 1
             }
-            out.push(PpTok { kind = PpTokKind.Ident, text = line_src[st..i], hide_set = [] })
+            out.push(PpTok { kind = PpTokKind.Ident, text = line_src[st..i], hide_set = no_hs })
             continue
         }
         // PP-number (digit or `.digit`)
@@ -419,12 +490,12 @@ pub pure fn lex_pp_tokens(line_src Text, opts options.LangOptions) List[PpTok] {
                     break
                 }
             }
-            out.push(PpTok { kind = PpTokKind.Num, text = line_src[st..i], hide_set = [] })
+            out.push(PpTok { kind = PpTokKind.Num, text = line_src[st..i], hide_set = no_hs })
             continue
         }
         // Digraphs (gated on `opts.digraphs`)
         if opts.digraphs && i + 3 < n && line_src[i..i + 4] == "%:%:" {
-            out.push(PpTok { kind = PpTokKind.Punct, text = "##", hide_set = [] })
+            out.push(PpTok { kind = PpTokKind.Punct, text = "##", hide_set = no_hs })
             i += 4
             continue
         }
@@ -439,7 +510,7 @@ pub pure fn lex_pp_tokens(line_src Text, opts options.LangOptions) List[PpTok] {
                 _ => ""
             }
             if !mapped.is_empty() {
-                out.push(PpTok { kind = PpTokKind.Punct, text = mapped, hide_set = [] })
+                out.push(PpTok { kind = PpTokKind.Punct, text = mapped, hide_set = no_hs })
                 i += 2
                 continue
             }
@@ -451,7 +522,7 @@ pub pure fn lex_pp_tokens(line_src Text, opts options.LangOptions) List[PpTok] {
                 || (opts.cxx_spaceship && tri == "<=>")
                 || (opts.is_cxx && tri == "->*")
             {
-                out.push(PpTok { kind = PpTokKind.Punct, text = tri, hide_set = [] })
+                out.push(PpTok { kind = PpTokKind.Punct, text = tri, hide_set = no_hs })
                 i += 3
                 continue
             }
@@ -465,12 +536,12 @@ pub pure fn lex_pp_tokens(line_src Text, opts options.LangOptions) List[PpTok] {
                 || two == "%=" || two == "&=" || two == "|=" || two == "^="
                 || (opts.is_cxx && two == ".*")
             {
-                out.push(PpTok { kind = PpTokKind.Punct, text = two, hide_set = [] })
+                out.push(PpTok { kind = PpTokKind.Punct, text = two, hide_set = no_hs })
                 i += 2
                 continue
             }
         }
-        out.push(PpTok { kind = PpTokKind.Punct, text = line_src[i..i + 1], hide_set = [] })
+        out.push(PpTok { kind = PpTokKind.Punct, text = line_src[i..i + 1], hide_set = no_hs })
         i += 1
     }
     out
@@ -619,8 +690,10 @@ pure fn subst_macro_body(
     va_exp List[PpTok],
     opts options.LangOptions
 ) List[PpTok] {
-    let va_nonempty = len(trim_pp_spaces(va_raw)) > 0
-    let body = apply_va_opt(m.body, va_nonempty, opts)
+    let va_raw_nonempty = len(trim_pp_spaces(va_raw)) > 0
+    // P2-02: ISO C23 / C++20 `__VA_OPT__` tests whether the EXPANDED variadic argument list is non-empty!
+    let va_opt_nonempty = len(trim_pp_spaces(va_exp)) > 0
+    let body = apply_va_opt(m.body, va_opt_nonempty, opts)
     var out List[PpTok] = []
     let n = len(body)
     var i = 0
@@ -636,7 +709,7 @@ pure fn subst_macro_body(
                 var k = j + 1
                 while k < n && body[k].kind == PpTokKind.Space { k += 1 }
                 if k < n && body[k].kind == PpTokKind.Ident && body[k].text == m.va_param {
-                    if va_nonempty {
+                    if va_raw_nonempty {
                         out.push(t)
                         var vi = 0
                         while vi < len(va_exp) {
@@ -711,16 +784,21 @@ pure fn subst_macro_body(
                 continue
             }
         }
-        out.push(t)
+        if t.kind == PpTokKind.Punct && t.text == "##" {
+            // P2-03: tag replacement-list `##` as `PasteOp` so `##` coming from macro arguments is NEVER pasted!
+            out.push(PpTok { kind = PpTokKind.PasteOp, text = "##", hide_set = t.hide_set })
+        } else {
+            out.push(t)
+        }
         i += 1
     }
 
-    // Pass 2: Execute `##` token pasting cleanly (handling ISO C99 placemakers!)
+    // Pass 2: Execute replacement-list `##` (`PasteOp`) token pasting cleanly (handling ISO C99 placemakers!)
     var pasted List[PpTok] = []
     var pi = 0
     let pn = len(out)
     while pi < pn {
-        if out[pi].kind == PpTokKind.Punct && out[pi].text == "##" {
+        if out[pi].kind == PpTokKind.PasteOp {
             // Pop trailing spaces from `pasted`
             while len(pasted) > 0 && pasted[len(pasted) - 1].kind == PpTokKind.Space {
                 discard pasted.pop()

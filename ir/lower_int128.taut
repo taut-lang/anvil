@@ -834,7 +834,8 @@ pub pure fn lower_inc_dec_int128(inout lc LowerCtx, addr Int, l_ty Int, is_inc B
     (if is_post { old_copy } else { new_slot }, l_ty)
 }
 
-/// Lowers compound assignment (`+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`, `<<=`, `>>=`) for all types including `__int128`.
+/// Lowers compound assignment (`+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`, `<<=`, `>>=`)
+/// strictly per ISO C 6.5.16.2: computes in usual arithmetic common type then converts back to `l_ty` (`P1-01`).
 pub pure fn lower_compound_op(inout lc LowerCtx, op Text, old_v Int, l_ty Int, rv Int, r_ty Int) Int {
     if lc.cu.is_int128(l_ty) {
         let bop = op[..op.len() - 1]
@@ -856,8 +857,19 @@ pub pure fn lower_compound_op(inout lc LowerCtx, op Text, old_v Int, l_ty Int, r
         pa.a0 = old_v; pa.a1 = scaled
         return lc_emit(lc, pa)
     }
-    if lc.cu.is_float(l_ty) {
-        let cr = lower_coerce(lc, rv, r_ty, l_ty)
+    if op == "<<=" || op == ">>=" {
+        let prom_l = lc.cu.promote_integer(l_ty)
+        let cl = lower_coerce(lc, old_v, l_ty, prom_l)
+        let cr = lower_coerce(lc, rv, r_ty, lc.cu.ty_llong)
+        let is_s = lc.cu.type_of(prom_l).is_signed
+        var ins = make_ir_inst(0, if op == "<<=" { IrOp.Shl } else if is_s { IrOp.AShr } else { IrOp.LShr }, IrTy.I64)
+        ins.a0 = cl; ins.a1 = cr
+        return lower_coerce(lc, lc_emit(lc, ins), prom_l, l_ty)
+    }
+    let common = lc.cu.usual_arith_conv(l_ty, r_ty)
+    let cl = lower_coerce(lc, old_v, l_ty, common)
+    let cr = lower_coerce(lc, rv, r_ty, common)
+    if lc.cu.is_float(common) {
         let fop = match op {
             "+=" => IrOp.FAdd
             "-=" => IrOp.FSub
@@ -865,24 +877,23 @@ pub pure fn lower_compound_op(inout lc LowerCtx, op Text, old_v Int, l_ty Int, r
             _ => IrOp.FDiv
         }
         var fi = make_ir_inst(0, fop, IrTy.F64)
-        fi.a0 = old_v; fi.a1 = cr
-        return lc_emit(lc, fi)
+        fi.a0 = cl; fi.a1 = cr
+        return lower_coerce(lc, lc_emit(lc, fi), common, l_ty)
     }
-    let cr = lower_coerce(lc, rv, r_ty, l_ty)
     if op == "+=" || op == "-=" || op == "*=" {
         let bop = if op == "+=" { "+" } else if op == "-=" { "-" } else { "*" }
-        return emit_checked_int_binop(lc, bop, old_v, cr, l_ty)
+        let res = emit_checked_int_binop(lc, bop, cl, cr, common)
+        return lower_coerce(lc, res, common, l_ty)
     }
+    let cs = lc.cu.type_of(common).is_signed
     let iop = match op {
-        "/=" => if lt.is_signed { IrOp.SDiv } else { IrOp.UDiv }
-        "%=" => if lt.is_signed { IrOp.SRem } else { IrOp.URem }
+        "/=" => if cs { IrOp.SDiv } else { IrOp.UDiv }
+        "%=" => if cs { IrOp.SRem } else { IrOp.URem }
         "&=" => IrOp.BitAnd
         "|=" => IrOp.BitOr
-        "^=" => IrOp.BitXor
-        "<<=" => IrOp.Shl
-        _ => if lt.is_signed { IrOp.AShr } else { IrOp.LShr }
+        _ => IrOp.BitXor
     }
     var ins = make_ir_inst(0, iop, IrTy.I64)
-    ins.a0 = old_v; ins.a1 = cr
-    lower_coerce(lc, lc_emit(lc, ins), lc.cu.ty_llong, l_ty)
+    ins.a0 = cl; ins.a1 = cr
+    lower_coerce(lc, lc_emit(lc, ins), common, l_ty)
 }

@@ -796,29 +796,30 @@ pure fn lower_indirect_call_with_abi(
     fp_val Int,
     ty_id Int,
     args_in List[Int],
-    arg_tys_in List[IrTy]
+    arg_tys_in List[IrTy],
+    has_byval_arg Bool
 ) (Int, Int) {
-    let r_abi = lc.cu.classify_return_abi(ty_id)
+    let r_tr = classify_abi_transfer(lc.cu, ty_id, true)
+    let has_sret = r_tr.kind == AbiPassKind.SRet
+    let sret_returns_ptr = has_sret
+        && (is_sysv_x64_target(lc.cu.opts.target.id) || lc.cu.opts.target.id == layout.TargetId.WindowsAmd64)
     var kir_args List[Int] = []
     var kir_arg_tys List[IrTy] = []
     var ret_tys List[IrTy] = []
     var sret_slot = -1
-    if r_abi.class == layout.AbiClass.SRet {
+    if has_sret {
         let rt = lc.cu.type_of(ty_id)
         sret_slot = lc_alloca(lc, if rt.size > 0 { rt.size } else { 8 }, if rt.align > 0 { rt.align } else { 8 })
         kir_args.push(sret_slot)
         kir_arg_tys.push(IrTy.Ptr)
-    } else if r_abi.class == layout.AbiClass.DirectInt {
-        ret_tys.push(if lc.cu.is_aggregate(ty_id) { IrTy.I64 } else { scalar_ir_ty(lc.cu, ty_id) })
-    } else if r_abi.class == layout.AbiClass.DirectPairInt {
-        ret_tys.push(IrTy.I64); ret_tys.push(IrTy.I64)
-    } else if r_abi.class == layout.AbiClass.DirectFp {
-        ret_tys.push(if r_abi.lane_bytes == 4 { IrTy.F32 } else { IrTy.F64 })
-    } else if r_abi.class == layout.AbiClass.DirectHfa {
-        var k = 0
-        while k < r_abi.reg_slots {
-            ret_tys.push(hfa_slot_ir_ty(r_abi.lane_bytes, r_abi.byte_size, k))
-            k += 1
+        if sret_returns_ptr {
+            ret_tys.push(IrTy.Ptr)
+        }
+    } else if r_tr.kind == AbiPassKind.DirectRegs {
+        var rk = 0
+        while rk < len(r_tr.parts) {
+            ret_tys.push(r_tr.parts[rk].ir_ty)
+            rk += 1
         }
     }
     var i = 0
@@ -827,92 +828,66 @@ pure fn lower_indirect_call_with_abi(
         kir_arg_tys.push(arg_tys_in[i])
         i += 1
     }
-    let res_ty = if len(ret_tys) == 0 {
-        IrTy.Void
-    } else if ret_tys[0] == IrTy.F32 || ret_tys[0] == IrTy.F64 {
-        ret_tys[0]
+
+    let is_signed_narrow = lc.cu.type_of(ty_id).is_signed
+    let rvals = if len(ret_tys) > 1 || has_byval_arg {
+        let cands = collect_sig_matching_fn_syms(lc, kir_arg_tys, ret_tys)
+        lc_emit_multiret_dispatch(
+            lc,
+            fp_val,
+            cands,
+            kir_args,
+            kir_arg_tys,
+            ret_tys,
+            is_signed_narrow,
+            false,
+            f"function @{lc.cur_f.name}"
+        )
     } else {
-        IrTy.I64
+        let r0 = emit_indirect_call_or_invoke(
+            lc,
+            fp_val,
+            kir_args,
+            kir_arg_tys,
+            ret_tys,
+            is_signed_narrow,
+            false,
+        )
+        if len(ret_tys) == 0 { [] } else { [r0] }
     }
-    var ci = make_ir_inst(0, IrOp.CallIndirect, res_ty)
-    ci.a0 = fp_val
-    ci.aux = if lc.cu.type_of(ty_id).is_signed { 1 } else { 0 }
-    ci.args = kir_args
-    ci.arg_tys = kir_arg_tys
-    ci.ret_tys = ret_tys
-    let r0 = lc_emit(lc, ci)
-    if sret_slot >= 0 {
-        return (sret_slot, ty_id)
-    }
-    if r_abi.class == layout.AbiClass.DirectInt && lc.cu.is_aggregate(ty_id) {
-        let rt = lc.cu.type_of(ty_id)
-        let slot = lc_alloca(lc, if rt.size > 0 { rt.size } else { 8 }, if rt.align > 0 { rt.align } else { 8 })
-        let sw = if rt.size == 1 || rt.size == 2 || rt.size == 4 || rt.size == 8 { rt.size } else { 8 }
-        var st = make_ir_inst(0, IrOp.Store, IrTy.Void)
-        st.a0 = slot; st.a1 = r0; st.aux = sw
-        discard lc_emit(lc, st)
-        return (slot, ty_id)
-    }
-    if r_abi.class == layout.AbiClass.DirectPairInt {
-        let rt = lc.cu.type_of(ty_id)
-        let slot = lc_alloca(lc, if rt.size > 16 { rt.size } else { 16 }, if rt.align > 0 { rt.align } else { 8 })
-        var st0 = make_ir_inst(0, IrOp.Store, IrTy.Void)
-        st0.a0 = slot; st0.a1 = r0; st0.aux = 8
-        discard lc_emit(lc, st0)
-        var rv1 = make_ir_inst(0, IrOp.RetVal, IrTy.I64)
-        rv1.a0 = r0; rv1.int_val = 1
-        var st1 = make_ir_inst(0, IrOp.Store, IrTy.Void)
-        st1.a0 = lc_ptr_add_imm(lc, slot, 8); st1.a1 = lc_emit(lc, rv1); st1.aux = 8
-        discard lc_emit(lc, st1)
-        return (slot, ty_id)
-    }
-    if r_abi.class == layout.AbiClass.DirectHfa {
-        let rt = lc.cu.type_of(ty_id)
-        let lb = r_abi.lane_bytes
-        let slot = lc_alloca(lc, if rt.size > 0 { rt.size } else { 16 }, if rt.align > 0 { rt.align } else { 8 })
-        var k = 0
-        while k < r_abi.reg_slots {
-            let sw = hfa_slot_width(lb, r_abi.byte_size, k)
-            let vk = if k == 0 {
-                r0
-            } else {
-                var rvk = make_ir_inst(0, IrOp.RetVal, if sw == 4 { IrTy.F32 } else { IrTy.F64 })
-                rvk.a0 = r0; rvk.int_val = k
-                lc_emit(lc, rvk)
-            }
-            var stk = make_ir_inst(0, IrOp.Store, IrTy.Void)
-            stk.a0 = lc_ptr_add_imm(lc, slot, k * lb); stk.a1 = vk; stk.aux = sw
-            discard lc_emit(lc, stk)
-            k += 1
-        }
-        return (slot, ty_id)
-    }
-    if len(ret_tys) > 0 && ret_tys[0] == IrTy.F32 {
-        var ext = make_ir_inst(0, IrOp.Fext, IrTy.F64)
-        ext.a0 = r0
-        return (lc_emit(lc, ext), ty_id)
-    }
-    (r0, ty_id)
+    lc_unpack_abi_return_vals(lc, ty_id, r_tr, sret_slot, rvals)
 }
 
-/// Computes the exact runtime byte size of `ty_id`, recursively supporting 1D/2D/N-D C99 VLAs (`int m[r][c]`).
-pub pure fn lower_runtime_type_size(inout lc LowerCtx, ty_id Int) Int {
+/// Computes the exact runtime byte size of `ty_id`, recursively supporting arbitrary fixed outer dims
+/// wrapping inner VLAs (`int a[2][3][n]`, `P1-05`) and reusing cached decl-time bounds!
+pub pure fn lower_runtime_type_size_cache(inout lc LowerCtx, ty_id Int, save_cache Bool) Int {
     let t = lc.cu.type_of(ty_id)
     if t.kind == sema.SemaTypeKind.Array && t.vla_len_expr >= 0 {
-        let (n_raw, n_ty) = lower_expr(lc, t.vla_len_expr)
-        let n_val = lower_coerce(lc, n_raw, n_ty, lc.cu.ty_llong)
-        let inner_sz = if t.inner >= 0 { lower_runtime_type_size(lc, t.inner) } else { lc_const_i64(lc, 1) }
+        let n_val = match lc.vla_dim_vals.get(t.vla_len_expr) {
+            Some(cached) if !save_cache => cached
+            _ => {
+                let (n_raw, n_ty) = lower_expr(lc, t.vla_len_expr)
+                let nv = lower_coerce(lc, n_raw, n_ty, lc.cu.ty_llong)
+                if save_cache {
+                    lc.vla_dim_vals.set(t.vla_len_expr, nv)
+                }
+                nv
+            }
+        }
+        let inner_sz = if t.inner >= 0 { lower_runtime_type_size_cache(lc, t.inner, save_cache) } else { lc_const_i64(lc, 1) }
         var mul = make_ir_inst(0, IrOp.Mul, IrTy.I64)
         mul.a0 = n_val; mul.a1 = inner_sz
         return lc_emit(lc, mul)
     }
-    if t.kind == sema.SemaTypeKind.Array && t.array_len > 0 && t.inner >= 0
-        && lc.cu.type_of(t.inner).vla_len_expr >= 0
-    {
-        let inner_sz = lower_runtime_type_size(lc, t.inner)
+    if t.kind == sema.SemaTypeKind.Array && t.array_len > 0 && t.inner >= 0 && lc.cu.is_vla_type(t.inner) {
+        let inner_sz = lower_runtime_type_size_cache(lc, t.inner, save_cache)
         var mul = make_ir_inst(0, IrOp.Mul, IrTy.I64)
         mul.a0 = lc_const_i64(lc, t.array_len); mul.a1 = inner_sz
         return lc_emit(lc, mul)
     }
     lc_const_i64(lc, if t.size > 0 { t.size } else { 1 })
+}
+
+pub pure fn lower_runtime_type_size(inout lc LowerCtx, ty_id Int) Int {
+    lower_runtime_type_size_cache(lc, ty_id, false)
 }

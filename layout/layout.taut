@@ -212,8 +212,8 @@ pub pure fn effective_field_align(
     al
 }
 
-/// Computes exact ISO C/C++ struct layout with bitfields, `:0` reset, `#pragma pack(N)`,
-/// `_Alignas`/`alignas`, and flexible array members.
+/// Computes exact ISO C/C++ struct layout with bitfields (SysV/AAPCS64 bit-granular packing),
+/// `:0` alignment reset, `#pragma pack(N)`, `_Alignas`/`alignas`, and flexible array members.
 pub pure fn compute_struct_layout(
     fields List[StructFieldInput],
     pack_align Int where 0 <= self && self <= 128,
@@ -221,40 +221,26 @@ pub pure fn compute_struct_layout(
 ) Result[RecordLayout, Text] {
     var out List[FieldLayoutOut] = []
     var cur_byte = 0
+    var cur_bit = 0
     var max_al Pow2Align = 1
     var has_flex = false
-
-    // Active bitfield storage-unit state
-    var in_bf = false
-    var bf_unit_off = 0
-    var bf_unit_size = 0
-    var bf_bit_cursor = 0
 
     let n = len(fields)
     var i = 0
     while i < n
         invariant 0 <= i && i <= n
         invariant 0 <= cur_byte && cur_byte <= MAX_LAYOUT_SIZE
-        invariant 0 <= bf_unit_off && bf_unit_off <= MAX_LAYOUT_SIZE
-        invariant 0 <= bf_unit_size && bf_unit_size <= 8
-        invariant 0 <= bf_bit_cursor && bf_bit_cursor <= 64
+        invariant 0 <= cur_bit && cur_bit <= 7
     {
         let f = fields[i]
         let fal = effective_field_align(f.align, f.explicit_align, pack_align)
 
         if f.is_flex_array {
-            // Close any active bitfield unit
-            if in_bf {
-                let end_bf = bf_unit_off + bf_unit_size
-                if end_bf > cur_byte {
-                    cur_byte = end_bf
-                }
-                in_bf = false
-            }
-            if cur_byte > MAX_LAYOUT_SIZE - 128 {
+            let next_b = if cur_bit > 0 { cur_byte + 1 } else { cur_byte }
+            if next_b > MAX_LAYOUT_SIZE - 128 {
                 return Err("struct layout overflow before flexible array member")
             }
-            let off = align_up(cur_byte, fal)
+            let off = align_up(next_b, fal)
             max_al = max_pow2_align(max_al, fal)
             has_flex = true
             out.push(FieldLayoutOut {
@@ -266,6 +252,7 @@ pub pure fn compute_struct_layout(
                     is_signed = false,
             })
             cur_byte = off
+            cur_bit = 0
             i += 1
             continue
         }
@@ -281,18 +268,13 @@ pub pure fn compute_struct_layout(
                 return Err("bitfield width exceeds storage type width")
             }
             if f.bit_width == 0 {
-                // Zero-width bitfield `:0` forces alignment to next storage-unit boundary
-                if in_bf {
-                    let end_bf = bf_unit_off + bf_unit_size
-                    if end_bf > cur_byte {
-                        cur_byte = end_bf
-                    }
-                    in_bf = false
-                }
-                if cur_byte > MAX_LAYOUT_SIZE - 128 {
+                // Zero-width bitfield `:0` advances to next storage-unit boundary without raising struct align
+                let next_b = if cur_bit > 0 { cur_byte + 1 } else { cur_byte }
+                if next_b > MAX_LAYOUT_SIZE - 128 {
                     return Err("struct layout overflow at :0 bitfield")
                 }
-                cur_byte = align_up(cur_byte, fal)
+                cur_byte = align_up(next_b, fal)
+                cur_bit = 0
                 out.push(FieldLayoutOut {
                         byte_offset = cur_byte,
                         bit_offset = 0,
@@ -306,62 +288,47 @@ pub pure fn compute_struct_layout(
             }
 
             max_al = max_pow2_align(max_al, fal)
-            // Check whether this bitfield fits in the currently open storage unit
-            if in_bf && bf_unit_size == unit_sz && bf_bit_cursor + f.bit_width <= unit_bits {
-                out.push(FieldLayoutOut {
-                        byte_offset = bf_unit_off,
-                        bit_offset = bf_bit_cursor,
-                        bit_width = f.bit_width,
-                        storage_size = unit_sz,
-                        is_bitfield = true,
-                        is_signed = f.is_signed,
-                })
-                bf_bit_cursor = bf_bit_cursor + f.bit_width
-            } else {
-                if in_bf {
-                    let end_bf = bf_unit_off + bf_unit_size
-                    if end_bf > cur_byte {
-                        cur_byte = end_bf
+            // Unpacked SysV/AAPCS64 bitfields may not straddle their underlying storage-unit alignment boundary
+            let is_packed = pack_align > 0 && pack_align < unit_sz
+            if !is_packed {
+                let bit_in_unit = (cur_byte & (unit_sz - 1)) * 8 + cur_bit
+                if bit_in_unit + f.bit_width > unit_bits {
+                    let next_b = if cur_bit > 0 { cur_byte + 1 } else { cur_byte }
+                    if next_b > MAX_LAYOUT_SIZE - 128 {
+                        return Err("struct layout bitfield offset overflow")
                     }
+                    cur_byte = align_up(next_b, fal)
+                    cur_bit = 0
                 }
-                if cur_byte > MAX_LAYOUT_SIZE - 128 {
-                    return Err("struct layout bitfield offset overflow")
-                }
-                let aligned = align_up(cur_byte, fal)
-                if aligned > MAX_LAYOUT_SIZE - unit_sz {
-                    return Err("struct layout bitfield size overflow")
-                }
-                bf_unit_off = aligned
-                bf_unit_size = unit_sz
-                bf_bit_cursor = f.bit_width
-                in_bf = true
-                cur_byte = aligned + unit_sz
-                out.push(FieldLayoutOut {
-                        byte_offset = aligned,
-                        bit_offset = 0,
-                        bit_width = f.bit_width,
-                        storage_size = unit_sz,
-                        is_bitfield = true,
-                        is_signed = f.is_signed,
-                })
             }
+            let start_byte = cur_byte
+            let start_bit = cur_bit
+            let end_bits = start_bit + f.bit_width
+            let span_bytes = (end_bits + 7) / 8
+            if start_byte > MAX_LAYOUT_SIZE - span_bytes {
+                return Err("struct layout bitfield size overflow")
+            }
+            out.push(FieldLayoutOut {
+                    byte_offset = start_byte,
+                    bit_offset = start_bit,
+                    bit_width = f.bit_width,
+                    storage_size = span_bytes,
+                    is_bitfield = true,
+                    is_signed = f.is_signed,
+            })
+            cur_byte = start_byte + (end_bits / 8)
+            cur_bit = end_bits % 8
             i += 1
             continue
         }
 
         // Normal (non-bitfield) member
-        if in_bf {
-            let end_bf = bf_unit_off + bf_unit_size
-            if end_bf > cur_byte {
-                cur_byte = end_bf
-            }
-            in_bf = false
-        }
+        let next_b = if cur_bit > 0 { cur_byte + 1 } else { cur_byte }
         max_al = max_pow2_align(max_al, fal)
-        if cur_byte > MAX_LAYOUT_SIZE - 128 {
+        if next_b > MAX_LAYOUT_SIZE - 128 {
             return Err("struct layout field offset overflow")
         }
-        let off = align_up(cur_byte, fal)
+        let off = align_up(next_b, fal)
         if off > MAX_LAYOUT_SIZE - f.size {
             return Err("struct layout size overflow")
         }
@@ -374,22 +341,18 @@ pub pure fn compute_struct_layout(
                 is_signed = f.is_signed,
         })
         cur_byte = off + f.size
+        cur_bit = 0
         i += 1
     }
 
-    if in_bf {
-        let end_bf = bf_unit_off + bf_unit_size
-        if end_bf > cur_byte {
-            cur_byte = end_bf
-        }
-    }
+    let used_bytes = if cur_bit > 0 { cur_byte + 1 } else { cur_byte }
     if record_explicit_align > 0 && is_pow2_align(record_explicit_align) {
         max_al = max_pow2_align(max_al, normalize_pow2_align(record_explicit_align))
     }
-    if cur_byte > MAX_LAYOUT_SIZE - 128 {
+    if used_bytes > MAX_LAYOUT_SIZE - 128 {
         return Err("struct layout trailing padding overflow")
     }
-    let total = align_up(cur_byte, max_al)
+    let total = align_up(used_bytes, max_al)
     Ok(RecordLayout {
             size = total,
             align = max_al,
@@ -414,16 +377,28 @@ pub pure fn compute_union_layout(
         invariant 0 <= max_sz && max_sz <= MAX_LAYOUT_SIZE
     {
         let f = fields[i]
+        if f.is_bitfield {
+            let unit_sz = if f.size == 1 || f.size == 2 || f.size == 4 || f.size == 8 { f.size } else { 4 }
+            if f.bit_width > unit_sz * 8 {
+                return Err("bitfield width exceeds storage type width")
+            }
+        }
         let fal = effective_field_align(f.align, f.explicit_align, pack_align)
         max_al = max_pow2_align(max_al, fal)
-        if f.size > max_sz {
-            max_sz = f.size
+        let eff_sz = if f.is_bitfield && f.bit_width > 0 {
+            let b_sz = (f.bit_width + 7) / 8
+            if b_sz > f.size { b_sz } else { f.size }
+        } else {
+            f.size
+        }
+        if eff_sz > max_sz {
+            max_sz = eff_sz
         }
         out.push(FieldLayoutOut {
                 byte_offset = 0,
                 bit_offset = 0,
                 bit_width = if f.is_bitfield { f.bit_width } else { 0 },
-                storage_size = f.size,
+                storage_size = if f.is_bitfield && f.bit_width > 0 { (f.bit_width + 7) / 8 } else { f.size },
                 is_bitfield = f.is_bitfield,
                 is_signed = f.is_signed,
         })

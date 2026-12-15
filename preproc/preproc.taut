@@ -66,8 +66,8 @@ record PpState {
 }
 
 /// Hide-set blue-paint macro expander (terminates unconditionally on cyclic/self-referential macros!).
-/// Uses Dave Prosser tail-splicing so macro expansions that produce a function-like macro name
-/// immediately before `(` (e.g. `CAT(A,B)(x)`) consume the following argument list properly!
+/// Uses an O(N) reversed token stack for Dave Prosser tail-splicing (zero quadratic tail copies; P1-15)
+/// and emits a fail-closed `E_PP_MACRO_LIMIT` diagnostic if step/depth bounds are exceeded (P2-04).
 fn expand_tokens(
     toks List[PpTok],
     cur_file Text,
@@ -75,73 +75,71 @@ fn expand_tokens(
     inout st PpState,
     depth ExpandDepth
 ) List[PpTok] {
-    if depth.raw() > 64 {
-        return toks
+    if depth.raw() > 128 {
+        st.diags.error("E_PP_MACRO_LIMIT", cur_file, cur_line, 1, "macro expansion nesting depth exceeded (128)")
+        return []
     }
     var out List[PpTok] = []
-    var work = toks
-    var i = 0
+    var rev_work List[PpTok] = []
+    var init_i = len(toks) - 1
+    while init_i >= 0 {
+        rev_work.push(toks[init_i])
+        init_i -= 1
+    }
     var steps = 0
 
-    while i < len(work) {
-        if steps > 4096 {
-            while i < len(work) {
-                out.push(work[i])
-                i += 1
-            }
-            break
+    while len(rev_work) > 0 {
+        let t = rev_work.pop().unwrap_or(PpTok { kind = PpTokKind.None, text = "", hide_set = [] })
+        if steps >= 262144 {
+            st.diags.error(
+                "E_PP_MACRO_LIMIT",
+                cur_file,
+                cur_line,
+                1,
+                f"macro expansion step limit (262144) exceeded while expanding `{t.text}`",
+            )
+            return []
         }
-        let n = len(work)
-        let t = work[i]
         if t.kind != PpTokKind.Ident {
             out.push(t)
-            i += 1
             continue
         }
 
         // Dynamic predefined macros
         if t.text == "__LINE__" {
             out.push(PpTok { kind = PpTokKind.Num, text = Text.from_int(cur_line), hide_set = t.hide_set })
-            i += 1
             continue
         }
         if t.text == "__FILE__" {
             out.push(PpTok { kind = PpTokKind.Str, text = f"\"{cur_file}\"", hide_set = t.hide_set })
-            i += 1
             continue
         }
         if t.text == "__BASE_FILE__" {
             out.push(PpTok { kind = PpTokKind.Str, text = f"\"{st.base_file}\"", hide_set = t.hide_set })
-            i += 1
             continue
         }
         if t.text == "__INCLUDE_LEVEL__" {
             out.push(PpTok { kind = PpTokKind.Num, text = Text.from_int(st.include_depth.raw()), hide_set = t.hide_set })
-            i += 1
             continue
         }
         if t.text == "__COUNTER__" {
             let cv = st.counter.raw()
             st.counter = MacroCounter.from(cv + 1)
             out.push(PpTok { kind = PpTokKind.Num, text = Text.from_int(cv), hide_set = t.hide_set })
-            i += 1
             continue
         }
         if t.text == "__DATE__" {
             out.push(PpTok { kind = PpTokKind.Str, text = "\"Dec 12 2026\"", hide_set = t.hide_set })
-            i += 1
             continue
         }
         if t.text == "__TIME__" {
             out.push(PpTok { kind = PpTokKind.Str, text = "\"00:00:00\"", hide_set = t.hide_set })
-            i += 1
             continue
         }
 
         // Blue-paint hide-set check: NEVER re-expand a macro already in its own hide-set!
         if str_list_contains(t.hide_set, t.text) {
             out.push(t)
-            i += 1
             continue
         }
 
@@ -149,61 +147,42 @@ fn expand_tokens(
             Some(mac) => mac
             None => {
                 out.push(t)
-                i += 1
                 continue
             }
         }
 
         if !m.is_func {
-            // Object-like macro expansion: add macro name to hide-set of every replacement token, then rescan
+            // Object-like macro expansion: execute any `##` in body, paint hide-set, push onto top of `rev_work` (O(|sub|)!)
             let new_hs = hide_set_add(t.hide_set, m.name)
-            var repl List[PpTok] = []
-            var k = 0
-            while k < len(m.body) {
-                var bt = m.body[k]
-                bt.hide_set = hide_set_union(bt.hide_set, new_hs)
-                repl.push(bt)
-                k += 1
-            }
-            // Execute any `##` inside object-like macro body, then splice in front of remaining tail
             let sub = subst_macro_body(m, [], [], [], [], st.opts)
-            var next_work List[PpTok] = []
-            var k = 0
-            while k < len(sub) {
-                var bt = sub[k]
+            var sk = len(sub) - 1
+            while sk >= 0 {
+                var bt = sub[sk]
                 bt.hide_set = hide_set_union(bt.hide_set, new_hs)
-                next_work.push(bt)
-                k += 1
+                rev_work.push(bt)
+                sk -= 1
             }
-            var ti = i + 1
-            while ti < len(work) {
-                next_work.push(work[ti])
-                ti += 1
-            }
-            work = next_work
-            i = 0
             steps += 1
             continue
         }
 
-        // Function-like macro: must be followed by `(` (ignoring whitespace)
-        var j = i + 1
-        while j < n && work[j].kind == PpTokKind.Space { j += 1 }
-        if j >= n || work[j].kind != PpTokKind.Punct || work[j].text != "(" {
+        // Function-like macro: must be followed by `(` (ignoring whitespace) on top of `rev_work`
+        var j = len(rev_work) - 1
+        while j >= 0 && rev_work[j].kind == PpTokKind.Space { j -= 1 }
+        if j < 0 || rev_work[j].kind != PpTokKind.Punct || rev_work[j].text != "(" {
             out.push(t)
-            i += 1
             continue
         }
 
-        // Parse comma-separated macro arguments balancing parentheses
-        j += 1 // skip '('
+        // Parse comma-separated macro arguments balancing parentheses (walking downward on `rev_work`)
+        j -= 1 // skip '('
         var raw_args List[List[PpTok]] = []
         var cur_arg List[PpTok] = []
         var paren_depth = 1
         var rparen_hs List[Text] = []
         var closed = false
-        while j < n && paren_depth > 0 {
-            let at = work[j]
+        while j >= 0 && paren_depth > 0 {
+            let at = rev_work[j]
             if at.kind == PpTokKind.Punct && at.text == "(" {
                 paren_depth += 1
                 cur_arg.push(at)
@@ -221,12 +200,15 @@ fn expand_tokens(
             } else {
                 cur_arg.push(at)
             }
-            j += 1
+            j -= 1
         }
         if !closed {
             out.push(t)
-            i += 1
             continue
+        }
+        // Pop consumed `( ... )` tokens from `rev_work` in O(arg_len)
+        while len(rev_work) > j + 1 {
+            discard rev_work.pop()
         }
         if len(m.params) > 0 || m.is_variadic || len(trim_pp_spaces(cur_arg)) > 0 {
             raw_args.push(trim_pp_spaces(cur_arg))
@@ -241,6 +223,7 @@ fn expand_tokens(
             let ra = if ai < len(raw_args) { raw_args[ai] } else { [] }
             fixed_raw.push(ra)
             fixed_exp.push(expand_tokens(ra, cur_file, cur_line, st, ExpandDepth.from(depth.raw() + 1)))
+            if st.diags.has_errors() { return [] }
             ai += 1
         }
         var va_raw List[PpTok] = []
@@ -260,26 +243,18 @@ fn expand_tokens(
             }
         }
         let va_exp = expand_tokens(va_raw, cur_file, cur_line, st, ExpandDepth.from(depth.raw() + 1))
+        if st.diags.has_errors() { return [] }
 
         let combined_hs = hide_set_add(hide_set_intersect(t.hide_set, rparen_hs), m.name)
         let sub_toks = subst_macro_body(m, fixed_raw, fixed_exp, va_raw, va_exp, st.opts)
-        var painted List[PpTok] = []
-        var sk = 0
-        while sk < len(sub_toks) {
+        // Push painted replacement tokens directly onto `rev_work` in O(|sub_toks|) — ZERO tail copying!
+        var sk = len(sub_toks) - 1
+        while sk >= 0 {
             var bt = sub_toks[sk]
             bt.hide_set = hide_set_union(bt.hide_set, combined_hs)
-            painted.push(bt)
-            sk += 1
+            rev_work.push(bt)
+            sk -= 1
         }
-        // Splice painted replacement tokens directly in front of remaining tail for Dave Prosser rescanning!
-        var next_work List[PpTok] = painted
-        var ti = j
-        while ti < len(work) {
-            next_work.push(work[ti])
-            ti += 1
-        }
-        work = next_work
-        i = 0
         steps += 1
     }
     out
@@ -534,6 +509,19 @@ pure fn cond_is_active(stack List[CondFrame]) Bool {
     }
 }
 
+pure fn prepare_logical_lines(
+    src Text,
+    filename Text,
+    opts options.LangOptions,
+    inout diags options.DiagBag
+) List[(Text, Int)] {
+    let p1 = apply_trigraphs(src, opts.trigraphs)
+    // ISO C 5.1.1.2 Phase 2 MUST run before Phase 3 comment stripping (P2-01)!
+    let p2 = splice_preserving_newlines(p1, opts.is_cxx && opts.std_year >= 2011)
+    let p3 = strip_comments(p2, filename, opts, diags)
+    splice_physical_lines(p3)
+}
+
 fn preprocess_source_inner(
     src Text,
     filename Text,
@@ -545,9 +533,7 @@ fn preprocess_source_inner(
         st.diags.error("E_PP_INCLUDE_DEPTH", filename, 1, 1, "#include nesting depth exceeds 64")
         return
     }
-    let p1 = apply_trigraphs(src, st.opts.trigraphs)
-    let p3 = strip_comments(p1, filename, st.opts, st.diags)
-    let lines = splice_physical_lines(p3)
+    let lines = prepare_logical_lines(src, filename, st.opts, st.diags)
 
     var cond_stack List[CondFrame] = []
     var virt_file = filename

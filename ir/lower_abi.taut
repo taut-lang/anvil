@@ -1,0 +1,877 @@
+// ir/lower_abi.taut — Unified Multi-Target C/C++ ABI Classifier, Exact-Byte Aggregate Packing/Unpacking,
+//                     and Direct/Indirect/Virtual Call Lowering (P0-02..P0-07, P0-11)
+//
+// Guarantees:
+//   1. ZERO out-of-bounds scalar loads/stores for odd-sized aggregates (3B/5B/6B/7B/9B/10B/12B/15B)
+//      via exact power-of-2 chunk decomposition (`lc_pack_bytes_to_i64` / `lc_unpack_i64_to_bytes`)
+//   2. Exact recursive SysV AMD64 eightbyte INTEGER/SSE classification (including mixed `{ double; int; }`)
+//      and AAPCS64 recursive HFA classification (including arrays `float v[4]` & nested structs)
+//   3. Exact C++ non-trivial-for-calls indirect/SRet classification (Itanium C++ ABI §3.1.1)
+//   4. SysV AMD64 `byval(N)` stack-argument lowering & SysV/Win64 `sret` return-pointer-in-RAX
+//   5. Shared parameter packing & return unpacking across direct, indirect, and virtual calls
+
+import std.collections
+import std.ffi
+import layout
+import options
+import front
+import sema
+
+@ffi.repr(UInt8)
+@derive(FromRepr, Name)
+pub enum AbiPassKind {
+    Ignore = 0      // Void or 0-byte aggregate
+    DirectRegs = 1  // 1..4 ordered register chunks (`parts`: I64/F32/F64 + exact byte_off & byte_width)
+    IndirectPtr = 2 // Pointer to caller-allocated copy passed in GPR (AAPCS64 >16B, Win64 non-pow2, C++ non-trivial)
+    ByValStack = 3  // SysV AMD64 `byval(N)` stack copy (`param_byval[slot] = byte_size`)
+    SRet = 4        // Hidden output pointer (`rdi` SysV, `rcx`/`rdx` Win64, `x8` AAPCS64)
+}
+
+pub record AbiRegPart {
+    pub ir_ty      IrTy
+    pub byte_off   Int
+    pub byte_width Int
+}
+
+pub record AbiTransfer {
+    pub kind       AbiPassKind
+    pub byte_size  Int
+    pub is_agg     Bool
+    pub parts      List[AbiRegPart]
+}
+
+// =========================================================================
+// 1. Recursive Target-Specific ABI Classification
+// =========================================================================
+
+pure fn is_sysv_x64_target(tid layout.TargetId) Bool {
+    tid == layout.TargetId.LinuxAmd64 || tid == layout.TargetId.DarwinAmd64
+}
+
+pure fn is_aapcs64_target(tid layout.TargetId) Bool {
+    tid == layout.TargetId.DarwinArm64
+        || tid == layout.TargetId.LinuxArm64
+        || tid == layout.TargetId.WindowsArm64
+}
+
+/// C++ Itanium ABI §3.1.1 / Win64: non-trivial copy/move/dtor or polymorphic/vbase classes must pass/return indirectly.
+pub pure fn is_cxx_nontrivial_for_abi(cu sema.CheckedUnit, ty_id Int) Bool {
+    if !cu.opts.is_cxx { return false }
+    let t = cu.type_of(ty_id)
+    if (t.kind != sema.SemaTypeKind.Struct && t.kind != sema.SemaTypeKind.Union) || t.rec_id < 0
+        || t.rec_id >= len(cu.records)
+    {
+        return false
+    }
+    let r = cu.records[t.rec_id]
+    if r.is_polymorphic || len(r.vbases) > 0 || r.dtor_fn_id >= 0 {
+        return true
+    }
+    // Check for user-declared copy/move constructors
+    var ci = 0
+    while ci < len(r.ctor_ids) {
+        let cfid = r.ctor_ids[ci]
+        if cfid >= 0 && cfid < len(cu.funcs) {
+            let cf = cu.funcs[cfid]
+            if !cf.is_defaulted && len(cf.param_types) == 2 {
+                let pt1 = cu.type_of(cf.param_types[1])
+                if (pt1.kind == sema.SemaTypeKind.Ref || pt1.kind == sema.SemaTypeKind.RValueRef)
+                    && cu.type_of(pt1.inner).rec_id == t.rec_id
+                {
+                    return true
+                }
+            }
+        }
+        ci += 1
+    }
+    false
+}
+
+/// SysV AMD64 eightbyte class constants: 0=NO_CLASS, 1=SSE, 2=INTEGER, 3=MEMORY
+pure fn sysv_merge_class(a Int, b Int) Int {
+    if a == b { return a }
+    if a == 0 { return b }
+    if b == 0 { return a }
+    if a == 3 || b == 3 { return 3 }
+    if a == 2 || b == 2 { return 2 }
+    1
+}
+
+pure fn sysv_classify_walk(
+    cu sema.CheckedUnit,
+    ty_id Int,
+    base_off Int,
+    inout eb0 Int,
+    inout eb1 Int,
+    depth Int
+) {
+    if depth > 16 || eb0 == 3 || eb1 == 3 { return }
+    let t = cu.type_of(ty_id)
+    match t.kind {
+        sema.SemaTypeKind.Void => {}
+        sema.SemaTypeKind.Float | sema.SemaTypeKind.Double => {
+            if base_off < 8 { eb0 = sysv_merge_class(eb0, 1) }
+            if base_off + t.size > 8 { eb1 = sysv_merge_class(eb1, 1) }
+        }
+        sema.SemaTypeKind.ComplexFloat => {
+            if base_off < 8 { eb0 = sysv_merge_class(eb0, 1) }
+            if base_off + 8 > 8 { eb1 = sysv_merge_class(eb1, 1) }
+        }
+        sema.SemaTypeKind.ComplexDouble => {
+            eb0 = sysv_merge_class(eb0, 1)
+            eb1 = sysv_merge_class(eb1, 1)
+        }
+        sema.SemaTypeKind.Array => {
+            if t.vla_len_expr >= 0 || t.array_len <= 0 {
+                eb0 = 3; eb1 = 3; return
+            }
+            let esz = cu.type_of(t.inner).size
+            var ai = 0
+            while ai < t.array_len {
+                sysv_classify_walk(cu, t.inner, base_off + ai * esz, eb0, eb1, depth + 1)
+                ai += 1
+            }
+        }
+        sema.SemaTypeKind.Struct | sema.SemaTypeKind.Union => {
+            if t.rec_id < 0 || t.rec_id >= len(cu.records) { return }
+            let r = cu.records[t.rec_id]
+            if r.is_polymorphic || len(r.vbases) > 0 {
+                eb0 = 3; eb1 = 3; return
+            }
+            var fi = 0
+            while fi < len(r.fields) {
+                let f = r.fields[fi]
+                let foff = base_off + f.byte_offset
+                if f.is_bitfield {
+                    let fsz = if f.storage_size > 0 { f.storage_size } else { 1 }
+                    if foff < 8 { eb0 = sysv_merge_class(eb0, 2) }
+                    if foff + fsz > 8 { eb1 = sysv_merge_class(eb1, 2) }
+                } else {
+                    sysv_classify_walk(cu, f.type_id, foff, eb0, eb1, depth + 1)
+                }
+                fi += 1
+            }
+        }
+        _ => {
+            let sz = if t.size > 0 { t.size } else { 1 }
+            if base_off < 8 { eb0 = sysv_merge_class(eb0, 2) }
+            if base_off + sz > 8 { eb1 = sysv_merge_class(eb1, 2) }
+        }
+    }
+}
+
+/// Complete target-aware ABI transfer classification for ANY C/C++ parameter or return type.
+pub pure fn classify_abi_transfer(cu sema.CheckedUnit, ty_id Int, is_return Bool) AbiTransfer {
+    let t = cu.type_of(ty_id)
+    let tid = cu.opts.target.id
+    if t.kind == sema.SemaTypeKind.Void || t.size <= 0 {
+        return AbiTransfer { kind = AbiPassKind.Ignore, byte_size = 0, is_agg = false, parts = [] }
+    }
+    if !cu.is_aggregate(ty_id) {
+        let kty = scalar_ir_ty(cu, ty_id)
+        return AbiTransfer {
+            kind = AbiPassKind.DirectRegs,
+            byte_size = t.size,
+            is_agg = false,
+            parts = [AbiRegPart { ir_ty = kty, byte_off = 0, byte_width = t.size }],
+        }
+    }
+
+    // Aggregate (struct, union, _Complex, _BitInt(128), C++ member-function pointer)
+    let sz = t.size
+    if is_cxx_nontrivial_for_abi(cu, ty_id) {
+        return AbiTransfer {
+            kind = if is_return { AbiPassKind.SRet } else { AbiPassKind.IndirectPtr },
+            byte_size = sz,
+            is_agg = true,
+            parts = [],
+        }
+    }
+
+    // 1. System V AMD64 (`x86_64-linux` / `x86_64-macos`)
+    if is_sysv_x64_target(tid) {
+        if sz > 16 {
+            return AbiTransfer {
+                kind = if is_return { AbiPassKind.SRet } else { AbiPassKind.ByValStack },
+                byte_size = sz,
+                is_agg = true,
+                parts = [],
+            }
+        }
+        var eb0 = 0
+        var eb1 = 0
+        sysv_classify_walk(cu, ty_id, 0, eb0, eb1, 0)
+        if eb0 == 3 || eb1 == 3 {
+            return AbiTransfer {
+                kind = if is_return { AbiPassKind.SRet } else { AbiPassKind.ByValStack },
+                byte_size = sz,
+                is_agg = true,
+                parts = [],
+            }
+        }
+        var parts List[AbiRegPart] = []
+        let w0 = if sz < 8 { sz } else { 8 }
+        if eb0 == 1 {
+            parts.push(AbiRegPart { ir_ty = if w0 <= 4 { IrTy.F32 } else { IrTy.F64 }, byte_off = 0, byte_width = w0 })
+        } else if eb0 == 2 || sz > 0 {
+            parts.push(AbiRegPart { ir_ty = IrTy.I64, byte_off = 0, byte_width = w0 })
+        }
+        if sz > 8 {
+            let w1 = sz - 8
+            if eb1 == 1 {
+                parts.push(AbiRegPart { ir_ty = if w1 <= 4 { IrTy.F32 } else { IrTy.F64 }, byte_off = 8, byte_width = w1 })
+            } else if eb1 == 2 {
+                parts.push(AbiRegPart { ir_ty = IrTy.I64, byte_off = 8, byte_width = w1 })
+            }
+        }
+        return AbiTransfer { kind = AbiPassKind.DirectRegs, byte_size = sz, is_agg = true, parts }
+    }
+
+    // 2. Win64 x86_64: ONLY exact 1, 2, 4, or 8 byte aggregates pass/return in 1 GPR; all others IndirectPtr / SRet!
+    if tid == layout.TargetId.WindowsAmd64 {
+        if sz == 1 || sz == 2 || sz == 4 || sz == 8 {
+            return AbiTransfer {
+                kind = AbiPassKind.DirectRegs,
+                byte_size = sz,
+                is_agg = true,
+                parts = [AbiRegPart { ir_ty = IrTy.I64, byte_off = 0, byte_width = sz }],
+            }
+        }
+        return AbiTransfer {
+            kind = if is_return { AbiPassKind.SRet } else { AbiPassKind.IndirectPtr },
+            byte_size = sz,
+            is_agg = true,
+            parts = [],
+        }
+    }
+
+    // 3. AAPCS64 / ARM32 / RV64 / Wasm32: check HFA first (recursive!), then <= max_direct_bytes GPRs, else IndirectPtr/SRet
+    let raw_abi = if is_return { cu.classify_return_abi(ty_id) } else { cu.classify_param_abi(ty_id) }
+    match raw_abi.class {
+        layout.AbiClass.Ignore => AbiTransfer { kind = AbiPassKind.Ignore, byte_size = 0, is_agg = true, parts = [] }
+        layout.AbiClass.DirectHfa => {
+            var parts List[AbiRegPart] = []
+            let lb = raw_abi.lane_bytes
+            var k = 0
+            while k < raw_abi.reg_slots {
+                let sw = hfa_slot_width(lb, sz, k)
+                parts.push(AbiRegPart {
+                        ir_ty = if sw == 4 { IrTy.F32 } else { IrTy.F64 },
+                        byte_off = k * lb,
+                        byte_width = sw,
+                })
+                k += 1
+            }
+            AbiTransfer { kind = AbiPassKind.DirectRegs, byte_size = sz, is_agg = true, parts }
+        }
+        layout.AbiClass.DirectInt => {
+            AbiTransfer {
+                kind = AbiPassKind.DirectRegs,
+                byte_size = sz,
+                is_agg = true,
+                parts = [AbiRegPart { ir_ty = IrTy.I64, byte_off = 0, byte_width = sz }],
+            }
+        }
+        layout.AbiClass.DirectPairInt => {
+            let w0 = if sz < 8 { sz } else { 8 }
+            let w1 = sz - 8
+            var parts List[AbiRegPart] = [AbiRegPart { ir_ty = IrTy.I64, byte_off = 0, byte_width = w0 }]
+            if w1 > 0 {
+                parts.push(AbiRegPart { ir_ty = IrTy.I64, byte_off = 8, byte_width = w1 })
+            }
+            AbiTransfer { kind = AbiPassKind.DirectRegs, byte_size = sz, is_agg = true, parts }
+        }
+        layout.AbiClass.SRet => {
+            AbiTransfer { kind = AbiPassKind.SRet, byte_size = sz, is_agg = true, parts = [] }
+        }
+        _ => {
+            AbiTransfer {
+                kind = if is_return { AbiPassKind.SRet } else { AbiPassKind.IndirectPtr },
+                byte_size = sz,
+                is_agg = true,
+                parts = [],
+            }
+        }
+    }
+}
+
+// =========================================================================
+// 2. Bounded Exact-Width Byte Packing & Unpacking (ZERO OOB Reads/Writes!)
+// =========================================================================
+
+/// Reads exact `count` bytes (`1..=8`) from `base_addr + byte_off` into a little-endian `I64`
+/// using strictly in-bounds power-of-2 scalar loads (4/2/1B). Never reads past `byte_off + count`!
+pub pure fn lc_pack_bytes_to_i64(inout lc LowerCtx, base_addr Int, byte_off Int, count Int) Int {
+    if count <= 0 { return lc_const_i64(lc, 0) }
+    let eff = if count > 8 { 8 } else { count }
+    if eff == 1 || eff == 2 || eff == 4 || eff == 8 {
+        var ld = make_ir_inst(0, IrOp.Load, IrTy.I64)
+        ld.a0 = lc_ptr_add_imm(lc, base_addr, byte_off)
+        ld.aux = eff
+        ld.int_val = 0
+        return lc_emit(lc, ld)
+    }
+    var acc = -1
+    var done = 0
+    while done < eff {
+        let rem = eff - done
+        let cw = if rem >= 4 { 4 } else if rem >= 2 { 2 } else { 1 }
+        var ld = make_ir_inst(0, IrOp.Load, IrTy.I64)
+        ld.a0 = lc_ptr_add_imm(lc, base_addr, byte_off + done)
+        ld.aux = cw
+        ld.int_val = 0
+        var chunk = lc_emit(lc, ld)
+        if done > 0 {
+            var sh = make_ir_inst(0, IrOp.Shl, IrTy.I64)
+            sh.a0 = chunk
+            sh.a1 = lc_const_i64(lc, done * 8)
+            chunk = lc_emit(lc, sh)
+        }
+        if acc < 0 {
+            acc = chunk
+        } else {
+            var bor = make_ir_inst(0, IrOp.BitOr, IrTy.I64)
+            bor.a0 = acc
+            bor.a1 = chunk
+            acc = lc_emit(lc, bor)
+        }
+        done += cw
+    }
+    acc
+}
+
+/// Writes exact `count` bytes (`1..=8`) from little-endian `val_i64` into `base_addr + byte_off`
+/// using strictly in-bounds power-of-2 scalar stores (4/2/1B). Never clobbers adjacent bytes!
+pub pure fn lc_unpack_i64_to_bytes(inout lc LowerCtx, base_addr Int, byte_off Int, val_i64 Int, count Int) {
+    if count <= 0 { return }
+    let eff = if count > 8 { 8 } else { count }
+    if eff == 1 || eff == 2 || eff == 4 || eff == 8 {
+        var st = make_ir_inst(0, IrOp.Store, IrTy.Void)
+        st.a0 = lc_ptr_add_imm(lc, base_addr, byte_off)
+        st.a1 = val_i64
+        st.aux = eff
+        discard lc_emit(lc, st)
+        return
+    }
+    var done = 0
+    while done < eff {
+        let rem = eff - done
+        let cw = if rem >= 4 { 4 } else if rem >= 2 { 2 } else { 1 }
+        let chunk = if done > 0 {
+            var sr = make_ir_inst(0, IrOp.LShr, IrTy.I64)
+            sr.a0 = val_i64
+            sr.a1 = lc_const_i64(lc, done * 8)
+            lc_emit(lc, sr)
+        } else {
+            val_i64
+        }
+        var st = make_ir_inst(0, IrOp.Store, IrTy.Void)
+        st.a0 = lc_ptr_add_imm(lc, base_addr, byte_off + done)
+        st.a1 = chunk
+        st.aux = cw
+        discard lc_emit(lc, st)
+        done += cw
+    }
+}
+
+/// Packs one `AbiRegPart` from aggregate memory `src_addr` into a register value matching `part.ir_ty`.
+pub pure fn lc_pack_abi_part(inout lc LowerCtx, src_addr Int, part AbiRegPart) Int {
+    if part.ir_ty == IrTy.F32 {
+        var ld = make_ir_inst(0, IrOp.Load, IrTy.F32)
+        ld.a0 = lc_ptr_add_imm(lc, src_addr, part.byte_off)
+        ld.aux = 4
+        return lc_emit(lc, ld)
+    }
+    if part.ir_ty == IrTy.F64 {
+        if part.byte_width == 8 {
+            var ld = make_ir_inst(0, IrOp.Load, IrTy.F64)
+            ld.a0 = lc_ptr_add_imm(lc, src_addr, part.byte_off)
+            ld.aux = 8
+            return lc_emit(lc, ld)
+        }
+        // Sub-8-byte SSE eightbyte: load exact bytes into an 8B zeroed scratch slot then load F64
+        let tmp = lc_alloca(lc, 8, 8)
+        var zst = make_ir_inst(0, IrOp.Store, IrTy.Void)
+        zst.a0 = tmp; zst.a1 = lc_const_i64(lc, 0); zst.aux = 8
+        discard lc_emit(lc, zst)
+        var mc = make_ir_inst(0, IrOp.Memcpy, IrTy.Void)
+        mc.a0 = tmp; mc.a1 = lc_ptr_add_imm(lc, src_addr, part.byte_off); mc.int_val = part.byte_width
+        discard lc_emit(lc, mc)
+        var ld = make_ir_inst(0, IrOp.Load, IrTy.F64)
+        ld.a0 = tmp; ld.aux = 8
+        return lc_emit(lc, ld)
+    }
+    lc_pack_bytes_to_i64(lc, src_addr, part.byte_off, part.byte_width)
+}
+
+/// Unpacks one register value `reg_val` matching `part.ir_ty` into aggregate memory `dst_addr`.
+pub pure fn lc_unpack_abi_part(inout lc LowerCtx, dst_addr Int, part AbiRegPart, reg_val Int) {
+    if part.ir_ty == IrTy.F32 {
+        var st = make_ir_inst(0, IrOp.Store, IrTy.Void)
+        st.a0 = lc_ptr_add_imm(lc, dst_addr, part.byte_off)
+        st.a1 = reg_val
+        st.aux = 4
+        discard lc_emit(lc, st)
+        return
+    }
+    if part.ir_ty == IrTy.F64 {
+        if part.byte_width == 8 {
+            var st = make_ir_inst(0, IrOp.Store, IrTy.Void)
+            st.a0 = lc_ptr_add_imm(lc, dst_addr, part.byte_off)
+            st.a1 = reg_val
+            st.aux = 8
+            discard lc_emit(lc, st)
+            return
+        }
+        let tmp = lc_alloca(lc, 8, 8)
+        var st = make_ir_inst(0, IrOp.Store, IrTy.Void)
+        st.a0 = tmp; st.a1 = reg_val; st.aux = 8
+        discard lc_emit(lc, st)
+        var mc = make_ir_inst(0, IrOp.Memcpy, IrTy.Void)
+        mc.a0 = lc_ptr_add_imm(lc, dst_addr, part.byte_off); mc.a1 = tmp; mc.int_val = part.byte_width
+        discard lc_emit(lc, mc)
+        return
+    }
+    lc_unpack_i64_to_bytes(lc, dst_addr, part.byte_off, reg_val, part.byte_width)
+}
+
+/// Shared argument-pushing routine used identically by direct calls, indirect calls, and virtual calls!
+pub pure fn lc_push_abi_transfer_arg(
+    inout lc LowerCtx,
+    av Int,
+    at Int,
+    pty Int,
+    tr AbiTransfer,
+    inout kir_args List[Int],
+    inout kir_arg_tys List[IrTy]
+) {
+    match tr.kind {
+        AbiPassKind.Ignore => {}
+        AbiPassKind.IndirectPtr | AbiPassKind.ByValStack | AbiPassKind.SRet => {
+            let pt = lc.cu.type_of(pty)
+            let sz = if pt.size > 0 { pt.size } else { 8 }
+            let al = if pt.align > 0 { pt.align } else { 8 }
+            let tmp = lc_alloca(lc, sz, al)
+            var mc = make_ir_inst(0, IrOp.Memcpy, IrTy.Void)
+            mc.a0 = tmp; mc.a1 = av; mc.int_val = sz
+            discard lc_emit(lc, mc)
+            kir_args.push(tmp)
+            kir_arg_tys.push(IrTy.Ptr)
+        }
+        AbiPassKind.DirectRegs => {
+            if !tr.is_agg {
+                let cv = lower_coerce(lc, av, at, pty)
+                let kty = if len(tr.parts) > 0 { tr.parts[0].ir_ty } else { scalar_ir_ty(lc.cu, pty) }
+                if kty == IrTy.F32 {
+                    var ftr = make_ir_inst(0, IrOp.Ftrunc, IrTy.F32)
+                    ftr.a0 = cv
+                    kir_args.push(lc_emit(lc, ftr))
+                } else {
+                    kir_args.push(cv)
+                }
+                kir_arg_tys.push(kty)
+                return
+            }
+            var k = 0
+            while k < len(tr.parts) {
+                let part = tr.parts[k]
+                kir_args.push(lc_pack_abi_part(lc, av, part))
+                kir_arg_tys.push(part.ir_ty)
+                k += 1
+            }
+        }
+    }
+}
+
+/// Shared return-value reconstruction routine used identically by direct, indirect, and virtual calls!
+/// `ret_vals` already contains all register return values (`[r0]` or `[r0, r1, ...]`) extracted right
+/// after `Call` or at the entry of `Invoke`'s normal block!
+pub pure fn lc_unpack_abi_return_vals(
+    inout lc LowerCtx,
+    ret_ty Int,
+    tr AbiTransfer,
+    sret_slot Int,
+    ret_vals List[Int]
+) (Int, Int) {
+    if tr.kind == AbiPassKind.SRet && sret_slot >= 0 {
+        return (sret_slot, ret_ty)
+    }
+    if tr.kind == AbiPassKind.Ignore || len(ret_vals) == 0 {
+        return (lc_const_i64(lc, 0), ret_ty)
+    }
+    if !tr.is_agg {
+        let r0 = ret_vals[0]
+        if len(tr.parts) > 0 && tr.parts[0].ir_ty == IrTy.F32 {
+            var ext = make_ir_inst(0, IrOp.Fext, IrTy.F64)
+            ext.a0 = r0
+            return (lc_emit(lc, ext), ret_ty)
+        }
+        return (r0, ret_ty)
+    }
+    let rt = lc.cu.type_of(ret_ty)
+    let sz = if rt.size > 0 { rt.size } else { 8 }
+    let al = if rt.align > 0 { rt.align } else { 8 }
+    let slot = lc_alloca(lc, sz, al)
+    var k = 0
+    while k < len(tr.parts) && k < len(ret_vals) {
+        lc_unpack_abi_part(lc, slot, tr.parts[k], ret_vals[k])
+        k += 1
+    }
+    (slot, ret_ty)
+}
+
+/// Checks whether two `IrTy` lists have identical register signatures.
+pure fn ir_ty_list_eq(a List[IrTy], b List[IrTy]) Bool {
+    if len(a) != len(b) { return false }
+    var i = 0
+    while i < len(a) {
+        if a[i] != b[i] { return false }
+        i += 1
+    }
+    true
+}
+
+/// Emits a multi-register indirect or virtual call by dispatching `fn_ptr` against `cand_syms`
+/// via direct `emit_call_or_invoke_vals` (Kova 1.3.4 forbids `ret_val` on `call_indirect`, while
+/// direct `call`/`invoke` natively supports multi-register returns & EH!).
+pub pure fn lc_emit_multiret_dispatch(
+    inout lc LowerCtx,
+    fn_ptr Int,
+    cand_syms List[Text],
+    kir_args List[Int],
+    kir_arg_tys List[IrTy],
+    ret_tys List[IrTy],
+    is_signed_narrow Bool,
+    is_noexcept Bool,
+    err_ctx Text
+) List[Int] {
+    if len(cand_syms) == 0 {
+        lc.mod.lower_errors.push(
+            f"error[E_ABI_KOVA_INDIRECT_MULTIRET]: {err_ctx}: indirect call with {len(ret_tys)} return registers has no matching local candidate (Kova 1.3.4 does not yet support multi-return `call_indirect`)"
+        )
+        var zeros List[Int] = []
+        var zi = 0
+        while zi < len(ret_tys) {
+            zeros.push(
+                if ret_tys[zi] == IrTy.F64 { lc_const_f64(lc, 0) }
+                else if ret_tys[zi] == IrTy.F32 { lc_const_f32(lc, 0) }
+                else { lc_const_i64(lc, 0) }
+            )
+            zi += 1
+        }
+        return zeros
+    }
+
+    // Allocate typed spill slots to merge multi-register return values across dispatch branches
+    var slots List[Int] = []
+    var k = 0
+    while k < len(ret_tys) {
+        let rt = ret_tys[k]
+        let sw = if rt == IrTy.F32 { 4 } else { 8 }
+        slots.push(lc_alloca(lc, sw, sw))
+        k += 1
+    }
+    let done_bb = lc.cur_f.add_block()
+
+    var ci = 0
+    while ci < len(cand_syms) {
+        let csym = cand_syms[ci]
+        let caddr = lc_sym_addr(lc, csym)
+        var cmp = make_ir_inst(0, IrOp.CmpEq, IrTy.I64)
+        cmp.a0 = fn_ptr; cmp.a1 = caddr
+        let eq_v = lc_emit(lc, cmp)
+        let hit_bb = lc.cur_f.add_block()
+        let miss_bb = lc.cur_f.add_block()
+        lc_br(lc, eq_v, hit_bb, miss_bb)
+
+        lc.cur_bb = hit_bb
+        let rvs = emit_call_or_invoke_vals(lc, csym, kir_args, kir_arg_tys, ret_tys, is_signed_narrow, is_noexcept)
+        k = 0
+        while k < len(ret_tys) && k < len(rvs) {
+            let sw = if ret_tys[k] == IrTy.F32 { 4 } else { 8 }
+            var st = make_ir_inst(0, IrOp.Store, IrTy.Void)
+            st.a0 = slots[k]; st.a1 = rvs[k]; st.aux = sw
+            discard lc_emit(lc, st)
+            k += 1
+        }
+        lc_jmp(lc, done_bb)
+        lc.cur_bb = miss_bb
+        ci += 1
+    }
+
+    // Unmatched external multi-reg indirect call target -> fail-closed trap (never silently corrupt regs!)
+    var tr = make_ir_inst(0, IrOp.Trap, IrTy.Void)
+    tr.int_val = 2
+    discard lc_emit(lc, tr)
+
+    lc.cur_bb = done_bb
+    var out List[Int] = []
+    k = 0
+    while k < len(ret_tys) {
+        let rt = ret_tys[k]
+        let sw = if rt == IrTy.F32 { 4 } else { 8 }
+        var ld = make_ir_inst(
+            0,
+            IrOp.Load,
+            if rt == IrTy.F32 { IrTy.F32 } else if rt == IrTy.F64 { IrTy.F64 } else { IrTy.I64 }
+        )
+        ld.a0 = slots[k]; ld.aux = sw; ld.int_val = 0
+        out.push(lc_emit(lc, ld))
+        k += 1
+    }
+    out
+}
+
+/// Collects all unique TU-defined function/thunk symbols overriding virtual slot `vslot` across
+/// primary and secondary vtables matching `fabi`!
+pub pure fn collect_virtual_override_syms(lc LowerCtx, base_rec_id Int, vslot Int, fabi FnSigAbi) List[Text] {
+    var out List[Text] = []
+    var seen = collections.Set[Text].new()
+    var ri = 0
+    while ri < len(lc.cu.records) {
+        let rec = lc.cu.records[ri]
+        if rec.is_polymorphic {
+            if vslot >= 0 && vslot < len(rec.vtable_plan.primary_slots) {
+                let sl = rec.vtable_plan.primary_slots[vslot]
+                if !sl.is_pure && !sl.mangled_name.is_empty() && sl.fn_id >= 0 && sl.fn_id < len(lc.cu.funcs) {
+                    let vsf = lc.cu.funcs[sl.fn_id]
+                    if vsf.has_body && !vsf.is_pure_virtual && !vsf.is_deleted
+                        && ir_ty_list_eq(lc.fn_abis[sl.fn_id].param_tys, fabi.param_tys)
+                        && ir_ty_list_eq(lc.fn_abis[sl.fn_id].ret_tys, fabi.ret_tys)
+                        && !seen.contains(sl.mangled_name)
+                    {
+                        seen.insert(sl.mangled_name)
+                        out.push(sl.mangled_name)
+                    }
+                }
+            }
+            var sti = 0
+            while sti < len(rec.vtable_plan.secondary_tables) {
+                let st = rec.vtable_plan.secondary_tables[sti]
+                if vslot >= 0 && vslot < len(st.slots) {
+                    let sl = st.slots[vslot]
+                    if !sl.is_pure && !sl.mangled_name.is_empty() && sl.fn_id >= 0 && sl.fn_id < len(lc.cu.funcs) {
+                        let vsf = lc.cu.funcs[sl.fn_id]
+                        if vsf.has_body && !vsf.is_pure_virtual && !vsf.is_deleted
+                            && ir_ty_list_eq(lc.fn_abis[sl.fn_id].param_tys, fabi.param_tys)
+                            && ir_ty_list_eq(lc.fn_abis[sl.fn_id].ret_tys, fabi.ret_tys)
+                            && !seen.contains(sl.mangled_name)
+                        {
+                            seen.insert(sl.mangled_name)
+                            out.push(sl.mangled_name)
+                        }
+                    }
+                }
+                sti += 1
+            }
+        }
+        ri += 1
+    }
+    out
+}
+
+/// Collects all TU-defined non-variadic function symbols matching `(arg_tys, ret_tys)` for indirect multi-reg dispatch.
+pub pure fn collect_sig_matching_fn_syms(lc LowerCtx, arg_tys List[IrTy], ret_tys List[IrTy]) List[Text] {
+    var out List[Text] = []
+    var seen = collections.Set[Text].new()
+    var fi = 0
+    while fi < len(lc.cu.funcs) && fi < len(lc.fn_abis) {
+        let sf = lc.cu.funcs[fi]
+        let fabi = lc.fn_abis[fi]
+        if sf.has_body && !sf.is_variadic && !sf.is_deleted && !sf.is_pure_virtual
+            && ir_ty_list_eq(fabi.param_tys, arg_tys)
+            && ir_ty_list_eq(fabi.ret_tys, ret_tys)
+            && !seen.contains(sf.mangled_name)
+        {
+            seen.insert(sf.mangled_name)
+            out.push(sf.mangled_name)
+        }
+        fi += 1
+    }
+    out
+}
+
+/// Returns true iff taking the address of Carve-defined variadic function `fid` is proven
+/// strictly TU-internal and unambiguous (static linkage, single-TU executable, zero extern
+/// variadics with the same signature; P0-07).
+pub pure fn can_take_internal_va_addr(lc LowerCtx, fid Int) Bool {
+    let sf = lc.cu.funcs[fid]
+    let is_obj_export = lc.cu.opts.stop_stage == options.PipelineStop.CompileObj || lc.cu.opts.shared_lib
+    let single_tu = len(lc.cu.opts.input_files) <= 1 && !is_obj_export
+    sf.is_static && single_tu && indirect_vararg_uses_vabuf(lc.cu, sf.param_types, sf.ret_type)
+}
+
+/// Resolves a function's runtime address by `fid`, failing closed if taking the address of a
+/// Carve-defined variadic function whose private `va_buf` ABI could escape or collide (P0-07).
+pub pure fn lc_fn_addr_by_fid(inout lc LowerCtx, fid Int) Int {
+    let sf = lc.cu.funcs[fid]
+    if sf.is_variadic && sf.has_body {
+        if can_take_internal_va_addr(lc, fid) {
+            let sym = if fid < len(lc.fn_abis) && !lc.fn_abis[fid].internal_va_sym.is_empty() {
+                lc.fn_abis[fid].internal_va_sym
+            } else {
+                sf.mangled_name
+            }
+            return lc_sym_addr(lc, sym)
+        }
+        lc.mod.lower_errors.push(
+            f"error[E_ABI_VARIADIC_FN_PTR]: taking address of variadic function definition `{sf.name}` is unsupported across TUs or alongside extern variadics (Kova 1.3.4 lacks native `va_start`)"
+        )
+        return lc_const_i64(lc, 0)
+    }
+    lc_sym_addr(lc, sf.mangled_name)
+}
+
+/// Checks AAPCS64 cross-TU `sret` export soundness.
+/// - For non-static, non-inline functions in library object/shared builds (no `main`), fails closed
+///   with `E_ABI_AAPCS64_SRET_EXPORT` so external native callers can never silently mismatch `x8` vs `x0`.
+/// - For header `inline` helpers or standalone `main()` TUs compiled with `-c`, returns `true` so
+///   the caller emits the function as `local` (non-exported, link-time fail-closed).
+pub pure fn check_fn_cross_tu_abi_soundness(inout lc LowerCtx, sf sema.SemaFunc, fabi FnSigAbi) Bool {
+    let is_obj_export = lc.cu.opts.stop_stage == options.PipelineStop.CompileObj || lc.cu.opts.shared_lib
+    if is_aapcs64_target(lc.cu.opts.target.id) && fabi.has_sret && sf.has_body && !sf.is_static && is_obj_export {
+        let has_main = lc.cu.fn_by_name.contains_key("main")
+        if !has_main && !sf.is_inline {
+            lc.mod.lower_errors.push(
+                f"error[E_ABI_AAPCS64_SRET_EXPORT]: exported function `{sf.name}` returns >16B/non-trivial aggregate via AAPCS64 `x8` sret, which Kova 1.3.4 cannot encode in cross-TU object mode; mark `static` or compile as a single translation unit"
+            )
+            return false
+        }
+        return true
+    }
+    false
+}
+
+/// Lowers a C/C++ `return` statement with full-expression temporary cleanup (P1-08), NRVO, SRet,
+/// multi-register aggregate packing, RAII destructor unwinding, VLA deallocation, and hosted stdio flush.
+pub pure fn lower_return_stmt(inout lc LowerCtx, expr_id Int) {
+    let abi = lc.fn_abis[lc.cur_fn_idx]
+    let is_main = lc.cur_f.name == "main"
+
+    var rvals List[Int] = []
+    var nrvo_skip_addr = -1
+    let ret_temps = expr_id >= 0 && lc.cu.opts.is_cxx && !lc.coro.active && !lc.in_call_temp_scope
+    let prev_ret_td = len(lc.raii_scopes)
+    if ret_temps {
+        lc.raii_scopes.push([])
+        lc.in_call_temp_scope = true
+    }
+    if expr_id >= 0 {
+        if lc.cu.is_ref(lc.cur_ret_ty) {
+            let ref_addr = if sema.is_lvalue_expr(lc.cu, expr_id) {
+                lower_lval_addr(lc, expr_id)
+            } else {
+                let (v, _) = lower_expr(lc, expr_id)
+                v
+            }
+            rvals.push(ref_addr)
+        } else {
+            let (sret_done, v, vt) = lower_cxx_ret_expr(lc, abi.has_sret, expr_id)
+            if !sret_done && lc.cu.is_aggregate(lc.cur_ret_ty) && is_live_raii_slot(lc, v) {
+                nrvo_skip_addr = v
+            }
+            if sret_done {
+                if abi.sret_returns_ptr && lc.cur_sret_val >= 0 {
+                    rvals.push(lc.cur_sret_val)
+                }
+            } else if abi.has_sret {
+                let copy_cid = if nrvo_skip_addr < 0 && sema.is_lvalue_expr(lc.cu, expr_id) {
+                    find_cxx_copy_ctor(lc.cu, lc.cur_ret_ty)
+                } else {
+                    -1
+                }
+                if copy_cid >= 0 {
+                    let cf = lc.cu.funcs[copy_cid]
+                    discard emit_call_or_invoke(
+                        lc,
+                        cf.mangled_name,
+                        [lc.cur_sret_val, v],
+                        [IrTy.Ptr, IrTy.Ptr],
+                        [],
+                        false,
+                        false,
+                    )
+                } else {
+                    var mc = make_ir_inst(0, IrOp.Memcpy, IrTy.Void)
+                    mc.a0 = lc.cur_sret_val
+                    mc.a1 = v
+                    mc.int_val = lc.cu.type_of(lc.cur_ret_ty).size
+                    discard lc_emit(lc, mc)
+                }
+                if abi.sret_returns_ptr && lc.cur_sret_val >= 0 {
+                    rvals.push(lc.cur_sret_val)
+                }
+            } else if abi.ret_tr.kind == AbiPassKind.DirectRegs {
+                if !abi.ret_tr.is_agg {
+                    let cv = lower_coerce(lc, v, vt, lc.cur_ret_ty)
+                    if len(abi.ret_tr.parts) > 0 && abi.ret_tr.parts[0].ir_ty == IrTy.F32 {
+                        var ftr = make_ir_inst(0, IrOp.Ftrunc, IrTy.F32)
+                        ftr.a0 = cv
+                        rvals.push(lc_emit(lc, ftr))
+                    } else {
+                        rvals.push(cv)
+                    }
+                } else {
+                    var k = 0
+                    while k < len(abi.ret_tr.parts) {
+                        rvals.push(lc_pack_abi_part(lc, v, abi.ret_tr.parts[k]))
+                        k += 1
+                    }
+                }
+            }
+        }
+    } else if len(abi.ret_tys) > 0 {
+        var rk = 0
+        while rk < len(abi.ret_tys) {
+            let rtk = abi.ret_tys[rk]
+            if abi.sret_returns_ptr && rk == 0 && lc.cur_sret_val >= 0 {
+                rvals.push(lc.cur_sret_val)
+            } else if rtk == IrTy.F64 {
+                rvals.push(lc_const_f64(lc, 0))
+            } else if rtk == IrTy.F32 {
+                rvals.push(lc_const_f32(lc, 0))
+            } else {
+                rvals.push(lc_const_i64(lc, 0))
+            }
+            rk += 1
+        }
+    }
+
+    if ret_temps {
+        lc.in_call_temp_scope = false
+    }
+    let cur_sf = lc.cu.funcs[lc.cur_fn_idx]
+    lower_cxx26_return_post_contracts(lc, cur_sf, rvals)
+    emit_raii_dtors_down_to_except(lc, if cur_sf.is_ctor { 1 } else { 0 }, nrvo_skip_addr)
+    if ret_temps && len(lc.raii_scopes) > prev_ret_td {
+        discard lc.raii_scopes.pop()
+    }
+    if cur_sf.is_dtor {
+        lower_cxx_dtor_epilogue(lc, cur_sf)
+    }
+    var ci = 0
+    while ci < lc.in_catch_depth {
+        ensure_eh_extern(lc, "__cxa_end_catch", [], [])
+        var ec = make_ir_inst(0, IrOp.Call, IrTy.Void)
+        ec.sym_name = "__cxa_end_catch"
+        discard lc_emit(lc, ec)
+        ci += 1
+    }
+
+    emit_free_all_fn_vlas(lc)
+
+    if is_main && lc.uses_stdio && !lc.cu.opts.freestanding {
+        ensure_fflush_extern(lc)
+        let null_v = lc_const_i64(lc, 0)
+        var fc = make_ir_inst(0, IrOp.Call, IrTy.I64)
+        fc.sym_name = "fflush"
+        fc.args = [null_v]
+        fc.arg_tys = [IrTy.Ptr]
+        fc.ret_tys = [IrTy.I32]
+        discard lc_emit(lc, fc)
+    }
+
+    var ret = make_ir_inst(0, IrOp.Ret, IrTy.Void)
+    ret.args = rvals
+    discard lc_emit(lc, ret)
+}

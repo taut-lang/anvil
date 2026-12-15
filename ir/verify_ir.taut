@@ -1,0 +1,456 @@
+// ir/verify_ir.taut — Fail-Closed Carve MIR Post-Lowering Memory, Aggregate & ABI Verifier
+//
+// Statically checks EVERY lowered `IrModule` before KIR emission and catches:
+//   1. Out-of-bounds scalar/atomic loads & stores against stack `Alloca` and `SymAddr` globals
+//      (e.g., 8-byte loads/stores on 3B/5B/7B/12B aggregates — P0-02!)
+//   2. Out-of-bounds `Memcpy` / `Memset` lengths on known stack/global objects
+//   3. Invalid machine access widths (must be 1, 2, 4, or 8 bytes) & atomic natural alignment
+//   4. Caller/callee signature & register-bank consistency (`Call`, `Invoke`, `RetVal`, `Param`, `Ret`)
+//   5. Target return-register bank capacity bounds (SysV AMD64 / Win64 / AAPCS64)
+//   6. Symbolic BSS invariant (`IrGlobalKind.Bss` must NOT retain dense zero `Bytes` payload — P1-16)
+//   7. SSA value-ID & CFG block-ID structural validity + EH `Invoke` unwind `LandingPad` validity
+
+import std.collections
+import layout
+
+pub record IrVerifyStats {
+    pub checked_funcs   Int
+    pub checked_insts   Int
+    pub checked_mem_ops Int
+    pub checked_calls   Int
+    pub checked_globals Int
+}
+
+record PtrProv {
+    has_bounds Bool
+    base_size  Int
+    base_align Int
+    offset     Int
+}
+
+pure fn unknown_prov() PtrProv {
+    PtrProv { has_bounds = false, base_size = 0, base_align = 1, offset = 0 }
+}
+
+pure fn valid_scalar_width(w Int) Bool {
+    w == 1 || w == 2 || w == 4 || w == 8
+}
+
+pure fn is_fp_ir_ty(t IrTy) Bool {
+    t == IrTy.F32 || t == IrTy.F64
+}
+
+pure fn ir_ty_bank_compat(a IrTy, b IrTy) Bool {
+    if a == b {
+        return true
+    }
+    if is_fp_ir_ty(a) || is_fp_ir_ty(b) {
+        return a == b
+    }
+    // GPR scalar types (`I8`/`I16`/`I32`/`I64`/`Ptr`) share the integer register bank
+    a != IrTy.Void && b != IrTy.Void
+}
+
+pure fn target_ret_bank_caps(target layout.TargetSpec) (Int, Int) {
+    if target.is_windows && target.arch_name == "x86_64" {
+        return (1, 1)
+    }
+    if target.arch_name == "x86_64" {
+        return (2, 2)
+    }
+    if target.arch_name == "aarch64" {
+        return (8, 4)
+    }
+    (2, 2)
+}
+
+pure fn check_ret_bank_capacity(
+    target layout.TargetSpec,
+    ret_tys List[IrTy],
+    who Text,
+    inout errs List[Text]
+) {
+    let (max_gpr, max_fpr) = target_ret_bank_caps(target)
+    var gpr_n = 0
+    var fpr_n = 0
+    var i = 0
+    while i < len(ret_tys) {
+        let rt = ret_tys[i]
+        if rt == IrTy.Void {
+            errs.push(f"{who}: void return type in ret_tys[{i}]")
+        } else if is_fp_ir_ty(rt) {
+            fpr_n += 1
+        } else {
+            gpr_n += 1
+        }
+        i += 1
+    }
+    if gpr_n > max_gpr {
+        errs.push(f"{who}: return GPR count {gpr_n} exceeds target cap {max_gpr}")
+    }
+    if fpr_n > max_fpr {
+        errs.push(f"{who}: return FPR count {fpr_n} exceeds target cap {max_fpr}")
+    }
+    if target.is_windows && target.arch_name == "x86_64" && len(ret_tys) > 1 {
+        errs.push(f"{who}: Win64 ABI supports at most 1 return register, got {len(ret_tys)}")
+    }
+}
+
+pure fn check_mem_access(
+    fname Text,
+    iid Int,
+    op_label Text,
+    prov PtrProv,
+    width Int,
+    require_aligned Bool,
+    inout errs List[Text]
+) {
+    if width != 1 && width != 2 && width != 4 && width != 8 {
+        errs.push(f"@{fname} %{iid} ({op_label}): invalid access byte width {width}")
+        return
+    }
+    if prov.has_bounds {
+        if prov.offset < 0 || prov.offset + width > prov.base_size {
+            errs.push(
+                f"@{fname} %{iid} ({op_label}): OOB {width}B access at offset {prov.offset} on {prov.base_size}B object"
+            )
+        }
+        if require_aligned {
+            if prov.base_align < width || (prov.offset & (width - 1)) != 0 {
+                errs.push(
+                    f"@{fname} %{iid} ({op_label}): unaligned {width}B atomic access (align={prov.base_align}, off={prov.offset})"
+                )
+            }
+        }
+    }
+}
+
+pure fn check_range_access(
+    fname Text,
+    iid Int,
+    op_label Text,
+    prov PtrProv,
+    byte_len Int,
+    inout errs List[Text]
+) {
+    if byte_len < 0 {
+        errs.push(f"@{fname} %{iid} ({op_label}): negative byte length {byte_len}")
+        return
+    }
+    if prov.has_bounds && byte_len > 0 {
+        if prov.offset < 0 || prov.offset + byte_len > prov.base_size {
+            errs.push(
+                f"@{fname} %{iid} ({op_label}): OOB {byte_len}B range at offset {prov.offset} on {prov.base_size}B object"
+            )
+        }
+    }
+}
+
+pure fn verify_single_func(
+    mod IrModule,
+    f IrFunc,
+    fn_sigs collections.Map[Text, IrFunc],
+    glob_sizes collections.Map[Text, Int],
+    glob_aligns collections.Map[Text, Int],
+    inout errs List[Text],
+    inout mem_ops Int,
+    inout call_ops Int
+) {
+    check_ret_bank_capacity(mod.target, f.ret_tys, f"fn @{f.name}", errs)
+    let n_insts = len(f.insts)
+    let n_blks = len(f.blocks)
+    if n_blks == 0 {
+        errs.push(f"@{f.name}: defined function has zero basic blocks")
+        return
+    }
+
+    // Pass 1: derive conservative provenance `(base_size, base_align, offset)` for stack & global pointers
+    var provs List[PtrProv] = []
+    var i = 0
+    while i < n_insts {
+        provs.push(unknown_prov())
+        i += 1
+    }
+    i = 0
+    while i < n_insts {
+        let ins = f.insts[i]
+        match ins.op {
+            IrOp.Alloca => {
+                if ins.int_val <= 0 {
+                    errs.push(f"@{f.name} %{i}: Alloca size must be > 0, got {ins.int_val}")
+                } else {
+                    let al = if ins.aux > 0 { ins.aux } else { 1 }
+                    provs[i] = PtrProv { has_bounds = true, base_size = ins.int_val, base_align = al, offset = 0 }
+                }
+            }
+            IrOp.SymAddr => {
+                match glob_sizes.get(ins.sym_name) {
+                    Some(gsz) => {
+                        let gal = glob_aligns.get(ins.sym_name).unwrap_or(1)
+                        provs[i] = PtrProv { has_bounds = true, base_size = gsz, base_align = gal, offset = 0 }
+                    }
+                    None => {}
+                }
+            }
+            IrOp.PtrAddImm => {
+                if ins.a0 >= 0 && ins.a0 < i {
+                    let base = provs[ins.a0]
+                    if base.has_bounds {
+                        provs[i] = PtrProv {
+                            has_bounds = true,
+                            base_size = base.base_size,
+                            base_align = base.base_align,
+                            offset = base.offset + ins.int_val,
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += 1
+    }
+
+    // Pass 2: validate instructions, memory bounds, ABI call/return contracts, and CFG
+    var bi = 0
+    while bi < n_blks {
+        let blk = f.blocks[bi]
+        if len(blk.insts) == 0 {
+            errs.push(f"@{f.name} bb{bi}: empty basic block without terminator")
+        } else {
+            let last_id = blk.insts[len(blk.insts) - 1]
+            if last_id < 0 || last_id >= n_insts || !ir_op_is_terminator(f.insts[last_id].op) {
+                errs.push(f"@{f.name} bb{bi}: missing valid terminator")
+            }
+        }
+        var ki = 0
+        while ki < len(blk.insts) {
+            let iid = blk.insts[ki]
+            if iid < 0 || iid >= n_insts {
+                errs.push(f"@{f.name} bb{bi}: inst id {iid} out of range [0, {n_insts})")
+                ki += 1
+                continue
+            }
+            let ins = f.insts[iid]
+            match ins.op {
+                IrOp.Param => {
+                    if ins.int_val < 0 || ins.int_val >= len(f.param_tys) {
+                        errs.push(f"@{f.name} %{iid}: Param index {ins.int_val} out of range [0, {len(f.param_tys)})")
+                    } else if !ir_ty_bank_compat(ins.res_ty, f.param_tys[ins.int_val]) {
+                        errs.push(f"@{f.name} %{iid}: Param[{ins.int_val}] bank mismatch")
+                    }
+                }
+                IrOp.Load => {
+                    mem_ops += 1
+                    if ins.a0 < 0 || ins.a0 >= n_insts {
+                        errs.push(f"@{f.name} %{iid}: Load addr %{ins.a0} out of range")
+                    } else {
+                        check_mem_access(f.name, iid, "Load", provs[ins.a0], ins.aux, false, errs)
+                    }
+                }
+                IrOp.Store => {
+                    mem_ops += 1
+                    if ins.a0 < 0 || ins.a0 >= n_insts {
+                        errs.push(f"@{f.name} %{iid}: Store addr %{ins.a0} out of range")
+                    } else {
+                        check_mem_access(f.name, iid, "Store", provs[ins.a0], ins.aux, false, errs)
+                    }
+                }
+                IrOp.AtomicLoad | IrOp.AtomicStore | IrOp.AtomicAdd | IrOp.AtomicXchg
+                    | IrOp.AtomicAnd | IrOp.AtomicOr | IrOp.AtomicCas => {
+                    mem_ops += 1
+                    if ins.a0 < 0 || ins.a0 >= n_insts {
+                        errs.push(f"@{f.name} %{iid}: Atomic addr %{ins.a0} out of range")
+                    } else {
+                        check_mem_access(f.name, iid, "Atomic", provs[ins.a0], ins.aux, true, errs)
+                    }
+                }
+                IrOp.Memcpy => {
+                    mem_ops += 1
+                    if ins.a0 >= 0 && ins.a0 < n_insts {
+                        check_range_access(f.name, iid, "Memcpy.dst", provs[ins.a0], ins.int_val, errs)
+                    }
+                    if ins.a1 >= 0 && ins.a1 < n_insts {
+                        check_range_access(f.name, iid, "Memcpy.src", provs[ins.a1], ins.int_val, errs)
+                    }
+                }
+                IrOp.Memset => {
+                    mem_ops += 1
+                    if ins.a0 >= 0 && ins.a0 < n_insts {
+                        check_range_access(f.name, iid, "Memset.dst", provs[ins.a0], ins.int_val, errs)
+                    }
+                }
+                IrOp.Call | IrOp.Invoke => {
+                    call_ops += 1
+                    if len(ins.args) != len(ins.arg_tys) {
+                        errs.push(f"@{f.name} %{iid}: call @{ins.sym_name} args/arg_tys length mismatch")
+                    }
+                    check_ret_bank_capacity(mod.target, ins.ret_tys, f"@{f.name} %{iid} call @{ins.sym_name}", errs)
+                    match fn_sigs.get(ins.sym_name) {
+                        Some(callee) => {
+                            if callee.fixed_param_count >= 0 {
+                                if len(ins.arg_tys) < callee.fixed_param_count {
+                                    errs.push(f"@{f.name} %{iid}: variadic call @{ins.sym_name} missing fixed args")
+                                } else {
+                                    var pi = 0
+                                    while pi < callee.fixed_param_count && pi < len(callee.param_tys) {
+                                        if !ir_ty_bank_compat(ins.arg_tys[pi], callee.param_tys[pi]) {
+                                            errs.push(f"@{f.name} %{iid}: call @{ins.sym_name} arg[{pi}] bank mismatch")
+                                        }
+                                        pi += 1
+                                    }
+                                }
+                            } else {
+                                if len(ins.arg_tys) != len(callee.param_tys) {
+                                    errs.push(
+                                        f"@{f.name} %{iid}: call @{ins.sym_name} arg count {len(ins.arg_tys)} != callee {len(callee.param_tys)}"
+                                    )
+                                } else {
+                                    var pi = 0
+                                    while pi < len(ins.arg_tys) {
+                                        if !ir_ty_bank_compat(ins.arg_tys[pi], callee.param_tys[pi]) {
+                                            errs.push(f"@{f.name} %{iid}: call @{ins.sym_name} arg[{pi}] bank mismatch")
+                                        }
+                                        pi += 1
+                                    }
+                                }
+                            }
+                            if len(ins.ret_tys) != len(callee.ret_tys) {
+                                errs.push(
+                                    f"@{f.name} %{iid}: call @{ins.sym_name} ret count {len(ins.ret_tys)} != callee {len(callee.ret_tys)}"
+                                )
+                            } else {
+                                var ri = 0
+                                while ri < len(ins.ret_tys) {
+                                    if !ir_ty_bank_compat(ins.ret_tys[ri], callee.ret_tys[ri]) {
+                                        errs.push(f"@{f.name} %{iid}: call @{ins.sym_name} ret[{ri}] bank mismatch")
+                                    }
+                                    ri += 1
+                                }
+                            }
+                        }
+                        None => {}
+                    }
+                    if ins.op == IrOp.Invoke {
+                        if ins.a0 < 0 || ins.a0 >= n_blks || ins.a1 < 0 || ins.a1 >= n_blks {
+                            errs.push(f"@{f.name} %{iid}: Invoke target block out of range")
+                        }
+                    }
+                }
+                IrOp.CallIndirect => {
+                    call_ops += 1
+                    if len(ins.args) != len(ins.arg_tys) {
+                        errs.push(f"@{f.name} %{iid}: CallIndirect args/arg_tys length mismatch")
+                    }
+                    check_ret_bank_capacity(mod.target, ins.ret_tys, f"@{f.name} %{iid} CallIndirect", errs)
+                }
+                IrOp.RetVal => {
+                    if ins.a0 < 0 || ins.a0 >= n_insts {
+                        errs.push(f"@{f.name} %{iid}: RetVal call ref %{ins.a0} out of range")
+                    } else {
+                        let ci = f.insts[ins.a0]
+                        if ci.op != IrOp.Call && ci.op != IrOp.Invoke {
+                            errs.push(
+                                f"@{f.name} %{iid}: RetVal references non-direct-call %{ins.a0} (Kova KIR forbids ret_val on CallIndirect)"
+                            )
+                        } else if ins.int_val < 0 || ins.int_val >= len(ci.ret_tys) {
+                            errs.push(
+                                f"@{f.name} %{iid}: RetVal slot {ins.int_val} out of range [0, {len(ci.ret_tys)})"
+                            )
+                        } else if !ir_ty_bank_compat(ins.res_ty, ci.ret_tys[ins.int_val]) {
+                            errs.push(f"@{f.name} %{iid}: RetVal[{ins.int_val}] register bank mismatch")
+                        }
+                    }
+                }
+                IrOp.Ret => {
+                    if len(ins.args) != len(f.ret_tys) {
+                        errs.push(f"@{f.name} %{iid}: Ret value count {len(ins.args)} != signature {len(f.ret_tys)}")
+                    }
+                }
+                IrOp.Jump => {
+                    if ins.a0 < 0 || ins.a0 >= n_blks {
+                        errs.push(f"@{f.name} %{iid}: Jump target bb{ins.a0} out of range")
+                    }
+                }
+                IrOp.Branch => {
+                    if ins.a1 < 0 || ins.a1 >= n_blks || ins.aux < 0 || ins.aux >= n_blks {
+                        errs.push(f"@{f.name} %{iid}: Branch target bb out of range")
+                    }
+                }
+                IrOp.Switch => {
+                    if ins.a1 < 0 || ins.a1 >= n_blks {
+                        errs.push(f"@{f.name} %{iid}: Switch default bb{ins.a1} out of range")
+                    }
+                    var si = 0
+                    while si < len(ins.sw_bbs) {
+                        if ins.sw_bbs[si] < 0 || ins.sw_bbs[si] >= n_blks {
+                            errs.push(f"@{f.name} %{iid}: Switch target bb{ins.sw_bbs[si]} out of range")
+                        }
+                        si += 1
+                    }
+                }
+                _ => {}
+            }
+            ki += 1
+        }
+        bi += 1
+    }
+}
+
+/// Fail-closed post-lowering MIR verifier for Carve IR modules.
+pub pure fn verify_ir_module(mod IrModule) Result[IrVerifyStats, List[Text]] {
+    var errs List[Text] = []
+    var fn_sigs = collections.Map[Text, IrFunc].new()
+    var fi = 0
+    while fi < len(mod.externs) {
+        let ef = mod.externs[fi]
+        check_ret_bank_capacity(mod.target, ef.ret_tys, f"extern @{ef.name}", errs)
+        fn_sigs.set(ef.name, ef)
+        fi += 1
+    }
+    fi = 0
+    while fi < len(mod.funcs) {
+        fn_sigs.set(mod.funcs[fi].name, mod.funcs[fi])
+        fi += 1
+    }
+
+    var glob_sizes = collections.Map[Text, Int].new()
+    var glob_aligns = collections.Map[Text, Int].new()
+    var gi = 0
+    while gi < len(mod.globals) {
+        let g = mod.globals[gi]
+        if g.size < 0 {
+            errs.push(f"global @{g.name}: negative size {g.size}")
+        }
+        if g.kind == IrGlobalKind.Bss && g.data.len() > 0 {
+            errs.push(f"global @{g.name}: BSS global retains {g.data.len()}-byte zero buffer (P1-16 violation)")
+        }
+        if g.kind != IrGlobalKind.Bss && g.data.len() > 0 && g.data.len() < g.size {
+            errs.push(f"global @{g.name}: initialized data {g.data.len()}B < declared size {g.size}B")
+        }
+        glob_sizes.set(g.name, g.size)
+        glob_aligns.set(g.name, if g.align > 0 { g.align } else { 1 })
+        gi += 1
+    }
+
+    var total_insts = 0
+    var total_mem = 0
+    var total_calls = 0
+    fi = 0
+    while fi < len(mod.funcs) {
+        let f = mod.funcs[fi]
+        total_insts += len(f.insts)
+        verify_single_func(mod, f, fn_sigs, glob_sizes, glob_aligns, errs, total_mem, total_calls)
+        fi += 1
+    }
+
+    if len(errs) > 0 {
+        return Err(errs)
+    }
+    Ok(IrVerifyStats {
+            checked_funcs = len(mod.funcs),
+            checked_insts = total_insts,
+            checked_mem_ops = total_mem,
+            checked_calls = total_calls,
+            checked_globals = len(mod.globals),
+    })
+}

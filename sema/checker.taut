@@ -444,32 +444,90 @@ pure fn ensure_record_slot(inout cu CheckedUnit, name Text, is_union Bool) Int {
     }
 }
 
-/// Detects Homogeneous Floating-point Aggregates (1..=4 identical `float` or `double` fields).
-pure fn detect_hfa(cu CheckedUnit, fields List[SemaField], is_union Bool) (Bool, Int, Int) {
-    if is_union || len(fields) == 0 || len(fields) > 4 {
+/// Recursively collects Homogeneous Floating-point Aggregate (AAPCS64 §5.9.5) lanes across
+/// nested structs, unions, fixed arrays (`float v[4]`), and `_Complex` fields.
+pure fn collect_hfa_type(cu CheckedUnit, ty_id Int, expected_lb Int, depth Int) (Bool, Int, Int) {
+    if depth > 16 { return (false, 0, 0) }
+    let t = cu.type_of(ty_id)
+    match t.kind {
+        SemaTypeKind.Float => {
+            if expected_lb != 0 && expected_lb != 4 { return (false, 0, 0) }
+            (true, 1, 4)
+        }
+        SemaTypeKind.Double => {
+            if expected_lb != 0 && expected_lb != 8 { return (false, 0, 0) }
+            (true, 1, 8)
+        }
+        SemaTypeKind.ComplexFloat => {
+            if expected_lb != 0 && expected_lb != 4 { return (false, 0, 0) }
+            (true, 2, 4)
+        }
+        SemaTypeKind.ComplexDouble => {
+            if expected_lb != 0 && expected_lb != 8 { return (false, 0, 0) }
+            (true, 2, 8)
+        }
+        SemaTypeKind.Array => {
+            if t.vla_len_expr >= 0 || t.array_len <= 0 || t.array_len > 4 {
+                return (false, 0, 0)
+            }
+            let (ok, sub_lanes, lb) = collect_hfa_type(cu, t.inner, expected_lb, depth + 1)
+            if !ok || sub_lanes <= 0 || sub_lanes * t.array_len > 4 {
+                return (false, 0, 0)
+            }
+            (true, sub_lanes * t.array_len, lb)
+        }
+        SemaTypeKind.Struct | SemaTypeKind.Union => {
+            if t.rec_id < 0 || t.rec_id >= len(cu.records) { return (false, 0, 0) }
+            let r = cu.records[t.rec_id]
+            if r.is_polymorphic || len(r.vbases) > 0 || !r.is_complete { return (false, 0, 0) }
+            let (ok, lanes, lb) = detect_hfa_rec(cu, r.fields, r.is_union, r.size, expected_lb, depth + 1)
+            (ok, lanes, lb)
+        }
+        _ => (false, 0, 0)
+    }
+}
+
+pure fn detect_hfa_rec(
+    cu CheckedUnit,
+    fields List[SemaField],
+    is_union Bool,
+    rec_size Int,
+    expected_lb Int,
+    depth Int
+) (Bool, Int, Int) {
+    if len(fields) == 0 || depth > 16 {
         return (false, 0, 0)
     }
-    var lane_sz = 0
+    var lane_sz = expected_lb
+    var total_lanes = 0
     var i = 0
     while i < len(fields) {
         let f = fields[i]
         if f.is_bitfield { return (false, 0, 0) }
-        let ft = cu.type_of(f.type_id)
-        let fsz = if ft.kind == SemaTypeKind.Float {
-            4
-        } else if ft.kind == SemaTypeKind.Double {
-            8
+        let (ok, flanes, flb) = collect_hfa_type(cu, f.type_id, lane_sz, depth + 1)
+        if !ok || flanes <= 0 { return (false, 0, 0) }
+        lane_sz = flb
+        if is_union {
+            if flanes > total_lanes { total_lanes = flanes }
         } else {
-            return (false, 0, 0)
-        }
-        if lane_sz == 0 {
-            lane_sz = fsz
-        } else if lane_sz != fsz {
-            return (false, 0, 0)
+            total_lanes += flanes
+            if total_lanes > 4 { return (false, 0, 0) }
         }
         i += 1
     }
-    (true, len(fields), lane_sz)
+    if total_lanes <= 0 || total_lanes > 4 || (lane_sz != 4 && lane_sz != 8) {
+        return (false, 0, 0)
+    }
+    if rec_size > 0 && rec_size != total_lanes * lane_sz {
+        return (false, 0, 0)
+    }
+    (true, total_lanes, lane_sz)
+}
+
+/// Detects Homogeneous Floating-point Aggregates (1..=4 identical `float` or `double` lanes,
+/// recursively across nested structs, unions, fixed arrays, and `_Complex`).
+pure fn detect_hfa(cu CheckedUnit, fields List[SemaField], is_union Bool) (Bool, Int, Int) {
+    detect_hfa_rec(cu, fields, is_union, 0, 0, 0)
 }
 
 /// Quick expression type lookup used during `sizeof(expr)` / `typeof(expr)` / `_Generic` before full body check.

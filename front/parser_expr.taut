@@ -505,8 +505,19 @@ pure fn parse_postfix_tail(inout p Parser, base_in Int) Int {
             let pki = try_parse_cxx26_expr_pack_index(p, cur)
             if pki >= 0 { cur = pki } else { break }
         } else if p.opts.is_cxx && p_check(p, TokKind.Lt) && looks_like_template_call_args(p) {
+            let cur_e = p.unit.exprs[cur]
+            let can_be_tpl = cur_e.kind != ExprKind.Ident
+                || p.template_fns.contains(cur_e.text_val)
+                || p.template_classes.contains(cur_e.text_val)
+                || len(p.scopes) > 0
+            if !can_be_tpl { break }
+            // Tentative parse of `<targs>(` with full rollback of position, diagnostics, and split `>>` tokens (P1-10).
+            let saved_pos = p.pos
+            let saved_diag_n = len(p.diags.items)
+            let saved_err_n = p.diags.error_count
+            let saved_split_n = len(p.shr_split_undo)
             let targs = parse_template_arg_list(p)
-            if p_match(p, TokKind.LParen) {
+            if len(p.diags.items) == saved_diag_n && p_match(p, TokKind.LParen) {
                 var args List[Int] = []
                 while !p_check(p, TokKind.RParen) && !p_check(p, TokKind.Eof) {
                     var arg = parse_initializer(p)
@@ -525,6 +536,21 @@ pure fn parse_postfix_tail(inout p Parser, base_in Int) Int {
                 e.template_args = targs
                 cur = p.unit.add_expr(e)
             } else {
+                // Roll back tentative template parse including any `>>` tokens split into `>`.
+                while len(p.shr_split_undo) > saved_split_n {
+                    let sidx = p.shr_split_undo.pop().unwrap_or(-1)
+                    if sidx >= 0 && sidx < len(p.toks) {
+                        var rt = p.toks[sidx]
+                        rt.kind = TokKind.Shr
+                        rt.text = ">>"
+                        p.toks[sidx] = rt
+                    }
+                }
+                while len(p.diags.items) > saved_diag_n {
+                    discard p.diags.items.pop()
+                }
+                p.diags.error_count = saved_err_n
+                p.pos = saved_pos
                 break
             }
         } else if p_match(p, TokKind.LParen) {
@@ -889,10 +915,13 @@ pure fn parse_primary_expr(inout p Parser) Int {
                                 if tk == TokKind.Semi { break }
                                 if tk == TokKind.Lt { ang += 1 }
                                 else if tk == TokKind.Gt { ang -= 1 }
-                                else if tk == TokKind.Shr { ang -= 2 }
+                                else if tk == TokKind.Shr {
+                                    if ang < 2 { break }
+                                    ang -= 2
+                                }
                                 k += 1
                             }
-                            if ang <= 0 && p_peek_at(p, k).kind == TokKind.Semi {
+                            if ang == 0 && p_peek_at(p, k).kind == TokKind.Semi {
                                 discard parse_template_arg_list(p)
                             }
                         }
