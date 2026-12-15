@@ -797,12 +797,175 @@ pub pure fn lower_cxx_mptr_call(
 
     var kir_args List[Int] = [adj_this]
     var kir_arg_tys List[IrTy] = [IrTy.Ptr]
+    let r_tr = classify_abi_transfer(lc.cu, ret_ty_id, true)
+    var full_ptys List[Int] = [lc.cu.ty_void_ptr]
     var ai = 0
     while ai < len(arg_exprs) {
         let pty = if ai < len(fn_t.param_tys) { fn_t.param_tys[ai] } else { lc.cu.expr_types[arg_exprs[ai]] }
-        let pa = lc.cu.classify_param_abi(pty)
-        lower_pass_single_arg(lc, arg_exprs[ai], pty, pa, kir_args, kir_arg_tys)
+        full_ptys.push(pty)
         ai += 1
     }
-    lower_indirect_call_with_abi(lc, fn_ptr, ret_ty_id, kir_args, kir_arg_tys, false)
+    let (p_trs, p_pads) = classify_fn_param_transfers(lc.cu, r_tr.kind == AbiPassKind.SRet, full_ptys)
+    var has_byval_arg = false
+    ai = 0
+    while ai < len(arg_exprs) {
+        let pty = full_ptys[ai + 1]
+        let tr = p_trs[ai + 1]
+        let pad_n = p_pads[ai + 1]
+        if tr.kind == AbiPassKind.ByValStack { has_byval_arg = true }
+        lc_push_abi_reg_pads(lc, pad_n, kir_args, kir_arg_tys)
+        let pa = lc.cu.classify_param_abi(pty)
+        lower_pass_single_arg_tr(lc, arg_exprs[ai], pty, pa, tr, kir_args, kir_arg_tys)
+        ai += 1
+    }
+    lower_indirect_call_with_abi_to(lc, fn_ptr, ret_ty_id, kir_args, kir_arg_tys, has_byval_arg, -1)
+}
+
+/// Lowers a polymorphic C++ virtual function call through `vptr[slot_idx]`, using `emit_indirect_call_or_invoke`
+/// so virtual calls inside `try` blocks unwind cleanly via Kova Wave 10!
+pub pure fn lower_cxx_virtual_call(
+    inout lc LowerCtx,
+    fid Int,
+    vslot Int,
+    this_ptr Int,
+    arg_exprs List[Int]
+) (Int, Int) {
+    lower_cxx_virtual_call_to(lc, fid, vslot, this_ptr, arg_exprs, -1)
+}
+
+pub pure fn lower_cxx_virtual_call_to(
+    inout lc LowerCtx,
+    fid Int,
+    vslot Int,
+    this_ptr Int,
+    arg_exprs List[Int],
+    elided_dst Int
+) (Int, Int) {
+    let sf = lc.cu.funcs[fid]
+    let fabi = lc.fn_abis[fid]
+    let psz = lc.cu.opts.target.ptr_size
+    let cls_final = sf.owner_rec_id >= 0 && sf.owner_rec_id < len(lc.cu.records)
+        && lc.cu.records[sf.owner_rec_id].is_final
+    let can_devirt = sf.has_body && !sf.is_pure_virtual
+        && ir_can_devirtualize(cls_final, sf.is_final, false)
+
+    var fn_ptr = -1
+    if !can_devirt {
+        var ldv = make_ir_inst(0, IrOp.Load, IrTy.I64); ldv.a0 = this_ptr; ldv.aux = psz
+        let vptr = lc_emit(lc, ldv)
+        var ldfn = make_ir_inst(0, IrOp.Load, IrTy.I64)
+        ldfn.a0 = lc_ptr_add_imm(lc, vptr, vslot * psz); ldfn.aux = psz
+        fn_ptr = lc_emit(lc, ldfn)
+    }
+
+    var kir_args List[Int] = []
+    var kir_arg_tys List[IrTy] = []
+    var sret_slot = -1
+    if fabi.has_sret {
+        let rt = lc.cu.type_of(sf.ret_type)
+        sret_slot = if elided_dst >= 0 {
+            elided_dst
+        } else {
+            lc_alloca(lc, if rt.size > 0 { rt.size } else { 8 }, if rt.align > 0 { rt.align } else { 8 })
+        }
+        kir_args.push(sret_slot)
+        kir_arg_tys.push(IrTy.Ptr)
+    }
+    kir_args.push(this_ptr)
+    kir_arg_tys.push(IrTy.Ptr)
+
+    var has_byval_arg = false
+    let n_fixed = len(sf.param_types) - 1
+    var ai = 0
+    while ai < n_fixed {
+        let p_idx = ai + 1
+        let pty = sf.param_types[p_idx]
+        let pa = fabi.param_abis[p_idx]
+        let ptr = fabi.param_trs[p_idx]
+        let pad_n = fabi.param_reg_pads[p_idx]
+        if ptr.kind == AbiPassKind.ByValStack { has_byval_arg = true }
+        lc_push_abi_reg_pads(lc, pad_n, kir_args, kir_arg_tys)
+        let aexpr = if ai < len(arg_exprs) {
+            arg_exprs[ai]
+        } else if ai < len(sf.param_defaults) {
+            sf.param_defaults[ai]
+        } else {
+            -1
+        }
+        if aexpr >= 0 {
+            lower_pass_single_arg_tr(lc, aexpr, pty, pa, ptr, kir_args, kir_arg_tys)
+        } else {
+            kir_args.push(lc_const_i64(lc, 0))
+            kir_arg_tys.push(IrTy.I64)
+        }
+        ai += 1
+    }
+
+    let closed_tu = is_closed_single_tu_build(lc.cu)
+    let has_ext_virt = has_external_virtual_override(lc, vslot, fabi)
+    if !can_devirt && fabi.has_sret && is_aapcs64_target(lc.cu.opts.target.id) && (!closed_tu || has_ext_virt) {
+        lc.mod.lower_errors.push(
+            f"error[E_ABI_AAPCS64_SRET_VIRTUAL]: virtual call `{sf.name}` returning >16B/non-trivial aggregate requires AAPCS64 `x8` sret across TUs, which Kova 1.3.4 does not yet support"
+        )
+    }
+
+    let is_signed_narrow = lc.cu.type_of(sf.ret_type).is_signed
+    let rvals = if can_devirt {
+        emit_call_or_invoke_vals(
+            lc,
+            sf.mangled_name,
+            kir_args,
+            kir_arg_tys,
+            fabi.ret_tys,
+            is_signed_narrow,
+            sf.is_noexcept,
+        )
+    } else if len(fabi.ret_tys) > 1 || has_byval_arg {
+        if !closed_tu || has_ext_virt {
+            let code = if has_byval_arg && len(fabi.ret_tys) <= 1 {
+                "E_ABI_KOVA_INDIRECT_BYVAL"
+            } else {
+                "E_ABI_KOVA_INDIRECT_MULTIRET"
+            }
+            lc.mod.lower_errors.push(
+                f"error[{code}]: virtual call `{sf.name}` with {len(fabi.ret_tys)} return reg(s) / byval arg cannot dispatch across TUs (Kova 1.3.4 lacks `ret_val`/`byval` on `call_indirect`)"
+            )
+            var zeros List[Int] = []
+            var zi = 0
+            while zi < len(fabi.ret_tys) {
+                zeros.push(
+                    if fabi.ret_tys[zi] == IrTy.F64 { lc_const_f64(lc, 0) }
+                    else if fabi.ret_tys[zi] == IrTy.F32 { lc_const_f32(lc, 0) }
+                    else { lc_const_i64(lc, 0) }
+                )
+                zi += 1
+            }
+            zeros
+        } else {
+            let cands = collect_virtual_override_syms(lc, sf.owner_rec_id, vslot, fabi)
+            lc_emit_multiret_dispatch(
+                lc,
+                fn_ptr,
+                cands,
+                kir_args,
+                kir_arg_tys,
+                fabi.ret_tys,
+                is_signed_narrow,
+                sf.is_noexcept,
+                f"virtual call `{sf.name}`"
+            )
+        }
+    } else {
+        let r0 = emit_indirect_call_or_invoke(
+            lc,
+            fn_ptr,
+            kir_args,
+            kir_arg_tys,
+            fabi.ret_tys,
+            is_signed_narrow,
+            sf.is_noexcept,
+        )
+        if len(fabi.ret_tys) == 0 { [] } else { [r0] }
+    }
+    lc_unpack_abi_return_vals_to(lc, sf.ret_type, fabi.ret_tr, sret_slot, rvals, elided_dst)
 }

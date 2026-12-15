@@ -789,15 +789,79 @@ pure fn indirect_vararg_uses_vabuf(cu sema.CheckedUnit, param_tys List[Int], ret
     has_def && !has_ext
 }
 
+/// Checks whether indirect variadic callee expression `fp_expr_id` has a provably TU-internal origin
+/// (`0` = native C variadic ABI, `1` = proven TU-local `va_buf` ABI, `-1` = ambiguous/unsafe -> fail-closed!).
+pure fn classify_indirect_vararg_abi(
+    inout lc LowerCtx,
+    fp_expr_id Int,
+    param_tys List[Int],
+    ret_ty Int
+) Int {
+    let n_fixed = len(param_tys)
+    var has_def = false
+    var has_nonstatic_def = false
+    var has_ext = false
+    var i = 0
+    while i < len(lc.cu.funcs) {
+        let sf = lc.cu.funcs[i]
+        if sf.is_variadic && len(sf.param_types) == n_fixed && lc.cu.types_equal_unqual(sf.ret_type, ret_ty) {
+            var params_match = true
+            var k = 0
+            while k < n_fixed {
+                if !lc.cu.types_equal_unqual(sf.param_types[k], param_tys[k]) {
+                    params_match = false
+                    break
+                }
+                k += 1
+            }
+            if params_match {
+                if sf.has_body {
+                    has_def = true
+                    if !sf.is_static { has_nonstatic_def = true }
+                } else {
+                    has_ext = true
+                }
+            }
+        }
+        i += 1
+    }
+    if !has_def { return 0 }
+    // Verify origin: must be a closed single-TU build, no matching extern/non-static variadics,
+    // and callee ptr must not originate directly from an extern global or extern function call.
+    var origin_ok = is_closed_single_tu_build(lc.cu) && !has_ext && !has_nonstatic_def
+    if origin_ok && fp_expr_id >= 0 && fp_expr_id < len(lc.cu.unit.exprs) {
+        let fe = lc.cu.unit.exprs[fp_expr_id]
+        if fe.kind == front.ExprKind.Call {
+            let cfid = lc.cu.call_target_fn.get(fp_expr_id).unwrap_or(-1)
+            if cfid < 0 || !lc.cu.funcs[cfid].has_body { origin_ok = false }
+        } else if fe.kind == front.ExprKind.Ident && lc_lookup_local(lc, fe.text_val).is_none() {
+            match lc.cu.global_by_name.get(fe.text_val) {
+                Some(gid) if gid >= 0 && gid < len(lc.cu.globals) => {
+                    if lc.cu.globals[gid].is_extern && lc.cu.globals[gid].init_expr < 0 {
+                        origin_ok = false
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if origin_ok { return 1 }
+    lc.mod.lower_errors.push(
+        f"error[E_ABI_VARIADIC_INDIRECT]: function @{lc.cur_f.name}: indirect variadic call has ambiguous or cross-TU calling convention (Kova 1.3.4 lacks native `va_start`)"
+    )
+    -1
+}
+
 /// Completes an indirect function-pointer call with full C-ABI aggregate return classification
-/// (`SRet`, `DirectInt`, `DirectPairInt`, `DirectHfa`, `DirectFp`, or scalar).
-pure fn lower_indirect_call_with_abi(
+/// (`SRet`, `DirectInt`, `DirectPairInt`, `DirectHfa`, `DirectFp`, or scalar) and optional guaranteed-elision target.
+pub pure fn lower_indirect_call_with_abi_to(
     inout lc LowerCtx,
     fp_val Int,
     ty_id Int,
     args_in List[Int],
     arg_tys_in List[IrTy],
-    has_byval_arg Bool
+    has_byval_arg Bool,
+    elided_dst Int
 ) (Int, Int) {
     let r_tr = classify_abi_transfer(lc.cu, ty_id, true)
     let has_sret = r_tr.kind == AbiPassKind.SRet
@@ -809,7 +873,11 @@ pure fn lower_indirect_call_with_abi(
     var sret_slot = -1
     if has_sret {
         let rt = lc.cu.type_of(ty_id)
-        sret_slot = lc_alloca(lc, if rt.size > 0 { rt.size } else { 8 }, if rt.align > 0 { rt.align } else { 8 })
+        sret_slot = if elided_dst >= 0 {
+            elided_dst
+        } else {
+            lc_alloca(lc, if rt.size > 0 { rt.size } else { 8 }, if rt.align > 0 { rt.align } else { 8 })
+        }
         kir_args.push(sret_slot)
         kir_arg_tys.push(IrTy.Ptr)
         if sret_returns_ptr {
@@ -829,20 +897,50 @@ pure fn lower_indirect_call_with_abi(
         i += 1
     }
 
+    let closed_tu = is_closed_single_tu_build(lc.cu)
+    let has_ext_match = has_matching_extern_fn_sig(lc, kir_arg_tys, ret_tys)
+    if has_sret && is_aapcs64_target(lc.cu.opts.target.id) && (!closed_tu || has_ext_match) {
+        lc.mod.lower_errors.push(
+            f"error[E_ABI_AAPCS64_SRET_INDIRECT]: function @{lc.cur_f.name}: indirect call returning >16B/non-trivial aggregate requires AAPCS64 `x8` sret across TUs, which Kova 1.3.4 does not yet support"
+        )
+    }
+
     let is_signed_narrow = lc.cu.type_of(ty_id).is_signed
     let rvals = if len(ret_tys) > 1 || has_byval_arg {
-        let cands = collect_sig_matching_fn_syms(lc, kir_arg_tys, ret_tys)
-        lc_emit_multiret_dispatch(
-            lc,
-            fp_val,
-            cands,
-            kir_args,
-            kir_arg_tys,
-            ret_tys,
-            is_signed_narrow,
-            false,
-            f"function @{lc.cur_f.name}"
-        )
+        if !closed_tu || has_ext_match {
+            let code = if has_byval_arg && len(ret_tys) <= 1 {
+                "E_ABI_KOVA_INDIRECT_BYVAL"
+            } else {
+                "E_ABI_KOVA_INDIRECT_MULTIRET"
+            }
+            lc.mod.lower_errors.push(
+                f"error[{code}]: function @{lc.cur_f.name}: cross-TU indirect call with {len(ret_tys)} return reg(s) / byval arg cannot dispatch soundly (Kova 1.3.4 lacks `ret_val`/`byval` on `call_indirect`)"
+            )
+            var zeros List[Int] = []
+            var zi = 0
+            while zi < len(ret_tys) {
+                zeros.push(
+                    if ret_tys[zi] == IrTy.F64 { lc_const_f64(lc, 0) }
+                    else if ret_tys[zi] == IrTy.F32 { lc_const_f32(lc, 0) }
+                    else { lc_const_i64(lc, 0) }
+                )
+                zi += 1
+            }
+            zeros
+        } else {
+            let cands = collect_sig_matching_fn_syms(lc, kir_arg_tys, ret_tys)
+            lc_emit_multiret_dispatch(
+                lc,
+                fp_val,
+                cands,
+                kir_args,
+                kir_arg_tys,
+                ret_tys,
+                is_signed_narrow,
+                false,
+                f"function @{lc.cur_f.name}"
+            )
+        }
     } else {
         let r0 = emit_indirect_call_or_invoke(
             lc,
@@ -855,7 +953,18 @@ pure fn lower_indirect_call_with_abi(
         )
         if len(ret_tys) == 0 { [] } else { [r0] }
     }
-    lc_unpack_abi_return_vals(lc, ty_id, r_tr, sret_slot, rvals)
+    lc_unpack_abi_return_vals_to(lc, ty_id, r_tr, sret_slot, rvals, elided_dst)
+}
+
+pure fn lower_indirect_call_with_abi(
+    inout lc LowerCtx,
+    fp_val Int,
+    ty_id Int,
+    args_in List[Int],
+    arg_tys_in List[IrTy],
+    has_byval_arg Bool
+) (Int, Int) {
+    lower_indirect_call_with_abi_to(lc, fp_val, ty_id, args_in, arg_tys_in, has_byval_arg, -1)
 }
 
 /// Computes the exact runtime byte size of `ty_id`, recursively supporting arbitrary fixed outer dims

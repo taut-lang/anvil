@@ -666,9 +666,11 @@ pub pure fn lower_coroutine_function(inout lc LowerCtx, fid Int, promise_ty Int)
 
     // 4. Emit entry function `@<mangled>(params...) -> RetType`
     lc.coro = make_empty_coro_state()
+    let force_local_coro = check_fn_cross_tu_abi_soundness(lc, sf, abi)
     var ef = IrFunc.new_def(sf.mangled_name, abi.param_tys, abi.ret_tys)
-    ef.is_local = sf.is_static
-    ef.is_weak = sf.is_weak
+    ef.param_byval = abi.param_byval
+    ef.is_local = force_local_coro || sf.is_static
+    ef.is_weak = !force_local_coro && sf.is_weak
     ef.is_hidden = sf.is_hidden || lc.cu.opts.visibility == options.Visibility.Hidden
     ef.is_stdcall = sf.is_stdcall
     ef.section_name = sf.section_name
@@ -710,39 +712,45 @@ pub pure fn lower_coroutine_function(inout lc LowerCtx, fid Int, promise_ty Int)
     st_d.a0 = lc_ptr_add_imm(lc, e_frame, 8); st_d.a1 = lc_sym_addr(lc, destroy_sym); st_d.aux = 8
     discard lc_emit(lc, st_d)
 
-    // Copy incoming arguments directly into CoroFrame parameter slots
+    // Copy incoming arguments directly into CoroFrame parameter slots (unified exact-byte ABI unpacking!)
     pi = 0
     while pi < len(sf.param_types) {
         let pty = sf.param_types[pi]
-        let pa = abi.param_abis[pi]
+        let ptr = abi.param_trs[pi]
         let pslot0 = abi.param_slot_starts[pi].raw()
         let pt = lc.cu.type_of(pty)
         let sz = if lc.cu.is_ref(pty) { lc.cu.opts.target.ptr_size } else if pt.size > 0 { pt.size } else { 8 }
         let slot = lc_ptr_add_imm(lc, e_frame, param_offs[pi])
-        if pa.class == layout.AbiClass.Indirect {
-            var pp = make_ir_inst(0, IrOp.Param, IrTy.I64); pp.int_val = pslot0
-            var mcp = make_ir_inst(0, IrOp.Memcpy, IrTy.Void)
-            mcp.a0 = slot; mcp.a1 = lc_emit(lc, pp); mcp.int_val = sz
-            discard lc_emit(lc, mcp)
-        } else if pa.class == layout.AbiClass.DirectPairInt {
-            var p0 = make_ir_inst(0, IrOp.Param, IrTy.I64); p0.int_val = pslot0
-            var st0 = make_ir_inst(0, IrOp.Store, IrTy.Void); st0.a0 = slot; st0.a1 = lc_emit(lc, p0); st0.aux = 8
-            discard lc_emit(lc, st0)
-            var p1 = make_ir_inst(0, IrOp.Param, IrTy.I64); p1.int_val = pslot0 + 1
-            var st1 = make_ir_inst(0, IrOp.Store, IrTy.Void)
-            st1.a0 = lc_ptr_add_imm(lc, slot, 8); st1.a1 = lc_emit(lc, p1); st1.aux = 8
-            discard lc_emit(lc, st1)
-        } else if pa.class == layout.AbiClass.DirectFp {
-            let lb = pa.lane_bytes
-            var pf = make_ir_inst(0, IrOp.Param, if lb == 4 { IrTy.F32 } else { IrTy.F64 }); pf.int_val = pslot0
-            var stf = make_ir_inst(0, IrOp.Store, IrTy.Void); stf.a0 = slot; stf.a1 = lc_emit(lc, pf); stf.aux = lb
-            discard lc_emit(lc, stf)
-        } else {
-            var pp = make_ir_inst(0, IrOp.Param, IrTy.I64); pp.int_val = pslot0
-            var stp = make_ir_inst(0, IrOp.Store, IrTy.Void)
-            stp.a0 = slot; stp.a1 = lc_emit(lc, pp); stp.aux = if sz == 1 || sz == 2 || sz == 4
-                || sz == 8 { sz } else { 8 }
-            discard lc_emit(lc, stp)
+        match ptr.kind {
+            AbiPassKind.Ignore => {}
+            AbiPassKind.IndirectPtr | AbiPassKind.ByValStack | AbiPassKind.SRet => {
+                if ptr.kind == AbiPassKind.ByValStack && sz > 65535 {
+                    lc.mod.lower_errors.push(
+                        f"error[E_ABI_BYVAL_TOO_LARGE]: coroutine parameter ({sz}B) exceeds SysV `byval` 65535-byte limit"
+                    )
+                }
+                var pp = make_ir_inst(0, IrOp.Param, IrTy.I64); pp.int_val = pslot0
+                var mcp = make_ir_inst(0, IrOp.Memcpy, IrTy.Void)
+                mcp.a0 = slot; mcp.a1 = lc_emit(lc, pp); mcp.int_val = sz
+                discard lc_emit(lc, mcp)
+            }
+            AbiPassKind.DirectRegs => {
+                var k = 0
+                while k < len(ptr.parts) {
+                    let part = ptr.parts[k]
+                    let prty = if part.ir_ty == IrTy.F32 {
+                        IrTy.F32
+                    } else if part.ir_ty == IrTy.F64 {
+                        IrTy.F64
+                    } else {
+                        IrTy.I64
+                    }
+                    var pk = make_ir_inst(0, IrOp.Param, prty); pk.int_val = pslot0 + k
+                    let vk = lc_emit(lc, pk)
+                    lc_unpack_abi_part(lc, slot, part, vk)
+                    k += 1
+                }
+            }
         }
         pi += 1
     }
@@ -800,7 +808,7 @@ pub pure fn lower_coroutine_function(inout lc LowerCtx, fid Int, promise_ty Int)
         discard emit_call_or_invoke(lc, resume_sym, [e_frame], [IrTy.Ptr], [], false, false)
     }
 
-    // Return `ret_val` per C-ABI (`sret`, `DirectInt`, `DirectPairInt`, or scalar)
+    // Return `ret_val` per unified target-exact C-ABI (`sret`, `DirectRegs`, `DirectHfa`, or scalar — P0-02/P1.4!)
     var rvals List[Int] = []
     if abi.has_sret {
         var mc_ret = make_ir_inst(0, IrOp.Memcpy, IrTy.Void)
@@ -809,20 +817,21 @@ pub pure fn lower_coroutine_function(inout lc LowerCtx, fid Int, promise_ty Int)
         if abi.sret_returns_ptr && lc.cur_sret_val >= 0 {
             rvals.push(lc.cur_sret_val)
         }
-    } else if abi.ret_abi.class == layout.AbiClass.DirectInt {
-        if lc.cu.is_aggregate(sf.ret_type) {
-            let sz = lc.cu.type_of(sf.ret_type).size
-            let lw = if sz == 1 || sz == 2 || sz == 4 || sz == 8 { sz } else { 8 }
-            var ld = make_ir_inst(0, IrOp.Load, IrTy.I64); ld.a0 = ret_val; ld.aux = lw
-            rvals.push(lc_emit(lc, ld))
+    } else if abi.ret_tr.kind == AbiPassKind.DirectRegs {
+        if !abi.ret_tr.is_agg {
+            if len(abi.ret_tr.parts) > 0 && abi.ret_tr.parts[0].ir_ty == IrTy.F32 {
+                var ftr = make_ir_inst(0, IrOp.Ftrunc, IrTy.F32); ftr.a0 = ret_val
+                rvals.push(lc_emit(lc, ftr))
+            } else {
+                rvals.push(ret_val)
+            }
         } else {
-            rvals.push(ret_val)
+            var rk = 0
+            while rk < len(abi.ret_tr.parts) {
+                rvals.push(lc_pack_abi_part(lc, ret_val, abi.ret_tr.parts[rk]))
+                rk += 1
+            }
         }
-    } else if abi.ret_abi.class == layout.AbiClass.DirectPairInt {
-        var ld0 = make_ir_inst(0, IrOp.Load, IrTy.I64); ld0.a0 = ret_val; ld0.aux = 8
-        rvals.push(lc_emit(lc, ld0))
-        var ld1 = make_ir_inst(0, IrOp.Load, IrTy.I64); ld1.a0 = lc_ptr_add_imm(lc, ret_val, 8); ld1.aux = 8
-        rvals.push(lc_emit(lc, ld1))
     }
     var ret_i = make_ir_inst(0, IrOp.Ret, IrTy.Void)
     ret_i.args = rvals
@@ -873,6 +882,7 @@ pub pure fn register_local_raii_with_coro(inout lc LowerCtx, stmt_id Int, di Int
                             dtor_fid = dfid,
                             is_virtual = false,
                             coro_flag_off = foff,
+                            guard_slot = -1,
                     })
                     lc.raii_scopes[top] = ent
                 }

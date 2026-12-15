@@ -13,18 +13,36 @@
 #error hex+bin failed
 #endif
 
-/* P2-01: physical line splicing BEFORE comment stripping */
+/* P2-01 / F6: physical line splicing BEFORE comment stripping + physical __LINE__ */
 static int test_p201(void) {
     // skipped \
     return 1;
-    return 2;
+#line 100
+    int ln_spliced = \
+__LINE__;
+    int ln_next = __LINE__;
+    return 2 + (ln_spliced == 101 ? 10 : 0) + (ln_next == 102 ? 100 : 0);
 }
 
-/* P2-02: __VA_OPT__ tests expanded variadic args */
+/* F2: macro-immune wide/UTF string prefixes */
+#define L
+#define u
+static int test_f2_prefix(void) {
+    return (int)sizeof(L"A") * 10 + (int)sizeof(u"A");
+}
+#undef L
+#undef u
+
+/* P2-02: __VA_OPT__ tests expanded variadic args + empty placemarker paste */
 #define EMPTY
 #define FOPT(...) 0 __VA_OPT__(+1)
 static int k_p202_empty = FOPT(EMPTY);
 static int k_p202_one   = FOPT(1);
+#define DECL_OPT(...) int ## __VA_OPT__(32) va_opt_var = 77;
+static int test_p202_paste(void) {
+    DECL_OPT()
+    return va_opt_var;
+}
 
 /* P2-03: token pasting ignores ## coming from macro arguments */
 #define S(x) #x
@@ -55,7 +73,8 @@ static int test_p207_on(void) {
 }
 
 int main(void) {
-    printf("P201=%d P202=%d,%d P203=[%s] P204=%d P207=%d,%d\n",
-           test_p201(), k_p202_empty, k_p202_one, p_p203, n_p204, test_p207_off(), test_p207_on());
+    printf("P201=%d F2=%d P202=%d,%d,%d P203=[%s] P204=%d P207=%d,%d\n",
+           test_p201(), test_f2_prefix(), k_p202_empty, k_p202_one, test_p202_paste(),
+           p_p203, n_p204, test_p207_off(), test_p207_on());
     return 0;
 }

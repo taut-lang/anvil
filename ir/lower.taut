@@ -33,6 +33,7 @@ record FnSigAbi {
     param_abis        List[layout.ClassifiedValue]
     ret_tr            AbiTransfer
     param_trs         List[AbiTransfer]
+    param_reg_pads    List[Int]        // AAPCS64 register-exhaustion pad slots before each param (>0 GPR, <0 FPR)
     param_slot_starts List[IrParamIdx] // starting KIR param index for each C parameter
     va_buf_param_idx  IrParamIdx       // >= 0 for defined variadic functions
     is_extern_var     Bool
@@ -87,6 +88,10 @@ record LowerCtx {
     raii_scopes        List[List[RaiiEntry]]
     raii_array_meta    collections.Map[Int, RaiiArrayMeta]
     in_call_temp_scope Bool
+    sret_target_slot   Int             // >= 0: direct C++17 guaranteed-elision target slot
+    sret_target_ty     Int             // SemaType ID of `sret_target_slot`
+    nrvo_var_name      Text            // unique NRVO local variable constructed directly in `cur_sret_val`
+    cond_pre_bbs       List[Int]       // stack of pre-branch BBs for conditional temporary destruction guards
     eh_frames          List[EhTryFrame]
     in_catch_depth     Int
     defined_syms         collections.Set[Text]
@@ -140,15 +145,31 @@ pure fn compute_fn_abi(cu sema.CheckedUnit, sf sema.SemaFunc) FnSigAbi {
     }
 
     var p_abis List[layout.ClassifiedValue] = []
-    var p_trs List[AbiTransfer] = []
+    let (p_trs, p_pads) = classify_fn_param_transfers(cu, has_sret, sf.param_types)
     var p_starts List[IrParamIdx] = []
     var pi = 0
     while pi < len(sf.param_types) {
         let pt = sf.param_types[pi]
         let pa = cu.classify_param_abi(pt)
-        let ptr = classify_abi_transfer(cu, pt, false)
+        let ptr = p_trs[pi]
+        let pad_n = p_pads[pi]
         p_abis.push(pa)
-        p_trs.push(ptr)
+        if pad_n > 0 {
+            var pk = 0
+            while pk < pad_n {
+                param_tys.push(IrTy.I64)
+                param_byval.push(0)
+                pk += 1
+            }
+        } else if pad_n < 0 {
+            var pk = 0
+            let cnt = 0 - pad_n
+            while pk < cnt {
+                param_tys.push(IrTy.F64)
+                param_byval.push(0)
+                pk += 1
+            }
+        }
         p_starts.push(IrParamIdx.from(len(param_tys)))
         match ptr.kind {
             AbiPassKind.Ignore => {}
@@ -162,7 +183,7 @@ pure fn compute_fn_abi(cu sema.CheckedUnit, sf sema.SemaFunc) FnSigAbi {
             }
             AbiPassKind.ByValStack => {
                 param_tys.push(IrTy.Ptr)
-                param_byval.push(if ptr.byte_size > 0 && ptr.byte_size <= 65535 { ptr.byte_size } else { 8 })
+                param_byval.push(if ptr.byte_size > 0 { ptr.byte_size } else { 8 })
             }
             AbiPassKind.IndirectPtr | AbiPassKind.SRet => {
                 param_tys.push(IrTy.Ptr)
@@ -195,6 +216,7 @@ pure fn compute_fn_abi(cu sema.CheckedUnit, sf sema.SemaFunc) FnSigAbi {
         param_abis = p_abis,
         ret_tr = r_tr,
         param_trs = p_trs,
+        param_reg_pads = p_pads,
         param_slot_starts = p_starts,
         va_buf_param_idx = va_idx,
         is_extern_var = is_ext_var,
@@ -247,90 +269,6 @@ pure fn lc_ptr_add_imm(inout lc LowerCtx, base Int, off Int) Int {
     ins.a0 = base
     ins.int_val = off
     lc_emit(lc, ins)
-}
-
-pure fn lc_load_ty(inout lc LowerCtx, addr Int, ty_id Int) Int {
-    let t = lc.cu.type_of(ty_id)
-    var ins = make_ir_inst(0, IrOp.Load, IrTy.I64)
-    ins.a0 = addr
-    if t.kind == sema.SemaTypeKind.Float {
-        ins.res_ty = IrTy.F32
-        ins.aux = 4
-        let v32 = lc_emit(lc, ins)
-        var ext = make_ir_inst(0, IrOp.Fext, IrTy.F64)
-        ext.a0 = v32
-        return lc_emit(lc, ext)
-    }
-    if t.kind == sema.SemaTypeKind.Double || t.kind == sema.SemaTypeKind.LDouble {
-        ins.res_ty = IrTy.F64
-        ins.aux = 8
-        return lc_emit(lc, ins)
-    }
-    let w = if t.size == 1 || t.size == 2 || t.size == 4 || t.size == 8 { t.size } else { 8 }
-    if t.is_atomic {
-        var al = make_ir_inst(0, IrOp.AtomicLoad, IrTy.I64)
-        al.a0 = addr
-        al.aux = w
-        al.int_val = 4 // memory_order_seq_cst
-        al.sw_vals = [if t.is_signed { 1 } else { 0 }]
-        return lc_emit(lc, al)
-    }
-    ins.aux = w
-    ins.int_val = if t.is_signed { 1 } else { 0 }
-    lc_emit(lc, ins)
-}
-
-pure fn lc_store_ty(inout lc LowerCtx, addr Int, val Int, val_ty Int, dst_ty Int) {
-    let dt = lc.cu.type_of(dst_ty)
-    if lc.cu.is_aggregate(dst_ty) {
-        if lc.cu.is_complex(dst_ty) {
-            let (re, im) = lower_complex_parts(lc, val, val_ty)
-            store_complex_parts(lc, addr, re, im, dst_ty)
-            return
-        }
-        let src_ptr = if lc.cu.is_int128(dst_ty) {
-            lower_coerce_int128(lc, val, val_ty, dst_ty)
-        } else {
-            val
-        }
-        // Aggregate value (struct, union, 16B memptr, or 16B __int128/_BitInt) is represented by its address
-        var mc = make_ir_inst(0, IrOp.Memcpy, IrTy.Void)
-        mc.a0 = addr
-        mc.a1 = src_ptr
-        mc.int_val = dt.size
-        discard lc_emit(lc, mc)
-        return
-    }
-    let coerced = lower_coerce(lc, val, val_ty, dst_ty)
-    var ins = make_ir_inst(0, IrOp.Store, IrTy.Void)
-    ins.a0 = addr
-    if dt.kind == sema.SemaTypeKind.Float {
-        var tr = make_ir_inst(0, IrOp.Ftrunc, IrTy.F32)
-        tr.a0 = coerced
-        ins.a1 = lc_emit(lc, tr)
-        ins.aux = 4
-        discard lc_emit(lc, ins)
-        return
-    }
-    if dt.kind == sema.SemaTypeKind.Double || dt.kind == sema.SemaTypeKind.LDouble {
-        ins.a1 = coerced
-        ins.aux = 8
-        discard lc_emit(lc, ins)
-        return
-    }
-    let w = if dt.size == 1 || dt.size == 2 || dt.size == 4 || dt.size == 8 { dt.size } else { 8 }
-    if dt.is_atomic {
-        var ast = make_ir_inst(0, IrOp.AtomicStore, IrTy.Void)
-        ast.a0 = addr
-        ast.a1 = coerced
-        ast.aux = w
-        ast.int_val = 4 // memory_order_seq_cst
-        discard lc_emit(lc, ast)
-        return
-    }
-    ins.a1 = coerced
-    ins.aux = w
-    discard lc_emit(lc, ins)
 }
 
 pure fn lc_jmp(inout lc LowerCtx, target_bb Int) {
@@ -565,7 +503,9 @@ pure fn lower_stmt(inout lc LowerCtx, stmt_id Int) {
                             _ => {}
                         }
                     }
-                    let slot = coro_or_stack_var_slot(lc, stmt_id, di, sz, al)
+                    let is_nrvo_var = !lc.coro.active && lc.cur_sret_val >= 0 && !lc.nrvo_var_name.is_empty()
+                        && d.name == lc.nrvo_var_name && len(lc.local_scopes) == 1
+                    let slot = if is_nrvo_var { lc.cur_sret_val } else { coro_or_stack_var_slot(lc, stmt_id, di, sz, al) }
                     let bind_nm = lc.cu.placeholder_names.get(f"{stmt_id}:{di}").unwrap_or(d.name)
                     lc_define_local(
                         lc,
@@ -638,14 +578,20 @@ pure fn lower_stmt(inout lc LowerCtx, stmt_id Int) {
                             let init_ty = lc.cu.expr_types[d.init_expr]
                             if is_copy_or_move && !lc.cu.is_ref(init_ty)
                                 && lc.cu.type_of(init_ty).rec_id == vt.rec_id
-                                && ie.kind == front.ExprKind.Call
+                                && (ie.kind == front.ExprKind.Call || ie.kind == front.ExprKind.CompoundLit)
                             {
+                                lc.sret_target_slot = slot
+                                lc.sret_target_ty = vty
                                 let (pv_addr, _) = lower_expr(lc, d.init_expr)
-                                var mc = make_ir_inst(0, IrOp.Memcpy, IrTy.Void)
-                                mc.a0 = slot; mc.a1 = pv_addr; mc.int_val = sz
-                                discard lc_emit(lc, mc)
+                                lc.sret_target_slot = -1
+                                lc.sret_target_ty = -1
+                                if pv_addr != slot {
+                                    var mc = make_ir_inst(0, IrOp.Memcpy, IrTy.Void)
+                                    mc.a0 = slot; mc.a1 = pv_addr; mc.int_val = sz
+                                    discard lc_emit(lc, mc)
+                                    elided_addr = pv_addr
+                                }
                                 elided_prvalue = true
-                                elided_addr = pv_addr
                             }
                         }
                         if !elided_prvalue {
@@ -682,10 +628,30 @@ pure fn lower_stmt(inout lc LowerCtx, stmt_id Int) {
                                     lc.raii_scopes.push([])
                                     lc.in_call_temp_scope = true
                                 }
-                                lower_local_init(lc, slot, vty, d.init_expr)
+                                var keep_elided = -1
+                                let ie_n = lc.cu.unit.exprs[d.init_expr]
+                                if lc.cu.opts.is_cxx && lc.cu.is_aggregate(vty)
+                                    && (ie_n.kind == front.ExprKind.Call || ie_n.kind == front.ExprKind.CompoundLit)
+                                    && !lc.cu.is_ref(lc.cu.expr_types[d.init_expr])
+                                    && lc.cu.type_of(lc.cu.expr_types[d.init_expr]).rec_id == vt.rec_id
+                                {
+                                    lc.sret_target_slot = slot
+                                    lc.sret_target_ty = vty
+                                    let (pv_addr, _) = lower_expr(lc, d.init_expr)
+                                    lc.sret_target_slot = -1
+                                    lc.sret_target_ty = -1
+                                    if pv_addr != slot {
+                                        var mc = make_ir_inst(0, IrOp.Memcpy, IrTy.Void)
+                                        mc.a0 = slot; mc.a1 = pv_addr; mc.int_val = sz
+                                        discard lc_emit(lc, mc)
+                                        keep_elided = pv_addr
+                                    }
+                                } else {
+                                    lower_local_init(lc, slot, vty, d.init_expr)
+                                }
                                 if init_temps {
                                     lc.in_call_temp_scope = false
-                                    pop_full_expr_temps_promote(lc, prev_td, -1, false)
+                                    pop_full_expr_temps_promote(lc, prev_td, keep_elided, false)
                                 }
                             }
                         } else if !lc.cu.is_ref(vty) && vt.kind != sema.SemaTypeKind.Func && sz > 0 && sz <= 4096 {
@@ -1008,6 +974,10 @@ pub pure fn lower_unit(cu sema.CheckedUnit, emit_data_reloc Bool) IrModule {
         raii_scopes = [],
         raii_array_meta = collections.Map[Int, RaiiArrayMeta].new(),
         in_call_temp_scope = false,
+        sret_target_slot = -1,
+        sret_target_ty = -1,
+        nrvo_var_name = "",
+        cond_pre_bbs = [],
         eh_frames = [],
         in_catch_depth = 0,
         defined_syms = collections.Set[Text].new(),
@@ -1075,7 +1045,12 @@ pub pure fn lower_unit(cu sema.CheckedUnit, emit_data_reloc Bool) IrModule {
                 zi += 1
             }
             if g.has_const_val && lc.cu.is_integer(g.type_id) {
-                write_le_bytes(buf, 0, g.const_val, if sz > 8 { 8 } else { sz })
+                let norm_v = if gt.kind == sema.SemaTypeKind.Bool {
+                    if g.const_val != 0 { 1 } else { 0 }
+                } else {
+                    g.const_val
+                }
+                write_le_bytes(buf, 0, norm_v, if sz > 8 { 8 } else { sz })
             } else if g.init_expr >= 0 {
                 serialize_init_into(lc, g.init_expr, g.type_id, 0, buf, relocs)
             }
@@ -1201,6 +1176,14 @@ pub pure fn lower_unit(cu sema.CheckedUnit, emit_data_reloc Bool) IrModule {
         lc.raii_scopes = []
         lc.raii_array_meta = collections.Map[Int, RaiiArrayMeta].new()
         lc.in_call_temp_scope = false
+        lc.sret_target_slot = -1
+        lc.sret_target_ty = -1
+        lc.nrvo_var_name = if abi.has_sret && is_cxx_nontrivial_for_abi(lc.cu, sf.ret_type) {
+            find_nrvo_var_name(lc.cu, sf)
+        } else {
+            ""
+        }
+        lc.cond_pre_bbs = []
         lc.eh_frames = []
         lc.in_catch_depth = 0
 
@@ -1230,36 +1213,51 @@ pub pure fn lower_unit(cu sema.CheckedUnit, emit_data_reloc Bool) IrModule {
             let pt = lc.cu.type_of(pty)
             let sz = if pt.size > 0 { pt.size } else { 8 }
             let al = if pt.align > 0 { pt.align } else { 8 }
-            let slot = lc_alloca(lc, sz, al)
+            let is_nt_indirect = ptr.kind == AbiPassKind.IndirectPtr && is_cxx_nontrivial_for_abi(lc.cu, pty)
+            var slot = -1
 
-            match ptr.kind {
-                AbiPassKind.Ignore => {}
-                AbiPassKind.IndirectPtr | AbiPassKind.ByValStack | AbiPassKind.SRet => {
-                    var pp = make_ir_inst(0, IrOp.Param, IrTy.I64)
-                    pp.int_val = pslot0
-                    let src_ptr = lc_emit(lc, pp)
-                    var mc = make_ir_inst(0, IrOp.Memcpy, IrTy.Void)
-                    mc.a0 = slot
-                    mc.a1 = src_ptr
-                    mc.int_val = sz
-                    discard lc_emit(lc, mc)
+            if is_nt_indirect {
+                // Itanium C++ ABI §3.1.1 / Win64: use incoming pointer directly to preserve object identity `this`!
+                var pp = make_ir_inst(0, IrOp.Param, IrTy.I64)
+                pp.int_val = pslot0
+                slot = lc_emit(lc, pp)
+                if lc.cu.opts.target.is_windows {
+                    register_local_raii(lc, slot, pty)
                 }
-                AbiPassKind.DirectRegs => {
-                    var k = 0
-                    while k < len(ptr.parts) {
-                        let part = ptr.parts[k]
-                        let prty = if part.ir_ty == IrTy.F32 {
-                            IrTy.F32
-                        } else if part.ir_ty == IrTy.F64 {
-                            IrTy.F64
-                        } else {
-                            IrTy.I64
+            } else {
+                slot = lc_alloca(lc, sz, al)
+                match ptr.kind {
+                    AbiPassKind.Ignore => {}
+                    AbiPassKind.IndirectPtr | AbiPassKind.ByValStack | AbiPassKind.SRet => {
+                        if ptr.kind == AbiPassKind.ByValStack && sz > 65535 {
+                            lc.mod.lower_errors.push(
+                                f"error[E_ABI_BYVAL_TOO_LARGE]: parameter `{pname}` of `{sf.name}` ({sz} bytes) exceeds SysV `byval` 65535-byte limit"
+                            )
                         }
-                        var pk = make_ir_inst(0, IrOp.Param, prty)
-                        pk.int_val = pslot0 + k
-                        let vk = lc_emit(lc, pk)
-                        lc_unpack_abi_part(lc, slot, part, vk)
-                        k += 1
+                        var pp = make_ir_inst(0, IrOp.Param, IrTy.I64)
+                        pp.int_val = pslot0
+                        let src_ptr = lc_emit(lc, pp)
+                        var mc = make_ir_inst(0, IrOp.Memcpy, IrTy.Void)
+                        mc.a0 = slot; mc.a1 = src_ptr; mc.int_val = sz
+                        discard lc_emit(lc, mc)
+                    }
+                    AbiPassKind.DirectRegs => {
+                        var k = 0
+                        while k < len(ptr.parts) {
+                            let part = ptr.parts[k]
+                            let prty = if part.ir_ty == IrTy.F32 {
+                                IrTy.F32
+                            } else if part.ir_ty == IrTy.F64 {
+                                IrTy.F64
+                            } else {
+                                IrTy.I64
+                            }
+                            var pk = make_ir_inst(0, IrOp.Param, prty)
+                            pk.int_val = pslot0 + k
+                            let vk = lc_emit(lc, pk)
+                            lc_unpack_abi_part(lc, slot, part, vk)
+                            k += 1
+                        }
                     }
                 }
             }

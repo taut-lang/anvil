@@ -1,6 +1,32 @@
 #include "abi_types.h"
 #include <stdio.h>
 #include <string.h>
+#if !defined(_WIN32)
+extern void *mmap(void *addr, size_t len, int prot, int flags, int fd, long long offset);
+extern int mprotect(void *addr, size_t len, int prot);
+extern int munmap(void *addr, size_t len);
+extern int getpagesize(void);
+#define ORACLE_PROT_NONE  0x00
+#define ORACLE_PROT_READ  0x01
+#define ORACLE_PROT_WRITE 0x02
+#define ORACLE_MAP_PRIVATE 0x02
+#if defined(__APPLE__)
+#define ORACLE_MAP_ANON 0x1000
+#else
+#define ORACLE_MAP_ANON 0x20
+#endif
+#endif
+
+/* True external callbacks defined in caller TU (NOT in abi_callee.c!) */
+static struct S3 caller_cb_s3(struct S3 x) {
+    struct S3 r = { (uint8_t)(x.a + 10), (uint8_t)(x.b + 20), (uint8_t)(x.c + 30) };
+    return r;
+}
+
+static struct S8 caller_cb_s8(struct S8 x) {
+    struct S8 r = { x.a + 500, x.b + 600 };
+    return r;
+}
 
 static int check_canary(const uint8_t *buf, int n, uint8_t expect, const char *label) {
     for (int i = 0; i < n; i++) {
@@ -102,16 +128,64 @@ int main(void) {
     printf("S16=%llu,%llu\n", (unsigned long long)r16.a, (unsigned long long)r16.b);
     if (r16.a != 12111 || r16.b != 24222) fails++;
 
-    /* 24B & 64B by-value parameters (and verify caller copy immutability!) */
+    /* Odd-sized MEMORY aggregates (17B, 19B, 25B) + 24B & 64B by-value parameters */
+    struct S17 s17;
+    for (int i = 0; i < 17; i++) s17.d[i] = (uint8_t)(i + 1);
+    uint64_t sum17 = abi_sum_s17(s17);
+    printf("S17=%llu,%u\n", (unsigned long long)sum17, (unsigned)s17.d[0]);
+    if (sum17 != 1785 || s17.d[0] != 1) fails++;
+
+    struct S19 s19;
+    for (int i = 0; i < 19; i++) s19.d[i] = (uint8_t)(i + 2);
+    uint64_t sum19 = abi_sum_s19(s19);
+    printf("S19=%llu,%u\n", (unsigned long long)sum19, (unsigned)s19.d[18]);
+    if (sum19 != 2660 || s19.d[18] != 20) fails++;
+
     struct S24 s24 = { 10, 20, 30 };
     uint64_t sum24 = abi_sum_s24(s24);
     printf("S24=%llu,%llu\n", (unsigned long long)sum24, (unsigned long long)s24.a);
     if (sum24 != 280 || s24.a != 10) fails++;
 
+    struct S25 s25;
+    for (int i = 0; i < 25; i++) s25.d[i] = (uint8_t)(i + 1);
+    uint64_t sum25 = abi_sum_s25(s25);
+    printf("S25=%llu,%u\n", (unsigned long long)sum25, (unsigned)s25.d[24]);
+    if (sum25 != 5525 || s25.d[24] != 25) fails++;
+
     struct S64 s64 = { { 1, 2, 3, 4, 5, 6, 7, 8 } };
     uint64_t sum64 = abi_sum_s64(s64);
     printf("S64=%llu,%llu\n", (unsigned long long)sum64, (unsigned long long)s64.a[0]);
     if (sum64 != 204 || s64.a[0] != 1) fails++;
+
+    /* Packed unaligned double, padded pseudo-HFA, zero-width bitfield + float, 9-byte packed bitfield */
+    struct PackedUnalign pu = { 7, 3.25 };
+    double pu_r = abi_sum_packed_unalign(pu);
+    printf("PACK_UNAL=%.2f\n", pu_r);
+    if (pu_r != 13.50) fails++;
+
+    struct PaddedPseudoHfa ph = { 2.0f, 5.0f };
+    struct PaddedPseudoHfa phr = abi_echo_padded_hfa(ph);
+    printf("PAD_HFA=%d,%.1f,%.1f\n", (int)sizeof(struct PaddedPseudoHfa), phr.a, phr.b);
+    if (phr.a != 3.5f || phr.b != 7.5f) fails++;
+
+    struct ZeroBfFloat zbf = { 1.0f, 2.0f };
+    struct ZeroBfFloat zbfr = abi_echo_zero_bf_float(zbf);
+    printf("ZBF=%.1f,%.1f\n", zbfr.a, zbfr.b);
+    if (zbfr.a != 4.0f || zbfr.b != 6.0f) fails++;
+
+    struct BfPack9 bp9;
+    bp9.a = 1;
+    bp9.b = 0x1122334455667788ULL;
+    uint64_t bp9_r = abi_check_bf_pack9(bp9);
+    printf("BP9=%d,%llx\n", (int)sizeof(struct BfPack9), (unsigned long long)bp9_r);
+    if (bp9_r != (1ULL + (0x1122334455667788ULL ^ 0x0102030405060708ULL))) fails++;
+
+    /* Register-exhaustion rollback (SysV 6-GPR & AAPCS64 8-GPR / 8-FPR) */
+    uint64_t rp5 = abi_reg_pressure_gpr5(1, 2, 3, 4, 5, s16, 9);
+    uint64_t rp7 = abi_reg_pressure_gpr7(1, 2, 3, 4, 5, 6, 7, s12, 8);
+    double rpf = abi_reg_pressure_fpr6(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, (struct HfaF4){ 1.0f, 2.0f, 3.0f, 4.0f }, 7.0);
+    printf("REGP=%llu,%llu,%.1f\n", (unsigned long long)rp5, (unsigned long long)rp7, rpf);
+    if (rp5 != 2342365ULL || rp7 != 83238ULL || rpf != 1021.0) fails++;
 
     /* Nested */
     struct Nested n = { { 4, 5, 6 }, 0xAA, 1000 };
@@ -171,14 +245,61 @@ int main(void) {
     printf("U16=%llx,%llx\n", (unsigned long long)ru16.u[0], (unsigned long long)ru16.u[1]);
     if (ru16.u[0] != 0x88ULL || ru16.u[1] != 0x12345682ULL) fails++;
 
-    /* Indirect function-pointer calls with aggregates */
-    struct S3 ir3 = abi_invoke_s3(abi_echo_s3, c3_in.v);
-    struct S12 ir12 = abi_invoke_s12(abi_echo_s12, s12);
-    struct HfaF4Arr irfa = abi_invoke_hfaf4_arr(abi_echo_hfaf4_arr, (struct HfaF4Arr){ { 2.0f, 4.0f, 6.0f, 8.0f } });
-    uint64_t ir24 = abi_invoke_s24_sum(abi_sum_s24, s24);
-    printf("IND=%u,%u,%u|%u,%u,%u|%.1f,%.1f|%llu\n",
-           ir3.a, ir3.b, ir3.c, ir12.a, ir12.b, ir12.c, irfa.v[0], irfa.v[3], (unsigned long long)ir24);
-    if (ir3.c != 12 || ir12.c != 303 || irfa.v[3] != 48.0f || ir24 != 280) fails++;
+    /* Indirect function-pointer calls: TRUE external callbacks defined in caller TU + Clang multi-reg caller! */
+    struct S3 ir3 = abi_invoke_s3(caller_cb_s3, c3_in.v);
+    struct S8 ir8 = abi_invoke_s8(caller_cb_s8, s8);
+    struct S12 ir12 = abi_clang_invoke_s12(abi_echo_s12, s12);
+    struct HfaF4Arr irfa = abi_clang_invoke_hfaf4_arr(abi_echo_hfaf4_arr, (struct HfaF4Arr){ { 2.0f, 4.0f, 6.0f, 8.0f } });
+    uint64_t ir24 = abi_clang_invoke_s24_sum(abi_sum_s24, s24);
+    printf("IND=%u,%u,%u|%u,%u|%u,%u,%u|%.1f,%.1f|%llu\n",
+           ir3.a, ir3.b, ir3.c, ir8.a, ir8.b, ir12.a, ir12.b, ir12.c,
+           irfa.v[0], irfa.v[3], (unsigned long long)ir24);
+    if (ir3.c != 39 || ir8.b != 800 || ir12.c != 303 || irfa.v[3] != 48.0f || ir24 != 280) fails++;
+
+    /* Hardware PROT_NONE page-guard read-overrun probe: ANY 1-byte overread triggers immediate SIGSEGV! */
+#if !defined(_WIN32)
+    {
+        size_t pg = (size_t)getpagesize();
+        uint8_t *arena = (uint8_t *)mmap(NULL, pg * 2, ORACLE_PROT_READ | ORACLE_PROT_WRITE, ORACLE_MAP_PRIVATE | ORACLE_MAP_ANON, -1, 0);
+        if (arena == (uint8_t *)(intptr_t)-1) {
+            printf("MMAP_FAIL\n");
+            fails++;
+        } else {
+            mprotect(arena + pg, pg, ORACLE_PROT_NONE);
+            uint8_t *edge = arena + pg;
+            struct S3 *p3 = (struct S3 *)(edge - sizeof(struct S3));
+            *p3 = c3_in.v;
+            struct S3 g3 = abi_echo_s3(*p3);
+            struct S5 *p5 = (struct S5 *)(edge - sizeof(struct S5));
+            *p5 = s5;
+            struct S5 g5 = abi_echo_s5(*p5);
+            struct S7 *p7 = (struct S7 *)(edge - sizeof(struct S7));
+            *p7 = s7;
+            struct S7 g7 = abi_echo_s7(*p7);
+            struct S9 *p9 = (struct S9 *)(edge - sizeof(struct S9));
+            *p9 = s9;
+            struct S9 g9 = abi_echo_s9(*p9);
+            struct S15 *p15 = (struct S15 *)(edge - sizeof(struct S15));
+            *p15 = s15;
+            struct S15 g15 = abi_echo_s15(*p15);
+            struct S17 *p17 = (struct S17 *)(edge - sizeof(struct S17));
+            *p17 = s17;
+            uint64_t g17 = abi_sum_s17(*p17);
+            struct S19 *p19 = (struct S19 *)(edge - sizeof(struct S19));
+            *p19 = s19;
+            uint64_t g19 = abi_sum_s19(*p19);
+            struct S25 *p25 = (struct S25 *)(edge - sizeof(struct S25));
+            *p25 = s25;
+            uint64_t g25 = abi_sum_s25(*p25);
+            printf("GUARD=%u,%u,%u,%u,%u,%llu,%llu,%llu\n",
+                   (unsigned)g3.c, (unsigned)g5.d[4], (unsigned)g7.d[6], (unsigned)g9.d[8], (unsigned)g15.d[14],
+                   (unsigned long long)g17, (unsigned long long)g19, (unsigned long long)g25);
+            if (g3.c != 12 || g5.d[4] != 10 || g7.d[6] != 77 || g9.d[8] != 18 || g15.d[14] != 30
+                || g17 != 1785 || g19 != 2660 || g25 != 5525) fails++;
+            munmap(arena, pg * 2);
+        }
+    }
+#endif
 
     /* Cross-TU native variadic call into Clang-compiled callee */
     int vas = abi_clang_va_sum(5, 10, 20, 30, 40, 50);

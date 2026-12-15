@@ -63,11 +63,13 @@ record PpState {
     counter       MacroCounter
     base_file     Text
     include_depth IncludeDepth
+    expand_steps  Int
 }
 
 /// Hide-set blue-paint macro expander (terminates unconditionally on cyclic/self-referential macros!).
-/// Uses an O(N) reversed token stack for Dave Prosser tail-splicing (zero quadratic tail copies; P1-15)
-/// and emits a fail-closed `E_PP_MACRO_LIMIT` diagnostic if step/depth bounds are exceeded (P2-04).
+/// Uses an O(N) reversed token stack for Dave Prosser tail-splicing (zero quadratic tail copies; P1-15),
+/// shares a single cumulative step budget across recursive argument expansions on the same logical line (P2-04),
+/// and tracks physical `__LINE__` transitions across Phase-2 splices via `PpTokKind.LineSet` (F6).
 fn expand_tokens(
     toks List[PpTok],
     cur_file Text,
@@ -75,6 +77,9 @@ fn expand_tokens(
     inout st PpState,
     depth ExpandDepth
 ) List[PpTok] {
+    if depth.raw() == 0 {
+        st.expand_steps = 0
+    }
     if depth.raw() > 128 {
         st.diags.error("E_PP_MACRO_LIMIT", cur_file, cur_line, 1, "macro expansion nesting depth exceeded (128)")
         return []
@@ -86,15 +91,22 @@ fn expand_tokens(
         rev_work.push(toks[init_i])
         init_i -= 1
     }
-    var steps = 0
+    var tok_line = cur_line
 
     while len(rev_work) > 0 {
         let t = rev_work.pop().unwrap_or(PpTok { kind = PpTokKind.None, text = "", hide_set = [] })
-        if steps >= 262144 {
+        if t.kind == PpTokKind.LineSet {
+            match Int.parse(t.text) {
+                Ok(nl) => { tok_line = nl }
+                Err(_) => {}
+            }
+            continue
+        }
+        if st.expand_steps >= 262144 {
             st.diags.error(
                 "E_PP_MACRO_LIMIT",
                 cur_file,
-                cur_line,
+                tok_line,
                 1,
                 f"macro expansion step limit (262144) exceeded while expanding `{t.text}`",
             )
@@ -107,7 +119,7 @@ fn expand_tokens(
 
         // Dynamic predefined macros
         if t.text == "__LINE__" {
-            out.push(PpTok { kind = PpTokKind.Num, text = Text.from_int(cur_line), hide_set = t.hide_set })
+            out.push(PpTok { kind = PpTokKind.Num, text = Text.from_int(tok_line), hide_set = t.hide_set })
             continue
         }
         if t.text == "__FILE__" {
@@ -162,13 +174,13 @@ fn expand_tokens(
                 rev_work.push(bt)
                 sk -= 1
             }
-            steps += 1
+            st.expand_steps += 1
             continue
         }
 
-        // Function-like macro: must be followed by `(` (ignoring whitespace) on top of `rev_work`
+        // Function-like macro: must be followed by `(` (ignoring whitespace & LineSet) on top of `rev_work`
         var j = len(rev_work) - 1
-        while j >= 0 && rev_work[j].kind == PpTokKind.Space { j -= 1 }
+        while j >= 0 && (rev_work[j].kind == PpTokKind.Space || rev_work[j].kind == PpTokKind.LineSet) { j -= 1 }
         if j < 0 || rev_work[j].kind != PpTokKind.Punct || rev_work[j].text != "(" {
             out.push(t)
             continue
@@ -176,7 +188,7 @@ fn expand_tokens(
 
         // Parse comma-separated macro arguments balancing parentheses (walking downward on `rev_work`)
         j -= 1 // skip '('
-        var raw_args List[List[PpTok]] = []
+        var raw_args_lines List[List[PpTok]] = []
         var cur_arg List[PpTok] = []
         var paren_depth = 1
         var rparen_hs List[Text] = []
@@ -195,7 +207,7 @@ fn expand_tokens(
                     cur_arg.push(at)
                 }
             } else if at.kind == PpTokKind.Punct && at.text == "," && paren_depth == 1 {
-                raw_args.push(trim_pp_spaces(cur_arg))
+                raw_args_lines.push(cur_arg)
                 cur_arg = []
             } else {
                 cur_arg.push(at)
@@ -206,43 +218,60 @@ fn expand_tokens(
             out.push(t)
             continue
         }
-        // Pop consumed `( ... )` tokens from `rev_work` in O(arg_len)
+        // Pop consumed `( ... )` tokens from `rev_work` in O(arg_len), updating `tok_line` on any crossed `LineSet`
+        let arg_start_line = tok_line
         while len(rev_work) > j + 1 {
-            discard rev_work.pop()
+            let popped = rev_work.pop().unwrap_or(PpTok { kind = PpTokKind.None, text = "", hide_set = [] })
+            if popped.kind == PpTokKind.LineSet {
+                match Int.parse(popped.text) {
+                    Ok(nl) => { tok_line = nl }
+                    Err(_) => {}
+                }
+            }
         }
-        if len(m.params) > 0 || m.is_variadic || len(trim_pp_spaces(cur_arg)) > 0 {
-            raw_args.push(trim_pp_spaces(cur_arg))
+        if len(m.params) > 0 || m.is_variadic || len(trim_pp_spaces(strip_pp_linesets(cur_arg))) > 0 {
+            raw_args_lines.push(cur_arg)
         }
 
-        // Split fixed args vs variadic tail
+        // Split fixed args vs variadic tail (keeping `LineSet` for expansion, stripping for raw `#`/`##`!)
         let nfixed = len(m.params)
         var fixed_raw List[List[PpTok]] = []
         var fixed_exp List[List[PpTok]] = []
         var ai = 0
         while ai < nfixed {
-            let ra = if ai < len(raw_args) { raw_args[ai] } else { [] }
-            fixed_raw.push(ra)
-            fixed_exp.push(expand_tokens(ra, cur_file, cur_line, st, ExpandDepth.from(depth.raw() + 1)))
+            let ra_lines = if ai < len(raw_args_lines) { raw_args_lines[ai] } else { [] }
+            let ra_clean = trim_pp_spaces(strip_pp_linesets(ra_lines))
+            fixed_raw.push(ra_clean)
+            fixed_exp.push(trim_pp_spaces(expand_tokens(ra_lines, cur_file, arg_start_line, st, ExpandDepth.from(depth.raw() + 1))))
             if st.diags.has_errors() { return [] }
             ai += 1
         }
         var va_raw List[PpTok] = []
-        if m.is_variadic && len(raw_args) > nfixed {
+        var va_lines List[PpTok] = []
+        if m.is_variadic && len(raw_args_lines) > nfixed {
             var vi = nfixed
-            while vi < len(raw_args) {
+            while vi < len(raw_args_lines) {
                 if vi > nfixed {
                     va_raw.push(PpTok { kind = PpTokKind.Punct, text = ",", hide_set = [] })
                     va_raw.push(PpTok { kind = PpTokKind.Space, text = " ", hide_set = [] })
+                    va_lines.push(PpTok { kind = PpTokKind.Punct, text = ",", hide_set = [] })
+                    va_lines.push(PpTok { kind = PpTokKind.Space, text = " ", hide_set = [] })
                 }
+                let v_clean = trim_pp_spaces(strip_pp_linesets(raw_args_lines[vi]))
                 var vk = 0
-                while vk < len(raw_args[vi]) {
-                    va_raw.push(raw_args[vi][vk])
+                while vk < len(v_clean) {
+                    va_raw.push(v_clean[vk])
+                    vk += 1
+                }
+                vk = 0
+                while vk < len(raw_args_lines[vi]) {
+                    va_lines.push(raw_args_lines[vi][vk])
                     vk += 1
                 }
                 vi += 1
             }
         }
-        let va_exp = expand_tokens(va_raw, cur_file, cur_line, st, ExpandDepth.from(depth.raw() + 1))
+        let va_exp = trim_pp_spaces(expand_tokens(va_lines, cur_file, arg_start_line, st, ExpandDepth.from(depth.raw() + 1)))
         if st.diags.has_errors() { return [] }
 
         let combined_hs = hide_set_add(hide_set_intersect(t.hide_set, rparen_hs), m.name)
@@ -255,7 +284,7 @@ fn expand_tokens(
             rev_work.push(bt)
             sk -= 1
         }
-        steps += 1
+        st.expand_steps += 1
     }
     out
 }
@@ -509,17 +538,37 @@ pure fn cond_is_active(stack List[CondFrame]) Bool {
     }
 }
 
+pure fn push_newlines(out text.TextBuilder, n Int) {
+    var k = 0
+    while k < n {
+        out.push("\n")
+        k += 1
+    }
+}
+
+pure fn count_newlines(s Text) Int {
+    let n = s.len()
+    var cnt = 0
+    var i = 0
+    while i < n {
+        if s.byte_at(i) == 10 { cnt += 1 }
+        i += 1
+    }
+    cnt
+}
+
 pure fn prepare_logical_lines(
     src Text,
     filename Text,
     opts options.LangOptions,
     inout diags options.DiagBag
-) List[(Text, Int)] {
+) List[LogicalLine] {
+    let allow_raw = opts.is_cxx && opts.std_year >= 2011
     let p1 = apply_trigraphs(src, opts.trigraphs)
-    // ISO C 5.1.1.2 Phase 2 MUST run before Phase 3 comment stripping (P2-01)!
-    let p2 = splice_preserving_newlines(p1, opts.is_cxx && opts.std_year >= 2011)
-    let p3 = strip_comments(p2, filename, opts, diags)
-    splice_physical_lines(p3)
+    // Single-pass ISO C 5.1.1.2 Phase 2 splicing before Phase 3 comments, preserving raw strings & exact physical lines (F6).
+    let (p2, sp2) = splice_phase2(p1, allow_raw)
+    let (p3, sp3) = strip_comments(p2, sp2, filename, opts, diags)
+    split_logical_lines(p3, sp3, allow_raw)
 }
 
 fn preprocess_source_inner(
@@ -541,7 +590,10 @@ fn preprocess_source_inner(
 
     var li = 0
     while li < len(lines) {
-        let (raw_line, phys_line) = lines[li]
+        let ll = lines[li]
+        let raw_line = ll.text
+        let phys_line = ll.start_line
+        let line_span = if ll.end_line >= ll.start_line { ll.end_line - ll.start_line + 1 } else { 1 }
         let cur_line = phys_line + line_delta
         let trimmed = raw_line.trim_start()
         let active = cond_is_active(cond_stack)
@@ -592,7 +644,7 @@ fn preprocess_source_inner(
                         any_taken = taken,
                         saw_else = false,
                 })
-                out.push("\n")
+                push_newlines(out, line_span)
                 li += 1
                 continue
             }
@@ -634,7 +686,7 @@ fn preprocess_source_inner(
                     }
                     cond_stack[top_idx] = fr
                 }
-                out.push("\n")
+                push_newlines(out, line_span)
                 li += 1
                 continue
             }
@@ -649,7 +701,7 @@ fn preprocess_source_inner(
                     fr.any_taken = true
                     cond_stack[top_idx] = fr
                 }
-                out.push("\n")
+                push_newlines(out, line_span)
                 li += 1
                 continue
             }
@@ -659,13 +711,13 @@ fn preprocess_source_inner(
                 } else {
                     discard cond_stack.pop()
                 }
-                out.push("\n")
+                push_newlines(out, line_span)
                 li += 1
                 continue
             }
 
             if !active {
-                out.push("\n")
+                push_newlines(out, line_span)
                 li += 1
                 continue
             }
@@ -678,7 +730,7 @@ fn preprocess_source_inner(
                         st.diags.error("E_PP_DEFINE", virt_file, cur_line, 1, "malformed `#define` directive")
                     }
                 }
-                out.push("\n")
+                push_newlines(out, line_span)
                 li += 1
                 continue
             }
@@ -687,7 +739,7 @@ fn preprocess_source_inner(
                 if !nm.is_empty() {
                     discard st.macros.remove(nm)
                 }
-                out.push("\n")
+                push_newlines(out, line_span)
                 li += 1
                 continue
             }
@@ -736,7 +788,7 @@ fn preprocess_source_inner(
                                 out.push(f"# 1 \"{rpath}\"\n")
                                 preprocess_source_inner(hsrc, rpath, slot, st, out)
                                 st.include_depth = IncludeDepth.from(st.include_depth.raw() - 1)
-                                out.push(f"# {cur_line + 1} \"{virt_file}\"\n")
+                                out.push(f"# {ll.end_line + line_delta + 1} \"{virt_file}\"\n")
                             }
                         }
                         None => {
@@ -762,7 +814,8 @@ fn preprocess_source_inner(
                 } else if pr.starts_with("pack") {
                     // Emit internal marker token so the parser updates `#pragma pack` stack accurately!
                     let arg = pr[4..pr.len()].trim()
-                    out.push(f"__carve_pragma_pack{arg}\n")
+                    out.push(f"__carve_pragma_pack{arg}")
+                    push_newlines(out, line_span)
                     li += 1
                     continue
                 } else if pr.starts_with("push_macro") {
@@ -795,7 +848,7 @@ fn preprocess_source_inner(
                         }
                     }
                 }
-                out.push("\n")
+                push_newlines(out, line_span)
                 li += 1
                 continue
             }
@@ -808,21 +861,21 @@ fn preprocess_source_inner(
                 }
                 if num_end > 0 {
                     let (new_ln, _) = parse_c_int_literal(exp[..num_end])
-                    line_delta = new_ln - (phys_line + 1)
+                    line_delta = new_ln - (ll.end_line + 1)
                     let tail = exp[num_end..exp.len()].trim()
                     if tail.len() >= 2 && tail.starts_with("\"") && tail.ends_with("\"") {
                         virt_file = tail[1..tail.len() - 1]
                     }
                     out.push(f"# {new_ln} \"{virt_file}\"\n")
                 } else {
-                    out.push("\n")
+                    push_newlines(out, line_span)
                 }
                 li += 1
                 continue
             }
             if dkw == "error" {
                 st.diags.error("E_PP_ERROR", virt_file, cur_line, 1, f"#error {rest}")
-                out.push("\n")
+                push_newlines(out, line_span)
                 li += 1
                 continue
             }
@@ -838,7 +891,7 @@ fn preprocess_source_inner(
                     )
                 }
                 st.diags.warning(st.opts, "W_PP_WARNING", "cpp", virt_file, cur_line, 1, f"#warning {rest}")
-                out.push("\n")
+                push_newlines(out, line_span)
                 li += 1
                 continue
             }
@@ -886,29 +939,36 @@ fn preprocess_source_inner(
                 continue
             }
             // Empty `#` null directive or unknown pragma
-            out.push("\n")
+            push_newlines(out, line_span)
             li += 1
             continue
         }
 
         if !active {
-            out.push("\n")
+            push_newlines(out, line_span)
             li += 1
             continue
         }
 
-        // Normal code line: tokenize & join continuation lines for multi-line function-like macro calls!
-        var toks = lex_pp_tokens(raw_line, st.opts)
-        var extra_nls = 0
+        // Normal code line: tokenize with physical line bumps & join continuation lines for multi-line function-like macro calls!
+        var toks = lex_pp_tokens_with_bumps(raw_line, ll.bumps, ll.start_line, line_delta, st.opts)
+        var total_span = line_span
         while has_unclosed_func_macro(toks, st.macros) && li + 1 < len(lines) {
-            let (nxt_line, _) = lines[li + 1]
-            let nxt_tr = nxt_line.trim_start()
+            let nxt = lines[li + 1]
+            let nxt_tr = nxt.text.trim_start()
             if nxt_tr.starts_with("#") || (st.opts.digraphs && nxt_tr.starts_with("%:")) {
                 break
             }
             li += 1
-            extra_nls += 1
-            let more = lex_pp_tokens(f" {nxt_line}", st.opts)
+            let nxt_span = if nxt.end_line >= nxt.start_line { nxt.end_line - nxt.start_line + 1 } else { 1 }
+            total_span += nxt_span
+            toks.push(PpTok { kind = PpTokKind.Space, text = " ", hide_set = [] })
+            toks.push(PpTok {
+                    kind = PpTokKind.LineSet,
+                    text = Text.from_int(nxt.start_line + line_delta),
+                    hide_set = [],
+            })
+            let more = lex_pp_tokens_with_bumps(nxt.text, nxt.bumps, nxt.start_line, line_delta, st.opts)
             var mi = 0
             while mi < len(more) {
                 toks.push(more[mi])
@@ -916,13 +976,10 @@ fn preprocess_source_inner(
             }
         }
         let exp = strip_expanded_pragmas(expand_tokens(toks, virt_file, cur_line, st, ExpandDepth.from(0)))
-        out.push(pp_tokens_to_text(exp))
-        out.push("\n")
-        var eni = 0
-        while eni < extra_nls {
-            out.push("\n")
-            eni += 1
-        }
+        let emitted = pp_tokens_to_text(exp)
+        out.push(emitted)
+        let rem_nls = total_span - count_newlines(emitted)
+        push_newlines(out, if rem_nls > 0 { rem_nls } else { 1 })
         li += 1
     }
 
@@ -940,7 +997,7 @@ pure fn has_unclosed_func_macro(toks List[PpTok], macros collections.Map[Text, P
             match macros.get(t.text) {
                 Some(m) if m.is_func => {
                     var j = i + 1
-                    while j < n && toks[j].kind == PpTokKind.Space { j += 1 }
+                    while j < n && (toks[j].kind == PpTokKind.Space || toks[j].kind == PpTokKind.LineSet) { j += 1 }
                     if j < n && toks[j].kind == PpTokKind.Punct && toks[j].text == "(" {
                         var dep = 1
                         var k = j + 1
@@ -988,6 +1045,7 @@ pub fn preprocess_source(filename Text, src Text, opts options.LangOptions) Prep
         counter = MacroCounter.from(0),
         base_file = filename,
         include_depth = IncludeDepth.from(0),
+        expand_steps = 0,
     }
 
     // 1. Install standard & target predefined macros

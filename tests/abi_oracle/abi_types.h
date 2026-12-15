@@ -14,8 +14,34 @@ struct S9  { uint8_t d[9]; };
 struct S12 { uint32_t a, b, c; };
 struct S15 { uint8_t d[15]; };
 struct S16 { uint64_t a, b; };
+struct S17 { uint8_t d[17]; };
+struct S19 { uint8_t d[19]; };
 struct S24 { uint64_t a, b, c; };
+struct S25 { uint8_t d[25]; };
 struct S64 { uint64_t a[8]; };
+
+struct __attribute__((packed)) PackedUnalign {
+    uint8_t c;
+    double d;
+};
+
+struct PaddedPseudoHfa {
+    float a;
+    _Alignas(8) float b;
+};
+
+struct ZeroBfFloat {
+    int : 0;
+    float a;
+    float b;
+};
+
+#pragma pack(push, 1)
+struct BfPack9 {
+    unsigned long long a : 1;
+    unsigned long long b : 64;
+};
+#pragma pack(pop)
 
 struct Nested {
     struct S3 inner;
@@ -79,8 +105,21 @@ struct S12 abi_echo_s12(struct S12 x);
 struct S15 abi_echo_s15(struct S15 x);
 struct S16 abi_echo_s16(struct S16 x);
 
+uint64_t abi_sum_s17(struct S17 x);
+uint64_t abi_sum_s19(struct S19 x);
 uint64_t abi_sum_s24(struct S24 x);
+uint64_t abi_sum_s25(struct S25 x);
 uint64_t abi_sum_s64(struct S64 x);
+double abi_sum_packed_unalign(struct PackedUnalign x);
+struct PaddedPseudoHfa abi_echo_padded_hfa(struct PaddedPseudoHfa x);
+struct ZeroBfFloat abi_echo_zero_bf_float(struct ZeroBfFloat x);
+uint64_t abi_check_bf_pack9(struct BfPack9 x);
+
+/* Register-exhaustion rollback signatures (SysV AMD64 6-GPR/8-XMM & AAPCS64 8-GPR/8-FPR) */
+uint64_t abi_reg_pressure_gpr5(int a1, int a2, int a3, int a4, int a5, struct S16 s16, int tail);
+uint64_t abi_reg_pressure_gpr7(int a1, int a2, int a3, int a4, int a5, int a6, int a7, struct S12 s12, int tail);
+double abi_reg_pressure_fpr6(double d0, double d1, double d2, double d3, double d4, double d5, struct HfaF4 h, double tail);
+
 struct Nested abi_echo_nested(struct Nested x);
 struct MixedFI abi_echo_mixed_fi(struct MixedFI x);
 struct MixedIF abi_echo_mixed_if(struct MixedIF x);
@@ -100,16 +139,18 @@ int abi_check_bf_layout(struct BfSysv s, struct BfMulti m);
 union U8 abi_echo_u8(union U8 x);
 union U16 abi_echo_u16(union U16 x);
 
-/* Indirect function-pointer callbacks */
+/* Indirect function-pointer callbacks (1-reg native cross-TU in abi_callee + multi-reg in Clang host) */
 typedef struct S3 (*fn_s3_t)(struct S3);
+typedef struct S8 (*fn_s8_t)(struct S8);
 typedef struct S12 (*fn_s12_t)(struct S12);
 typedef struct HfaF4Arr (*fn_hfaf4_arr_t)(struct HfaF4Arr);
 typedef uint64_t (*fn_s24_sum_t)(struct S24);
 
 struct S3 abi_invoke_s3(fn_s3_t fn, struct S3 x);
-struct S12 abi_invoke_s12(fn_s12_t fn, struct S12 x);
-struct HfaF4Arr abi_invoke_hfaf4_arr(fn_hfaf4_arr_t fn, struct HfaF4Arr x);
-uint64_t abi_invoke_s24_sum(fn_s24_sum_t fn, struct S24 x);
+struct S8 abi_invoke_s8(fn_s8_t fn, struct S8 x);
+struct S12 abi_clang_invoke_s12(fn_s12_t fn, struct S12 x);
+struct HfaF4Arr abi_clang_invoke_hfaf4_arr(fn_hfaf4_arr_t fn, struct HfaF4Arr x);
+uint64_t abi_clang_invoke_s24_sum(fn_s24_sum_t fn, struct S24 x);
 
 /* External Clang-compiled variadic callee */
 int abi_clang_va_sum(int count, ...);

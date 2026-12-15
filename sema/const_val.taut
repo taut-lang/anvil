@@ -177,18 +177,22 @@ pure fn eval_binary_const_step(lv ConstVal, rv ConstVal, op Text) Option[ConstVa
         } else {
             ri as Float
         }
-        let res_f32 = lk == ConstKind.Float && rk == ConstKind.Float && lbw == 32 && rbw == 32
+        // ISO C 6.3.1.8: float + int -> binary32 float (ONLY double + anything promotes to binary64!)
+        let res_f32 = (lk == ConstKind.Float && lbw == 32 && !(rk == ConstKind.Float && rbw == 64))
+            || (rk == ConstKind.Float && rbw == 32 && !(lk == ConstKind.Float && lbw == 64))
+        let lf_op = if res_f32 { (lf as Float32) as Float } else { lf }
+        let rf_op = if res_f32 { (rf as Float32) as Float } else { rf }
         return match op {
-            "+" => Some(make_const_flt(lf + rf, res_f32))
-            "-" => Some(make_const_flt(lf - rf, res_f32))
-            "*" => Some(make_const_flt(lf * rf, res_f32))
-            "/" => Some(make_const_flt(lf / rf, res_f32))
-            "==" => Some(make_const_int(if lf == rf { 1 } else { 0 }, 32, true))
-            "!=" => Some(make_const_int(if lf != rf { 1 } else { 0 }, 32, true))
-            "<" => Some(make_const_int(if lf < rf { 1 } else { 0 }, 32, true))
-            "<=" => Some(make_const_int(if lf <= rf { 1 } else { 0 }, 32, true))
-            ">" => Some(make_const_int(if lf > rf { 1 } else { 0 }, 32, true))
-            ">=" => Some(make_const_int(if lf >= rf { 1 } else { 0 }, 32, true))
+            "+" => Some(make_const_flt(lf_op + rf_op, res_f32))
+            "-" => Some(make_const_flt(lf_op - rf_op, res_f32))
+            "*" => Some(make_const_flt(lf_op * rf_op, res_f32))
+            "/" => Some(make_const_flt(lf_op / rf_op, res_f32))
+            "==" => Some(make_const_int(if lf_op == rf_op { 1 } else { 0 }, 32, true))
+            "!=" => Some(make_const_int(if lf_op != rf_op { 1 } else { 0 }, 32, true))
+            "<" => Some(make_const_int(if lf_op < rf_op { 1 } else { 0 }, 32, true))
+            "<=" => Some(make_const_int(if lf_op <= rf_op { 1 } else { 0 }, 32, true))
+            ">" => Some(make_const_int(if lf_op > rf_op { 1 } else { 0 }, 32, true))
+            ">=" => Some(make_const_int(if lf_op >= rf_op { 1 } else { 0 }, 32, true))
             _ => None
         }
     }
@@ -245,10 +249,26 @@ pure fn const_val_from_int_lit(cu CheckedUnit, e front.ExprNode) ConstVal {
         _ => {
             if e.is_unsigned {
                 if e.int_val < 0 || e.int_val > 4294967295 { (64, false) } else { (32, false) }
-            } else if e.int_val < -2147483648 || e.int_val > 2147483647 {
-                if e.int_val < 0 { (64, false) } else { (64, true) }
             } else {
-                (32, true)
+                // ISO C 6.4.4.1: unsuffixed hex/octal/binary constants may select `unsigned int` (e.g. `0xffffffff`)!
+                let is_non_dec = e.text_val.starts_with("0x") || e.text_val.starts_with("0X")
+                    || e.text_val.starts_with("0b") || e.text_val.starts_with("0B")
+                    || (e.text_val.len() > 1 && e.text_val.starts_with("0"))
+                if is_non_dec {
+                    if e.int_val < 0 {
+                        (64, false)
+                    } else if e.int_val > 4294967295 {
+                        (64, true)
+                    } else if e.int_val > 2147483647 {
+                        (32, false)
+                    } else {
+                        (32, true)
+                    }
+                } else if e.int_val < -2147483648 || e.int_val > 2147483647 {
+                    if e.int_val < 0 { (64, false) } else { (64, true) }
+                } else {
+                    (32, true)
+                }
             }
         }
     }
@@ -269,13 +289,52 @@ pure fn const_val_from_float_lit(e front.ExprNode) ConstVal {
     make_const_flt(fv, e.is_f32)
 }
 
-/// Evaluates any ISO C/C++ scalar constant expression (signed/unsigned int OR IEEE-754 float/double).
+/// Converts `sel_v` to the common arithmetic type of `sel_v` and the other conditional branch `(ok, obw, osgn)`.
+pure fn convert_cond_branch_common(
+    sel_k ConstKind,
+    sel_i Int,
+    sel_f Float,
+    sel_bw Int,
+    sel_sgn Bool,
+    oth_k ConstKind,
+    oth_bw Int,
+    oth_sgn Bool
+) ConstVal {
+    if sel_k == ConstKind.Float || oth_k == ConstKind.Float {
+        let fv = if sel_k == ConstKind.Float {
+            sel_f
+        } else if !sel_sgn && sel_bw >= 64 {
+            (sel_i as UInt64) as Float
+        } else {
+            sel_i as Float
+        }
+        let is_f32 = (sel_k == ConstKind.Float && sel_bw == 32 && !(oth_k == ConstKind.Float && oth_bw == 64))
+            || (oth_k == ConstKind.Float && oth_bw == 32 && !(sel_k == ConstKind.Float && sel_bw == 64))
+        return make_const_flt(fv, is_f32)
+    }
+    let (cw, csgn) = common_const_int_type_raw(sel_bw, sel_sgn, oth_bw, oth_sgn)
+    make_const_int(sel_i, cw, csgn)
+}
+
+/// Evaluates any ISO C/C++ scalar constant expression (signed/unsigned int OR IEEE-754 float/double)
+/// with cycle-detection and recursion-depth guards (preventing `static const double d = d;` stack overflow!).
 pub pure fn eval_const_val(
     inout cu CheckedUnit,
     expr_id Int,
     local_consts collections.Map[Text, Int]
 ) Option[ConstVal] {
-    if expr_id < 0 || expr_id >= len(cu.unit.exprs) {
+    var visiting = collections.Set[Int].new()
+    eval_const_val_guarded(cu, expr_id, local_consts, visiting, 0)
+}
+
+pure fn eval_const_val_guarded(
+    inout cu CheckedUnit,
+    expr_id Int,
+    local_consts collections.Map[Text, Int],
+    inout visiting collections.Set[Int],
+    depth Int
+) Option[ConstVal] {
+    if depth > 64 || expr_id < 0 || expr_id >= len(cu.unit.exprs) {
         return None
     }
     let e = cu.unit.exprs[expr_id]
@@ -285,17 +344,27 @@ pub pure fn eval_const_val(
         front.ExprKind.NullPtr => Some(make_const_int(0, 64, false))
         front.ExprKind.FloatLit => Some(const_val_from_float_lit(e))
         front.ExprKind.Ident => {
-            // Check const/constexpr global with float/typed init first
+            // Check const/constexpr global with float/typed init first (guarded against self/mutual cycles!)
             match cu.global_by_name.get(e.text_val) {
                 Some(gid) => {
                     let g = cu.globals[gid]
                     let gt = cu.type_of(g.type_id)
                     if (g.is_const || g.is_constexpr) && cu.is_float(g.type_id) && g.init_expr >= 0 {
-                        let iv = eval_const_val(cu, g.init_expr, local_consts)?
+                        if visiting.contains(gid) { return None }
+                        visiting.insert(gid)
+                        let iv_opt = eval_const_val_guarded(cu, g.init_expr, local_consts, visiting, depth + 1)
+                        discard visiting.remove(gid)
+                        let iv = iv_opt?
                         return Some(cast_const_val(iv, gt))
                     }
                     if g.has_const_val && (g.is_const || g.is_constexpr) {
-                        let bw = if gt.size > 0 && gt.size <= 8 { gt.size * 8 } else { 32 }
+                        let bw = if gt.kind == SemaTypeKind.Bool {
+                            1
+                        } else if gt.size > 0 && gt.size <= 8 {
+                            gt.size * 8
+                        } else {
+                            32
+                        }
                         return Some(make_const_int(g.const_val, bw, gt.is_signed))
                     }
                 }
@@ -314,7 +383,7 @@ pub pure fn eval_const_val(
                 Some(off) => { return Some(make_const_int(off, cu.opts.target.size_t_size * 8, false)) }
                 None => {}
             }
-            let inner = eval_const_val(cu, e.a, local_consts)?
+            let inner = eval_const_val_guarded(cu, e.a, local_consts, visiting, depth + 1)?
             let tid = resolve_ast_type(cu, e.type_id)
             Some(cast_const_val(inner, cu.type_of(tid)))
         }
@@ -323,7 +392,7 @@ pub pure fn eval_const_val(
                 let off = try_eval_offsetof(cu, expr_id)?
                 return Some(make_const_int(off, cu.opts.target.size_t_size * 8, false))
             }
-            let v = eval_const_val(cu, e.a, local_consts)?
+            let v = eval_const_val_guarded(cu, e.a, local_consts, visiting, depth + 1)?
             if v.kind == ConstKind.Float {
                 return match e.op {
                     "+" => Some(v)
@@ -349,7 +418,7 @@ pub pure fn eval_const_val(
                 spine.push(cur)
                 cur = cu.unit.exprs[cur].a
             }
-            var acc = eval_const_val(cu, cur, local_consts)?
+            var acc = eval_const_val_guarded(cu, cur, local_consts, visiting, depth + 1)?
             var si = len(spine) - 1
             while si >= 0 {
                 let be = cu.unit.exprs[spine[si]]
@@ -358,7 +427,7 @@ pub pure fn eval_const_val(
                     if !lnz {
                         acc = make_const_int(0, 32, true)
                     } else {
-                        let rv = eval_const_val(cu, be.b, local_consts)?
+                        let rv = eval_const_val_guarded(cu, be.b, local_consts, visiting, depth + 1)?
                         let rnz = if rv.kind == ConstKind.Float { rv.flt_val != 0.0 } else { rv.int_val != 0 }
                         acc = make_const_int(if rnz { 1 } else { 0 }, 32, true)
                     }
@@ -367,12 +436,12 @@ pub pure fn eval_const_val(
                     if lnz {
                         acc = make_const_int(1, 32, true)
                     } else {
-                        let rv = eval_const_val(cu, be.b, local_consts)?
+                        let rv = eval_const_val_guarded(cu, be.b, local_consts, visiting, depth + 1)?
                         let rnz = if rv.kind == ConstKind.Float { rv.flt_val != 0.0 } else { rv.int_val != 0 }
                         acc = make_const_int(if rnz { 1 } else { 0 }, 32, true)
                     }
                 } else {
-                    let rv = eval_const_val(cu, be.b, local_consts)?
+                    let rv = eval_const_val_guarded(cu, be.b, local_consts, visiting, depth + 1)?
                     acc = eval_binary_const_step(acc, rv, be.op)?
                 }
                 si -= 1
@@ -380,17 +449,54 @@ pub pure fn eval_const_val(
             Some(acc)
         }
         front.ExprKind.Cond => {
-            let cv = eval_const_val(cu, e.a, local_consts)?
+            let cv = eval_const_val_guarded(cu, e.a, local_consts, visiting, depth + 1)?
             let nz = if cv.kind == ConstKind.Float { cv.flt_val != 0.0 } else { cv.int_val != 0 }
-            if nz {
-                if e.b < 0 { Some(cv) } else { eval_const_val(cu, e.b, local_consts) }
+            let sel_v = if nz {
+                if e.b < 0 { cv } else { eval_const_val_guarded(cu, e.b, local_consts, visiting, depth + 1)? }
             } else {
-                eval_const_val(cu, e.c, local_consts)
+                eval_const_val_guarded(cu, e.c, local_consts, visiting, depth + 1)?
+            }
+            // Apply ISO C 6.5.15 usual arithmetic conversions between BOTH conditional branches (`(1 ? -1 : 1u) < 0 == 0`)!
+            let oth_eid = if nz { e.c } else if e.b >= 0 { e.b } else { e.a }
+            let sel_k = sel_v.kind
+            let sel_i = sel_v.int_val
+            let sel_f = sel_v.flt_val
+            let sel_bw = sel_v.bit_width
+            let sel_sgn = sel_v.is_signed
+            match eval_const_val_guarded(cu, oth_eid, local_consts, visiting, depth + 1) {
+                Some(ov) => Some(convert_cond_branch_common(
+                        sel_k,
+                        sel_i,
+                        sel_f,
+                        sel_bw,
+                        sel_sgn,
+                        ov.kind,
+                        ov.bit_width,
+                        ov.is_signed,
+                ))
+                None => {
+                    // Untaken branch failed eval (e.g. `1 ? -1 : (1u / 0)`); still preserve its static arithmetic type!
+                    let ot_id = if oth_eid >= 0 && oth_eid < len(cu.expr_types) && cu.expr_types[oth_eid] >= 0 {
+                        cu.expr_types[oth_eid]
+                    } else {
+                        infer_expr_type_quick(cu, oth_eid)
+                    }
+                    let ot = cu.type_of(cu.strip_ref(ot_id))
+                    let ok_k = if cu.is_float(ot_id) { ConstKind.Float } else { ConstKind.Int }
+                    let ok_bw = if ot.kind == SemaTypeKind.Bool {
+                        1
+                    } else if ot.size > 0 && ot.size <= 8 {
+                        ot.size * 8
+                    } else {
+                        32
+                    }
+                    Some(convert_cond_branch_common(sel_k, sel_i, sel_f, sel_bw, sel_sgn, ok_k, ok_bw, ot.is_signed))
+                }
             }
         }
         front.ExprKind.GenericSel => {
             let sel = resolve_generic_selection(cu, expr_id)
-            if sel >= 0 { eval_const_val(cu, sel, local_consts) } else { None }
+            if sel >= 0 { eval_const_val_guarded(cu, sel, local_consts, visiting, depth + 1) } else { None }
         }
         _ => {
             let iv = eval_const_int_leaf(cu, expr_id, local_consts)?

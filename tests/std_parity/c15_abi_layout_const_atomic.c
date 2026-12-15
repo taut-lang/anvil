@@ -36,67 +36,110 @@ static struct HfaArr mkhfa(struct HfaArr h) { h.v[0] += 1.0f; h.v[1] += 2.0f; h.
 struct BfLayout1 { unsigned b : 1; char c; };
 struct BfLayout2 { unsigned a : 3; unsigned : 0; char c; };
 
-/* P0-09: static float/int initializers */
+/* P0-09: static float/int/_Bool initializers */
 static double g_d = -1.5;
 static float  g_f = -1.75f;
 static int    g_i = 1.5;
+static _Bool  g_b2 = 2;
+static _Bool  g_b256 = 256;
 
-/* P0-10: C11 _Atomic implicit RMW */
+/* P0-10: C11 _Atomic implicit RMW (int, float, double, _Bool) */
 static _Atomic int g_atom = 10;
+static _Atomic float g_af = 1.5f;
+static _Atomic double g_ad = 10.25;
+static _Atomic _Bool g_ab = 1;
 static int test_p010(void) {
     int old1 = g_atom++;
     g_atom += 5;
     int cur = ++g_atom;
     g_atom -= 2;
-    return old1 * 10000 + cur * 100 + g_atom;
+    g_af += 2.25f;
+    float old_f = g_af++;
+    g_ad -= 0.75;
+    double cur_d = ++g_ad;
+    g_ab &= 2;
+    int b0 = (int)g_ab;
+    g_ab |= 1;
+    int b1 = (int)g_ab;
+    return old1 * 10000 + cur * 100 + g_atom
+        + (old_f == 3.75f && g_af == 4.75f ? 1 : 0)
+        + (cur_d == 10.5 && b0 == 0 && b1 == 1 ? 2 : 0);
 }
 
-/* P1-01: compound arithmetic usual conversions */
+/* P1-01: compound arithmetic usual conversions + shift truncation + mixed __int128 */
 static int test_p101(void) {
     int x = -3;
     x /= 2u;
     int y = 3;
     y *= 0.5;
-    return (x == 2147483646 ? 10 : 0) + y;
+    unsigned char uc = 128;
+    int sh_res = (uc <<= 1);
+    int w128 = 12;
+    w128 /= (__int128)3;
+    return (x == 2147483646 ? 10 : 0) + y + (sh_res == 0 && uc == 0 ? 100 : 0) + w128 * 1000;
 }
 
-/* P1-02: constant evaluation width & signedness */
+/* P1-02: constant evaluation width, unsuffixed hex, cond UAC, binary32 float+int */
 enum {
     E_P102_A = (-1 < 1u),
-    E_P102_B = ((~0u >> 31) == 1)
+    E_P102_B = ((~0u >> 31) == 1),
+    E_P102_HEX = (-1 < 0xffffffff),
+    E_P102_COND = ((1 ? -1 : 1u) < 0),
+    E_P102_F32 = (16777216.0f + 1 == 16777216.0)
 };
 
-/* P1-03: narrow unsigned bitfield integer promotion */
+/* P1-03: narrow unsigned bitfield integer promotion (rel, unary, compound) */
 struct BfPromo { unsigned b : 3; };
-static int test_p103(struct BfPromo s) { return s.b < -1; }
+static int test_p103(struct BfPromo s) {
+    int r1 = (s.b < -1);
+    int r2 = (-s.b < 0);
+    s.b = 6;
+    s.b /= -2;
+    return r1 * 100 + r2 * 10 + (int)s.b;
+}
 
 /* P1-04: long double layout parity */
 static int test_p104(void) { return sizeof(long double) == __SIZEOF_LONG_DOUBLE__; }
 
-/* P1-05: fixed outer dim wrapping inner VLA + single dim eval */
+/* P1-05: fixed outer dim wrapping inner VLA + single dim eval + sizeof VLA operand eval */
 static int vla_evals = 0;
 static int vla_bump(int n) { vla_evals += 1; return n; }
 static int test_p105(int n) {
     int a[2][vla_bump(n)];
     int s1 = (int)sizeof a;
     int s2 = (int)sizeof a;
+    int idx = 0;
+    int s3 = (int)sizeof a[idx++];
     a[1][n - 1] = 42;
-    return vla_evals * 100000 + s1 * 1000 + s2 * 10 + (a[1][n - 1] == 42);
+    return vla_evals * 100000 + s1 * 1000 + s2 * 10 + (a[1][n - 1] == 42) + idx * 100 + (s3 == n * (int)sizeof(int));
 }
 
-/* P1-12: wide & UTF string prefixes */
+/* P1-12 / F1 / F2 / F3: wide & UTF string prefixes, escapes, surrogate pairs, interning isolation */
 static int test_p112(void) {
     const wchar_t *wp = L"AB";
-    return (int)sizeof(L"A") * 10000 + (int)sizeof(u"AB") * 100 + (int)sizeof(U"ABC")
-         + (wp[0] == 65 && wp[1] == 66 && wp[2] == 0);
+    const uint16_t *u16_hex = u"\x1234";
+    const uint32_t *u32_ucn = U"\U0001F600";
+    const unsigned char *u8_ucn = (const unsigned char *)u8"\u00E9";
+    uint16_t s16[] = u"\U0001F600";
+    const char *narrow_col = "\001u2:A";
+    const uint16_t *wide_col = u"A";
+    int ok = (wp[0] == 65 && wp[1] == 66 && wp[2] == 0)
+        && (u16_hex[0] == 0x1234 && u16_hex[1] == 0)
+        && (u32_ucn[0] == 0x1F600u && u32_ucn[1] == 0)
+        && (u8_ucn[0] == 0xC3 && u8_ucn[1] == 0xA9 && u8_ucn[2] == 0)
+        && (sizeof(s16) == 6 && s16[0] == 0xD83D && s16[1] == 0xDE00 && s16[2] == 0)
+        && (narrow_col[0] == 1 && narrow_col[1] == 'u' && wide_col[0] == 'A' && wide_col[1] == 0);
+    return (int)sizeof(L"A") * 10000 + (int)sizeof(u"AB") * 100 + (int)sizeof(U"ABC") + ok;
 }
 
 /* P1-16: large zero-initialized BSS */
 static char big_bss[16777216];
 
-/* P2-06: global _Generic selection */
+/* P2-06 / F4: global _Generic selection including unary `!` and conditional expressions */
 static int g_gen_d = _Generic(1.0, int: 1, double: 2);
 static int g_gen_i = _Generic(1, int: 10, double: 20);
+static int g_gen_not = _Generic(!1.0, int: 1, double: 2);
+static int g_gen_cond = _Generic(1 ? 1.0f : 2.0, float: 1, double: 2);
 
 int main(void) {
     struct S3 s3 = mk3((struct S3){1, 2, 3});
@@ -108,17 +151,17 @@ int main(void) {
     struct HfaArr h = mkhfa((struct HfaArr){{1.0f, 2.0f, 3.0f}});
     struct BfPromo bp; bp.b = 5;
     big_bss[0] = 1; big_bss[16777215] = 2;
-    printf("P001=%d ABI=%d,%d,%d,%d,%lld,%.0f P008=%zu,%zu,%zu,%zu P009=%.2f,%.2f,%d P010=%d P101=%d P102=%d,%d P103=%d P104=%d P105=%d P112=%d P116=%d P206=%d,%d\n",
+    printf("P001=%d ABI=%d,%d,%d,%d,%lld,%.0f P008=%zu,%zu,%zu,%zu P009=%.2f,%.2f,%d,%d,%d P010=%d P101=%d P102=%d,%d,%d,%d,%d P103=%d P104=%d P105=%d P112=%d P116=%d P206=%d,%d,%d,%d\n",
            test_p001(),
            s3.a + s3.b + s3.c, s5.b[0] + s5.b[4], s7.b[0] + s7.b[6],
            s12.a + s12.b + s12.c, s24.a + s24.b + s24.c,
            (double)(h.v[0] + h.v[1] + h.v[2]),
            sizeof(struct BfLayout1), offsetof(struct BfLayout1, c),
            sizeof(struct BfLayout2), offsetof(struct BfLayout2, c),
-           g_d, (double)g_f, g_i,
-           test_p010(), test_p101(), E_P102_A, E_P102_B,
+           g_d, (double)g_f, g_i, (int)g_b2, (int)g_b256,
+           test_p010(), test_p101(), E_P102_A, E_P102_B, E_P102_HEX, E_P102_COND, E_P102_F32,
            test_p103(bp), test_p104(), test_p105(3), test_p112(),
            (int)big_bss[0] + (int)big_bss[16777215],
-           g_gen_d, g_gen_i);
+           g_gen_d, g_gen_i, g_gen_not, g_gen_cond);
     return 0;
 }

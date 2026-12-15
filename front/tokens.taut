@@ -398,35 +398,92 @@ pure fn classify_keyword(s Text, opts options.LangOptions) TokKind {
     TokKind.Ident
 }
 
-pure fn decode_escape_byte(s Text, inout i Int) Int {
+pure fn encode_utf8_codepoint(tb text.TextBuilder, cp_in Int) {
+    let cp = if cp_in < 0 { 0 } else if cp_in > 1114111 { 65533 } else { cp_in }
+    if cp < 128 {
+        tb.push_byte(cp)
+    } else if cp < 2048 {
+        tb.push_byte(192 | (cp >> 6))
+        tb.push_byte(128 | (cp & 63))
+    } else if cp < 65536 {
+        tb.push_byte(224 | (cp >> 12))
+        tb.push_byte(128 | ((cp >> 6) & 63))
+        tb.push_byte(128 | (cp & 63))
+    } else {
+        tb.push_byte(240 | (cp >> 18))
+        tb.push_byte(128 | ((cp >> 12) & 63))
+        tb.push_byte(128 | ((cp >> 6) & 63))
+        tb.push_byte(128 | (cp & 63))
+    }
+}
+
+/// Decodes a C/C++ escape sequence starting after `\` (including `\uXXXX`, `\UXXXXXXXX`, wide `\xHHHH...`, octal).
+/// Returns `(value, encode_as_utf8)`.
+pure fn decode_escape_codepoint(s Text, inout i Int, is_wide Bool) (Int, Bool) {
     let n = s.len()
-    if i >= n { return 0 }
+    if i >= n { return (0, false) }
     let ch = s.byte_at(i)
     i += 1
     match ch {
-        110 => 10 // \n
-        114 => 13 // \r
-        116 => 9  // \t
-        97 => 7   // \a
-        98 => 8   // \b
-        102 => 12 // \f
-        118 => 11 // \v
-        92 => 92  // \\
-        39 => 39  // \'
-        34 => 34  // \"
-        63 => 63  // \?
-        120 => {  // \xHH
+        110 => (10, false) // \n
+        114 => (13, false) // \r
+        116 => (9, false)  // \t
+        97 => (7, false)   // \a
+        98 => (8, false)   // \b
+        102 => (12, false) // \f
+        118 => (11, false) // \v
+        92 => (92, false)  // \\
+        39 => (39, false)  // \'
+        34 => (34, false)  // \"
+        63 => (63, false)  // \?
+        117 => { // \uXXXX (4-digit UCN, always Unicode code point)
+            var acc = 0
+            var k = 0
+            while k < 4 && i < n {
+                let d = lx_hex_val(s.byte_at(i))
+                if d >= 0 {
+                    acc = acc * 16 + d
+                    i += 1
+                    k += 1
+                } else {
+                    break
+                }
+            }
+            (acc, true)
+        }
+        85 => { // \UXXXXXXXX (8-digit UCN, always Unicode code point)
+            var acc = 0
+            var k = 0
+            while k < 8 && i < n {
+                let d = lx_hex_val(s.byte_at(i))
+                if d >= 0 {
+                    acc = acc * 16 + d
+                    i += 1
+                    k += 1
+                } else {
+                    break
+                }
+            }
+            (acc, true)
+        }
+        120 => { // \xHH... (wide/UTF preserves full code-unit value; narrow masks to byte)
             var acc = 0
             while i < n {
                 let d = lx_hex_val(s.byte_at(i))
                 if d >= 0 {
-                    acc = (acc * 16 + d) & 255
+                    if is_wide {
+                        if acc <= 1114111 {
+                            acc = acc * 16 + d
+                        }
+                    } else {
+                        acc = (acc * 16 + d) & 255
+                    }
                     i += 1
                 } else {
                     break
                 }
             }
-            acc
+            (acc, is_wide)
         }
         _ => {
             if ch >= 48 && ch <= 55 {
@@ -442,15 +499,20 @@ pure fn decode_escape_byte(s Text, inout i Int) Int {
                         break
                     }
                 }
-                acc & 255
+                if is_wide { (acc, true) } else { (acc & 255, false) }
             } else {
-                ch
+                (ch, false)
             }
         }
     }
 }
 
-pure fn unescape_c_string(raw Text) Text {
+pure fn decode_escape_byte(s Text, inout i Int) Int {
+    let (v, _) = decode_escape_codepoint(s, i, false)
+    v & 255
+}
+
+pure fn unescape_c_string_encoded(raw Text, is_wide Bool) Text {
     let tb = text.TextBuilder.new()
     let n = raw.len()
     var i = 0
@@ -458,8 +520,12 @@ pure fn unescape_c_string(raw Text) Text {
         let c = raw.byte_at(i)
         if c == 92 && i + 1 < n {
             i += 1
-            let b = decode_escape_byte(raw, i)
-            tb.push_byte(b)
+            let (cp, as_utf8) = decode_escape_codepoint(raw, i, is_wide)
+            if as_utf8 {
+                encode_utf8_codepoint(tb, cp)
+            } else {
+                tb.push_byte(cp & 255)
+            }
         } else {
             tb.push_byte(c)
             i += 1
@@ -732,43 +798,63 @@ pub pure fn lex_c_tokens(
             continue
         }
 
-        // C++11 Raw String `R"delim(...)delim"`
-        if opts.is_cxx && opts.std_year >= 2011 && b == 82 && i + 1 < n && src.byte_at(i + 1) == 34 {
-            let start_col = col
-            var j = i + 2
-            while j < n && src.byte_at(j) != 40 && src.byte_at(j) != 10 { j += 1 }
-            if j < n && src.byte_at(j) == 40 {
-                let delim = src[i + 2..j]
-                let end_seq = f"){delim}\""
-                let elen = end_seq.len()
-                let content_st = j + 1
-                j = content_st
-                var found = false
-                while j + elen <= n {
-                    if src[j..j + elen] == end_seq {
-                        let content = src[content_st..j]
-                        out.push(Token {
-                                kind = TokKind.StrLit,
-                                text = content,
-                                int_val = 0,
-                                is_unsigned = false,
-                                int_suf = IntSuffix.None,
-                                float_bits = 0,
-                                is_f32 = false,
-                                file,
-                                line,
-                                col = start_col,
-                        })
-                        j += elen
-                        found = true
-                        break
+        // C++11 Raw String `R"delim(...)delim"` (including `L`/`u`/`U`/`u8` prefixes)
+        if opts.is_cxx && opts.std_year >= 2011 {
+            var r_off = -1
+            var raw_suf = IntSuffix.None
+            if b == 82 && i + 1 < n && src.byte_at(i + 1) == 34 {
+                r_off = 0
+            } else if (b == 76 || b == 117 || b == 85) && i + 2 < n && src.byte_at(i + 1) == 82
+                && src.byte_at(i + 2) == 34 {
+                r_off = 1
+                raw_suf = if b == 76 { IntSuffix.StrWide } else if b == 117 { IntSuffix.StrUtf16 } else { IntSuffix.StrUtf32 }
+            } else if b == 117 && i + 3 < n && src.byte_at(i + 1) == 56 && src.byte_at(i + 2) == 82
+                && src.byte_at(i + 3) == 34 {
+                r_off = 2
+                raw_suf = IntSuffix.CharU8
+            }
+            if r_off >= 0 {
+                let start_col = col
+                let q_pos = i + r_off + 1
+                var j = q_pos + 1
+                while j < n && src.byte_at(j) != 40 && src.byte_at(j) != 10 { j += 1 }
+                if j < n && src.byte_at(j) == 40 {
+                    let delim = src[q_pos + 1..j]
+                    let end_seq = f"){delim}\""
+                    let elen = end_seq.len()
+                    let content_st = j + 1
+                    j = content_st
+                    var found = false
+                    while j + elen <= n {
+                        if src[j..j + elen] == end_seq {
+                            let content = src[content_st..j]
+                            push_or_concat_str_tok(
+                                out,
+                                Token {
+                                    kind = TokKind.StrLit,
+                                    text = content,
+                                    int_val = 0,
+                                    is_unsigned = false,
+                                    int_suf = raw_suf,
+                                    float_bits = 0,
+                                    is_f32 = false,
+                                    file,
+                                    line,
+                                    col = start_col,
+                                },
+                                raw_suf,
+                            )
+                            j += elen
+                            found = true
+                            break
+                        }
+                        if src.byte_at(j) == 10 { line += 1; col = 1 } else { col += 1 }
+                        j += 1
                     }
-                    if src.byte_at(j) == 10 { line += 1; col = 1 } else { col += 1 }
-                    j += 1
-                }
-                if found {
-                    i = j
-                    continue
+                    if found {
+                        i = j
+                        continue
+                    }
                 }
             }
         }
@@ -790,6 +876,9 @@ pub pure fn lex_c_tokens(
             } else {
                 IntSuffix.None
             }
+            let is_wide_str = str_suf == IntSuffix.StrWide
+                || str_suf == IntSuffix.StrUtf16
+                || str_suf == IntSuffix.StrUtf32
             while i < n && src.byte_at(i) != 34 {
                 i += 1
                 col += 1
@@ -806,7 +895,7 @@ pub pure fn lex_c_tokens(
                 if c == 10 { line += 1; col = 1 } else { col += 1 }
                 i += 1
             }
-            let decoded = unescape_c_string(src[st..i])
+            let decoded = unescape_c_string_encoded(src[st..i], is_wide_str)
             if i < n && src.byte_at(i) == 34 {
                 i += 1
                 col += 1
@@ -831,12 +920,13 @@ pub pure fn lex_c_tokens(
             continue
         }
 
-        // Char literal `'a'` (or `L'a'`, `u8'a'`)
+        // Char literal `'a'` (or `L'a'`, `u'a'`, `U'a'`, `u8'a'`)
         if b == 39 || ((b == 76 || b == 117 || b == 85) && i + 1 < n && src.byte_at(i + 1) == 39)
             || (b == 117 && i + 2 < n && src.byte_at(i + 1) == 56 && src.byte_at(i + 2) == 39)
         {
             let start_col = col
             let is_u8_ch = b == 117 && i + 2 < n && src.byte_at(i + 1) == 56 && src.byte_at(i + 2) == 39
+            let is_wide_ch = !is_u8_ch && b != 39
             if is_u8_ch {
                 i += 2
                 col += 2
@@ -848,7 +938,8 @@ pub pure fn lex_c_tokens(
             var cv = 0
             if i < n && src.byte_at(i) == 92 {
                 i += 1
-                cv = decode_escape_byte(src, i)
+                let (ev, _) = decode_escape_codepoint(src, i, is_wide_ch)
+                cv = ev
             } else if i < n {
                 cv = src.byte_at(i)
                 i += 1

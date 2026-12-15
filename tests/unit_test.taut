@@ -1172,23 +1172,106 @@ fn test_m10_mir_verifier_and_fail_closed_diagnostics() {
         Err(errs) => { assert len(errs) >= 4 }
     }
 
-    // 2. P2-05: union bitfield width exceeding storage type MUST fail closed in C!
+    // 1b. Part 1 #1/#2: MIR verifier catches F64 aux-width mismatch, unaligned load, PtrAdd OOB, and offset overflow!
+    var bad_f64_fn = ir.IrFunc.new_def("bad_f64_and_align", [], [])
+    var a8 = ir.make_ir_inst(0, ir.IrOp.Alloca, ir.IrTy.Ptr)
+    a8.int_val = 8
+    a8.aux = 8
+    let a8_id = bad_f64_fn.emit_in(0, a8)
+    // v1 = load F64 with mismatched aux=4 (effective emitted width is 8 -> must fail!)
+    var ld_f64 = ir.make_ir_inst(0, ir.IrOp.Load, ir.IrTy.F64)
+    ld_f64.a0 = a8_id
+    ld_f64.aux = 4
+    discard bad_f64_fn.emit_in(0, ld_f64)
+    // v2 = const 1; v3 = ptradd(v0, v2) -> offset 1 inside 8B slot
+    var c1 = ir.make_ir_inst(0, ir.IrOp.ConstInt, ir.IrTy.I64)
+    c1.int_val = 1
+    let c1_id = bad_f64_fn.emit_in(0, c1)
+    var pa1 = ir.make_ir_inst(0, ir.IrOp.PtrAdd, ir.IrTy.Ptr)
+    pa1.a0 = a8_id
+    pa1.a1 = c1_id
+    let pa1_id = bad_f64_fn.emit_in(0, pa1)
+    // v4 = 4B load at offset 1 with natural align 4 (unaligned -> must fail!)
+    var ld_un = ir.make_ir_inst(0, ir.IrOp.Load, ir.IrTy.I64)
+    ld_un.a0 = pa1_id
+    ld_un.aux = 4
+    discard bad_f64_fn.emit_in(0, ld_un)
+    // v5 = 8B load at offset 1 with explicit align=1 (OOB 1+8 > 8 -> must fail!)
+    var ld_oob = ir.make_ir_inst(0, ir.IrOp.Load, ir.IrTy.I64)
+    ld_oob.a0 = pa1_id
+    ld_oob.a1 = 1
+    ld_oob.aux = 8
+    discard bad_f64_fn.emit_in(0, ld_oob)
+    // v6 = const INT64_MAX; v7 = ptradd(pa1, v6) -> offset overflow!
+    var cmax = ir.make_ir_inst(0, ir.IrOp.ConstInt, ir.IrTy.I64)
+    cmax.int_val = 9223372036854775807
+    let cmax_id = bad_f64_fn.emit_in(0, cmax)
+    var pa_ov = ir.make_ir_inst(0, ir.IrOp.PtrAdd, ir.IrTy.Ptr)
+    pa_ov.a0 = pa1_id
+    pa_ov.a1 = cmax_id
+    let pa_ov_id = bad_f64_fn.emit_in(0, pa_ov)
+    var ld_ov = ir.make_ir_inst(0, ir.IrOp.Load, ir.IrTy.I64)
+    ld_ov.a0 = pa_ov_id
+    ld_ov.a1 = 1
+    ld_ov.aux = 1
+    discard bad_f64_fn.emit_in(0, ld_ov)
+    var ret_v = ir.make_ir_inst(0, ir.IrOp.Ret, ir.IrTy.Void)
+    discard bad_f64_fn.emit_in(0, ret_v)
+    let bad_mod2 = ir.IrModule {
+        name = "bad_f64.c",
+        target = layout.TargetSpec.host(),
+        emit_data_reloc = false,
+        has_tls = false,
+        has_weak = false,
+        has_custom_section = false,
+        uses_cxx_eh = false,
+        uses_rtti_abi = false,
+        ext_data_syms = [],
+        lower_errors = [],
+        globals = [],
+        funcs = [bad_f64_fn],
+        externs = [],
+    }
+    match ir.verify_ir_module(bad_mod2) {
+        Ok(_) => { assert false }
+        Err(errs) => { assert len(errs) >= 4 }
+    }
+
+    // 2. P2-05: union/struct bitfield width exceeding value-bit width (`int : 33`, `_Bool : 2`) MUST emit E_SEMA_BITFIELD!
     let c17 = must_opts("carve", ["-std=c17", "ubf.c"])
     let ubf_pp = preproc.preprocess_source("ubf.c", "union U { unsigned int x : 33; };\n", c17)
     var ubf_d = ubf_pp.diags
     let ubf_toks = front.lex_c_tokens(ubf_pp.output, "ubf.c", c17, ubf_d)
     let (ubf_ast, ubf_pd) = front.parse_translation_unit("ubf.c", ubf_toks, c17, ubf_d)
     let ubf_cu = sema.check_unit(ubf_ast, c17, ubf_pd)
-    assert ubf_cu.diags.has_errors()
+    assert ubf_cu.diags.has_code("E_SEMA_BITFIELD")
 
-    // 3. P0-09: non-constant C static initializer MUST emit E_STATIC_INIT_NOT_CONST!
-    let nci_pp = preproc.preprocess_source("nci.c", "int ext_fn(void);\nint g = ext_fn();\n", c17)
-    var nci_d = nci_pp.diags
-    let nci_toks = front.lex_c_tokens(nci_pp.output, "nci.c", c17, nci_d)
-    let (nci_ast, nci_pd) = front.parse_translation_unit("nci.c", nci_toks, c17, nci_d)
-    let nci_cu = sema.check_unit(nci_ast, c17, nci_pd)
-    let nci_ir = ir.lower_unit(nci_cu, false)
-    assert len(nci_ir.lower_errors) > 0
+    let bbf_pp = preproc.preprocess_source("bbf.c", "union UB { _Bool x : 2; };\n", c17)
+    var bbf_d = bbf_pp.diags
+    let bbf_toks = front.lex_c_tokens(bbf_pp.output, "bbf.c", c17, bbf_d)
+    let (bbf_ast, bbf_pd) = front.parse_translation_unit("bbf.c", bbf_toks, c17, bbf_d)
+    let bbf_cu = sema.check_unit(bbf_ast, c17, bbf_pd)
+    assert bbf_cu.diags.has_code("E_SEMA_BITFIELD")
+
+    // 3. P0-09 / Part 2 #1/#3: non-constant C static initializers (call, bitfield, &a[f()], bare ptr var, self-ref const) MUST emit E_STATIC_INIT_NOT_CONST!
+    let nci_cases List[Text] = [
+        "int ext_fn(void);\nint g = ext_fn();\n",
+        "int ext_fn(void);\nstruct B { unsigned x : 3; };\nstatic struct B sb = { ext_fn() };\n",
+        "int ext_fn(void);\nint a[4];\nstatic int *p = &a[ext_fn()];\n",
+        "int *g0;\nstatic int *p2 = g0;\n",
+        "static const double d = d;\n",
+    ]
+    var nci_i = 0
+    while nci_i < len(nci_cases) {
+        let nci_pp = preproc.preprocess_source("nci.c", nci_cases[nci_i], c17)
+        var nci_d = nci_pp.diags
+        let nci_toks = front.lex_c_tokens(nci_pp.output, "nci.c", c17, nci_d)
+        let (nci_ast, nci_pd) = front.parse_translation_unit("nci.c", nci_toks, c17, nci_d)
+        let nci_cu = sema.check_unit(nci_ast, c17, nci_pd)
+        let nci_ir = ir.lower_unit(nci_cu, false)
+        assert len(nci_ir.lower_errors) > 0 && nci_ir.lower_errors[0].contains("E_STATIC_INIT_NOT_CONST")
+        nci_i += 1
+    }
 
     // 4. P0-07: taking address of defined variadic fn MUST fail closed with E_ABI_VARIADIC_FN_PTR!
     let va_src = "int f(int n, ...) { return n; }\nint (*fp)(int, ...) = f;\nint main(void) { return fp(1); }\n"
@@ -1198,9 +1281,9 @@ fn test_m10_mir_verifier_and_fail_closed_diagnostics() {
     let (va_ast, va_pd) = front.parse_translation_unit("va_fp.c", va_toks, c17, va_d)
     let va_cu = sema.check_unit(va_ast, c17, va_pd)
     let va_ir = ir.lower_unit(va_cu, false)
-    assert len(va_ir.lower_errors) > 0
+    assert len(va_ir.lower_errors) > 0 && va_ir.lower_errors[0].contains("E_ABI_VARIADIC_FN_PTR")
 
-    // 5. P0-02: AAPCS64 cross-TU exported >16B sret fn MUST fail closed with E_ABI_AAPCS64_SRET_EXPORT!
+    // 5. P0-02 / Part 1 #4/#5: AAPCS64 cross-TU exported & indirect >16B sret + indirect multiret/byval fail closed with exact codes!
     let arm_obj = must_opts("carve", ["-c", "-std=c17", "--target=aarch64-apple-darwin", "sret.c"])
     let sret_src = "struct Big { long long a, b, c; };\nstruct Big mk(void) { struct Big r = {1,2,3}; return r; }\n"
     let sr_pp = preproc.preprocess_source("sret.c", sret_src, arm_obj)
@@ -1209,17 +1292,78 @@ fn test_m10_mir_verifier_and_fail_closed_diagnostics() {
     let (sr_ast, sr_pd) = front.parse_translation_unit("sret.c", sr_toks, arm_obj, sr_d)
     let sr_cu = sema.check_unit(sr_ast, arm_obj, sr_pd)
     let sr_ir = ir.lower_unit(sr_cu, true)
-    assert len(sr_ir.lower_errors) > 0
+    assert len(sr_ir.lower_errors) > 0 && sr_ir.lower_errors[0].contains("E_ABI_AAPCS64_SRET_EXPORT")
 
-    // 6. P2-04: macro expansion step limit overflow MUST fail closed with E_PP_MACRO_LIMIT!
+    let ind_sret_src = "struct Big { long long a, b, c; };\nlong long call_it(struct Big (*fp)(void)) { struct Big r = fp(); return r.a; }\n"
+    let isr_pp = preproc.preprocess_source("isret.c", ind_sret_src, arm_obj)
+    var isr_d = isr_pp.diags
+    let isr_toks = front.lex_c_tokens(isr_pp.output, "isret.c", arm_obj, isr_d)
+    let (isr_ast, isr_pd) = front.parse_translation_unit("isret.c", isr_toks, arm_obj, isr_d)
+    let isr_cu = sema.check_unit(isr_ast, arm_obj, isr_pd)
+    let isr_ir = ir.lower_unit(isr_cu, true)
+    assert len(isr_ir.lower_errors) > 0 && isr_ir.lower_errors[0].contains("E_ABI_AAPCS64_SRET_INDIRECT")
+
+    let x64_obj = must_opts("carve", ["-c", "-std=c17", "--target=x86_64-unknown-linux-gnu", "mr.c"])
+    let ind_mr_src = "struct P16 { long long a, b; };\nstruct P16 call_mr(struct P16 (*fp)(void)) { return fp(); }\n"
+    let imr_pp = preproc.preprocess_source("mr.c", ind_mr_src, x64_obj)
+    var imr_d = imr_pp.diags
+    let imr_toks = front.lex_c_tokens(imr_pp.output, "mr.c", x64_obj, imr_d)
+    let (imr_ast, imr_pd) = front.parse_translation_unit("mr.c", imr_toks, x64_obj, imr_d)
+    let imr_cu = sema.check_unit(imr_ast, x64_obj, imr_pd)
+    let imr_ir = ir.lower_unit(imr_cu, true)
+    assert len(imr_ir.lower_errors) > 0 && imr_ir.lower_errors[0].contains("E_ABI_KOVA_INDIRECT_MULTIRET")
+
+    let ind_bv_src = "struct Big { long long a, b, c; };\nlong long call_bv(long long (*fp)(struct Big), struct Big b) { return fp(b); }\n"
+    let ibv_pp = preproc.preprocess_source("bv.c", ind_bv_src, x64_obj)
+    var ibv_d = ibv_pp.diags
+    let ibv_toks = front.lex_c_tokens(ibv_pp.output, "bv.c", x64_obj, ibv_d)
+    let (ibv_ast, ibv_pd) = front.parse_translation_unit("bv.c", ibv_toks, x64_obj, ibv_d)
+    let ibv_cu = sema.check_unit(ibv_ast, x64_obj, ibv_pd)
+    let ibv_ir = ir.lower_unit(ibv_cu, true)
+    assert len(ibv_ir.lower_errors) > 0 && ibv_ir.lower_errors[0].contains("E_ABI_KOVA_INDIRECT_BYVAL")
+
+    // 5b. Part 2 #4: >8B _Atomic aggregate MUST fail closed with E_ATOMIC_UNSUPPORTED_SIZE!
+    let abig_src = "struct S16 { long long a, b; };\n_Atomic struct S16 ga;\nint main(void) { struct S16 v = ga; return (int)v.a; }\n"
+    let abig_pp = preproc.preprocess_source("abig.c", abig_src, c17)
+    var abig_d = abig_pp.diags
+    let abig_toks = front.lex_c_tokens(abig_pp.output, "abig.c", c17, abig_d)
+    let (abig_ast, abig_pd) = front.parse_translation_unit("abig.c", abig_toks, c17, abig_d)
+    let abig_cu = sema.check_unit(abig_ast, c17, abig_pd)
+    let abig_ir = ir.lower_unit(abig_cu, false)
+    assert len(abig_ir.lower_errors) > 0 && abig_ir.lower_errors[0].contains("E_ATOMIC_UNSUPPORTED_SIZE")
+
+    // 6. P2-04: single-line AND multi-arg recursive macro expansion budget MUST fail closed with E_PP_MACRO_LIMIT!
     let bomb = "#define X +1\n#define A X X X X X X X X\n#define B A A A A A A A A\n#define C B B B B B B B B\n#define D C C C C C C C C\n#define E D D D D D D D D\nint n = 0 E E E E E E E E;\n"
     let bomb_pp = preproc.preprocess_source("bomb.c", bomb, c17)
-    assert bomb_pp.diags.has_errors()
+    assert bomb_pp.diags.has_code("E_PP_MACRO_LIMIT")
 
-    // 7. P2-08: mixed-language `-c a.c b.cpp` resolves per-file effective language!
-    let mix = must_opts("carve", ["-c", "a.c", "b.cpp"])
+    let multi_arg_bomb = "#define X +1\n#define A X X X X X X X X\n#define B A A A A A A A A\n#define C B B B B B B B B\n#define D C C C C C C C C\n#define E D D D D D D D D\n#define M(p, q, r, s, t, u, v, w) 0\nint n = M(E, E, E, E, E, E, E, E);\n"
+    let mab_pp = preproc.preprocess_source("mab.c", multi_arg_bomb, c17)
+    assert mab_pp.diags.has_code("E_PP_MACRO_LIMIT")
+
+    // 6b. P1-11: malformed `#if` integer literals (`08`, `0x1G`, overflow) MUST emit E_PP_IF_EXPR!
+    let bad_if1 = preproc.preprocess_source("if1.c", "#if 08\nint x;\n#endif\n", c17)
+    assert bad_if1.diags.has_code("E_PP_IF_EXPR")
+    let bad_if2 = preproc.preprocess_source("if2.c", "#if 0x1G\nint x;\n#endif\n", c17)
+    assert bad_if2.diags.has_code("E_PP_IF_EXPR")
+    let bad_if3 = preproc.preprocess_source("if3.c", "#if 0x10000000000000000\nint x;\n#endif\n", c17)
+    assert bad_if3.diags.has_code("E_PP_IF_EXPR")
+
+    // 6c. P1-10: DiagBag snapshot/restore restores BOTH error_count AND warn_count!
+    var dbg = options.DiagBag.new()
+    let snap0 = dbg.snapshot()
+    dbg.warning(c17, "W_TEST", "pedantic", "t.c", 1, 1, "temp warning")
+    assert dbg.has_warnings()
+    dbg.restore(snap0)
+    assert !dbg.has_warnings() && len(dbg.items) == 0
+
+    // 7. P2-08 / F7: mixed-language `-c a.c b.cpp` preserves explicit CLI overrides (`-fno-exceptions -fno-rtti`)!
+    let mix = must_opts("carve", ["-c", "-fno-exceptions", "-fno-rtti", "a.c", "b.cpp"])
     assert !mix.for_input_file("a.c").is_cxx
-    assert mix.for_input_file("b.cpp").is_cxx
+    let mix_cpp = mix.for_input_file("b.cpp")
+    assert mix_cpp.is_cxx && !mix_cpp.cxx_exceptions && !mix_cpp.cxx_rtti
+    let mix_rev = must_opts("carve", ["-c", "-fno-exceptions", "-fno-rtti", "b.cpp", "a.c"])
+    assert mix_rev.for_input_file("b.cpp").is_cxx && !mix_rev.for_input_file("b.cpp").cxx_exceptions
     let forced = must_opts("carve", ["-c", "-x", "c", "a.c", "b.cpp"])
     assert !forced.for_input_file("b.cpp").is_cxx
 }

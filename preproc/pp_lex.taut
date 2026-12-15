@@ -16,6 +16,14 @@ pub enum PpTokKind {
     Space = 6
     Place = 7
     PasteOp = 8  // `##` originating strictly from macro replacement list (P2-03)
+    LineSet = 9  // Physical line transition inside a spliced/multi-line logical line (F6 / P2-01)
+}
+
+pub record LogicalLine {
+    text       Text
+    start_line Int
+    end_line   Int
+    bumps      List[(Int, Int)] // (byte_offset_in_text, new_phys_line) — empty on unspliced lines!
 }
 
 pub record PpTok {
@@ -125,179 +133,253 @@ pub pure fn apply_trigraphs(src Text, enabled Bool) Text {
     tb.finish()
 }
 
-/// Phase 2 (P2-01): Physical `\`+newline splicing BEFORE comment stripping,
-/// preserving exact physical line numbers by deferring spliced newlines to the end of each logical line.
-pure fn splice_preserving_newlines(src Text, allow_raw_str Bool) Text {
+/// Matches a C++11 raw string literal (`R"d(...)d"`, `LR"..."`, `uR"..."`, `UR"..."`, `u8R"..."`) at `src[i..]`.
+/// Returns the exclusive end byte offset `> i` if matched, or `-1` otherwise.
+pure fn match_raw_str_at(src Text, i Int) Int {
+    let n = src.len()
+    if i >= n { return -1 }
+    if i > 0 && pp_is_alnum(src.byte_at(i - 1)) { return -1 }
+    let b = src.byte_at(i)
+    var q_pos = -1
+    if b == 82 && i + 1 < n && src.byte_at(i + 1) == 34 {
+        q_pos = i + 1
+    } else if (b == 76 || b == 117 || b == 85) && i + 2 < n && src.byte_at(i + 1) == 82 && src.byte_at(i + 2) == 34 {
+        q_pos = i + 2
+    } else if b == 117 && i + 3 < n && src.byte_at(i + 1) == 56 && src.byte_at(i + 2) == 82
+        && src.byte_at(i + 3) == 34 {
+        q_pos = i + 3
+    }
+    if q_pos < 0 { return -1 }
+    var j = q_pos + 1
+    while j < n {
+        let c = src.byte_at(j)
+        if c == 40 { break }
+        if c == 10 || c == 13 || c == 32 || c == 9 || c == 41 || c == 92 { return -1 }
+        j += 1
+    }
+    if j >= n || src.byte_at(j) != 40 { return -1 }
+    let delim = src[q_pos + 1..j]
+    let end_seq = f"){delim}\""
+    let elen = end_seq.len()
+    j += 1
+    while j + elen <= n {
+        if src[j..j + elen] == end_seq {
+            return j + elen
+        }
+        j += 1
+    }
+    -1
+}
+
+/// Single-pass Phase 2 (P2-01 / F6): splices `\`+newline BEFORE comment stripping while keeping
+/// C++11 raw strings verbatim and recording sparse `(out_byte_offset, new_phys_line)` transitions.
+pure fn splice_phase2(src Text, allow_raw_str Bool) (Text, List[(Int, Int)]) {
     let n = src.len()
     let tb = text.TextBuilder.new()
+    var splices List[(Int, Int)] = []
     var i = 0
-    var pending_nl = 0
+    var out_len = 0
+    var phys_line = 1
     while i < n {
-        let b = src.byte_at(i)
-        // Preserve C++11 raw string literals verbatim without splicing inside R"delim(...)delim"
-        if allow_raw_str && b == 82 && i + 1 < n && src.byte_at(i + 1) == 34 {
-            let st = i
-            var j = i + 2
-            while j < n && src.byte_at(j) != 40 && src.byte_at(j) != 10 && src.byte_at(j) != 32 {
-                j += 1
-            }
-            if j < n && src.byte_at(j) == 40 {
-                let delim = src[i + 2..j]
-                let end_seq = f"){delim}\""
-                let elen = end_seq.len()
-                j += 1
-                var found = false
-                while j + elen <= n {
-                    if src[j..j + elen] == end_seq {
-                        j += elen
-                        found = true
-                        break
-                    }
-                    j += 1
+        if allow_raw_str {
+            let rend = match_raw_str_at(src, i)
+            if rend > i {
+                var k = i
+                while k < rend {
+                    let c = src.byte_at(k)
+                    tb.push_byte(c)
+                    out_len += 1
+                    if c == 10 { phys_line += 1 }
+                    k += 1
                 }
-                if found {
-                    tb.push(src[st..j])
-                    i = j
-                    continue
-                }
+                i = rend
+                continue
             }
         }
+        let b = src.byte_at(i)
         if b == 92 && i + 1 < n {
             let nx = src.byte_at(i + 1)
             if nx == 10 {
                 i += 2
-                pending_nl += 1
+                phys_line += 1
+                splices.push((out_len, phys_line))
                 continue
             }
             if nx == 13 && i + 2 < n && src.byte_at(i + 2) == 10 {
                 i += 3
-                pending_nl += 1
+                phys_line += 1
+                splices.push((out_len, phys_line))
                 continue
             }
         }
-        if b == 10 {
-            tb.push_byte(10)
-            while pending_nl > 0 {
-                tb.push_byte(10)
-                pending_nl -= 1
-            }
-            i += 1
-            continue
-        }
         tb.push_byte(b)
+        out_len += 1
+        if b == 10 { phys_line += 1 }
         i += 1
     }
-    while pending_nl > 0 {
-        tb.push_byte(10)
-        pending_nl -= 1
-    }
-    tb.finish()
+    (tb.finish(), splices)
 }
 
-/// Phase 2: Backslash-newline line splicing (preserving physical line indices via a line map).
-pure fn splice_physical_lines(src Text) List[(Text, Int)] {
-    var lines List[(Text, Int)] = []
+/// Splits Phase-3 text into logical lines WITHOUT re-splicing and WITHOUT splitting inside C++11 raw strings.
+pure fn split_logical_lines(
+    src Text,
+    splices List[(Int, Int)],
+    allow_raw_str Bool
+) List[LogicalLine] {
+    var lines List[LogicalLine] = []
     let n = src.len()
+    let ns = len(splices)
+    var sp_i = 0
     var i = 0
     var phys_line = 1
+    var line_start = 1
     var cur = text.TextBuilder.new()
-    var cur_start_line = 1
-    var cur_has_any = false
+    var cur_len = 0
+    var cur_bumps List[(Int, Int)] = []
 
     while i < n {
-        let b = src.byte_at(i)
-        if b == 92 && i + 1 < n && src.byte_at(i + 1) == 10 {
-            // Splice `\\\n`: join physical lines while advancing `phys_line`
-            i += 2
-            phys_line += 1
-            continue
+        while sp_i < ns && splices[sp_i].0 <= i {
+            let nl = splices[sp_i].1
+            if nl > phys_line {
+                phys_line = nl
+                cur_bumps.push((cur_len, phys_line))
+            }
+            sp_i += 1
         }
+        if allow_raw_str {
+            let rend = match_raw_str_at(src, i)
+            if rend > i {
+                var k = i
+                while k < rend {
+                    let c = src.byte_at(k)
+                    cur.push_byte(c)
+                    cur_len += 1
+                    if c == 10 {
+                        phys_line += 1
+                        cur_bumps.push((cur_len, phys_line))
+                    }
+                    k += 1
+                }
+                i = rend
+                continue
+            }
+        }
+        let b = src.byte_at(i)
         if b == 10 {
-            lines.push((cur.finish(), cur_start_line))
+            lines.push(LogicalLine {
+                    text = cur.finish(),
+                    start_line = line_start,
+                    end_line = phys_line,
+                    bumps = cur_bumps,
+            })
             cur = text.TextBuilder.new()
+            cur_len = 0
+            cur_bumps = []
             phys_line += 1
-            cur_start_line = phys_line
-            cur_has_any = false
+            line_start = phys_line
             i += 1
             continue
         }
-        if !cur_has_any {
-            cur_start_line = phys_line
-            cur_has_any = true
-        }
         cur.push_byte(b)
+        cur_len += 1
         i += 1
     }
+    while sp_i < ns {
+        let nl = splices[sp_i].1
+        if nl > phys_line {
+            phys_line = nl
+            cur_bumps.push((cur_len, phys_line))
+        }
+        sp_i += 1
+    }
     let tail = cur.finish()
-    if !tail.is_empty() || len(lines) == 0 {
-        lines.push((tail, cur_start_line))
+    if !tail.is_empty() || len(lines) == 0 || phys_line > line_start {
+        lines.push(LogicalLine {
+                text = tail,
+                start_line = line_start,
+                end_line = phys_line,
+                bumps = cur_bumps,
+        })
     }
     lines
 }
 
-/// Phase 3: Strips `/*...*/` & `//...` comments while respecting string/char/raw-string literals
-/// and strictly enforcing `opts.line_comments` for C89 `-pedantic-errors`.
+/// Phase 3: Strips `/*...*/` & `//...` comments while respecting string/char/raw-string literals,
+/// tracking exact physical line transitions from Phase 2, and enforcing `opts.line_comments` for C89.
 pure fn strip_comments(
     src Text,
+    in_splices List[(Int, Int)],
     filename Text,
     opts options.LangOptions,
     inout diags options.DiagBag
-) Text {
+) (Text, List[(Int, Int)]) {
     let n = src.len()
+    let ns = len(in_splices)
+    var sp_i = 0
     let tb = text.TextBuilder.new()
+    var out_splices List[(Int, Int)] = []
+    var out_len = 0
     var i = 0
     var line = 1
     var col = 1
     let allow_raw_str = opts.is_cxx && opts.std_year >= 2011
 
     while i < n {
+        while sp_i < ns && in_splices[sp_i].0 <= i {
+            let nl = in_splices[sp_i].1
+            if nl > line {
+                line = nl
+                col = 1
+                out_splices.push((out_len, line))
+            }
+            sp_i += 1
+        }
         let b = src.byte_at(i)
 
-        // C++11 raw string literal `R"delim(...)delim"`
-        if allow_raw_str && b == 82 && i + 1 < n && src.byte_at(i + 1) == 34 {
-            let st = i
-            var j = i + 2
-            while j < n && src.byte_at(j) != 40 && src.byte_at(j) != 10 && src.byte_at(j) != 32 {
-                j += 1
-            }
-            if j < n && src.byte_at(j) == 40 {
-                let delim = src[i + 2..j]
-                let end_seq = f"){delim}\""
-                let elen = end_seq.len()
-                j += 1
-                var found = false
-                while j + elen <= n {
-                    if src[j..j + elen] == end_seq {
-                        j += elen
-                        found = true
-                        break
-                    }
-                    if src.byte_at(j) == 10 { line += 1; col = 1 } else { col += 1 }
-                    j += 1
+        // C++11 raw string literal `R"delim(...)delim"` (including `L`/`u`/`U`/`u8` prefixes)
+        if allow_raw_str {
+            let rend = match_raw_str_at(src, i)
+            if rend > i {
+                var k = i
+                while k < rend {
+                    let c = src.byte_at(k)
+                    tb.push_byte(c)
+                    out_len += 1
+                    if c == 10 { line += 1; col = 1 } else { col += 1 }
+                    k += 1
                 }
-                if found {
-                    tb.push(src[st..j])
-                    i = j
-                    continue
-                }
+                i = rend
+                continue
             }
         }
 
         // Numeric literals (skip digit separators like `0b1111'0000U` so `'` is not read as a char literal!)
         if pp_is_digit(b) && !(i > 0 && pp_is_alnum(src.byte_at(i - 1))) {
             tb.push_byte(b)
+            out_len += 1
             i += 1
             col += 1
             while i < n {
+                while sp_i < ns && in_splices[sp_i].0 <= i {
+                    let nl = in_splices[sp_i].1
+                    if nl > line {
+                        line = nl
+                        col = 1
+                        out_splices.push((out_len, line))
+                    }
+                    sp_i += 1
+                }
                 let c = src.byte_at(i)
                 if pp_is_alnum(c) || c == 46 || c == 39 {
                     tb.push_byte(c)
+                    out_len += 1
                     i += 1
                     col += 1
                     if (c == 101 || c == 69 || c == 112 || c == 80) && i < n {
                         let nx = src.byte_at(i)
                         if nx == 43 || nx == 45 {
                             tb.push_byte(nx)
+                            out_len += 1
                             i += 1
                             col += 1
                         }
@@ -313,15 +395,27 @@ pure fn strip_comments(
         if b == 34 || b == 39 {
             let quote = b
             tb.push_byte(b)
+            out_len += 1
             i += 1
             col += 1
             while i < n {
+                while sp_i < ns && in_splices[sp_i].0 <= i {
+                    let nl = in_splices[sp_i].1
+                    if nl > line {
+                        line = nl
+                        col = 1
+                        out_splices.push((out_len, line))
+                    }
+                    sp_i += 1
+                }
                 let c = src.byte_at(i)
                 tb.push_byte(c)
+                out_len += 1
                 if c == 92 && i + 1 < n {
                     i += 1
                     let c2 = src.byte_at(i)
                     tb.push_byte(c2)
+                    out_len += 1
                     if c2 == 10 { line += 1; col = 1 } else { col += 2 }
                     i += 1
                     continue
@@ -336,9 +430,19 @@ pure fn strip_comments(
         // Block comment `/* ... */`
         if b == 47 && i + 1 < n && src.byte_at(i + 1) == 42 {
             tb.push_byte(32)
+            out_len += 1
             i += 2
             col += 2
             while i < n {
+                while sp_i < ns && in_splices[sp_i].0 <= i {
+                    let nl = in_splices[sp_i].1
+                    if nl > line {
+                        line = nl
+                        col = 1
+                        out_splices.push((out_len, line))
+                    }
+                    sp_i += 1
+                }
                 if src.byte_at(i) == 42 && i + 1 < n && src.byte_at(i + 1) == 47 {
                     i += 2
                     col += 2
@@ -346,6 +450,7 @@ pure fn strip_comments(
                 }
                 if src.byte_at(i) == 10 {
                     tb.push_byte(10)
+                    out_len += 1
                     line += 1
                     col = 1
                 } else {
@@ -362,6 +467,7 @@ pure fn strip_comments(
                 // Classic ISO C89 test: `a //*comment*/ b` is `/` followed by `/*comment*/` (valid even under `-pedantic-errors`!)
                 if i + 2 < n && src.byte_at(i + 2) == 42 {
                     tb.push_byte(47)
+                    out_len += 1
                     i += 1
                     col += 1
                     continue
@@ -375,35 +481,79 @@ pure fn strip_comments(
                     "C++ style `//` line comments are not allowed in ISO C89/C90",
                 )
                 if opts.pedantic_errors || opts.is_warning_error("pedantic") {
-                    // Consume to end of line to avoid cascading parser noise
                     while i < n && src.byte_at(i) != 10 {
+                        while sp_i < ns && in_splices[sp_i].0 <= i {
+                            let nl = in_splices[sp_i].1
+                            if nl > line {
+                                line = nl
+                                col = 1
+                                out_splices.push((out_len, line))
+                            }
+                            sp_i += 1
+                        }
                         i += 1
                     }
                     continue
                 }
             }
             tb.push_byte(32)
+            out_len += 1
             i += 2
             while i < n && src.byte_at(i) != 10 {
+                while sp_i < ns && in_splices[sp_i].0 <= i {
+                    let nl = in_splices[sp_i].1
+                    if nl > line {
+                        line = nl
+                        col = 1
+                        out_splices.push((out_len, line))
+                    }
+                    sp_i += 1
+                }
                 i += 1
             }
             continue
         }
 
         tb.push_byte(b)
+        out_len += 1
         if b == 10 { line += 1; col = 1 } else { col += 1 }
         i += 1
     }
-    tb.finish()
+    while sp_i < ns {
+        let nl = in_splices[sp_i].1
+        if nl > line {
+            line = nl
+            out_splices.push((out_len, line))
+        }
+        sp_i += 1
+    }
+    (tb.finish(), out_splices)
 }
 
-/// Tokenizes a logical line into preprocessor tokens (`PpTok`), applying digraphs when `opts.digraphs`.
-pub pure fn lex_pp_tokens(line_src Text, opts options.LangOptions) List[PpTok] {
+/// Tokenizes a logical line into preprocessor tokens (`PpTok`), emitting `LineSet` tokens whenever
+/// Phase-2 splices or multi-line raw strings advance the physical line number (F6), and keeping
+/// `L`/`u`/`U`/`u8` string/char/raw-string prefixes atomic so macros like `#define L` cannot corrupt them (F2).
+pub pure fn lex_pp_tokens_with_bumps(
+    line_src Text,
+    bumps List[(Int, Int)],
+    start_line Int,
+    line_delta Int,
+    opts options.LangOptions
+) List[PpTok] {
     var out List[PpTok] = []
     let no_hs List[Text] = []
     let n = line_src.len()
+    let nb = len(bumps)
+    var bi = 0
+    var cur_phys = start_line
+    var emitted_phys = start_line
     var i = 0
+    let allow_raw_str = opts.is_cxx && opts.std_year >= 2011
     while i < n {
+        while bi < nb && bumps[bi].0 <= i {
+            if bumps[bi].1 > cur_phys { cur_phys = bumps[bi].1 }
+            bi += 1
+        }
         let b = line_src.byte_at(i)
         if b == 32 || b == 9 || b == 11 || b == 12 {
             while i < n
@@ -415,39 +565,47 @@ pub pure fn lex_pp_tokens(line_src Text, opts options.LangOptions) List[PpTok] {
             out.push(PpTok { kind = PpTokKind.Space, text = " ", hide_set = no_hs })
             continue
         }
-        // C++11 raw string `R"d(...)d"`
-        if opts.is_cxx && opts.std_year >= 2011 && b == 82 && i + 1 < n && line_src.byte_at(i + 1) == 34 {
-            let st = i
-            var j = i + 2
-            while j < n && line_src.byte_at(j) != 40 && line_src.byte_at(j) != 32 {
-                j += 1
-            }
-            if j < n && line_src.byte_at(j) == 40 {
-                let delim = line_src[i + 2..j]
-                let end_seq = f"){delim}\""
-                let elen = end_seq.len()
-                j += 1
-                var found = false
-                while j + elen <= n {
-                    if line_src[j..j + elen] == end_seq {
-                        j += elen
-                        found = true
-                        break
-                    }
-                    j += 1
+        if nb > 0 && cur_phys != emitted_phys {
+            out.push(PpTok { kind = PpTokKind.LineSet, text = Text.from_int(cur_phys + line_delta), hide_set = no_hs })
+            emitted_phys = cur_phys
+        }
+        // C++11 raw string `R"d(...)d"` (including `L`/`u`/`U`/`u8` prefixes)
+        if allow_raw_str {
+            let rend = match_raw_str_at(line_src, i)
+            if rend > i {
+                out.push(PpTok { kind = PpTokKind.Str, text = line_src[i..rend], hide_set = no_hs })
+                i = rend
+                while bi < nb && bumps[bi].0 <= i {
+                    if bumps[bi].1 > cur_phys { cur_phys = bumps[bi].1 }
+                    bi += 1
                 }
-                if found {
-                    out.push(PpTok { kind = PpTokKind.Str, text = line_src[st..j], hide_set = no_hs })
-                    i = j
-                    continue
+                if nb > 0 && cur_phys != emitted_phys {
+                    out.push(PpTok { kind = PpTokKind.LineSet, text = Text.from_int(cur_phys + line_delta), hide_set = no_hs })
+                    emitted_phys = cur_phys
                 }
+                continue
             }
         }
-        // String / char literal
+        // String / char literal (including atomic `L`/`u`/`U`/`u8` prefixes so `#define L` cannot alter `L"A"`; F2!)
+        var pref_len = -1
+        var quote_b = 0
         if b == 34 || b == 39 {
+            pref_len = 0
+            quote_b = b
+        } else if (b == 76 || b == 117 || b == 85) && i + 1 < n
+            && (line_src.byte_at(i + 1) == 34 || line_src.byte_at(i + 1) == 39)
+        {
+            pref_len = 1
+            quote_b = line_src.byte_at(i + 1)
+        } else if b == 117 && i + 2 < n && line_src.byte_at(i + 1) == 56
+            && (line_src.byte_at(i + 2) == 34 || line_src.byte_at(i + 2) == 39)
+        {
+            pref_len = 2
+            quote_b = line_src.byte_at(i + 2)
+        }
+        if pref_len >= 0 {
             let st = i
-            let q = b
-            i += 1
+            i += pref_len + 1
             while i < n {
                 let c = line_src.byte_at(i)
                 if c == 92 && i + 1 < n {
@@ -455,9 +613,9 @@ pub pure fn lex_pp_tokens(line_src Text, opts options.LangOptions) List[PpTok] {
                     continue
                 }
                 i += 1
-                if c == q { break }
+                if c == quote_b { break }
             }
-            let k = if q == 34 { PpTokKind.Str } else { PpTokKind.Char }
+            let k = if quote_b == 34 { PpTokKind.Str } else { PpTokKind.Char }
             out.push(PpTok { kind = k, text = line_src[st..i], hide_set = no_hs })
             continue
         }
@@ -547,6 +705,22 @@ pub pure fn lex_pp_tokens(line_src Text, opts options.LangOptions) List[PpTok] {
     out
 }
 
+pub pure fn lex_pp_tokens(line_src Text, opts options.LangOptions) List[PpTok] {
+    lex_pp_tokens_with_bumps(line_src, [], 0, 0, opts)
+}
+
+pure fn strip_pp_linesets(toks List[PpTok]) List[PpTok] {
+    var out List[PpTok] = []
+    var i = 0
+    while i < len(toks) {
+        if toks[i].kind != PpTokKind.LineSet {
+            out.push(toks[i])
+        }
+        i += 1
+    }
+    out
+}
+
 pure fn pp_tokens_to_text(toks List[PpTok]) Text {
     let tb = text.TextBuilder.new()
     var prev_kind = PpTokKind.None
@@ -554,7 +728,7 @@ pure fn pp_tokens_to_text(toks List[PpTok]) Text {
     var i = 0
     while i < len(toks) {
         let t = toks[i]
-        if t.kind == PpTokKind.Place {
+        if t.kind == PpTokKind.Place || t.kind == PpTokKind.LineSet {
             i += 1
             continue
         }
@@ -664,12 +838,16 @@ pure fn apply_va_opt(body List[PpTok], va_nonempty Bool, opts options.LangOption
                     }
                     j += 1
                 }
-                if va_nonempty {
+                if va_nonempty && len(trim_pp_spaces(inner)) > 0 {
                     var k = 0
                     while k < len(inner) {
                         out.push(inner[k])
                         k += 1
                     }
+                } else {
+                    // P2-02: ISO C23 / C++20 empty `__VA_OPT__` produces a placemarker token so
+                    // `int ## __VA_OPT__(32) x` yields `int x` rather than pasting `int` with `x`!
+                    out.push(PpTok { kind = PpTokKind.Place, text = "", hide_set = [] })
                 }
                 i = j
                 continue

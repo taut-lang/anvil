@@ -22,14 +22,54 @@ pub record IrVerifyStats {
 }
 
 record PtrProv {
-    has_bounds Bool
-    base_size  Int
-    base_align Int
-    offset     Int
+    has_bounds   Bool
+    oob_overflow Bool
+    base_size    Int
+    base_align   Int
+    offset       Int
 }
 
 pure fn unknown_prov() PtrProv {
-    PtrProv { has_bounds = false, base_size = 0, base_align = 1, offset = 0 }
+    PtrProv { has_bounds = false, oob_overflow = false, base_size = 0, base_align = 1, offset = 0 }
+}
+
+pure fn checked_add_i64(a Int, b Int) (Bool, Int) {
+    let max_i64 = 9223372036854775807
+    let min_i64 = -9223372036854775807 - 1
+    if b > 0 && a > max_i64 - b { return (false, 0) }
+    if b < 0 && a < min_i64 - b { return (false, 0) }
+    (true, a + b)
+}
+
+pure fn checked_sub_i64(a Int, b Int) (Bool, Int) {
+    let max_i64 = 9223372036854775807
+    let min_i64 = -9223372036854775807 - 1
+    if b < 0 && a > max_i64 + b { return (false, 0) }
+    if b > 0 && a < min_i64 + b { return (false, 0) }
+    (true, a - b)
+}
+
+pure fn checked_mul_i64(a Int, b Int) (Bool, Int) {
+    if a == 0 || b == 0 { return (true, 0) }
+    let max_i64 = 9223372036854775807
+    let min_i64 = -9223372036854775807 - 1
+    if (a == -1 && b == min_i64) || (b == -1 && a == min_i64) { return (false, 0) }
+    let pa = if a < 0 { 0 - a } else { a }
+    let pb = if b < 0 { 0 - b } else { b }
+    if pa > max_i64 / pb { return (false, 0) }
+    (true, a * b)
+}
+
+pure fn prov_shift_offset(base PtrProv, delta Int) PtrProv {
+    if !base.has_bounds { return unknown_prov() }
+    if base.oob_overflow {
+        return PtrProv { has_bounds = true, oob_overflow = true, base_size = base.base_size, base_align = base.base_align, offset = 0 }
+    }
+    let (ok, next_off) = checked_add_i64(base.offset, delta)
+    if !ok {
+        return PtrProv { has_bounds = true, oob_overflow = true, base_size = base.base_size, base_align = base.base_align, offset = 0 }
+    }
+    PtrProv { has_bounds = true, oob_overflow = false, base_size = base.base_size, base_align = base.base_align, offset = next_off }
 }
 
 pure fn valid_scalar_width(w Int) Bool {
@@ -102,23 +142,28 @@ pure fn check_mem_access(
     op_label Text,
     prov PtrProv,
     width Int,
-    require_aligned Bool,
+    req_align Int,
     inout errs List[Text]
 ) {
     if width != 1 && width != 2 && width != 4 && width != 8 {
         errs.push(f"@{fname} %{iid} ({op_label}): invalid access byte width {width}")
         return
     }
+    if req_align != 1 && req_align != 2 && req_align != 4 && req_align != 8 {
+        errs.push(f"@{fname} %{iid} ({op_label}): invalid access alignment {req_align}")
+        return
+    }
     if prov.has_bounds {
-        if prov.offset < 0 || prov.offset + width > prov.base_size {
+        if prov.oob_overflow || prov.offset < 0 || prov.offset > prov.base_size
+            || width > prov.base_size - prov.offset {
             errs.push(
                 f"@{fname} %{iid} ({op_label}): OOB {width}B access at offset {prov.offset} on {prov.base_size}B object"
             )
         }
-        if require_aligned {
-            if prov.base_align < width || (prov.offset & (width - 1)) != 0 {
+        if req_align > 1 && !prov.oob_overflow {
+            if prov.base_align < req_align || (prov.offset & (req_align - 1)) != 0 {
                 errs.push(
-                    f"@{fname} %{iid} ({op_label}): unaligned {width}B atomic access (align={prov.base_align}, off={prov.offset})"
+                    f"@{fname} %{iid} ({op_label}): unaligned {width}B access requiring align {req_align} (base_align={prov.base_align}, off={prov.offset})"
                 )
             }
         }
@@ -138,11 +183,23 @@ pure fn check_range_access(
         return
     }
     if prov.has_bounds && byte_len > 0 {
-        if prov.offset < 0 || prov.offset + byte_len > prov.base_size {
+        if prov.oob_overflow || prov.offset < 0 || prov.offset > prov.base_size
+            || byte_len > prov.base_size - prov.offset {
             errs.push(
                 f"@{fname} %{iid} ({op_label}): OOB {byte_len}B range at offset {prov.offset} on {prov.base_size}B object"
             )
         }
+    }
+}
+
+pure fn check_byval_params(who Text, param_byval List[Int], inout errs List[Text]) {
+    var pi = 0
+    while pi < len(param_byval) {
+        let bv = param_byval[pi]
+        if bv < 0 || bv > 65535 {
+            errs.push(f"{who}: param_byval[{pi}] size {bv} out of valid range [0, 65535]")
+        }
+        pi += 1
     }
 }
 
@@ -157,6 +214,7 @@ pure fn verify_single_func(
     inout call_ops Int
 ) {
     check_ret_bank_capacity(mod.target, f.ret_tys, f"fn @{f.name}", errs)
+    check_byval_params(f"fn @{f.name}", f.param_byval, errs)
     let n_insts = len(f.insts)
     let n_blks = len(f.blocks)
     if n_blks == 0 {
@@ -164,44 +222,92 @@ pure fn verify_single_func(
         return
     }
 
-    // Pass 1: derive conservative provenance `(base_size, base_align, offset)` for stack & global pointers
+    // Pass 1: derive conservative provenance `(base_size, base_align, offset)` & static integer constants
     var provs List[PtrProv] = []
+    var c_known List[Bool] = []
+    var c_vals List[Int] = []
     var i = 0
     while i < n_insts {
         provs.push(unknown_prov())
+        c_known.push(false)
+        c_vals.push(0)
         i += 1
     }
     i = 0
     while i < n_insts {
         let ins = f.insts[i]
         match ins.op {
+            IrOp.ConstInt => {
+                c_known[i] = true
+                c_vals[i] = ins.int_val
+            }
+            IrOp.Add => {
+                if ins.a0 >= 0 && ins.a0 < i && ins.a1 >= 0 && ins.a1 < i && c_known[ins.a0] && c_known[ins.a1] {
+                    let (ok, v) = checked_add_i64(c_vals[ins.a0], c_vals[ins.a1])
+                    if ok {
+                        c_known[i] = true
+                        c_vals[i] = v
+                    }
+                }
+            }
+            IrOp.Sub => {
+                if ins.a0 >= 0 && ins.a0 < i && ins.a1 >= 0 && ins.a1 < i && c_known[ins.a0] && c_known[ins.a1] {
+                    let (ok, v) = checked_sub_i64(c_vals[ins.a0], c_vals[ins.a1])
+                    if ok {
+                        c_known[i] = true
+                        c_vals[i] = v
+                    }
+                }
+            }
+            IrOp.Mul => {
+                if ins.a0 >= 0 && ins.a0 < i && ins.a1 >= 0 && ins.a1 < i && c_known[ins.a0] && c_known[ins.a1] {
+                    let (ok, v) = checked_mul_i64(c_vals[ins.a0], c_vals[ins.a1])
+                    if ok {
+                        c_known[i] = true
+                        c_vals[i] = v
+                    }
+                }
+            }
             IrOp.Alloca => {
                 if ins.int_val <= 0 {
                     errs.push(f"@{f.name} %{i}: Alloca size must be > 0, got {ins.int_val}")
                 } else {
                     let al = if ins.aux > 0 { ins.aux } else { 1 }
-                    provs[i] = PtrProv { has_bounds = true, base_size = ins.int_val, base_align = al, offset = 0 }
+                    provs[i] = PtrProv {
+                        has_bounds = true,
+                        oob_overflow = false,
+                        base_size = ins.int_val,
+                        base_align = al,
+                        offset = 0,
+                    }
                 }
             }
             IrOp.SymAddr => {
                 match glob_sizes.get(ins.sym_name) {
                     Some(gsz) => {
                         let gal = glob_aligns.get(ins.sym_name).unwrap_or(1)
-                        provs[i] = PtrProv { has_bounds = true, base_size = gsz, base_align = gal, offset = 0 }
+                        provs[i] = PtrProv {
+                            has_bounds = true,
+                            oob_overflow = false,
+                            base_size = gsz,
+                            base_align = gal,
+                            offset = 0,
+                        }
                     }
                     None => {}
                 }
             }
             IrOp.PtrAddImm => {
                 if ins.a0 >= 0 && ins.a0 < i {
-                    let base = provs[ins.a0]
-                    if base.has_bounds {
-                        provs[i] = PtrProv {
-                            has_bounds = true,
-                            base_size = base.base_size,
-                            base_align = base.base_align,
-                            offset = base.offset + ins.int_val,
-                        }
+                    provs[i] = prov_shift_offset(provs[ins.a0], ins.int_val)
+                }
+            }
+            IrOp.PtrAdd => {
+                if ins.a0 >= 0 && ins.a0 < i && ins.a1 >= 0 && ins.a1 < i {
+                    if provs[ins.a0].has_bounds && c_known[ins.a1] {
+                        provs[i] = prov_shift_offset(provs[ins.a0], c_vals[ins.a1])
+                    } else if provs[ins.a1].has_bounds && c_known[ins.a0] {
+                        provs[i] = prov_shift_offset(provs[ins.a1], c_vals[ins.a0])
                     }
                 }
             }
@@ -244,15 +350,46 @@ pure fn verify_single_func(
                     if ins.a0 < 0 || ins.a0 >= n_insts {
                         errs.push(f"@{f.name} %{iid}: Load addr %{ins.a0} out of range")
                     } else {
-                        check_mem_access(f.name, iid, "Load", provs[ins.a0], ins.aux, false, errs)
+                        let eff_w = if ins.res_ty == IrTy.F32 {
+                            if ins.aux != 4 {
+                                errs.push(f"@{f.name} %{iid} (Load): F32 load has mismatched aux width {ins.aux} (expected 4)")
+                            }
+                            4
+                        } else if ins.res_ty == IrTy.F64 {
+                            if ins.aux != 8 {
+                                errs.push(f"@{f.name} %{iid} (Load): F64 load has mismatched aux width {ins.aux} (expected 8)")
+                            }
+                            8
+                        } else {
+                            ins.aux
+                        }
+                        let req_al = ir_mem_align(ins, eff_w)
+                        check_mem_access(f.name, iid, "Load", provs[ins.a0], eff_w, req_al, errs)
                     }
                 }
                 IrOp.Store => {
                     mem_ops += 1
                     if ins.a0 < 0 || ins.a0 >= n_insts {
                         errs.push(f"@{f.name} %{iid}: Store addr %{ins.a0} out of range")
+                    } else if ins.a1 < 0 || ins.a1 >= n_insts {
+                        errs.push(f"@{f.name} %{iid}: Store value %{ins.a1} out of range")
                     } else {
-                        check_mem_access(f.name, iid, "Store", provs[ins.a0], ins.aux, false, errs)
+                        let val_ty = f.insts[ins.a1].res_ty
+                        let eff_w = if val_ty == IrTy.F32 {
+                            if ins.aux != 4 {
+                                errs.push(f"@{f.name} %{iid} (Store): F32 store has mismatched aux width {ins.aux} (expected 4)")
+                            }
+                            4
+                        } else if val_ty == IrTy.F64 {
+                            if ins.aux != 8 {
+                                errs.push(f"@{f.name} %{iid} (Store): F64 store has mismatched aux width {ins.aux} (expected 8)")
+                            }
+                            8
+                        } else {
+                            ins.aux
+                        }
+                        let req_al = ir_mem_align(ins, eff_w)
+                        check_mem_access(f.name, iid, "Store", provs[ins.a0], eff_w, req_al, errs)
                     }
                 }
                 IrOp.AtomicLoad | IrOp.AtomicStore | IrOp.AtomicAdd | IrOp.AtomicXchg
@@ -261,7 +398,7 @@ pure fn verify_single_func(
                     if ins.a0 < 0 || ins.a0 >= n_insts {
                         errs.push(f"@{f.name} %{iid}: Atomic addr %{ins.a0} out of range")
                     } else {
-                        check_mem_access(f.name, iid, "Atomic", provs[ins.a0], ins.aux, true, errs)
+                        check_mem_access(f.name, iid, "Atomic", provs[ins.a0], ins.aux, ins.aux, errs)
                     }
                 }
                 IrOp.Memcpy => {
@@ -404,6 +541,7 @@ pub pure fn verify_ir_module(mod IrModule) Result[IrVerifyStats, List[Text]] {
     while fi < len(mod.externs) {
         let ef = mod.externs[fi]
         check_ret_bank_capacity(mod.target, ef.ret_tys, f"extern @{ef.name}", errs)
+        check_byval_params(f"extern @{ef.name}", ef.param_byval, errs)
         fn_sigs.set(ef.name, ef)
         fi += 1
     }

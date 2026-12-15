@@ -54,37 +54,85 @@ pure fn is_aapcs64_target(tid layout.TargetId) Bool {
         || tid == layout.TargetId.WindowsArm64
 }
 
-/// C++ Itanium ABI §3.1.1 / Win64: non-trivial copy/move/dtor or polymorphic/vbase classes must pass/return indirectly.
-pub pure fn is_cxx_nontrivial_for_abi(cu sema.CheckedUnit, ty_id Int) Bool {
-    if !cu.opts.is_cxx { return false }
-    let t = cu.type_of(ty_id)
-    if (t.kind != sema.SemaTypeKind.Struct && t.kind != sema.SemaTypeKind.Union) || t.rec_id < 0
-        || t.rec_id >= len(cu.records)
-    {
-        return false
-    }
-    let r = cu.records[t.rec_id]
-    if r.is_polymorphic || len(r.vbases) > 0 || r.dtor_fn_id >= 0 {
+/// Recursive C++ Itanium ABI §3.1.1 / Win64 check: a class is non-trivial for calls if it is
+/// polymorphic, has virtual bases, has a non-trivial or deleted destructor, has any user-declared
+/// non-defaulted copy/move constructor, has all copy/move constructors deleted, or has any base
+/// class or non-static data member (including array elements) that is non-trivial for calls.
+pure fn is_cxx_record_nontrivial_for_abi_rec(cu sema.CheckedUnit, rec_id Int, depth Int) Bool {
+    if !cu.opts.is_cxx || rec_id < 0 || rec_id >= len(cu.records) { return false }
+    if depth > 16 { return true }
+    let r = cu.records[rec_id]
+    if r.is_polymorphic || len(r.vbases) > 0 {
         return true
     }
-    // Check for user-declared copy/move constructors
+    if r.dtor_fn_id >= 0 && r.dtor_fn_id < len(cu.funcs) {
+        let df = cu.funcs[r.dtor_fn_id]
+        if (!df.is_defaulted && !df.is_synthesized) || df.is_deleted || df.is_virtual {
+            return true
+        }
+    }
+    var has_copy_or_move = false
+    var has_non_deleted_copy_or_move = false
     var ci = 0
     while ci < len(r.ctor_ids) {
         let cfid = r.ctor_ids[ci]
         if cfid >= 0 && cfid < len(cu.funcs) {
             let cf = cu.funcs[cfid]
-            if !cf.is_defaulted && len(cf.param_types) == 2 {
+            if len(cf.param_types) == 2 {
                 let pt1 = cu.type_of(cf.param_types[1])
                 if (pt1.kind == sema.SemaTypeKind.Ref || pt1.kind == sema.SemaTypeKind.RValueRef)
-                    && cu.type_of(pt1.inner).rec_id == t.rec_id
+                    && cu.type_of(pt1.inner).rec_id == rec_id
                 {
-                    return true
+                    has_copy_or_move = true
+                    if !cf.is_deleted {
+                        has_non_deleted_copy_or_move = true
+                        if !cf.is_defaulted {
+                            return true
+                        }
+                    }
                 }
             }
         }
         ci += 1
     }
+    if has_copy_or_move && !has_non_deleted_copy_or_move {
+        return true
+    }
+    var bi = 0
+    while bi < len(r.bases) {
+        if is_cxx_record_nontrivial_for_abi_rec(cu, r.bases[bi].base_rec_id, depth + 1) {
+            return true
+        }
+        bi += 1
+    }
+    var fi = 0
+    while fi < len(r.fields) {
+        if is_cxx_nontrivial_for_abi_rec(cu, r.fields[fi].type_id, depth + 1) {
+            return true
+        }
+        fi += 1
+    }
     false
+}
+
+pure fn is_cxx_nontrivial_for_abi_rec(cu sema.CheckedUnit, ty_id Int, depth Int) Bool {
+    if !cu.opts.is_cxx { return false }
+    if depth > 16 { return true }
+    let t = cu.type_of(ty_id)
+    if t.kind == sema.SemaTypeKind.Array {
+        return is_cxx_nontrivial_for_abi_rec(cu, t.inner, depth + 1)
+    }
+    if (t.kind != sema.SemaTypeKind.Struct && t.kind != sema.SemaTypeKind.Union) || t.rec_id < 0
+        || t.rec_id >= len(cu.records)
+    {
+        return false
+    }
+    is_cxx_record_nontrivial_for_abi_rec(cu, t.rec_id, depth)
+}
+
+/// C++ Itanium ABI §3.1.1 / Win64: non-trivial copy/move/dtor or polymorphic/vbase classes must pass/return indirectly.
+pub pure fn is_cxx_nontrivial_for_abi(cu sema.CheckedUnit, ty_id Int) Bool {
+    is_cxx_nontrivial_for_abi_rec(cu, ty_id, 0)
 }
 
 /// SysV AMD64 eightbyte class constants: 0=NO_CLASS, 1=SSE, 2=INTEGER, 3=MEMORY
@@ -109,15 +157,39 @@ pure fn sysv_classify_walk(
     let t = cu.type_of(ty_id)
     match t.kind {
         sema.SemaTypeKind.Void => {}
-        sema.SemaTypeKind.Float | sema.SemaTypeKind.Double => {
+        sema.SemaTypeKind.Float => {
+            if (base_off % 4) != 0 {
+                eb0 = 3
+                eb1 = 3
+                return
+            }
+            if base_off < 8 { eb0 = sysv_merge_class(eb0, 1) }
+            if base_off + 4 > 8 { eb1 = sysv_merge_class(eb1, 1) }
+        }
+        sema.SemaTypeKind.Double | sema.SemaTypeKind.LDouble => {
+            if (base_off % 8) != 0 {
+                eb0 = 3
+                eb1 = 3
+                return
+            }
             if base_off < 8 { eb0 = sysv_merge_class(eb0, 1) }
             if base_off + t.size > 8 { eb1 = sysv_merge_class(eb1, 1) }
         }
         sema.SemaTypeKind.ComplexFloat => {
+            if (base_off % 4) != 0 {
+                eb0 = 3
+                eb1 = 3
+                return
+            }
             if base_off < 8 { eb0 = sysv_merge_class(eb0, 1) }
             if base_off + 8 > 8 { eb1 = sysv_merge_class(eb1, 1) }
         }
         sema.SemaTypeKind.ComplexDouble => {
+            if (base_off % 8) != 0 {
+                eb0 = 3
+                eb1 = 3
+                return
+            }
             eb0 = sysv_merge_class(eb0, 1)
             eb1 = sysv_merge_class(eb1, 1)
         }
@@ -143,9 +215,13 @@ pure fn sysv_classify_walk(
                 let f = r.fields[fi]
                 let foff = base_off + f.byte_offset
                 if f.is_bitfield {
-                    let fsz = if f.storage_size > 0 { f.storage_size } else { 1 }
-                    if foff < 8 { eb0 = sysv_merge_class(eb0, 2) }
-                    if foff + fsz > 8 { eb1 = sysv_merge_class(eb1, 2) }
+                    // SysV AMD64 §3.2.3: zero-width bitfields occupy no value bits and do NOT affect classification!
+                    if f.bit_width > 0 {
+                        let start_byte = foff + (f.bit_offset / 8)
+                        let end_byte = foff + ((f.bit_offset + f.bit_width - 1) / 8)
+                        if start_byte < 8 { eb0 = sysv_merge_class(eb0, 2) }
+                        if end_byte >= 8 { eb1 = sysv_merge_class(eb1, 2) }
+                    }
                 } else {
                     sysv_classify_walk(cu, f.type_id, foff, eb0, eb1, depth + 1)
                 }
@@ -153,9 +229,107 @@ pure fn sysv_classify_walk(
             }
         }
         _ => {
+            let nat_al = if t.align > 1 { t.align } else { 1 }
+            if (base_off % nat_al) != 0 {
+                eb0 = 3
+                eb1 = 3
+                return
+            }
             let sz = if t.size > 0 { t.size } else { 1 }
             if base_off < 8 { eb0 = sysv_merge_class(eb0, 2) }
             if base_off + sz > 8 { eb1 = sysv_merge_class(eb1, 2) }
+        }
+    }
+}
+
+/// Classifies an entire function parameter list with target-exact register exhaustion rollback:
+/// - SysV AMD64 §3.2.3: if an aggregate needs more GPRs (>6) or XMMs (>8) than remain, rolls back
+///   the ENTIRE aggregate to `ByValStack` without consuming the remaining registers!
+/// - AAPCS64 §6.8.2: if a composite/HFA needs more GPRs (>8) or FPRs (>8) than remain, inserts
+///   register-exhaustion pad slots (`pad_before[pi]`: >0 for GPR pads, <0 for FPR pads) so the
+///   entire aggregate passes contiguously on the stack!
+pub pure fn classify_fn_param_transfers(
+    cu sema.CheckedUnit,
+    has_sret Bool,
+    param_types List[Int]
+) (List[AbiTransfer], List[Int]) {
+    let tid = cu.opts.target.id
+    let is_sysv = is_sysv_x64_target(tid)
+    let is_a64 = is_aapcs64_target(tid)
+    var used_gpr = if has_sret && is_sysv { 1 } else { 0 }
+    var used_fpr = 0
+    var trs List[AbiTransfer] = []
+    var pads List[Int] = []
+
+    var pi = 0
+    while pi < len(param_types) {
+        var tr = classify_abi_transfer(cu, param_types[pi], false)
+        var pad_n = 0
+        if is_sysv {
+            if tr.kind == AbiPassKind.DirectRegs {
+                var ng = 0
+                var nf = 0
+                var k = 0
+                while k < len(tr.parts) {
+                    if tr.parts[k].ir_ty == IrTy.F32 || tr.parts[k].ir_ty == IrTy.F64 { nf += 1 } else { ng += 1 }
+                    k += 1
+                }
+                if tr.is_agg && (used_gpr + ng > 6 || used_fpr + nf > 8) {
+                    // SysV whole-aggregate rollback to MEMORY (`byval`) without consuming leftover registers
+                    tr = AbiTransfer { kind = AbiPassKind.ByValStack, byte_size = tr.byte_size, is_agg = true, parts = [] }
+                } else {
+                    if used_gpr + ng <= 6 { used_gpr += ng } else { used_gpr = 6 }
+                    if used_fpr + nf <= 8 { used_fpr += nf } else { used_fpr = 8 }
+                }
+            } else if tr.kind == AbiPassKind.IndirectPtr || tr.kind == AbiPassKind.SRet {
+                if used_gpr < 6 { used_gpr += 1 }
+            }
+        } else if is_a64 {
+            if tr.kind == AbiPassKind.DirectRegs {
+                var ng = 0
+                var nf = 0
+                var k = 0
+                while k < len(tr.parts) {
+                    if tr.parts[k].ir_ty == IrTy.F32 || tr.parts[k].ir_ty == IrTy.F64 { nf += 1 } else { ng += 1 }
+                    k += 1
+                }
+                if tr.is_agg && ng > 0 && used_gpr < 8 && used_gpr + ng > 8 {
+                    pad_n = 8 - used_gpr
+                    used_gpr = 8
+                } else if tr.is_agg && nf > 0 && used_fpr < 8 && used_fpr + nf > 8 {
+                    pad_n = 0 - (8 - used_fpr)
+                    used_fpr = 8
+                } else {
+                    if used_gpr + ng <= 8 { used_gpr += ng } else { used_gpr = 8 }
+                    if used_fpr + nf <= 8 { used_fpr += nf } else { used_fpr = 8 }
+                }
+            } else if tr.kind == AbiPassKind.IndirectPtr || tr.kind == AbiPassKind.SRet {
+                if used_gpr < 8 { used_gpr += 1 }
+            }
+        }
+        trs.push(tr)
+        pads.push(pad_n)
+        pi += 1
+    }
+    (trs, pads)
+}
+
+/// Pushes register-exhaustion pad slots (`pad_n > 0`: GPR pads, `pad_n < 0`: FPR pads) for AAPCS64 rollback.
+pub pure fn lc_push_abi_reg_pads(inout lc LowerCtx, pad_n Int, inout kir_args List[Int], inout kir_arg_tys List[IrTy]) {
+    if pad_n > 0 {
+        var k = 0
+        while k < pad_n {
+            kir_args.push(lc_const_i64(lc, 0))
+            kir_arg_tys.push(IrTy.I64)
+            k += 1
+        }
+    } else if pad_n < 0 {
+        var k = 0
+        let cnt = 0 - pad_n
+        while k < cnt {
+            kir_args.push(lc_const_f64(lc, 0))
+            kir_arg_tys.push(IrTy.F64)
+            k += 1
         }
     }
 }
@@ -307,6 +481,7 @@ pub pure fn lc_pack_bytes_to_i64(inout lc LowerCtx, base_addr Int, byte_off Int,
     if eff == 1 || eff == 2 || eff == 4 || eff == 8 {
         var ld = make_ir_inst(0, IrOp.Load, IrTy.I64)
         ld.a0 = lc_ptr_add_imm(lc, base_addr, byte_off)
+        ld.a1 = 1 // byte-packing may read packed/1-byte-aligned aggregates!
         ld.aux = eff
         ld.int_val = 0
         return lc_emit(lc, ld)
@@ -318,6 +493,7 @@ pub pure fn lc_pack_bytes_to_i64(inout lc LowerCtx, base_addr Int, byte_off Int,
         let cw = if rem >= 4 { 4 } else if rem >= 2 { 2 } else { 1 }
         var ld = make_ir_inst(0, IrOp.Load, IrTy.I64)
         ld.a0 = lc_ptr_add_imm(lc, base_addr, byte_off + done)
+        ld.a1 = 1
         ld.aux = cw
         ld.int_val = 0
         var chunk = lc_emit(lc, ld)
@@ -350,6 +526,7 @@ pub pure fn lc_unpack_i64_to_bytes(inout lc LowerCtx, base_addr Int, byte_off In
         st.a0 = lc_ptr_add_imm(lc, base_addr, byte_off)
         st.a1 = val_i64
         st.aux = eff
+        st.int_val = 1 // byte-unpacking may write packed/1-byte-aligned aggregates!
         discard lc_emit(lc, st)
         return
     }
@@ -369,6 +546,7 @@ pub pure fn lc_unpack_i64_to_bytes(inout lc LowerCtx, base_addr Int, byte_off In
         st.a0 = lc_ptr_add_imm(lc, base_addr, byte_off + done)
         st.a1 = chunk
         st.aux = cw
+        st.int_val = 1
         discard lc_emit(lc, st)
         done += cw
     }
@@ -379,6 +557,7 @@ pub pure fn lc_pack_abi_part(inout lc LowerCtx, src_addr Int, part AbiRegPart) I
     if part.ir_ty == IrTy.F32 {
         var ld = make_ir_inst(0, IrOp.Load, IrTy.F32)
         ld.a0 = lc_ptr_add_imm(lc, src_addr, part.byte_off)
+        ld.a1 = 1
         ld.aux = 4
         return lc_emit(lc, ld)
     }
@@ -386,6 +565,7 @@ pub pure fn lc_pack_abi_part(inout lc LowerCtx, src_addr Int, part AbiRegPart) I
         if part.byte_width == 8 {
             var ld = make_ir_inst(0, IrOp.Load, IrTy.F64)
             ld.a0 = lc_ptr_add_imm(lc, src_addr, part.byte_off)
+            ld.a1 = 1
             ld.aux = 8
             return lc_emit(lc, ld)
         }
@@ -411,6 +591,7 @@ pub pure fn lc_unpack_abi_part(inout lc LowerCtx, dst_addr Int, part AbiRegPart,
         st.a0 = lc_ptr_add_imm(lc, dst_addr, part.byte_off)
         st.a1 = reg_val
         st.aux = 4
+        st.int_val = 1
         discard lc_emit(lc, st)
         return
     }
@@ -420,6 +601,7 @@ pub pure fn lc_unpack_abi_part(inout lc LowerCtx, dst_addr Int, part AbiRegPart,
             st.a0 = lc_ptr_add_imm(lc, dst_addr, part.byte_off)
             st.a1 = reg_val
             st.aux = 8
+            st.int_val = 1
             discard lc_emit(lc, st)
             return
         }
@@ -447,7 +629,39 @@ pub pure fn lc_push_abi_transfer_arg(
 ) {
     match tr.kind {
         AbiPassKind.Ignore => {}
-        AbiPassKind.IndirectPtr | AbiPassKind.ByValStack | AbiPassKind.SRet => {
+        AbiPassKind.ByValStack => {
+            let pt = lc.cu.type_of(pty)
+            let sz = if pt.size > 0 { pt.size } else { 8 }
+            if sz > 65535 {
+                lc.mod.lower_errors.push(
+                    f"error[E_ABI_BYVAL_TOO_LARGE]: aggregate parameter of size {sz} bytes exceeds SysV `byval` 65535-byte limit"
+                )
+            }
+            // Kova rounds outgoing `byval(N)` stack copy up to an 8-byte multiple; allocate 8B-padded
+            // temp and zero tail bytes so Kova's 8B copy NEVER reads past the allocation!
+            let alloc_sz = ((sz + 7) / 8) * 8
+            let al = if pt.align >= 8 { pt.align } else { 8 }
+            let tmp = lc_alloca(lc, alloc_sz, al)
+            if alloc_sz > sz {
+                var ztail = make_ir_inst(0, IrOp.Store, IrTy.Void)
+                ztail.a0 = lc_ptr_add_imm(lc, tmp, alloc_sz - 8)
+                ztail.a1 = lc_const_i64(lc, 0)
+                ztail.aux = 8
+                discard lc_emit(lc, ztail)
+            }
+            var mc = make_ir_inst(0, IrOp.Memcpy, IrTy.Void)
+            mc.a0 = tmp; mc.a1 = av; mc.int_val = sz
+            discard lc_emit(lc, mc)
+            kir_args.push(tmp)
+            kir_arg_tys.push(IrTy.Ptr)
+        }
+        AbiPassKind.IndirectPtr | AbiPassKind.SRet => {
+            // C++ non-trivial-for-calls by-value param already resides in its unique caller-constructed slot `av`!
+            if tr.kind == AbiPassKind.IndirectPtr && is_cxx_nontrivial_for_abi(lc.cu, pty) {
+                kir_args.push(av)
+                kir_arg_tys.push(IrTy.Ptr)
+                return
+            }
             let pt = lc.cu.type_of(pty)
             let sz = if pt.size > 0 { pt.size } else { 8 }
             let al = if pt.align > 0 { pt.align } else { 8 }
@@ -486,14 +700,22 @@ pub pure fn lc_push_abi_transfer_arg(
 /// Shared return-value reconstruction routine used identically by direct, indirect, and virtual calls!
 /// `ret_vals` already contains all register return values (`[r0]` or `[r0, r1, ...]`) extracted right
 /// after `Call` or at the entry of `Invoke`'s normal block!
-pub pure fn lc_unpack_abi_return_vals(
+/// If `elided_dst >= 0`, unpacks directly into `elided_dst` (guaranteed copy elision, NO temp RAII registration);
+/// otherwise allocates a fresh return slot and registers C++ temporary destructors in the active full-expression scope!
+pub pure fn lc_unpack_abi_return_vals_to(
     inout lc LowerCtx,
     ret_ty Int,
     tr AbiTransfer,
     sret_slot Int,
-    ret_vals List[Int]
+    ret_vals List[Int],
+    elided_dst Int
 ) (Int, Int) {
     if tr.kind == AbiPassKind.SRet && sret_slot >= 0 {
+        if elided_dst < 0 && lc.cu.opts.is_cxx && lc.in_call_temp_scope && !lc.coro.active
+            && lc.cu.is_aggregate(ret_ty)
+        {
+            register_local_raii(lc, sret_slot, ret_ty)
+        }
         return (sret_slot, ret_ty)
     }
     if tr.kind == AbiPassKind.Ignore || len(ret_vals) == 0 {
@@ -511,13 +733,26 @@ pub pure fn lc_unpack_abi_return_vals(
     let rt = lc.cu.type_of(ret_ty)
     let sz = if rt.size > 0 { rt.size } else { 8 }
     let al = if rt.align > 0 { rt.align } else { 8 }
-    let slot = lc_alloca(lc, sz, al)
+    let slot = if elided_dst >= 0 { elided_dst } else { lc_alloca(lc, sz, al) }
     var k = 0
     while k < len(tr.parts) && k < len(ret_vals) {
         lc_unpack_abi_part(lc, slot, tr.parts[k], ret_vals[k])
         k += 1
     }
+    if elided_dst < 0 && lc.cu.opts.is_cxx && lc.in_call_temp_scope && !lc.coro.active {
+        register_local_raii(lc, slot, ret_ty)
+    }
     (slot, ret_ty)
+}
+
+pub pure fn lc_unpack_abi_return_vals(
+    inout lc LowerCtx,
+    ret_ty Int,
+    tr AbiTransfer,
+    sret_slot Int,
+    ret_vals List[Int]
+) (Int, Int) {
+    lc_unpack_abi_return_vals_to(lc, ret_ty, tr, sret_slot, ret_vals, -1)
 }
 
 /// Checks whether two `IrTy` lists have identical register signatures.
@@ -670,6 +905,52 @@ pub pure fn collect_virtual_override_syms(lc LowerCtx, base_rec_id Int, vslot In
     out
 }
 
+/// Returns true iff an indirect/virtual workaround dispatch is closed (cannot receive an unmatched
+/// external callback from another TU at runtime).
+pub pure fn is_closed_single_tu_build(cu sema.CheckedUnit) Bool {
+    let is_obj_export = cu.opts.stop_stage == options.PipelineStop.CompileObj || cu.opts.shared_lib
+    !is_obj_export && len(cu.opts.input_files) <= 1
+}
+
+/// Checks whether ANY `extern` (bodyless) function declaration matches `(arg_tys, ret_tys)`.
+pub pure fn has_matching_extern_fn_sig(lc LowerCtx, arg_tys List[IrTy], ret_tys List[IrTy]) Bool {
+    var fi = 0
+    while fi < len(lc.cu.funcs) && fi < len(lc.fn_abis) {
+        let sf = lc.cu.funcs[fi]
+        let fabi = lc.fn_abis[fi]
+        if !sf.has_body && !sf.is_variadic && !sf.is_deleted && !sf.is_pure_virtual
+            && ir_ty_list_eq(fabi.param_tys, arg_tys)
+            && ir_ty_list_eq(fabi.ret_tys, ret_tys)
+        {
+            return true
+        }
+        fi += 1
+    }
+    false
+}
+
+/// Checks whether ANY virtual method in slot `vslot` lacks a TU-local body (external override possible).
+pub pure fn has_external_virtual_override(lc LowerCtx, vslot Int, fabi FnSigAbi) Bool {
+    var ri = 0
+    while ri < len(lc.cu.records) {
+        let rec = lc.cu.records[ri]
+        if rec.is_polymorphic && vslot >= 0 && vslot < len(rec.vtable_plan.primary_slots) {
+            let sl = rec.vtable_plan.primary_slots[vslot]
+            if !sl.is_pure && sl.fn_id >= 0 && sl.fn_id < len(lc.cu.funcs) {
+                let vsf = lc.cu.funcs[sl.fn_id]
+                if !vsf.has_body && !vsf.is_pure_virtual && !vsf.is_deleted
+                    && ir_ty_list_eq(lc.fn_abis[sl.fn_id].param_tys, fabi.param_tys)
+                    && ir_ty_list_eq(lc.fn_abis[sl.fn_id].ret_tys, fabi.ret_tys)
+                {
+                    return true
+                }
+            }
+        }
+        ri += 1
+    }
+    false
+}
+
 /// Collects all TU-defined non-variadic function symbols matching `(arg_tys, ret_tys)` for indirect multi-reg dispatch.
 pub pure fn collect_sig_matching_fn_syms(lc LowerCtx, arg_tys List[IrTy], ret_tys List[IrTy]) List[Text] {
     var out List[Text] = []
@@ -696,9 +977,8 @@ pub pure fn collect_sig_matching_fn_syms(lc LowerCtx, arg_tys List[IrTy], ret_ty
 /// variadics with the same signature; P0-07).
 pub pure fn can_take_internal_va_addr(lc LowerCtx, fid Int) Bool {
     let sf = lc.cu.funcs[fid]
-    let is_obj_export = lc.cu.opts.stop_stage == options.PipelineStop.CompileObj || lc.cu.opts.shared_lib
-    let single_tu = len(lc.cu.opts.input_files) <= 1 && !is_obj_export
-    sf.is_static && single_tu && indirect_vararg_uses_vabuf(lc.cu, sf.param_types, sf.ret_type)
+    sf.is_static && is_closed_single_tu_build(lc.cu)
+        && indirect_vararg_uses_vabuf(lc.cu, sf.param_types, sf.ret_type)
 }
 
 /// Resolves a function's runtime address by `fid`, failing closed if taking the address of a
@@ -767,21 +1047,37 @@ pub pure fn lower_return_stmt(inout lc LowerCtx, expr_id Int) {
             rvals.push(ref_addr)
         } else {
             let (sret_done, v, vt) = lower_cxx_ret_expr(lc, abi.has_sret, expr_id)
-            if !sret_done && lc.cu.is_aggregate(lc.cur_ret_ty) && is_live_raii_slot(lc, v) {
-                nrvo_skip_addr = v
-            }
+            let is_nt = is_cxx_nontrivial_for_abi(lc.cu, lc.cur_ret_ty)
             if sret_done {
                 if abi.sret_returns_ptr && lc.cur_sret_val >= 0 {
                     rvals.push(lc.cur_sret_val)
                 }
-            } else if abi.has_sret {
-                let copy_cid = if nrvo_skip_addr < 0 && sema.is_lvalue_expr(lc.cu, expr_id) {
-                    find_cxx_copy_ctor(lc.cu, lc.cur_ret_ty)
-                } else {
-                    -1
+            } else if abi.has_sret && v == lc.cur_sret_val && lc.cur_sret_val >= 0 {
+                // True NRVO: local variable was already constructed directly in `cur_sret_val`!
+                nrvo_skip_addr = v
+                if abi.sret_returns_ptr {
+                    rvals.push(lc.cur_sret_val)
                 }
-                if copy_cid >= 0 {
-                    let cf = lc.cu.funcs[copy_cid]
+            } else if abi.has_sret {
+                // Non-NRVO return of a class object: prefer implicit move ctor (C++11+ [class.copy.elision]/3)
+                // then copy ctor; NEVER suppress the source local's dtor while byte-copying!
+                var ctor_cid = -1
+                let rdt = lc.cu.type_of(lc.cur_ret_ty)
+                if lc.cu.opts.is_cxx && rdt.rec_id >= 0 && rdt.rec_id < len(lc.cu.records) {
+                    let rrec = lc.cu.records[rdt.rec_id]
+                    let is_local_id = expr_id >= 0 && expr_id < len(lc.cu.unit.exprs)
+                        && lc.cu.unit.exprs[expr_id].kind == front.ExprKind.Ident
+                        && is_live_raii_slot(lc, v)
+                    let is_xv_or_local = is_local_id || sema.is_xvalue_expr(lc.cu, expr_id)
+                        || !sema.is_lvalue_expr(lc.cu, expr_id)
+                    if is_xv_or_local && rrec.move_ctor_id >= 0 && !lc.cu.funcs[rrec.move_ctor_id].is_deleted {
+                        ctor_cid = rrec.move_ctor_id
+                    } else if rrec.copy_ctor_id >= 0 && !lc.cu.funcs[rrec.copy_ctor_id].is_deleted {
+                        ctor_cid = rrec.copy_ctor_id
+                    }
+                }
+                if ctor_cid >= 0 {
+                    let cf = lc.cu.funcs[ctor_cid]
                     discard emit_call_or_invoke(
                         lc,
                         cf.mangled_name,
@@ -789,9 +1085,12 @@ pub pure fn lower_return_stmt(inout lc LowerCtx, expr_id Int) {
                         [IrTy.Ptr, IrTy.Ptr],
                         [],
                         false,
-                        false,
+                        cf.is_noexcept,
                     )
                 } else {
+                    if !is_nt && lc.cu.is_aggregate(lc.cur_ret_ty) && is_live_raii_slot(lc, v) {
+                        nrvo_skip_addr = v
+                    }
                     var mc = make_ir_inst(0, IrOp.Memcpy, IrTy.Void)
                     mc.a0 = lc.cur_sret_val
                     mc.a1 = v
@@ -874,4 +1173,194 @@ pub pure fn lower_return_stmt(inout lc LowerCtx, expr_id Int) {
     var ret = make_ir_inst(0, IrOp.Ret, IrTy.Void)
     ret.args = rvals
     discard lc_emit(lc, ret)
+}
+
+/// Returns `1` if `addr` is statically known to have alignment `< want_al` (e.g. packed struct
+/// stack slot or odd byte offset), otherwise `want_al`. Guarantees emitted KIR `align` NEVER
+/// over-promises alignment on packed/unaligned stack or global addresses!
+pub pure fn lc_known_addr_align(lc LowerCtx, addr Int, want_al Int) Int {
+    if want_al <= 1 { return 1 }
+    var cur = addr
+    var off = 0
+    var steps = 0
+    while cur >= 0 && cur < len(lc.cur_f.insts) && steps < 16 {
+        let ins = lc.cur_f.insts[cur]
+        match ins.op {
+            IrOp.PtrAddImm => {
+                off += ins.int_val
+                cur = ins.a0
+            }
+            IrOp.Alloca => {
+                let bal = if ins.aux > 0 { ins.aux } else { 1 }
+                if bal < want_al || (off & (want_al - 1)) != 0 { return 1 }
+                return want_al
+            }
+            IrOp.SymAddr => {
+                if (off & (want_al - 1)) != 0 { return 1 }
+                var gi = 0
+                while gi < len(lc.mod.globals) {
+                    if lc.mod.globals[gi].name == ins.sym_name {
+                        let gal = if lc.mod.globals[gi].align > 0 { lc.mod.globals[gi].align } else { 1 }
+                        if gal < want_al { return 1 }
+                        return want_al
+                    }
+                    gi += 1
+                }
+                return want_al
+            }
+            _ => { break }
+        }
+        steps += 1
+    }
+    if (off & (want_al - 1)) != 0 { return 1 }
+    want_al
+}
+
+/// Inserts `ins` immediately BEFORE the terminator of basic block `bb` (used to emit loop-safe
+/// conditional-temporary guard allocations and zero-initializations in pre-branch blocks!).
+pub pure fn lc_emit_before_term(inout lc LowerCtx, bb Int, ins IrInst) Int {
+    let id = len(lc.cur_f.insts)
+    var inst = ins
+    inst.id = id
+    lc.cur_f.insts.push(inst)
+    var blk = lc.cur_f.blocks[bb]
+    let n = len(blk.insts)
+    if n > 0 && ir_op_is_terminator(lc.cur_f.insts[blk.insts[n - 1]].op) {
+        let term = blk.insts[n - 1]
+        blk.insts[n - 1] = id
+        blk.insts.push(term)
+    } else {
+        blk.insts.push(id)
+    }
+    lc.cur_f.blocks[bb] = blk
+    id
+}
+
+pure fn collect_return_ident_rec(cu sema.CheckedUnit, stmt_id Int, inout ret_name Text, inout ok Bool, depth Int) {
+    if !ok || depth > 32 || stmt_id < 0 || stmt_id >= len(cu.unit.stmts) { return }
+    let s = cu.unit.stmts[stmt_id]
+    match s.kind {
+        front.StmtKind.Return => {
+            if s.expr_a < 0 || s.expr_a >= len(cu.unit.exprs) {
+                ok = false
+                return
+            }
+            let e = cu.unit.exprs[s.expr_a]
+            if e.kind != front.ExprKind.Ident || e.text_val.is_empty() {
+                ok = false
+                return
+            }
+            if ret_name.is_empty() {
+                ret_name = e.text_val
+            } else if ret_name != e.text_val {
+                ok = false
+            }
+        }
+        front.StmtKind.Block => {
+            var i = 0
+            while i < len(s.stmts) && ok {
+                collect_return_ident_rec(cu, s.stmts[i], ret_name, ok, depth + 1)
+                i += 1
+            }
+        }
+        front.StmtKind.If => {
+            collect_return_ident_rec(cu, s.stmt_a, ret_name, ok, depth + 1)
+            collect_return_ident_rec(cu, s.stmt_b, ret_name, ok, depth + 1)
+        }
+        front.StmtKind.While | front.StmtKind.DoWhile | front.StmtKind.For | front.StmtKind.RangeFor
+            | front.StmtKind.Switch | front.StmtKind.Label | front.StmtKind.Case | front.StmtKind.Default => {
+            collect_return_ident_rec(cu, s.stmt_a, ret_name, ok, depth + 1)
+        }
+        front.StmtKind.TryCatch => {
+            collect_return_ident_rec(cu, s.stmt_a, ret_name, ok, depth + 1)
+            collect_return_ident_rec(cu, s.stmt_b, ret_name, ok, depth + 1)
+            var ci = 0
+            while ci < len(s.stmts) && ok {
+                collect_return_ident_rec(cu, s.stmts[ci], ret_name, ok, depth + 1)
+                ci += 1
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Identifies a unique top-level local variable eligible for true zero-copy NRVO directly in `cur_sret_val`.
+pub pure fn find_nrvo_var_name(cu sema.CheckedUnit, sf sema.SemaFunc) Text {
+    if !cu.opts.is_cxx || sf.body_stmt < 0 || sf.body_stmt >= len(cu.unit.stmts) { return "" }
+    let rt = cu.type_of(sf.ret_type)
+    if (rt.kind != sema.SemaTypeKind.Struct && rt.kind != sema.SemaTypeKind.Union) || rt.rec_id < 0 { return "" }
+    var ret_name = ""
+    var ok = true
+    collect_return_ident_rec(cu, sf.body_stmt, ret_name, ok, 0)
+    if !ok || ret_name.is_empty() { return "" }
+    // Must not shadow a parameter
+    var pi = 0
+    while pi < len(sf.param_names) {
+        if sf.param_names[pi] == ret_name { return "" }
+        pi += 1
+    }
+    let body = cu.unit.stmts[sf.body_stmt]
+    if body.kind != front.StmtKind.Block { return "" }
+    var matches = 0
+    var si = 0
+    while si < len(body.stmts) {
+        let sid = body.stmts[si]
+        if sid >= 0 && sid < len(cu.unit.stmts) && cu.unit.stmts[sid].kind == front.StmtKind.VarDecl {
+            let vd = cu.unit.stmts[sid]
+            var di = 0
+            while di < len(vd.decls) {
+                let d = vd.decls[di]
+                if d.name == ret_name {
+                    let vty = cu.local_var_types.get(f"{sid}:{di}").unwrap_or(-1)
+                    let vt = cu.type_of(vty)
+                    if !d.is_static && !cu.is_ref(vty) && vt.rec_id == rt.rec_id && vt.size == rt.size {
+                        matches += 1
+                    } else {
+                        return ""
+                    }
+                }
+                di += 1
+            }
+        }
+        si += 1
+    }
+    if matches == 1 { ret_name } else { "" }
+}
+
+/// Performs recursive C++ memberwise copy-construction (`dst <- src`) for records with an implicit
+/// non-trivial copy constructor inherited from base classes or non-static data members (`ImplicitNtWrap`).
+pub pure fn emit_cxx_memberwise_copy(inout lc LowerCtx, dst Int, src Int, ty_id Int, depth Int) {
+    let t = lc.cu.type_of(ty_id)
+    if depth > 16 || (t.kind != sema.SemaTypeKind.Struct && t.kind != sema.SemaTypeKind.Union)
+        || t.rec_id < 0 || t.rec_id >= len(lc.cu.records)
+    {
+        if t.size > 0 {
+            var mc = make_ir_inst(0, IrOp.Memcpy, IrTy.Void)
+            mc.a0 = dst; mc.a1 = src; mc.int_val = t.size
+            discard lc_emit(lc, mc)
+        }
+        return
+    }
+    let rec = lc.cu.records[t.rec_id]
+    if rec.copy_ctor_id >= 0 && !lc.cu.funcs[rec.copy_ctor_id].is_deleted {
+        let cf = lc.cu.funcs[rec.copy_ctor_id]
+        discard emit_call_or_invoke(lc, cf.mangled_name, [dst, src], [IrTy.Ptr, IrTy.Ptr], [], false, cf.is_noexcept)
+        return
+    }
+    if t.size > 0 {
+        var mc = make_ir_inst(0, IrOp.Memcpy, IrTy.Void)
+        mc.a0 = dst; mc.a1 = src; mc.int_val = t.size
+        discard lc_emit(lc, mc)
+    }
+    if t.kind == sema.SemaTypeKind.Union { return }
+    var fi = 0
+    while fi < len(rec.fields) {
+        let f = rec.fields[fi]
+        if !f.is_bitfield && is_cxx_nontrivial_for_abi(lc.cu, f.type_id) {
+            let fdst = lc_ptr_add_imm(lc, dst, f.byte_offset)
+            let fsrc = lc_ptr_add_imm(lc, src, f.byte_offset)
+            emit_cxx_memberwise_copy(lc, fdst, fsrc, f.type_id, depth + 1)
+        }
+        fi += 1
+    }
 }

@@ -92,12 +92,15 @@ fn emit_depfile_if_requested(
     opts options.LangOptions
 ) Result[Unit, Text] {
     if opts.dep_mode == options.DepMode.None { return Ok(()) }
-    let target = if !opts.dep_target.is_empty() {
-        opts.dep_target
-    } else if !out_path.is_empty() {
+    let obj_path = if !out_path.is_empty() {
         out_path
     } else {
         f"{strip_ext(in_path)}.o"
+    }
+    let target = if !opts.dep_target.is_empty() {
+        opts.dep_target
+    } else {
+        obj_path
     }
     let content = preproc.format_depfile(target, in_path, deps)
     if !opts.dep_file.is_empty() {
@@ -109,7 +112,8 @@ fn emit_depfile_if_requested(
         io.print(content)
         Ok(())
     } else {
-        let df = f"{strip_ext(target)}.d"
+        // F8: derive default `.d` path from object output path, NEVER from `-MT` Make target override!
+        let df = f"{strip_ext(obj_path)}.d"
         match fs.write(df, content) {
             Ok(_) => Ok(())
             Err(e) => Err(f"carve: error writing dependency file `{df}`: {e.message()}\n")
@@ -418,7 +422,14 @@ pub fn main() Int {
             return 1
         }
     }
-    if opts.is_cxx && opts.cxx_stdlib == "libc++" && !opts.nostdinc {
+    // F7: detect whether ANY input translation unit requires C++ includes & C++ runtime linking
+    var any_cxx_input = opts.is_cxx
+    for _, inp in opts.input_files {
+        if opts.for_input_file(inp).is_cxx {
+            any_cxx_input = true
+        }
+    }
+    if any_cxx_input && opts.cxx_stdlib == "libc++" && !opts.nostdinc {
         var has_v1 = false
         for _, d in opts.isystem_dirs {
             if d.contains("c++/v1") { has_v1 = true }
@@ -695,6 +706,10 @@ pub fn main() Int {
 
     // Handle multi-file `-c` (`carve -c a.c b.c`) cleanly
     if is_obj && len(src_files) > 1 {
+        if !opts.dep_file.is_empty() && opts.dep_mode != options.DepMode.None {
+            io.eprintln("carve: error: cannot specify `-MF` when compiling multiple source files with `-c`")
+            return 1
+        }
         var si = 0
         while si < len(src_files) {
             let sf = src_files[si]
@@ -706,7 +721,7 @@ pub fn main() Int {
                 }
             }
             let o_p = default_output_name(sf, opts)
-            // P2-09: emit per-TU dependency file in multi-file `-c` mode & propagate write errors!
+            // P2-09 / F8: emit per-TU dependency file in multi-file `-c` mode & propagate ALL write errors!
             match emit_depfile_if_requested(sf, o_p, cu_i.deps, opts) {
                 Ok(_) => {}
                 Err(msg) => {
@@ -715,7 +730,13 @@ pub fn main() Int {
                 }
             }
             let k_p = f"{o_p}.carve.kir"
-            discard fs.write(k_p, cu_i.kir_text)
+            match fs.write(k_p, cu_i.kir_text) {
+                Ok(_) => {}
+                Err(e) => {
+                    io.eprintln(f"carve: error writing `{k_p}`: {e.message()}")
+                    return 1
+                }
+            }
             let c_res = drv.compile_object(cu_i.kir_text, k_p, o_p, opts)
             discard fs.remove_file(k_p)
             match c_res {
@@ -778,7 +799,13 @@ pub fn main() Int {
     }
 
     if !opts.emit_kir_path.is_empty() {
-        discard fs.write(opts.emit_kir_path, kir_text)
+        match fs.write(opts.emit_kir_path, kir_text) {
+            Ok(_) => {}
+            Err(e) => {
+                io.eprintln(f"carve: error writing `{opts.emit_kir_path}`: {e.message()}")
+                return 1
+            }
+        }
     }
 
     // Handle `-S` (emit verified `.kir`)
@@ -838,7 +865,15 @@ pub fn main() Int {
         let ekir_p = f"{out_path}.tu{extra_si}.kir"
         let eobj_ext = if opts.target.is_windows { "obj" } else { "o" }
         let eobj_p = f"{out_path}.tu{extra_si}.{eobj_ext}"
-        discard fs.write(ekir_p, ekir)
+        match fs.write(ekir_p, ekir) {
+            Ok(_) => {}
+            Err(e) => {
+                if opts.emit_kir_path.is_empty() { discard fs.remove_file(tmp_kir) }
+                for _, tobj in temp_objs { discard fs.remove_file(tobj) }
+                io.eprintln(f"carve: error writing `{ekir_p}`: {e.message()}")
+                return 1
+            }
+        }
         match drv.compile_object(ekir, ekir_p, eobj_p, opts) {
             Ok(_) => {
                 obj_files.push(eobj_p)
@@ -847,6 +882,7 @@ pub fn main() Int {
             Err(msg) => {
                 discard fs.remove_file(ekir_p)
                 if opts.emit_kir_path.is_empty() { discard fs.remove_file(tmp_kir) }
+                for _, tobj in temp_objs { discard fs.remove_file(tobj) }
                 io.eprintln(f"carve: multi-TU compile failed:\n{msg}")
                 return 1
             }
@@ -855,7 +891,12 @@ pub fn main() Int {
         extra_si += 1
     }
 
-    // Link final native executable!
+    // Link final native executable (using C++ linker driver whenever ANY input unit is C++; F7)!
+    let link_opts = if any_cxx_input && !opts.is_cxx {
+        opts.with_cxx_linking()
+    } else {
+        opts
+    }
     let link_rc = match drv.build_executable(
         kir_text,
         tmp_kir,
@@ -863,7 +904,7 @@ pub fn main() Int {
         has_externs,
         needs_obj_link,
         obj_files,
-        opts
+        link_opts
     ) {
         Ok(_) => 0
         Err(msg) => {

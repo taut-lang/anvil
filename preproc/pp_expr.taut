@@ -65,7 +65,7 @@ pub pure fn u64_shr(a Int, sh Int) Int {
     let s = sh & 63
     if s == 0 { return a }
     let shifted = a >> s
-    let mask = (1 << (64 - s)) - 1
+    let mask = (1 << (64 - s)).wrapping_sub(1)
     shifted & mask
 }
 
@@ -97,9 +97,30 @@ pub pure fn u64_rem(a Int, b Int) Int {
     a.wrapping_sub(q.wrapping_mul(b))
 }
 
-/// Parses a C/C++ integer literal (`0x`, `0b`, octal `0`, decimal, `'` sep, `u`/`l`/`ll` suffix).
-pub pure fn parse_c_int_literal(s Text) (Int, Bool) {
+pure fn is_valid_c_int_suffix(suf Text) (Bool, Bool) {
+    let n = suf.len()
+    if n == 0 { return (true, false) }
+    let tb = text.TextBuilder.new()
+    var i = 0
+    while i < n {
+        let c = suf.byte_at(i)
+        let lc = if c >= 65 && c <= 90 { c + 32 } else { c }
+        tb.push_byte(lc)
+        i += 1
+    }
+    let low = tb.finish()
+    match low {
+        "u" => (true, true)
+        "l" | "ll" | "z" | "wb" => (true, false)
+        "ul" | "lu" | "ull" | "llu" | "uz" | "zu" | "uwb" | "wbu" => (true, true)
+        _ => (false, false)
+    }
+}
+
+/// Parses a C/C++ integer literal with strict digit, suffix, and 64-bit overflow validation (P1-11).
+pub pure fn parse_c_int_literal_checked(s Text) Result[(Int, Bool), Text] {
     let n = s.len()
+    if n == 0 { return Err("empty integer literal in preprocessor `#if` expression") }
     var i = 0
     var base = 10
     if n >= 2 && s.byte_at(0) == 48 {
@@ -117,37 +138,63 @@ pub pure fn parse_c_int_literal(s Text) (Int, Bool) {
     }
     var acc UInt64 = 0u64
     let ubase = base as UInt64
+    let max_u64 = 0u64.wrapping_sub(1u64)
+    let max_div = max_u64 / ubase
+    let max_rem = max_u64 % ubase
+    var ndigits = 0
+    var prev_sep = false
     // Phase 1 (P1-11): parse the maximal digit sequence for `base` FIRST
     // so hex digits `b`/`B` (e.g. `0xB`) are NEVER mistaken for C23 `wb`/`WB` suffixes!
     while i < n {
         let ch = s.byte_at(i)
         if ch == 39 { // '\'' digit separator
+            if ndigits == 0 || prev_sep {
+                return Err(f"malformed digit separator in integer literal `{s}`")
+            }
+            prev_sep = true
             i += 1
             continue
         }
         let d = pp_hex_val(ch)
         if d >= 0 && d < base {
-            acc = acc.wrapping_mul(ubase).wrapping_add(d as UInt64)
+            let ud = d as UInt64
+            if acc > max_div || (acc == max_div && ud > max_rem) {
+                return Err(f"integer literal `{s}` overflows 64-bit preprocessor arithmetic")
+            }
+            acc = acc.wrapping_mul(ubase).wrapping_add(ud)
+            ndigits += 1
+            prev_sep = false
             i += 1
+        } else if pp_is_digit(ch) {
+            return Err(f"invalid digit in base-{base} integer literal `{s}`")
         } else {
             break
         }
     }
-    // Phase 2: parse integer suffix separately (`u`/`U`, `l`/`L`, `ll`/`LL`, `wb`/`WB`, `z`/`Z`)
-    var is_u = false
-    while i < n {
-        let ch = s.byte_at(i)
-        if ch == 117 || ch == 85 { // u / U
-            is_u = true
-        }
-        i += 1
+    if ndigits == 0 || prev_sep {
+        return Err(f"malformed integer literal `{s}` in preprocessor `#if` expression")
     }
+    // Phase 2: strictly validate integer suffix (`u`/`U`, `l`/`L`, `ll`/`LL`, `wb`/`WB`, `z`/`Z`)
+    let suf = if i < n { s[i..n] } else { "" }
+    let (suf_ok, suf_u) = is_valid_c_int_suffix(suf)
+    if !suf_ok {
+        return Err(f"invalid integer literal suffix `{suf}` in `{s}`")
+    }
+    var is_u = suf_u
     // ISO C/C++ [cpp.cond]: literals that exceed `INT64_MAX` (e.g. unsuffixed `0x8000000000000000`)
     // have type `uintmax_t` (unsigned 64-bit) in `#if` expressions!
     if acc > 9223372036854775807u64 {
         is_u = true
     }
-    (acc as Int, is_u)
+    Ok((acc as Int, is_u))
+}
+
+/// Parses a C/C++ integer literal (`0x`, `0b`, octal `0`, decimal, `'` sep, `u`/`l`/`ll` suffix).
+pub pure fn parse_c_int_literal(s Text) (Int, Bool) {
+    match parse_c_int_literal_checked(s) {
+        Ok(v) => v
+        Err(_) => (0, false)
+    }
 }
 
 pure fn parse_char_escape(s Text, inout i Int) Int {
@@ -217,7 +264,7 @@ pure fn parse_char_escape(s Text, inout i Int) Int {
     }
 }
 
-pure fn tokenize_pp_expr(src Text) List[PpExprTok] {
+pure fn tokenize_pp_expr(src Text) Result[List[PpExprTok], Text] {
     var out List[PpExprTok] = []
     let n = src.len()
     var i = 0
@@ -227,9 +274,16 @@ pure fn tokenize_pp_expr(src Text) List[PpExprTok] {
             i += 1
             continue
         }
-        // Char literal `'a'` or `L'a'`
-        if b == 39 || ((b == 76 || b == 117 || b == 85) && i + 1 < n && src.byte_at(i + 1) == 39) {
-            if b != 39 { i += 1 }
+        // Char literal `'a'`, `L'a'`, `u'a'`, `U'a'`, `u8'a'`
+        if b == 39
+            || ((b == 76 || b == 117 || b == 85) && i + 1 < n && src.byte_at(i + 1) == 39)
+            || (b == 117 && i + 2 < n && src.byte_at(i + 1) == 56 && src.byte_at(i + 2) == 39)
+        {
+            if b == 117 && i + 2 < n && src.byte_at(i + 1) == 56 && src.byte_at(i + 2) == 39 {
+                i += 2
+            } else if b != 39 {
+                i += 1
+            }
             i += 1 // skip opening '
             var cv = 0
             if i < n && src.byte_at(i) == 92 {
@@ -252,7 +306,7 @@ pure fn tokenize_pp_expr(src Text) List[PpExprTok] {
             while i < n && (pp_is_alnum(src.byte_at(i)) || src.byte_at(i) == 39) {
                 i += 1
             }
-            let (nv, nu) = parse_c_int_literal(src[st..i])
+            let (nv, nu) = parse_c_int_literal_checked(src[st..i])?
             out.push(PpExprTok { kind = PpExprTokKind.Num, text = src[st..i], num = nv, is_u = nu })
             continue
         }
@@ -322,7 +376,7 @@ pure fn tokenize_pp_expr(src Text) List[PpExprTok] {
         i += 1
     }
     out.push(PpExprTok { kind = PpExprTokKind.Eof, text = "", num = 0, is_u = false })
-    out
+    Ok(out)
 }
 
 pure fn e_tok(toks List[PpExprTok], pos PpExprPos) PpExprTok {
@@ -568,7 +622,7 @@ pure fn eval_unary(toks List[PpExprTok], inout pos PpExprPos, eval Bool) Result[
 
 /// Evaluates an already macro-expanded `#if` / `#elif` expression string.
 pub pure fn eval_pp_if_expr(expr_text Text) Result[Bool, Text] {
-    let toks = tokenize_pp_expr(expr_text)
+    let toks = tokenize_pp_expr(expr_text)?
     if len(toks) <= 1 {
         return Err("empty `#if` expression")
     }

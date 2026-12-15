@@ -31,22 +31,42 @@ struct DerV : BaseV {
     Nt get_nt(int x) override { return Nt(x * 3); }
 };
 
-// P0-11: exceptions through multi-reg return & raw fn ptr
+// P0-11: exceptions through multi-reg return, raw fn ptr, AND outer RAII guard before mismatched catch!
 static P16 fail_p16(int k) { if (k > 0) throw 42; return { 1, 2 }; }
 static void fail_void() { throw 99; }
+static void fail_dbl() { throw 3.5; }
+static int g_outer_guard = 0;
+struct OuterGuard { ~OuterGuard() { ++g_outer_guard; } };
+static void outer_guard_rethrow(void (*fp)()) {
+    OuterGuard og;
+    try { fp(); } catch (int) {}
+}
 static int test_p011(void (*fp)()) {
     int r = 0;
     try { P16 p = fail_p16(1); r += (int)p.a; } catch (int e) { r += e; }
     try { fp(); } catch (int e) { r += e * 100; }
-    return r;
+    g_outer_guard = 0;
+    int caught_d = 0;
+    try { outer_guard_rethrow(fail_dbl); } catch (double) { caught_d = 1; }
+    return r + caught_d * 100000 + g_outer_guard * 10000;
 }
 
-// P0-12: automatic 1D, 2D, and partial-throw C++ object arrays
+// P0-12: automatic 1D, 2D, partial-throw C++ object arrays, member-array partial unwind, & nested init
 static int arr_ctor = 0, arr_dtor = 0;
 struct ArrObj {
     int id;
     ArrObj() : id(++arr_ctor) { if (id == 9) throw 7; }
+    ArrObj(int v) : id(v) {}
     ~ArrObj() { arr_dtor = arr_dtor * 10 + id; }
+};
+struct MemArrHolder {
+    ArrObj elems[3];
+    MemArrHolder() {}
+};
+struct SubInitObj {
+    int v;
+    SubInitObj() : v(9) {}
+    SubInitObj(int x) : v(x) {}
 };
 static int test_p012() {
     arr_ctor = 0; arr_dtor = 0;
@@ -58,26 +78,56 @@ static int test_p012() {
     arr_dtor = 0;
     int caught = 0;
     try { ArrObj b[4]; (void)b; } catch (int e) { caught = e; }
-    return d1 * 100000 + d2 + caught * 100 + arr_dtor;
+    int d3 = arr_dtor;
+    // Member array partial-unwind throw (ctor starts at id=7, 8, throws at 9 -> unwinds 8, 7!)
+    arr_ctor = 6; arr_dtor = 0;
+    int mcaught = 0;
+    try { MemArrHolder mh; (void)mh; } catch (int e) { mcaught = e; }
+    int d4 = arr_dtor;
+    // Nested 2D sub-aggregate initialization preserves row boundaries!
+    SubInitObj mat[2][2] = {{1}, {2}};
+    int msum = mat[0][0].v * 1000 + mat[0][1].v * 100 + mat[1][0].v * 10 + mat[1][1].v;
+    return d1 * 100000 + d2 + caught * 100 + d3 + (mcaught == 7 && d4 == 87 ? 1 : 0) + (msum == 1929 ? 2 : 0);
 }
 
-// P1-06: explicit function-template specialization matching <int> vs <double>
+// P1-06 / F5: explicit function-template specialization (parameterless AND parameterized!)
 template<class T> int tag() { return 1; }
 template<> int tag<int>() { return 2; }
+template<class T> int tag_p(int) { return 1; }
+template<> int tag_p<int>(int) { return 2; }
 
-// P1-07: template vs ordinary overload conversion ranking
+// P1-07 / Part 2 #14: template vs ordinary overload conversion ranking & nonviable SFINAE (unqualified + qualified)
 static int pick(double) { return 1; }
 template<class T> int pick(T x) { return 2 + (int)(x * 0); }
 static int pick_tie(int) { return 10; }
 template<class T> int pick_tie(T x) { return 20 + (int)(x * 0); }
+static int pick_sf(double) { return 3; }
+template<class T> int pick_sf(int) { return 4; }
+namespace sfns {
+    static int pick_q(double) { return 5; }
+    template<class T> int pick_q(int) { return 6; }
+}
 
-// P1-08: full-expression temporary cleanup
+// P1-08 / Part 1 #12: full-expression temporary cleanup (comma, conditional &&/||/?:, discarded return temp)
 static int n_p108 = 0;
 struct TmpX { int v; ~TmpX() { ++n_p108; } };
 static void use_tmp(const TmpX&) {}
+static bool obs_tmp(const TmpX&) { return true; }
+static TmpX make_tmp(int v) { return TmpX{v}; }
 static int test_p108_ret() {
     n_p108 = 0;
-    return (use_tmp(TmpX{}), n_p108);
+    int a = (use_tmp(TmpX{}), n_p108);
+    int b = n_p108;
+    n_p108 = 0;
+    int c = (true && obs_tmp(TmpX{}), n_p108);
+    int d = n_p108;
+    n_p108 = 0;
+    int e = (false && obs_tmp(TmpX{}), n_p108);
+    int f = n_p108;
+    n_p108 = 0;
+    make_tmp(5);
+    int g = n_p108;
+    return a * 1000000 + b * 100000 + c * 10000 + d * 1000 + e * 100 + f * 10 + g;
 }
 
 // P1-09: backward goto same-block destructor
@@ -92,12 +142,56 @@ L:  ;
     return n_p109;
 }
 
-// P1-10: template lookahead on shift expressions
+// P1-10: template lookahead on shift expressions, namespace comparisons, & forced rollback after >> split
+#ifdef __clang__
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wparentheses"
+#endif
+template<int N> static int sh_tpl(int x) { return x + N; }
+namespace p110_ns {
+    static int cmp_ns(int a, int b, int c) { return a < b > (c); }
+}
 static int test_p110(int a, int b, int c) {
-    return a < b >> (c);
+    int sh_tpl = 0;
+    int r_rb = sh_tpl < 1 < 2 >> (1);
+    return (a < b >> (c)) * 100 + p110_ns::cmp_ns(1, 2, 0) * 10 + r_rb;
+}
+#ifdef __clang__
+#pragma clang diagnostic pop
+#endif
+
+// F6: C++11 raw string preserving backslash-newline verbatim
+static int test_f6_raw_str() {
+    const char *s = R"(a\
+b)";
+    return (s[0] == 'a' && s[1] == '\\' && s[2] == '\n' && s[3] == 'b' && s[4] == 0) ? 1 : 0;
 }
 
-// P1-13: alias-safe std::vector::push_back(v[0]) & std::deque::push_back(d[0])
+// P2-05: legal C++ oversized bitfield
+struct BigBfCxx { int x : 40; char c; };
+static int test_p205_cxx_bf() {
+    BigBfCxx b;
+    b.x = -7;
+    b.c = 42;
+    return (sizeof(BigBfCxx) == 8 ? 100 : 0) + (b.x == -7 ? 10 : 0) + (b.c == 42 ? 1 : 0);
+}
+
+// P1-13: alias-safe & exception-safe std::vector & std::deque relocation!
+struct ThrowElem {
+    int val;
+    static int live;
+    static int copies_left;
+    ThrowElem(int v) : val(v) { ++live; }
+    ThrowElem(const ThrowElem& o) : val(o.val) {
+        if (copies_left == 0) throw 13;
+        if (copies_left > 0) --copies_left;
+        ++live;
+    }
+    ~ThrowElem() { --live; }
+};
+int ThrowElem::live = 0;
+int ThrowElem::copies_left = -1;
+
 static int test_p113() {
     std::vector<int> v(1, 7);
     v.push_back(v[0]);
@@ -106,7 +200,40 @@ static int test_p113() {
     for (int i = 0; i < 8; ++i) d.push_back(i + 10);
     d.push_back(d[0]);
     d.push_front(d[1]);
-    return v[0] * 1000 + v[1] * 100 + v[2] * 10 + (d.back() == 10 && d.front() == 11);
+
+    // Strong exception safety on throwing relocation for vector & deque!
+    ThrowElem::live = 0;
+    ThrowElem::copies_left = -1;
+    int vec_ok = 0;
+    {
+        std::vector<ThrowElem> tv;
+        tv.reserve(2);
+        tv.push_back(ThrowElem(11));
+        tv.push_back(ThrowElem(22));
+        ThrowElem::copies_left = 2; // new element + elem 0 succeed, elem 1 throws!
+        int caught = 0;
+        try { tv.push_back(ThrowElem(33)); } catch (int e) { caught = e; }
+        ThrowElem::copies_left = -1;
+        vec_ok = (caught == 13 && tv.size() == 2 && tv[0].val == 11 && tv[1].val == 22 && ThrowElem::live == 2);
+    }
+    int vec_clean = (ThrowElem::live == 0);
+
+    int deq_ok = 0;
+    {
+        std::deque<ThrowElem> td;
+        for (int i = 0; i < 8; ++i) td.push_back(ThrowElem(i + 1));
+        ThrowElem::copies_left = 3; // Carve throws mid-_grow() relocation; libc++ throws on 4th push!
+        int caught = 0;
+        try {
+            for (int k = 0; k < 6; ++k) td.push_back(ThrowElem(100 + k));
+        } catch (int e) { caught = e; }
+        ThrowElem::copies_left = -1;
+        deq_ok = (caught == 13 && td.size() >= 8 && td[0].val == 1 && td[7].val == 8 && ThrowElem::live == (int)td.size());
+    }
+    int deq_clean = (ThrowElem::live == 0);
+
+    return v[0] * 1000 + v[1] * 100 + v[2] * 10 + (d.back() == 10 && d.front() == 11)
+        + (vec_ok && vec_clean ? 10000 : 0) + (deq_ok && deq_clean ? 20000 : 0);
 }
 
 int main() {
@@ -121,14 +248,16 @@ int main() {
     int r108_end = n_p108;
     int r109 = test_p109();
     int r109_end = n_p109;
-    std::printf("P006=%lld,%.0f,%lld,%d,%d P011=%d P012=%d P106=%d,%d P107=%d,%d P108=%d,%d P109=%d,%d P110=%d P113=%d\n",
+    std::printf("P006=%lld,%.0f,%lld,%d,%d P011=%d P012=%d P106=%d,%d,%d,%d P107=%d,%d,%d,%d P108=%d,%d P109=%d,%d P110=%d F6=%d P205=%d P113=%d\n",
                 p.a + p.b, (double)(h.v[0] + h.v[1] + h.v[2]), s24.a + s24.b + s24.c, nt_v, Nt::live,
                 test_p011(fail_void), test_p012(),
-                tag<double>(), tag<int>(),
-                pick(0), pick_tie(0),
+                tag<double>(), tag<int>(), tag_p<double>(0), tag_p<int>(0),
+                pick(0), pick_tie(0), pick_sf(0), sfns::pick_q(0),
                 r108, r108_end,
                 r109, r109_end,
                 test_p110(1, 8, 1),
+                test_f6_raw_str(),
+                test_p205_cxx_bf(),
                 test_p113());
     return 0;
 }

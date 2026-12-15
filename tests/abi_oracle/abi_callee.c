@@ -67,10 +67,31 @@ struct S16 abi_echo_s16(struct S16 x) {
     return r;
 }
 
+uint64_t abi_sum_s17(struct S17 x) {
+    uint64_t s = 0;
+    for (int i = 0; i < 17; i++) s += (uint64_t)x.d[i] * (uint64_t)(i + 1);
+    x.d[0] = 0xEE;
+    return s;
+}
+
+uint64_t abi_sum_s19(struct S19 x) {
+    uint64_t s = 0;
+    for (int i = 0; i < 19; i++) s += (uint64_t)x.d[i] * (uint64_t)(i + 1);
+    x.d[18] = 0xDD;
+    return s;
+}
+
 uint64_t abi_sum_s24(struct S24 x) {
     /* Mutate by-value parameter to verify caller's original copy is untouched! */
     x.a += 1;
     return (x.a - 1) + x.b * 3 + x.c * 7;
+}
+
+uint64_t abi_sum_s25(struct S25 x) {
+    uint64_t s = 0;
+    for (int i = 0; i < 25; i++) s += (uint64_t)x.d[i] * (uint64_t)(i + 1);
+    x.d[24] = 0xCC;
+    return s;
 }
 
 uint64_t abi_sum_s64(struct S64 x) {
@@ -78,6 +99,42 @@ uint64_t abi_sum_s64(struct S64 x) {
     for (int i = 0; i < 8; i++) s += x.a[i] * (uint64_t)(i + 1);
     x.a[0] = 999999;
     return s;
+}
+
+double abi_sum_packed_unalign(struct PackedUnalign x) {
+    return (double)x.c + x.d * 2.0;
+}
+
+struct PaddedPseudoHfa abi_echo_padded_hfa(struct PaddedPseudoHfa x) {
+    struct PaddedPseudoHfa r;
+    r.a = x.a + 1.5f;
+    r.b = x.b + 2.5f;
+    return r;
+}
+
+struct ZeroBfFloat abi_echo_zero_bf_float(struct ZeroBfFloat x) {
+    struct ZeroBfFloat r;
+    r.a = x.a + 3.0f;
+    r.b = x.b + 4.0f;
+    return r;
+}
+
+uint64_t abi_check_bf_pack9(struct BfPack9 x) {
+    return (uint64_t)x.a + (x.b ^ 0x0102030405060708ULL);
+}
+
+uint64_t abi_reg_pressure_gpr5(int a1, int a2, int a3, int a4, int a5, struct S16 s16, int tail) {
+    return (uint64_t)(a1 + a2 * 2 + a3 * 3 + a4 * 4 + a5 * 5) + s16.a * 10 + s16.b * 100 + (uint64_t)tail * 1000;
+}
+
+uint64_t abi_reg_pressure_gpr7(int a1, int a2, int a3, int a4, int a5, int a6, int a7, struct S12 s12, int tail) {
+    return (uint64_t)(a1 + a2 + a3 + a4 + a5 + a6 + a7) + (uint64_t)s12.a * 10 + (uint64_t)s12.b * 100
+         + (uint64_t)s12.c * 1000 + (uint64_t)tail * 10000;
+}
+
+double abi_reg_pressure_fpr6(double d0, double d1, double d2, double d3, double d4, double d5, struct HfaF4 h, double tail) {
+    return d0 + d1 + d2 + d3 + d4 + d5 + (double)h.a * 10.0 + (double)h.b * 20.0
+         + (double)h.c * 30.0 + (double)h.d * 40.0 + tail * 100.0;
 }
 
 struct Nested abi_echo_nested(struct Nested x) {
@@ -187,14 +244,6 @@ struct S3 abi_invoke_s3(fn_s3_t fn, struct S3 x) {
     return fn(x);
 }
 
-struct S12 abi_invoke_s12(fn_s12_t fn, struct S12 x) {
-    return fn(x);
-}
-
-struct HfaF4Arr abi_invoke_hfaf4_arr(fn_hfaf4_arr_t fn, struct HfaF4Arr x) {
-    return fn(x);
-}
-
-uint64_t abi_invoke_s24_sum(fn_s24_sum_t fn, struct S24 x) {
+struct S8 abi_invoke_s8(fn_s8_t fn, struct S8 x) {
     return fn(x);
 }

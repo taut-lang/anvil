@@ -835,13 +835,21 @@ pub pure fn lower_inc_dec_int128(inout lc LowerCtx, addr Int, l_ty Int, is_inc B
 }
 
 /// Lowers compound assignment (`+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`, `<<=`, `>>=`)
-/// strictly per ISO C 6.5.16.2: computes in usual arithmetic common type then converts back to `l_ty` (`P1-01`).
+/// strictly per ISO C 6.5.16.2: computes in usual arithmetic common type (respecting narrow bitfield
+/// integer promotion & mixed-width `__int128`) then truncates/converts back to `l_ty` (`P1-01`, `P1-03`).
 pub pure fn lower_compound_op(inout lc LowerCtx, op Text, old_v Int, l_ty Int, rv Int, r_ty Int) Int {
-    if lc.cu.is_int128(l_ty) {
-        let bop = op[..op.len() - 1]
-        let (nv, _) = lower_binary_int128(lc, bop, old_v, l_ty, rv, r_ty, l_ty)
-        return nv
-    }
+    lower_compound_op_prom(lc, op, old_v, l_ty, lc.cu.promote_integer(l_ty), rv, r_ty)
+}
+
+pub pure fn lower_compound_op_prom(
+    inout lc LowerCtx,
+    op Text,
+    old_v Int,
+    l_ty Int,
+    prom_l Int,
+    rv Int,
+    r_ty Int
+) Int {
     let lt = lc.cu.type_of(l_ty)
     if lt.kind == sema.SemaTypeKind.Ptr && (op == "+=" || op == "-=") {
         let esz = lc.cu.type_of(lt.inner).size
@@ -858,16 +866,28 @@ pub pure fn lower_compound_op(inout lc LowerCtx, op Text, old_v Int, l_ty Int, r
         return lc_emit(lc, pa)
     }
     if op == "<<=" || op == ">>=" {
-        let prom_l = lc.cu.promote_integer(l_ty)
+        if lc.cu.is_int128(l_ty) {
+            let bop = op[..op.len() - 1]
+            let (nv, _) = lower_binary_int128(lc, bop, old_v, l_ty, rv, r_ty, l_ty)
+            return nv
+        }
         let cl = lower_coerce(lc, old_v, l_ty, prom_l)
         let cr = lower_coerce(lc, rv, r_ty, lc.cu.ty_llong)
         let is_s = lc.cu.type_of(prom_l).is_signed
         var ins = make_ir_inst(0, if op == "<<=" { IrOp.Shl } else if is_s { IrOp.AShr } else { IrOp.LShr }, IrTy.I64)
         ins.a0 = cl; ins.a1 = cr
-        return lower_coerce(lc, lc_emit(lc, ins), prom_l, l_ty)
+        // Pass `ty_llong` so 32-bit unsigned/signed shift results NEVER bypass truncation when `prom_l == l_ty`!
+        return lower_coerce(lc, lc_emit(lc, ins), lc.cu.ty_llong, l_ty)
     }
-    let common = lc.cu.usual_arith_conv(l_ty, r_ty)
-    let cl = lower_coerce(lc, old_v, l_ty, common)
+    let common = lc.cu.usual_arith_conv(prom_l, r_ty)
+    if lc.cu.is_int128(common) {
+        let bop = op[..op.len() - 1]
+        let lhs128 = if lc.cu.is_int128(l_ty) { old_v } else { lower_coerce_int128(lc, old_v, l_ty, common) }
+        let (nv128, _) = lower_binary_int128(lc, bop, lhs128, common, rv, r_ty, common)
+        if lc.cu.is_int128(l_ty) { return nv128 }
+        return lower_coerce_int128(lc, nv128, common, l_ty)
+    }
+    let cl = lower_coerce(lc, old_v, prom_l, common)
     let cr = lower_coerce(lc, rv, r_ty, common)
     if lc.cu.is_float(common) {
         let fop = match op {
@@ -883,7 +903,7 @@ pub pure fn lower_compound_op(inout lc LowerCtx, op Text, old_v Int, l_ty Int, r
     if op == "+=" || op == "-=" || op == "*=" {
         let bop = if op == "+=" { "+" } else if op == "-=" { "-" } else { "*" }
         let res = emit_checked_int_binop(lc, bop, cl, cr, common)
-        return lower_coerce(lc, res, common, l_ty)
+        return lower_coerce(lc, res, lc.cu.ty_llong, l_ty)
     }
     let cs = lc.cu.type_of(common).is_signed
     let iop = match op {
@@ -895,5 +915,5 @@ pub pure fn lower_compound_op(inout lc LowerCtx, op Text, old_v Int, l_ty Int, r
     }
     var ins = make_ir_inst(0, iop, IrTy.I64)
     ins.a0 = cl; ins.a1 = cr
-    lower_coerce(lc, lc_emit(lc, ins), common, l_ty)
+    lower_coerce(lc, lc_emit(lc, ins), lc.cu.ty_llong, l_ty)
 }
