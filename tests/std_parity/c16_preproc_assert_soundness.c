@@ -71,10 +71,18 @@ static int k_p202_empty = FOPT(EMPTY);
 static int k_p202_one   = FOPT(1);
 #define DECL_OPT(...) int ## __VA_OPT__(32) va_opt_var = 77;
 #define VALUES_R7(a, b, ...) { __VA_OPT__(a,) b }
+#define S_R9(x, ...) #__VA_OPT__(x)
+#define P_R9(x, ...) tag_r9_ ## __VA_OPT__(x)
+#define E_R9 word
 static int g_va_order_r7[2] = VALUES_R7(__COUNTER__, __COUNTER__, 1);
 static int test_p202_paste(void) {
     DECL_OPT()
-    return va_opt_var + (g_va_order_r7[0] < g_va_order_r7[1] ? 100 : 0);
+    const char *se = S_R9(__COUNTER__);
+    const char *sw = S_R9(E_R9, 1);
+    int P_R9(__COUNTER__) = 3;
+    int P_R9(E_R9, 1) = 4;
+    int r9_ok = (se[0] == '\0' && sw[0] == 'w' && sw[3] == 'd' && tag_r9_ == 3 && tag_r9_word == 4);
+    return va_opt_var + (g_va_order_r7[0] < g_va_order_r7[1] ? 100 : 0) + (r9_ok ? 200 : 0);
 }
 
 /* P2-03: token pasting ignores ## coming from macro arguments */

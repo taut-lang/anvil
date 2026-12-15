@@ -1132,69 +1132,50 @@ pure fn find_param_idx(params List[Text], name Text) Int {
     -1
 }
 
-/// Resolves `__VA_OPT__(...)` inside macro body before parameter substitution.
-pure fn apply_va_opt(body List[PpTok], va_nonempty Bool, opts options.LangOptions) List[PpTok] {
-    var out List[PpTok] = []
-    var i = 0
+/// Extracts balanced `(...)` inner tokens for `__VA_OPT__(...)` starting at index `va_opt_idx`.
+/// Returns `(found, opt_inner, next_idx)`.
+pure fn scan_va_opt_parens(body List[PpTok], va_opt_idx Int) (Bool, List[PpTok], Int) {
     let n = len(body)
-    while i < n {
-        if body[i].kind == PpTokKind.Ident && body[i].text == "__VA_OPT__" && opts.c23_va_opt {
-            var j = i + 1
-            while j < n && body[j].kind == PpTokKind.Space { j += 1 }
-            if j < n && body[j].kind == PpTokKind.Punct && body[j].text == "(" {
-                j += 1
-                var depth = 1
-                var inner List[PpTok] = []
-                while j < n && depth > 0 {
-                    let t = body[j]
-                    if t.kind == PpTokKind.Punct && t.text == "(" {
-                        depth += 1
-                        inner.push(t)
-                    } else if t.kind == PpTokKind.Punct && t.text == ")" {
-                        depth -= 1
-                        if depth > 0 { inner.push(t) }
-                    } else {
-                        inner.push(t)
-                    }
-                    j += 1
-                }
-                if va_nonempty && len(trim_pp_spaces(inner)) > 0 {
-                    var k = 0
-                    while k < len(inner) {
-                        out.push(inner[k])
-                        k += 1
-                    }
-                } else {
-                    // P2-02: ISO C23 / C++20 empty `__VA_OPT__` produces a placemarker token so
-                    // `int ## __VA_OPT__(32) x` yields `int x` rather than pasting `int` with `x`!
-                    out.push(PpTok { kind = PpTokKind.Place, text = "", hide_set = [] })
-                }
-                i = j
-                continue
-            }
-        }
-        out.push(body[i])
-        i += 1
+    var j = va_opt_idx + 1
+    while j < n && body[j].kind == PpTokKind.Space { j += 1 }
+    if j >= n || body[j].kind != PpTokKind.Punct || body[j].text != "(" {
+        return (false, [], va_opt_idx + 1)
     }
-    out
+    j += 1
+    var depth = 1
+    var inner List[PpTok] = []
+    while j < n && depth > 0 {
+        let t = body[j]
+        if t.kind == PpTokKind.Punct && t.text == "(" {
+            depth += 1
+            inner.push(t)
+        } else if t.kind == PpTokKind.Punct && t.text == ")" {
+            depth -= 1
+            if depth > 0 { inner.push(t) }
+        } else {
+            inner.push(t)
+        }
+        j += 1
+    }
+    (true, inner, j)
 }
 
-/// Determines which fixed parameters and whether the variadic parameter actually require
-/// macro argument prescan expansion (ISO C §6.10.3.1: parameters used ONLY in `#` or `##`
-/// slots — or unused in the body — are NEVER pre-expanded!).
-/// Substitutes parameters, `#` stringification, and `##` token pasting for a function-like macro.
-pure fn subst_macro_body(
+/// Evaluates `__VA_OPT__(opt_body)` as an isolated ISO C23 / C++20 replacement sequence so
+/// `#__VA_OPT__(x)` stringifies expanded `x` (or `""` if empty) and `tag ## __VA_OPT__(x)`
+/// pastes `tag` with expanded `x` (or placemarker if empty)!
+pure fn subst_macro_tokens(
+    body List[PpTok],
     m PpMacro,
     raw_args List[List[PpTok]],
     exp_args List[List[PpTok]],
     va_raw List[PpTok],
     va_exp List[PpTok],
-    opts options.LangOptions
+    opts options.LangOptions,
+    depth Int
 ) List[PpTok] {
+    if depth > 16 { return [] }
     let va_raw_nonempty = len(trim_pp_spaces(va_raw)) > 0
-    // P2-02: ISO C23 / C++20 `__VA_OPT__` tests whether the EXPANDED variadic argument list is non-empty!
     let va_opt_nonempty = len(trim_pp_spaces(va_exp)) > 0
-    let body = apply_va_opt(m.body, va_opt_nonempty, opts)
     var out List[PpTok] = []
     let n = len(body)
     var i = 0
@@ -1224,12 +1205,25 @@ pure fn subst_macro_body(
             }
         }
 
-        // Stringification `# param`
+        // Stringification `# param` OR `# __VA_OPT__(...)`
         if t.kind == PpTokKind.Punct && t.text == "#" {
             var j = i + 1
             while j < n && body[j].kind == PpTokKind.Space { j += 1 }
             if j < n && body[j].kind == PpTokKind.Ident {
                 let pn = body[j].text
+                if m.is_variadic && opts.c23_va_opt && pn == "__VA_OPT__" {
+                    let (ok, inner, next_i) = scan_va_opt_parens(body, j)
+                    if ok {
+                        let va_res = if va_opt_nonempty && len(trim_pp_spaces(inner)) > 0 {
+                            subst_macro_tokens(inner, m, raw_args, exp_args, va_raw, va_exp, opts, depth + 1)
+                        } else {
+                            []
+                        }
+                        out.push(stringify_tokens(va_res))
+                        i = next_i
+                        continue
+                    }
+                }
                 if m.is_variadic && pn == m.va_param {
                     out.push(stringify_tokens(va_raw))
                     i = j + 1
@@ -1241,6 +1235,29 @@ pure fn subst_macro_body(
                     i = j + 1
                     continue
                 }
+            }
+        }
+
+        // ISO C23 / C++20 `__VA_OPT__(...)` evaluated in isolation before outer `##` pasting!
+        if m.is_variadic && opts.c23_va_opt && t.kind == PpTokKind.Ident && t.text == "__VA_OPT__" {
+            let (ok, inner, next_i) = scan_va_opt_parens(body, i)
+            if ok {
+                let va_res = if va_opt_nonempty && len(trim_pp_spaces(inner)) > 0 {
+                    subst_macro_tokens(inner, m, raw_args, exp_args, va_raw, va_exp, opts, depth + 1)
+                } else {
+                    []
+                }
+                if len(trim_pp_spaces(va_res)) == 0 {
+                    out.push(PpTok { kind = PpTokKind.Place, text = "", hide_set = [] })
+                } else {
+                    var k = 0
+                    while k < len(va_res) {
+                        out.push(va_res[k])
+                        k += 1
+                    }
+                }
+                i = next_i
+                continue
             }
         }
 
@@ -1347,4 +1364,16 @@ pure fn subst_macro_body(
         fi += 1
     }
     final_out
+}
+
+/// Substitutes parameters, `#` stringification, `__VA_OPT__`, and `##` token pasting for a function-like macro.
+pure fn subst_macro_body(
+    m PpMacro,
+    raw_args List[List[PpTok]],
+    exp_args List[List[PpTok]],
+    va_raw List[PpTok],
+    va_exp List[PpTok],
+    opts options.LangOptions
+) List[PpTok] {
+    subst_macro_tokens(m.body, m, raw_args, exp_args, va_raw, va_exp, opts, 0)
 }

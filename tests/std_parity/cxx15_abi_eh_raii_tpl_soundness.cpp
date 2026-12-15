@@ -658,6 +658,24 @@ struct OolCallArgOvR8 {
 };
 template<int N> int OolCallArgOvR8::h(TagR7<add_r8(N, 1)>) { return N * 10 + 1; }
 template<int N> int OolCallArgOvR8::h(TagR7<add_r8(N, 2)>) { return bias + N; }
+
+// R9: Renamed template-param scope `T::f(N)` vs `U::f(M)` AND explicit call template args `key<1>(N)` vs `key<2>(N)`!
+struct ScopeBoxR9 {
+    static constexpr int f(int x) { return x + 1; }
+};
+struct OolScopeRenameR9 {
+    template<class T, int N> static int m(TagR7<(T::f(N))>);
+};
+template<class U, int M> int OolScopeRenameR9::m(TagR7<(U::f(M))>) { return M + 70; }
+
+template<int K> constexpr int key_r9(int n) { return n + K; }
+struct OolCallTargsR9 {
+    int bias;
+    template<int N> static int q(TagR7<key_r9<1>(N)>);
+    template<int N> int q(TagR7<key_r9<2>(N)>);
+};
+template<int N> int OolCallTargsR9::q(TagR7<key_r9<1>(N)>) { return N * 10 + 1; }
+template<int N> int OolCallTargsR9::q(TagR7<key_r9<2>(N)>) { return bias + N; }
 #ifdef __clang__
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wparentheses"
@@ -697,11 +715,15 @@ static int test_r2_no_mem_tpl_leak(int mt_leak, int NestedTplR2, int c) {
     tag_obj.bias = 30;
     OolCallArgOvR8 call_ov;
     call_ov.bias = 22;
+    OolCallTargsR9 targ_ov;
+    targ_ov.bias = 40;
     ns_r6::ShadowOwnerR6 sh_obj;
     short sv_r7 = 4;
     int ok_r6_ool = (OolStaticOvR6::f(&ov_x) == 105 && ov_obj.f(7) == 27 && sh_obj.m(1, 5, 0) == 1
         && OolTagOvR7::g(TagR7<1>{}, 7) == 57 && tag_obj.g(TagR7<2>{}, 7) == 37
         && OolCallArgOvR8::h<3>(TagR7<4>{}) == 31 && call_ov.h<3>(TagR7<5>{}) == 25
+        && OolScopeRenameR9::m<ScopeBoxR9, 4>(TagR7<5>{}) == 74
+        && OolCallTargsR9::q<5>(TagR7<6>{}) == 51 && targ_ov.q<5>(TagR7<7>{}) == 45
         && ov_drv_r7(OvDerR7{}) == 2 && ov_promo_r7(sv_r7) == 20) ? 1 : 0;
     int ok_ool = (OolScopeR5::ool_self<double>(3) == 11 && (ool_self < OolK > (c)) == 1 && ok_r6_ool) ? 1 : 0;
     int ok_box = (BoxValR4<HasMemTplR2::NestedTplR2<int>::value>::k == 4) ? 1 : 0;
