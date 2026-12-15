@@ -223,16 +223,35 @@ fn stage_check_and_lower(
     Ok((ir_mod, deps))
 }
 
+/// Splits `p` into `(parent_dir, file_name)` at its last `/` WITHOUT collapsing `..` first,
+/// so the OS kernel resolves symlinks prior to `..` (e.g. `link/../x.o` where `link -> real/sub`).
+pure fn split_raw_parent_base(p Text) (Text, Text) {
+    var trimmed = p
+    while trimmed.len() > 1 && trimmed.ends_with("/") {
+        trimmed = trimmed[0..trimmed.len() - 1]
+    }
+    var last_slash = -1
+    var i = 0
+    while i < trimmed.len() {
+        if trimmed.byte_at(i) == 47 { last_slash = i }
+        i += 1
+    }
+    if last_slash < 0 {
+        (".", trimmed)
+    } else if last_slash == 0 {
+        ("/", trimmed[1..trimmed.len()])
+    } else {
+        (trimmed[0..last_slash], trimmed[last_slash + 1..trimmed.len()])
+    }
+}
+
 /// Computes a normalized filesystem destination key for collision detection across relative aliases
-/// (`foo.c` vs `./foo.cpp`, `sub/../foo.cpp`), symlinks, and mount aliases (`/tmp` vs `/private/tmp`).
+/// (`foo.c` vs `./foo.cpp`), symlinks followed by `..` (`link/../x.c` vs `real/x.cpp`), hardlinked
+/// `.o`/`.d` outputs, and mount aliases (`/tmp` vs `/private/tmp`).
 fn canonical_dest_key(raw_path Text, cwd Text) Text {
     let slash_path = raw_path.replace_all("\\", "/")
-    let abs = if path.Path.is_absolute(slash_path) || cwd.is_empty() {
-        path.Path.normalize(slash_path)
-    } else {
-        path.Path.normalize(f"{cwd}/{slash_path}")
-    }
-    match fs.stat_posix(abs) {
+    // 1. Resolve filesystem identity BEFORE any lexical `..` simplification!
+    match fs.stat_posix(slash_path) {
         Ok(st) => {
             if st.ino != 0 {
                 return f"ino:{st.dev}:{st.ino}"
@@ -240,18 +259,23 @@ fn canonical_dest_key(raw_path Text, cwd Text) Text {
         }
         Err(_) => {}
     }
-    let dir = path.Path.parent(abs)
-    let base = path.Path.file_name(abs)
-    let dir_q = if dir.is_empty() { "." } else { dir }
-    match fs.stat_posix(dir_q) {
-        Ok(dst) => {
-            if dst.ino != 0 && dst.is_dir {
-                return f"dir:{dst.dev}:{dst.ino}/{base}"
+    let (raw_dir, raw_base) = split_raw_parent_base(slash_path)
+    if !raw_base.is_empty() && raw_base != "." && raw_base != ".." {
+        match fs.stat_posix(raw_dir) {
+            Ok(dst) => {
+                if dst.ino != 0 && dst.is_dir {
+                    return f"dir:{dst.dev}:{dst.ino}/{raw_base}"
+                }
             }
+            Err(_) => {}
         }
-        Err(_) => {}
     }
-    abs
+    // 2. Fallback to lexical normalization when parent directory does not exist yet
+    if path.Path.is_absolute(slash_path) || cwd.is_empty() {
+        path.Path.normalize(slash_path)
+    } else {
+        path.Path.normalize(f"{cwd}/{slash_path}")
+    }
 }
 
 /// Resolves effective per-input language options and appends auto-discovered C++ system headers
@@ -796,33 +820,33 @@ pub fn main() Int {
             return 1
         }
         let cwd = env.Env.cwd()
-        var seen_outs = collections.Map[Text, Text].new()
-        var seen_deps = collections.Map[Text, Text].new()
+        // Unified destination registry covering BOTH object (`.o`/`.obj`) and dependency (`.d`) outputs!
+        var seen_dests = collections.Map[Text, Text].new()
         var ci = 0
         while ci < len(src_files) {
             let sf = src_files[ci]
             let o_p = default_output_name(sf, opts)
             let ok = canonical_dest_key(o_p, cwd)
-            match seen_outs.get(ok) {
+            match seen_dests.get(ok) {
                 Some(prev) => {
                     io.eprintln(
-                        f"carve: error: duplicate object output path `{o_p}` for `{prev}` and `{sf}`"
+                        f"carve: error: duplicate output destination `{o_p}` for `{prev}` and `{sf}`"
                     )
                     return 1
                 }
-                None => { seen_outs.set(ok, sf) }
+                None => { seen_dests.set(ok, f"{sf} ({o_p})") }
             }
             if opts.dep_mode == options.DepMode.MD || opts.dep_mode == options.DepMode.MMD {
                 let df = f"{strip_ext(o_p)}.d"
                 let dk = canonical_dest_key(df, cwd)
-                match seen_deps.get(dk) {
+                match seen_dests.get(dk) {
                     Some(prev) => {
                         io.eprintln(
-                            f"carve: error: duplicate dependency output path `{df}` for `{prev}` and `{sf}`"
+                            f"carve: error: duplicate output destination `{df}` for `{prev}` and `{sf}`"
                         )
                         return 1
                     }
-                    None => { seen_deps.set(dk, sf) }
+                    None => { seen_dests.set(dk, f"{sf} ({df})") }
                 }
             }
             ci += 1

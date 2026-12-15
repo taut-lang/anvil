@@ -148,6 +148,8 @@ struct BoolBfR2 { _Bool x : 1; _Bool y : 1; };
 static struct BoolBfR2 g_bbf_r2 = { 2, 0 };
 struct NestedBoolBfWrap { struct BoolBfR2 s; };
 static struct NestedBoolBfWrap g_nbf_r4 = { .s.x = 1, .s.y = 2 };
+static struct NestedBoolBfWrap g_nbf_flt_r5 = { .s.x = 0.5, .s.y = 0.0 };
+struct SmallAlR5 { char c; };
 
 static int test_r2_c_soundness(double local_d) {
     _Static_assert(_Generic(local_d, double: 1, default: 0), "local _Generic in _Static_assert");
@@ -159,20 +161,42 @@ static int test_r2_c_soundness(double local_d) {
     neg128 *= 2.0; /* exact signed __int128 -> double -> __int128 == -2 */
     __int128 nx = -1;
     double prod_fp = nx * 0.5;
-    int fp_cmp = (nx < 0.5) && (nx > -2.0) && !(nx > 0.5);
+    float prod_f32 = nx * 0.5f;
+    int fp_cmp = (nx < 0.5) && (nx > -2.0) && !(nx > 0.5) && (prod_f32 == -0.5f) && (nx < 0.5f);
     __int128 exact_rnd = -(((__int128)1 << 117) + ((__int128)1 << 64) + 1);
     double exact_d = (double)exact_rnd;
-    int exact_ok = (exact_d == -0x1.0000000000001p+117);
+    /* Exact single-rounded __int128 -> float (F32) across 55-bit & 65-bit double-rounding traps! */
+    __int128 f32_a = (((__int128)1 << 54) + ((__int128)1 << 30) + 1);
+    __int128 f32_b = (((__int128)1 << 64) + ((__int128)1 << 40) + 1);
+    __int128 f32_tie_a = (((__int128)1 << 54) + ((__int128)1 << 30));
+    __int128 f32_tie_b = (((__int128)1 << 64) + ((__int128)1 << 40));
+    int exact_ok = (exact_d == -0x1.0000000000001p+117)
+        && ((float)f32_a == 0x1.000002p+54f)
+        && ((float)(-f32_a) == -0x1.000002p+54f)
+        && ((float)f32_b == 0x1.000002p+64f)
+        && ((float)(-f32_b) == -0x1.000002p+64f)
+        && ((float)f32_tie_a == 0x1p+54f)
+        && ((float)f32_tie_b == 0x1p+64f);
     int arr4[4] = { 10, 20, 30, 40 };
     __int128 idx128 = 2;
-    int idx_ok = (arr4[idx128] == 30 && *(arr4 + idx128) == 30 && *(arr4 + 3 - (__int128)1) == 30);
+    int *ap = arr4;
+    ap += idx128;
+    int v_padd = *ap;
+    ap -= (__int128)1;
+    int v_psub = *ap;
+    int idx_ok = (arr4[idx128] == 30 && *(arr4 + idx128) == 30 && *(arr4 + 3 - (__int128)1) == 30
+        && v_padd == 30 && v_psub == 20);
     const uint32_t *u32_hi = U"\x110000";
     const uint32_t *u32_cat1 = U"" "\x1234";
     const uint32_t *u32_cat2 = "\x1234" U"";
     int hi_ok = (u32_hi[0] == 0x110000u && u32_hi[1] == 0
         && u32_cat1[0] == 0x1234u && u32_cat1[1] == 0
         && u32_cat2[0] == 0x1234u && u32_cat2[1] == 0);
-    int nbf_ok = ((int)g_nbf_r4.s.x == 1 && (int)g_nbf_r4.s.y == 1);
+    struct SmallAlR5 __attribute__((aligned(32))) aligned_obj;
+    aligned_obj.c = 7;
+    int nbf_ok = ((int)g_nbf_r4.s.x == 1 && (int)g_nbf_r4.s.y == 1
+        && (int)g_nbf_flt_r5.s.x == 1 && (int)g_nbf_flt_r5.s.y == 0
+        && _Alignof(aligned_obj) == 32 && aligned_obj.c == 7);
     return (int)g_bbf_r2.x * 100000 + (n == -3 ? 10000 : 0) + ((int)neg128 == -2 ? 1000 : 0)
         + (prod_fp == -0.5 && fp_cmp && exact_ok ? 100 : 0)
         + (idx_ok && nbf_ok ? 10 : 0) + hi_ok;

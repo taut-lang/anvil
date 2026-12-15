@@ -26,6 +26,7 @@ record DeclStep {
 record AttrInfo {
     pack                 PackAlign
     align                Int
+    align_expr           Int
     is_unused            Bool
     is_noreturn          Bool
     is_indeterminate     Bool
@@ -42,6 +43,7 @@ pure fn make_attr_info() AttrInfo {
     AttrInfo {
         pack = PACK_DEFAULT,
         align = 0,
+        align_expr = -1,
         is_unused = false,
         is_noreturn = false,
         is_indeterminate = false,
@@ -101,6 +103,9 @@ record Parser {
     member_owner_scopes         List[List[Text]]
     qualified_member_tpl_cls    collections.Set[Text]
     qualified_member_cxx_tags   collections.Set[Text]
+    owner_member_tpl_cls        collections.Map[Text, List[Text]]
+    owner_member_tpl_fns        collections.Map[Text, List[Text]]
+    owner_member_cxx_tags       collections.Map[Text, List[Text]]
     concept_names               collections.Set[Text]
     ns_aliases            collections.Map[Text, List[Text]]
     in_template_args      Bool
@@ -234,68 +239,6 @@ pure fn p_is_typedef_name(p Parser, name Text) Bool {
         return true
     }
     false
-}
-
-/// Applies `#pragma pack(...)` marker token to the parser's pack stack.
-pure fn handle_pragma_pack(inout p Parser, raw Text) {
-    // raw is e.g. `(push, 1)`, `(pop)`, `(2)`, `()`
-    var inner = raw.trim()
-    if inner.starts_with("(") && inner.ends_with(")") && inner.len() >= 2 {
-        inner = inner[1..inner.len() - 1].trim()
-    }
-    if inner.is_empty() {
-        p.cur_pack = PACK_DEFAULT
-        return
-    }
-    if inner == "pop" {
-        if len(p.pack_stack) > 0 {
-            match p.pack_stack.pop() {
-                Some(v) => { p.cur_pack = v }
-                None => { p.cur_pack = PACK_DEFAULT }
-            }
-        } else {
-            p.cur_pack = PACK_DEFAULT
-        }
-        return
-    }
-    if inner.starts_with("push") {
-        p.pack_stack.push(p.cur_pack)
-        let parts = inner.split(",")
-        if len(parts) >= 2 {
-            let n_str = parts[len(parts) - 1].trim()
-            let nv = parse_small_pos_int(n_str)
-            if nv > 0 { p.cur_pack = PackAlign.from(nv) }
-        }
-        return
-    }
-    let nv = parse_small_pos_int(inner)
-    if nv > 0 {
-        p.cur_pack = PackAlign.from(nv)
-    }
-}
-
-pure fn parse_small_pos_int(s Text) Int {
-    let n = s.len()
-    if n == 0 { return 0 }
-    var acc = 0
-    var i = 0
-    while i < n {
-        let c = s.byte_at(i)
-        if c >= 48 && c <= 57 {
-            acc = acc * 10 + (c - 48)
-        } else {
-            return 0
-        }
-        i += 1
-    }
-    acc
-}
-
-pure fn consume_pragma_packs(inout p Parser) {
-    while p_check(p, TokKind.PragmaPack) {
-        let t = p_advance(p)
-        handle_pragma_pack(p, t.text)
-    }
 }
 
 pure fn is_type_starter(p Parser) Bool {
@@ -802,10 +745,21 @@ pure fn parse_record_spec_with_tpl(inout p Parser, tpl_params List[TemplateParam
     var tag = ""
     if p_check(p, TokKind.Ident) {
         tag = p_advance(p).text
-        parse_attributes(p, rec_attrs)
     }
-    let has_body = p_check(p, TokKind.LBrace)
-        || (p.opts.is_cxx && (p_check(p, TokKind.Colon) || is_cxx_class_prop_tok(p)))
+    // Check whether a body follows (accounting for optional attrs & class properties) WITHOUT consuming
+    // declaration attributes on bodyless references like `struct S __attribute__((aligned(32))) obj;`!
+    let la_after_attr = skip_attr_lookahead(p, 0)
+    var la_prop = la_after_attr
+    if p.opts.is_cxx {
+        while is_cxx_class_prop_tok_at(p, la_prop) {
+            la_prop = skip_attr_lookahead(p, la_prop + 1)
+        }
+    }
+    let nx_k = p_peek_at(p, la_prop).kind
+    let has_body = nx_k == TokKind.LBrace || (p.opts.is_cxx && (nx_k == TokKind.Colon || la_prop > la_after_attr))
+    if has_body && la_after_attr > 0 {
+        parse_record_prefix_attrs(p, rec_attrs)
+    }
     if tag.is_empty() {
         let ac = p.anon_counter.raw()
         tag = f"__anon_rec_{ac}"

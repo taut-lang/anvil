@@ -137,6 +137,41 @@ fn count_normal_ret_dtors_in_fn(m ir.IrModule, fn_substr Text, dtor_substr Text)
     cnt
 }
 
+fn count_eh_unwind_dtors_in_fn(m ir.IrModule, fn_substr Text, dtor_substr Text) Int {
+    var cnt = 0
+    var fi = 0
+    while fi < len(m.funcs) {
+        let f = m.funcs[fi]
+        if f.name.contains(fn_substr) {
+            var bi = 0
+            while bi < len(f.blocks) {
+                let blk = f.blocks[bi]
+                var is_lpad = false
+                var k = 0
+                while k < len(blk.insts) {
+                    if f.insts[blk.insts[k]].op == ir.IrOp.LandingPad { is_lpad = true }
+                    k += 1
+                }
+                if is_lpad {
+                    k = 0
+                    while k < len(blk.insts) {
+                        let ins = f.insts[blk.insts[k]]
+                        if (ins.op == ir.IrOp.Call || ins.op == ir.IrOp.Invoke)
+                            && ins.sym_name.contains(dtor_substr)
+                        {
+                            cnt += 1
+                        }
+                        k += 1
+                    }
+                }
+                bi += 1
+            }
+        }
+        fi += 1
+    }
+    cnt
+}
+
 fn run_isolated_verifier_and_soundness_checks() {
     let c17 = must_opts("carve", ["-std=c17", "t.c"])
     let cxx20 = must_opts("carve++", ["-std=c++20", "t.cpp"])
@@ -236,7 +271,48 @@ fn run_isolated_verifier_and_soundness_checks() {
     mm_bad.funcs.push(mf_bad)
     assert verify_err_contains(mm_bad, "OOB")
 
-    // 4. External native interop fail-closed: BOTH `extern B *open();` AND `extern "C" B *open();` rejected!
+    // P2-1: `(INT64_MIN * 2) + 8` == `0 + 8 == 8` against an 8B alloca MUST fail OOB!
+    // Proves overflowing `Mul` preserves exact wrapped `0` provenance rather than dropping constant tracking!
+    var mm_wrap8 = make_test_ir_mod("imin_mul_plus8_oob.c", layout.TargetSpec.host())
+    var mf_w8 = ir.IrFunc.new_def("wrap_mul_plus8", [], [ir.IrTy.I64])
+    var w8_a = ir.make_ir_inst(0, ir.IrOp.Alloca, ir.IrTy.Ptr)
+    w8_a.int_val = 8
+    w8_a.aux = 8
+    let w8_p0 = mf_w8.emit_in(0, w8_a)
+    var w8_min = ir.make_ir_inst(0, ir.IrOp.ConstInt, ir.IrTy.I64)
+    w8_min.int_val = (-9223372036854775807) - 1
+    let w8_min_v = mf_w8.emit_in(0, w8_min)
+    var w8_c2 = ir.make_ir_inst(0, ir.IrOp.ConstInt, ir.IrTy.I64)
+    w8_c2.int_val = 2
+    let w8_c2_v = mf_w8.emit_in(0, w8_c2)
+    var w8_mul = ir.make_ir_inst(0, ir.IrOp.Mul, ir.IrTy.I64)
+    w8_mul.a0 = w8_min_v
+    w8_mul.a1 = w8_c2_v
+    let w8_mul_v = mf_w8.emit_in(0, w8_mul)
+    var w8_c8 = ir.make_ir_inst(0, ir.IrOp.ConstInt, ir.IrTy.I64)
+    w8_c8.int_val = 8
+    let w8_c8_v = mf_w8.emit_in(0, w8_c8)
+    var w8_add = ir.make_ir_inst(0, ir.IrOp.Add, ir.IrTy.I64)
+    w8_add.a0 = w8_mul_v
+    w8_add.a1 = w8_c8_v
+    let w8_off = mf_w8.emit_in(0, w8_add)
+    var w8_pa = ir.make_ir_inst(0, ir.IrOp.PtrAdd, ir.IrTy.Ptr)
+    w8_pa.a0 = w8_p0
+    w8_pa.a1 = w8_off
+    let w8_p1 = mf_w8.emit_in(0, w8_pa)
+    var w8_ld = ir.make_ir_inst(0, ir.IrOp.Load, ir.IrTy.I64)
+    w8_ld.a0 = w8_p1
+    w8_ld.aux = 4
+    let w8_lv = mf_w8.emit_in(0, w8_ld)
+    var w8_ret = ir.make_ir_inst(0, ir.IrOp.Ret, ir.IrTy.Void)
+    w8_ret.args = [w8_lv]
+    w8_ret.arg_tys = [ir.IrTy.I64]
+    discard mf_w8.emit_in(0, w8_ret)
+    mm_wrap8.funcs.push(mf_w8)
+    assert verify_err_contains(mm_wrap8, "OOB")
+
+    // 4. External native interop fail-closed: `extern B *open();`, `extern "C" B *open();`,
+    //    `extern "C" B *__carve_external_factory();`, `extern B *stdin;`, and libc fn-ptr return ALL rejected!
     let arm_exe = must_opts("carve++", ["-std=c++20", "--target=aarch64-apple-darwin", "ext_open.cpp"])
     let ext_cpp_open = "struct S24 { long long a, b, c; };\nstruct B { virtual S24 get() { return S24{1,2,3}; } };\nextern B *open();\nint main() { return (int)open()->get().a; }\n"
     let (eopen1, _) = lower_unit_for_test("ext_open1.cpp", ext_cpp_open, arm_exe, false)
@@ -246,12 +322,25 @@ fn run_isolated_verifier_and_soundness_checks() {
     let (eopen2, _) = lower_unit_for_test("ext_open2.cpp", ext_c_open, arm_exe, false)
     assert len(eopen2.lower_errors) > 0 && eopen2.lower_errors[0].contains("E_ABI_AAPCS64_SRET_VIRTUAL")
 
+    let ext_carve_pfx = "struct S24 { long long a, b, c; };\nstruct B { virtual S24 get() { return S24{1,2,3}; } };\nextern \"C\" B *__carve_external_factory();\nint main() { return (int)__carve_external_factory()->get().a; }\n"
+    let (ecp_ir, _) = lower_unit_for_test("ext_carve_pfx.cpp", ext_carve_pfx, arm_exe, false)
+    assert len(ecp_ir.lower_errors) > 0 && ecp_ir.lower_errors[0].contains("E_ABI_AAPCS64_SRET_VIRTUAL")
+
+    let ext_stdin_b = "struct S24 { long long a, b, c; };\nstruct B { virtual S24 get() { return S24{1,2,3}; } };\nextern B *stdin;\nint main() { return (int)stdin->get().a; }\n"
+    let (estdin_ir, _) = lower_unit_for_test("ext_stdin_b.cpp", ext_stdin_b, arm_exe, false)
+    assert len(estdin_ir.lower_errors) > 0 && estdin_ir.lower_errors[0].contains("E_ABI_AAPCS64_SRET_VIRTUAL")
+
+    let ext_fnptr_ret = "struct S24 { long long a, b, c; };\nextern \"C\" S24 (*malloc(unsigned long))(void);\nint main() { return (int)malloc(8)().a; }\n"
+    let (efpr_ir, _) = lower_unit_for_test("ext_fnptr_ret.cpp", ext_fnptr_ret, arm_exe, false)
+    assert len(efpr_ir.lower_errors) > 0 && efpr_ir.lower_errors[0].contains("E_ABI_AAPCS64_SRET_INDIRECT")
+
     // Purely local virtual >16B SRet alongside ordinary `extern "C" int puts(const char*)` STILL passes!
     let local_puts_src = "extern \"C\" int puts(const char*);\nstruct S24 { long long a, b, c; };\nstruct B { virtual S24 get() { return S24{1,2,3}; } };\nint main() { B b; puts(\"ok\"); B *p = &b; return (int)p->get().a; }\n"
     let (lputs_ir, lputs_d) = lower_unit_for_test("local_puts.cpp", local_puts_src, arm_exe, false)
     assert !lputs_d.has_errors() && len(lputs_ir.lower_errors) == 0
 
-    // 5. Win64 destruction ownership: 0 caller dtors AND EXACTLY 1 callee dtor for normal fn + ctor + C2 vbase ctor!
+    // 5. Win64 destruction ownership (normal fn, explicit-return & fallthrough C1/C2 ctors) +
+    //    Itanium EH-enabled ctor subobject survival on normal return vs destruction on unwind!
     let win_cxx = must_opts("carve++", ["-std=c++20", "--target=x86_64-pc-windows-msvc", "win_own.cpp"])
     let w_fn_src = "struct Nt { int v; Nt(int x):v(x){} ~Nt(){} };\nNt mk() { return Nt(1); }\nvoid sink(Nt x) {}\nvoid caller() { sink(mk()); }\n"
     let (wfn_ir, wfn_d) = lower_unit_for_test("win_fn.cpp", w_fn_src, win_cxx, false)
@@ -259,15 +348,24 @@ fn run_isolated_verifier_and_soundness_checks() {
     assert count_dtor_calls_in_fn(wfn_ir, "caller", "NtD1") == 0
     assert count_dtor_calls_in_fn(wfn_ir, "sink", "NtD1") == 1
 
-    let w_ctor_src = "struct Nt { int v; Nt(int x):v(x){} ~Nt(){} };\nstruct Mem { int m; Mem():m(1){} ~Mem(){} };\nNt mk() { return Nt(1); }\nstruct Holder { Mem m; Holder(Nt x) : m() {} };\nstruct Vb { int vb; Vb(int z=0):vb(z){} };\nstruct Mid : virtual Vb { Mem m; Mid(Nt x) : Vb(1), m() {} };\nstruct Leaf : Mid { Leaf() : Vb(2), Mid(mk()) {} };\nvoid run_h() { Holder h(mk()); Leaf l; }\n"
+    let w_ctor_src = "struct Nt { int v; Nt(int x):v(x){} ~Nt(){} };\nstruct Mem { int m; Mem():m(1){} ~Mem(){} };\nNt mk() { return Nt(1); }\nstruct Holder { Mem m; Holder(Nt x) : m() { if (x.v > 0) return; } };\nstruct Vb { int vb; Vb(int z=0):vb(z){} };\nstruct Mid : virtual Vb { Mem m; Mid(Nt x) : Vb(1), m() { if (x.v > 0) return; } };\nstruct Leaf : Mid { Leaf() : Vb(2), Mid(mk()) {} };\nvoid run_h() { Holder h(mk()); Leaf l; }\n"
     let (wct_ir, wct_d) = lower_unit_for_test("win_ctor.cpp", w_ctor_src, win_cxx, false)
     assert !wct_d.has_errors() && len(wct_ir.lower_errors) == 0
     assert count_dtor_calls_in_fn(wct_ir, "run_h", "NtD1") == 0
-    assert count_normal_ret_dtors_in_fn(wct_ir, "HolderC1", "NtD1") == 1
+    // Both explicit `return;` and fallthrough return destroy `Nt` once each (2 return blocks -> 2 total, 0 MemD1)!
+    assert count_normal_ret_dtors_in_fn(wct_ir, "HolderC1", "NtD1") == 2
     assert count_normal_ret_dtors_in_fn(wct_ir, "HolderC1", "MemD1") == 0
     assert count_dtor_calls_in_fn(wct_ir, "LeafC1", "NtD1") == 0
-    assert count_normal_ret_dtors_in_fn(wct_ir, "__C2", "NtD1") == 1
+    assert count_normal_ret_dtors_in_fn(wct_ir, "__C2", "NtD1") == 2
     assert count_normal_ret_dtors_in_fn(wct_ir, "__C2", "MemD1") == 0
+
+    // Itanium EH-enabled ctor: registered subobject `Mem` survives normal return (explicit & fallthrough)
+    // AND IS destroyed on the `LandingPad` unwind path when `may_throw()` throws!
+    let eh_ctor_src = "void may_throw();\nstruct Mem { int m; Mem():m(1){} ~Mem(){} };\nstruct EhHolder { Mem m; EhHolder(int f) : m() { if (f) return; may_throw(); } };\nvoid run_eh() { EhHolder h(0); }\n"
+    let (ehct_ir, ehct_d) = lower_unit_for_test("eh_ctor.cpp", eh_ctor_src, arm_exe, false)
+    assert !ehct_d.has_errors() && len(ehct_ir.lower_errors) == 0
+    assert count_normal_ret_dtors_in_fn(ehct_ir, "EhHolderC1", "MemD1") == 0
+    assert count_eh_unwind_dtors_in_fn(ehct_ir, "EhHolderC1", "MemD1") >= 1
 
     // 6. Base subobject with virtual base + user copy ctor fails closed with E_ABI_CXX_VBASE_COPY_SUBOBJ!
     let vb_copy_src = "struct V { int v; V(int x=0):v(x){} };\nstruct B : virtual V { B() = default; B(const B&) {} };\nstruct D : B {};\nD cp(const D& s) { return s; }\n"
@@ -283,8 +381,28 @@ fn run_isolated_verifier_and_soundness_checks() {
     assert len(a128_sub.lower_errors) > 0 && a128_sub.lower_errors[0].contains("E_ATOMIC_UNSUPPORTED_SIZE")
     let (a128_fp, _) = lower_unit_for_test("a128_fp.c", "_Atomic __int128 gi;\ndouble f(void) { return gi * 0.5; }\n", c17, false)
     assert len(a128_fp.lower_errors) > 0 && a128_fp.lower_errors[0].contains("E_ATOMIC_UNSUPPORTED_SIZE")
+    let (a128_padd, _) = lower_unit_for_test("a128_padd.c", "_Atomic __int128 gi;\nint *f(int *p) { p += gi; return p; }\n", c17, false)
+    assert len(a128_padd.lower_errors) > 0 && a128_padd.lower_errors[0].contains("E_ATOMIC_UNSUPPORTED_SIZE")
+    let (a128_psub, _) = lower_unit_for_test("a128_psub.c", "_Atomic __int128 gi;\nint *f(int *p) { p -= gi; return p; }\n", c17, false)
+    assert len(a128_psub.lower_errors) > 0 && a128_psub.lower_errors[0].contains("E_ATOMIC_UNSUPPORTED_SIZE")
 
-    // 8. Malformed UCN & UTF character literals in `#if` MUST fail closed with E_PP_IF_EXPR!
+    // 8. Malformed & language-sensitive UCN / UTF character literals in `#if` MUST fail closed with E_PP_IF_EXPR!
+    let c23 = must_opts("carve", ["-std=c23", "t.c"])
+    assert preproc.preprocess_source(
+        "u_c17_basic.c",
+        "#if U'\\u0041' == 65\nint x;\n#endif\n",
+        c17
+    ).diags.has_code("E_PP_IF_EXPR")
+    assert !preproc.preprocess_source(
+        "u_c23_basic.c",
+        "#if U'\\u0041' == 65\nint x = 1;\n#endif\n",
+        c23
+    ).diags.has_errors()
+    assert !preproc.preprocess_source(
+        "u_cxx20_basic.cpp",
+        "#if U'\\u0041' == 65\nint x = 1;\n#endif\n",
+        cxx20
+    ).diags.has_errors()
     assert preproc.preprocess_source(
         "u1.c",
         "#if u'\\u12' == 0x12\nint x;\n#endif\n",
@@ -318,10 +436,15 @@ fn run_isolated_verifier_and_soundness_checks() {
         c17
     ).diags.has_errors()
 
-    // 9. Exact macro expansion step budget boundary: 262,144 steps + trailing `;` PASSES; 262,145 steps FAILS!
-    let exact_defs = "#define M0 1\n#define M1 M0 M0\n#define M2 M1 M1\n#define M3 M2 M2\n#define M4 M3 M3\n#define M5 M4 M4\n#define M6 M5 M5\n#define M7 M6 M6\n#define M8 M7 M7\n#define M9 M8 M8\n#define M10 M9 M9\n#define M11 M10 M10\n#define M12 M11 M11\n#define M13 M12 M12\n#define M14 M13 M13\n#define M15 M14 M14\n#define M16 M15 M15\n#define M17 M16 M16\n"
-    let exact_ok_src = f"{exact_defs}#define DROP(x) 0\nint ok = M17 M0; int tail = 1;\n"
+    // 9. Exact macro expansion step budget boundary + lazy stringification (`#x` MUST NOT expand arg!):
+    //    262,143 (M17) + 1 (STR(E), NOT expanding E!) == 262,144 PASSES; 262,143 + ID(E) == 262,145 FAILS!
+    let exact_defs = "#define M0 1\n#define M1 M0 M0\n#define M2 M1 M1\n#define M3 M2 M2\n#define M4 M3 M3\n#define M5 M4 M4\n#define M6 M5 M5\n#define M7 M6 M6\n#define M8 M7 M7\n#define M9 M8 M8\n#define M10 M9 M9\n#define M11 M10 M10\n#define M12 M11 M11\n#define M13 M12 M12\n#define M14 M13 M13\n#define M15 M14 M14\n#define M16 M15 M15\n#define M17 M16 M16\n#define E 1\n#define STR(x) #x\n#define ID(x) x\n"
+    let exact_ok_src = f"{exact_defs}int ok = M17 M0; int tail = 1;\n"
     assert !preproc.preprocess_source("budget_ok.c", exact_ok_src, c17).diags.has_errors()
+    let exact_str_ok = f"{exact_defs}int ok = M17; const char *s = STR(E);\n"
+    assert !preproc.preprocess_source("budget_str_ok.c", exact_str_ok, c17).diags.has_errors()
+    let exact_id_over = f"{exact_defs}int ok = M17; int over = ID(E);\n"
+    assert preproc.preprocess_source("budget_id_over.c", exact_id_over, c17).diags.has_code("E_PP_MACRO_LIMIT")
     let exact_over_src = f"{exact_defs}int over = M17 M0 M0;\n"
     assert preproc.preprocess_source("budget_over.c", exact_over_src, c17).diags.has_code("E_PP_MACRO_LIMIT")
 

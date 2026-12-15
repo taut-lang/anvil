@@ -366,6 +366,58 @@ static_assert(!__is_constructible(MoveOnlyR4, const MoveOnlyR4&), "deleted copy 
 static_assert(__is_constructible(UserConvR4, int), "converting ctor constructible");
 static_assert(!__is_trivially_constructible(UserConvR4, int), "user converting ctor is non-trivial");
 
+// R5: Multi-overload copy ctor resolution, throwing default member init nothrow, & private ctor access!
+struct CopyOrderR5 {
+    CopyOrderR5() = default;
+    CopyOrderR5(CopyOrderR5&) = delete;
+    CopyOrderR5(const CopyOrderR5&) noexcept {}
+};
+static_assert(!__is_constructible(CopyOrderR5, CopyOrderR5&), "deleted X(X&) wins over X(const X&)");
+static_assert(__is_nothrow_constructible(CopyOrderR5, const CopyOrderR5&), "const X& binds X(const X&) noexcept");
+static int may_throw_r5() { return 1; }
+static int no_throw_r5() noexcept { return 1; }
+struct ThrowInitR5 { int x = may_throw_r5(); };
+struct NothrowInitR5 { int x = no_throw_r5(); };
+class PrivCtorR5 { PrivCtorR5() = default; };
+static_assert(!__is_nothrow_constructible(ThrowInitR5), "throwing default member init");
+static_assert(__is_nothrow_constructible(NothrowInitR5), "noexcept default member init");
+static_assert(!__is_constructible(PrivCtorR5), "private default ctor inaccessible");
+
+// R5 P1-1: Implicit copy partial unwind destroys completed base subobject!
+static int g_base_unwind_r5 = 0;
+struct BaseUnwindR5 {
+    int bv;
+    BaseUnwindR5(int v = 5) : bv(v) {}
+    ~BaseUnwindR5() { ++g_base_unwind_r5; }
+};
+struct ThrowMemR5 {
+    static int armed;
+    ThrowMemR5() = default;
+    ThrowMemR5(const ThrowMemR5&) { if (armed) throw 41; }
+};
+int ThrowMemR5::armed = 0;
+struct DerUnwindR5 : BaseUnwindR5 {
+    ThrowMemR5 m;
+};
+static DerUnwindR5 copy_der_unwind_r5(const DerUnwindR5& d) { return d; }
+
+// R5 P1-2: Secondary-base return-value slicing adjusts source pointer AND installs Base vptr!
+struct SecA {
+    int a;
+    SecA(int x = 11) : a(x) {}
+    virtual int fa() { return a; }
+};
+struct SecB {
+    int b;
+    SecB(int y = 22) : b(y) {}
+    virtual int fb() { return b; }
+};
+struct SecD : SecA, SecB {
+    SecD(int x, int y) : SecA(x), SecB(y) {}
+    int fb() override { return b + 1000; }
+};
+static SecB slice_sec_b(const SecD& d) { return d; }
+
 // R4: Shadowed-local NRVO soundness (MUST NOT reuse outer slot for inner shadowed `x`!)
 struct ShadowNrvoR4 {
     int v;
@@ -379,6 +431,15 @@ static ShadowNrvoR4 make_shadow_nrvo(bool b) {
     ShadowNrvoR4 x(10);
     if (b) {
         ShadowNrvoR4 x(20);
+        return x;
+    }
+    return x;
+}
+
+// R5 P1-4: Range-for shadowing local declaration must NOT trigger outer NRVO!
+static ShadowNrvoR4 make_rf_nrvo(ShadowNrvoR4 (&items)[2]) {
+    ShadowNrvoR4 x(10);
+    for (ShadowNrvoR4& x : items) {
         return x;
     }
     return x;
@@ -445,19 +506,51 @@ struct OuterFinalR4 {
         U second;
     };
 };
+// R5 Part 3: Out-of-line member scope restoration, nested template-type argument, & alignas(32) nested template!
+struct OolScopeR5 {
+    template<class T> static int ool_g(int x) { return x + (int)sizeof(T); }
+    template<class T> static int ool_self(int x);
+    template<class T> struct OolK { T v; };
+};
+template<class T> int OolScopeR5::ool_self(int x) {
+    OolK<int> k;
+    k.v = ool_g<T>(x);
+    return k.v;
+}
+template<class T> struct WrapTypeR5 {
+    static constexpr int sz = (int)sizeof(T);
+};
+template<class T>
+struct OuterAlignR5 {
+    template<class U>
+    struct alignas(32) Inner final {
+        T a;
+        U b;
+    };
+};
 #ifdef __clang__
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wparentheses"
 #endif
 static int test_r2_no_mem_tpl_leak(int mt_leak, int NestedTplR2, int c) {
     int ool_fn = mt_leak;
+    int OolK = NestedTplR2;
+    int ool_self = mt_leak;
     NestedTplR2++;
+    OolK++;
     OuterFinalR4<int>::Inner<double> iv;
     iv.first = 7;
     iv.second = 2.5;
-    int ok_inst = (iv.first == 7 && iv.second == 2.5 && sizeof(iv) == 16) ? 1 : 0;
+    WrapTypeR5<OuterFinalR4<int>::Inner<double>> wrapped;
+    (void)wrapped;
+    int ok_inst = (iv.first == 7 && iv.second == 2.5 && sizeof(iv) == 16
+        && WrapTypeR5<OuterFinalR4<int>::Inner<double>>::sz == 16
+        && alignof(OuterAlignR5<int>::Inner<double>) == 32
+        && sizeof(OuterAlignR5<int>::Inner<double>) == 32) ? 1 : 0;
+    int ok_ool = (OolScopeR5::ool_self<double>(3) == 11 && (ool_self < OolK > (c)) == 1) ? 1 : 0;
     int ok_box = (BoxValR4<HasMemTplR2::NestedTplR2<int>::value>::k == 4) ? 1 : 0;
-    return (ool_fn < NestedTplR2 > (c)) * 10 + HasMemTplR2::mt_leak<int>(3) + ok_inst * 100 + ok_box * 1000;
+    return (ool_fn < NestedTplR2 > (c)) * 10 + HasMemTplR2::mt_leak<int>(3) + ok_inst * 100 + ok_box * 1000
+        + ok_ool * 10000;
 }
 #ifdef __clang__
 #pragma clang diagnostic pop
@@ -537,18 +630,39 @@ static int test_r2_cxx_all() {
     }
     int strong_clean = (ThrowMoveElem::live == 0) ? 1 : 0;
 
-    // R4 checks: shadowed NRVO, polymorphic slice vptr, memberwise copy partial unwind, 2D brace-elided init!
+    // R4 & R5 checks: shadowed/range-for NRVO, polymorphic & secondary-base slicing, base/member copy partial unwind!
     ShadowNrvoR4::live = 0;
     int shadow_ok = 0;
     {
         ShadowNrvoR4 r1 = make_shadow_nrvo(true);
         ShadowNrvoR4 r2 = make_shadow_nrvo(false);
-        shadow_ok = (r1.v == 20 && r2.v == 10) ? 1 : 0;
+        ShadowNrvoR4 rf_arr[2] = { ShadowNrvoR4(33), ShadowNrvoR4(44) };
+        ShadowNrvoR4 r3 = make_rf_nrvo(rf_arr);
+        shadow_ok = (r1.v == 20 && r2.v == 10 && r3.v == 33) ? 1 : 0;
     }
     if (ShadowNrvoR4::live != 0) shadow_ok = 0;
 
     PolySliceDer pd(5);
-    int poly_slice_ok = (consume_poly_base(pd) == 6 && pd.value() == 105) ? 1 : 0;
+    SecD secd(11, 77);
+    SecB sliced_b = slice_sec_b(secd);
+    int poly_slice_ok = (consume_poly_base(pd) == 6 && pd.value() == 105
+        && sliced_b.b == 77 && sliced_b.fb() == 77 && secd.fb() == 1077) ? 1 : 0;
+
+    g_base_unwind_r5 = 0;
+    ThrowMemR5::armed = 0;
+    int base_unwind_ok = 0;
+    {
+        DerUnwindR5 src_du;
+        ThrowMemR5::armed = 1;
+        int bc = 0;
+        try {
+            DerUnwindR5 dst_du = copy_der_unwind_r5(src_du);
+            (void)dst_du;
+        } catch (int e) { bc = e; }
+        ThrowMemR5::armed = 0;
+        base_unwind_ok = (bc == 41 && g_base_unwind_r5 == 1) ? 1 : 0;
+    }
+    if (g_base_unwind_r5 != 2) base_unwind_ok = 0;
 
     ThrowCopyElemR4::fail_id = -1;
     ThrowCopyElemR4::dtor_log = 0;
@@ -580,11 +694,11 @@ static int test_r2_cxx_all() {
     MdItemR4::fail_val = -1;
     int md_unwind_ok = (md_ok && md_caught == 88 && MdItemR4::dtor_log == 21) ? 1 : 0;
 
-    int leak_ok = (test_r2_no_mem_tpl_leak(1, 5, 0) == 1117) ? 1 : 0;
+    int leak_ok = (test_r2_no_mem_tpl_leak(1, 5, 0) == 11117) ? 1 : 0;
     return ctor_ok * 10000000 + slice_ok * 1000000 + (nrvo_ok && arr_copy_ok && arr_live_ok ? 100000 : 0)
         + expl_ok * 10000 + (strong_vec_ok && strong_deq_ok && strong_clean ? 1000 : 0)
         + (shadow_ok && poly_slice_ok ? 100 : 0)
-        + (copy_unwind_ok && md_unwind_ok ? 10 : 0) + leak_ok;
+        + (copy_unwind_ok && base_unwind_ok && md_unwind_ok ? 10 : 0) + leak_ok;
 }
 
 int main() {

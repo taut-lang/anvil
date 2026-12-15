@@ -39,7 +39,13 @@ pure fn install_record_vptrs(inout lc LowerCtx, dst Int, rec sema.SemaRecord) {
 
 /// Registers a newly constructed destination subobject into the active top cleanup scope
 /// for LIFO partial-construction unwind if a subsequent base/member/element copy throws.
-pure fn register_copy_subobj_cleanup(inout lc LowerCtx, slot Int, rec_id Int, dtor_fid Int) {
+pure fn register_copy_subobj_cleanup(
+    inout lc LowerCtx,
+    slot Int,
+    rec_id Int,
+    dtor_fid Int,
+    is_base_subobj Bool
+) {
     if !can_use_itanium_eh(lc) || dtor_fid < 0 || len(lc.raii_scopes) == 0 { return }
     let top = len(lc.raii_scopes) - 1
     var ent = lc.raii_scopes[top]
@@ -51,6 +57,7 @@ pure fn register_copy_subobj_cleanup(inout lc LowerCtx, slot Int, rec_id Int, dt
             coro_flag_off = NO_CORO_OFF,
             guard_slot = -1,
             is_ctor_subobj = false,
+            is_base_subobj,
     })
     lc.raii_scopes[top] = ent
 }
@@ -76,7 +83,7 @@ pure fn emit_cxx_memberwise_copy_record_inner(
         }
         let cf = lc.cu.funcs[rec.copy_ctor_id]
         discard emit_call_or_invoke(lc, cf.mangled_name, [dst, src], [IrTy.Ptr, IrTy.Ptr], [], false, cf.is_noexcept)
-        register_copy_subobj_cleanup(lc, dst, rec_id, rec.dtor_fn_id)
+        register_copy_subobj_cleanup(lc, dst, rec_id, rec.dtor_fn_id, !is_complete_obj)
         return
     }
 
@@ -139,13 +146,14 @@ pure fn emit_cxx_memberwise_copy_record_inner(
         fi += 1
     }
 
-    // 5. Once this complete subobject is fully constructed, collapse its partial entries into one complete dtor!
-    if is_complete_obj && depth > 0 && has_cleanup_scope && rec.dtor_fn_id >= 0 {
+    // 5. Once this subobject (complete member/element OR base subobject) is fully constructed,
+    //    collapse its partial entries into one destructor entry (`D1` for complete, `D2` for vbase subobj)!
+    if depth > 0 && has_cleanup_scope && rec.dtor_fn_id >= 0 {
         let top = len(lc.raii_scopes) - 1
         var ent = lc.raii_scopes[top]
         while len(ent) > sub_mark { discard ent.pop() }
         lc.raii_scopes[top] = ent
-        register_copy_subobj_cleanup(lc, dst, rec_id, rec.dtor_fn_id)
+        register_copy_subobj_cleanup(lc, dst, rec_id, rec.dtor_fn_id, !is_complete_obj)
     }
 }
 
@@ -194,4 +202,191 @@ pub pure fn emit_cxx_memberwise_copy(inout lc LowerCtx, dst Int, src Int, ty_id 
     if len(lc.raii_scopes) > prev_d {
         discard lc.raii_scopes.pop()
     }
+}
+
+pure fn collect_return_ident_rec(cu sema.CheckedUnit, stmt_id Int, inout ret_name Text, inout ok Bool, depth Int) {
+    if !ok || stmt_id < 0 || stmt_id >= len(cu.unit.stmts) { return }
+    if depth > 32 {
+        ok = false
+        return
+    }
+    let s = cu.unit.stmts[stmt_id]
+    match s.kind {
+        front.StmtKind.Return => {
+            if s.expr_a < 0 || s.expr_a >= len(cu.unit.exprs) {
+                ok = false
+                return
+            }
+            let e = cu.unit.exprs[s.expr_a]
+            if e.kind != front.ExprKind.Ident || e.text_val.is_empty() {
+                ok = false
+                return
+            }
+            if ret_name.is_empty() {
+                ret_name = e.text_val
+            } else if ret_name != e.text_val {
+                ok = false
+            }
+        }
+        front.StmtKind.Block => {
+            var i = 0
+            while i < len(s.stmts) && ok {
+                collect_return_ident_rec(cu, s.stmts[i], ret_name, ok, depth + 1)
+                i += 1
+            }
+        }
+        front.StmtKind.If | front.StmtKind.IfConstexpr | front.StmtKind.IfConsteval => {
+            collect_return_ident_rec(cu, s.stmt_a, ret_name, ok, depth + 1)
+            collect_return_ident_rec(cu, s.stmt_b, ret_name, ok, depth + 1)
+        }
+        front.StmtKind.While | front.StmtKind.DoWhile | front.StmtKind.For | front.StmtKind.RangeFor
+            | front.StmtKind.TemplateFor | front.StmtKind.Switch | front.StmtKind.Label
+            | front.StmtKind.Case | front.StmtKind.Default => {
+            collect_return_ident_rec(cu, s.stmt_a, ret_name, ok, depth + 1)
+            collect_return_ident_rec(cu, s.stmt_b, ret_name, ok, depth + 1)
+        }
+        front.StmtKind.TryCatch => {
+            collect_return_ident_rec(cu, s.stmt_a, ret_name, ok, depth + 1)
+            collect_return_ident_rec(cu, s.stmt_b, ret_name, ok, depth + 1)
+            var ci = 0
+            while ci < len(s.catches) && ok {
+                collect_return_ident_rec(cu, s.catches[ci].body_stmt, ret_name, ok, depth + 1)
+                ci += 1
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Counts ALL local variable / range-for / catch-variable declarations named `target_name` anywhere inside `stmt_id`,
+/// failing closed (`ok = false`) if nesting exceeds depth 32 so incomplete analysis can NEVER enable NRVO!
+pure fn count_all_local_decls_named(
+    cu sema.CheckedUnit,
+    stmt_id Int,
+    target_name Text,
+    inout cnt Int,
+    inout ok Bool,
+    depth Int
+) {
+    if !ok || stmt_id < 0 || stmt_id >= len(cu.unit.stmts) { return }
+    if depth > 32 {
+        ok = false
+        return
+    }
+    let s = cu.unit.stmts[stmt_id]
+    match s.kind {
+        front.StmtKind.VarDecl | front.StmtKind.StructBind => {
+            var di = 0
+            while di < len(s.decls) {
+                if s.decls[di].name == target_name { cnt += 1 }
+                di += 1
+            }
+            var bi = 0
+            while bi < len(s.bind_names) {
+                if s.bind_names[bi] == target_name { cnt += 1 }
+                bi += 1
+            }
+        }
+        front.StmtKind.Block => {
+            var i = 0
+            while i < len(s.stmts) && ok {
+                count_all_local_decls_named(cu, s.stmts[i], target_name, cnt, ok, depth + 1)
+                i += 1
+            }
+        }
+        front.StmtKind.If | front.StmtKind.IfConstexpr | front.StmtKind.IfConsteval => {
+            count_all_local_decls_named(cu, s.init_stmt, target_name, cnt, ok, depth + 1)
+            count_all_local_decls_named(cu, s.stmt_a, target_name, cnt, ok, depth + 1)
+            count_all_local_decls_named(cu, s.stmt_b, target_name, cnt, ok, depth + 1)
+        }
+        front.StmtKind.While | front.StmtKind.DoWhile | front.StmtKind.For | front.StmtKind.RangeFor
+            | front.StmtKind.TemplateFor | front.StmtKind.Switch | front.StmtKind.Label
+            | front.StmtKind.Case | front.StmtKind.Default => {
+            count_all_local_decls_named(cu, s.init_stmt, target_name, cnt, ok, depth + 1)
+            var di = 0
+            while di < len(s.decls) {
+                if s.decls[di].name == target_name { cnt += 1 }
+                di += 1
+            }
+            var bi = 0
+            while bi < len(s.bind_names) {
+                if s.bind_names[bi] == target_name { cnt += 1 }
+                bi += 1
+            }
+            if (s.kind == front.StmtKind.RangeFor || s.kind == front.StmtKind.TemplateFor)
+                && s.label_name == target_name
+            {
+                cnt += 1
+            }
+            count_all_local_decls_named(cu, s.stmt_a, target_name, cnt, ok, depth + 1)
+            count_all_local_decls_named(cu, s.stmt_b, target_name, cnt, ok, depth + 1)
+        }
+        front.StmtKind.TryCatch => {
+            count_all_local_decls_named(cu, s.stmt_a, target_name, cnt, ok, depth + 1)
+            if s.label_name == target_name { cnt += 1 }
+            count_all_local_decls_named(cu, s.stmt_b, target_name, cnt, ok, depth + 1)
+            var ci = 0
+            while ci < len(s.catches) && ok {
+                if s.catches[ci].var_name == target_name { cnt += 1 }
+                count_all_local_decls_named(cu, s.catches[ci].body_stmt, target_name, cnt, ok, depth + 1)
+                ci += 1
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Identifies a unique, unshadowed top-level local variable eligible for true zero-copy NRVO directly in `cur_sret_val`.
+pub pure fn find_nrvo_var_name(cu sema.CheckedUnit, sf sema.SemaFunc) Text {
+    if !cu.opts.is_cxx || sf.body_stmt < 0 || sf.body_stmt >= len(cu.unit.stmts) { return "" }
+    let rt = cu.type_of(sf.ret_type)
+    if (rt.kind != sema.SemaTypeKind.Struct && rt.kind != sema.SemaTypeKind.Union) || rt.rec_id < 0 { return "" }
+    var ret_name = ""
+    var ok = true
+    collect_return_ident_rec(cu, sf.body_stmt, ret_name, ok, 0)
+    if !ok || ret_name.is_empty() { return "" }
+    // Must not shadow a parameter
+    var pi = 0
+    while pi < len(sf.param_names) {
+        if sf.param_names[pi] == ret_name { return "" }
+        pi += 1
+    }
+    let body = cu.unit.stmts[sf.body_stmt]
+    if body.kind != front.StmtKind.Block { return "" }
+    // Reject if ANY nested scope, init-stmt, range-for, or catch clause ALSO declares `ret_name` (or depth > 32)!
+    var total_decls = 0
+    var scan_ok = true
+    count_all_local_decls_named(cu, sf.body_stmt, ret_name, total_decls, scan_ok, 0)
+    if !scan_ok || total_decls != 1 { return "" }
+    // Also reject if any return statement precedes the top-level declaration of `ret_name`!
+    var matches = 0
+    var si = 0
+    while si < len(body.stmts) {
+        let sid = body.stmts[si]
+        if matches == 0 {
+            var pre_ret = ""
+            var pre_ok = true
+            collect_return_ident_rec(cu, sid, pre_ret, pre_ok, 0)
+            if !pre_ret.is_empty() || !pre_ok { return "" }
+        }
+        if sid >= 0 && sid < len(cu.unit.stmts) && cu.unit.stmts[sid].kind == front.StmtKind.VarDecl {
+            let vd = cu.unit.stmts[sid]
+            var di = 0
+            while di < len(vd.decls) {
+                let d = vd.decls[di]
+                if d.name == ret_name {
+                    let vty = cu.local_var_types.get(f"{sid}:{di}").unwrap_or(-1)
+                    let vt = cu.type_of(vty)
+                    if !d.is_static && !cu.is_ref(vty) && vt.rec_id == rt.rec_id && vt.size == rt.size {
+                        matches += 1
+                    } else {
+                        return ""
+                    }
+                }
+                di += 1
+            }
+        }
+        si += 1
+    }
+    if matches == 1 { ret_name } else { "" }
 }

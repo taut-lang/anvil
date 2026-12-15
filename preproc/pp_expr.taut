@@ -9,6 +9,7 @@
 
 import std.ffi
 import std.text
+import options
 
 @distinct
 @derive(Eq, Ord, Hash, Display)
@@ -237,11 +238,33 @@ pure fn pp_decode_utf8_checked(s Text, inout i Int) Result[Int, Text] {
     Err("invalid UTF-8 byte sequence in character literal")
 }
 
+pure fn validate_ucn_codepoint(cp Int, max_ucn_val Int, opts options.LangOptions) Result[Int, Text] {
+    if cp > 1114111 || (cp >= 55296 && cp <= 57343) {
+        return Err("universal character name out of Unicode scalar value range")
+    }
+    if !opts.is_cxx && opts.std_year < 2023 {
+        // ISO C99/C11/C17 §6.4.3p2: UCNs < 0xA0 are forbidden except '$'(0x24), '@'(0x40), '`'(0x60)
+        if cp < 160 && cp != 36 && cp != 64 && cp != 96 {
+            return Err("universal character name cannot designate a basic source character before C23")
+        }
+    } else if opts.is_cxx && opts.std_year < 2023 {
+        // ISO C++11..C++20 [lex.charset]: control characters < 0x20 and 0x7F..0x9F forbidden before C++23 P2029R4
+        if cp < 32 || (cp >= 127 && cp <= 159) {
+            return Err("universal character name cannot designate a control character before C++23")
+        }
+    }
+    if cp > max_ucn_val {
+        return Err("universal character name not representable in character literal")
+    }
+    Ok(cp)
+}
+
 pure fn parse_char_escape_checked(
     s Text,
     inout i Int,
     max_num_val Int,
-    max_ucn_val Int
+    max_ucn_val Int,
+    opts options.LangOptions
 ) Result[Int, Text] {
     let n = s.len()
     if i >= n { return Err("unterminated escape sequence in character literal") }
@@ -281,15 +304,9 @@ pure fn parse_char_escape_checked(
                 }
             }
             if k != 4 { return Err("incomplete \\u universal character name (expected 4 hex digits)") }
-            if acc >= 55296 && acc <= 57343 {
-                return Err("universal character name cannot designate a UTF-16 surrogate")
-            }
-            if acc > max_ucn_val {
-                return Err("universal character name not representable in character literal")
-            }
-            Ok(acc)
+            validate_ucn_codepoint(acc, max_ucn_val, opts)
         }
-        85 => {        // \UXXXXXXXX (exact 8-digit UCN, valid Unicode scalar, representable in prefix)
+        85 => {        // \UXXXXXXXX (exact 8-digit UCN, valid Unicode scalar, language-aware & representable)
             var acc = 0
             var k = 0
             while k < 8 && i < n {
@@ -303,13 +320,7 @@ pure fn parse_char_escape_checked(
                 }
             }
             if k != 8 { return Err("incomplete \\U universal character name (expected 8 hex digits)") }
-            if acc > 1114111 || (acc >= 55296 && acc <= 57343) {
-                return Err("universal character name out of Unicode scalar value range")
-            }
-            if acc > max_ucn_val {
-                return Err("universal character name not representable in character literal")
-            }
-            Ok(acc)
+            validate_ucn_codepoint(acc, max_ucn_val, opts)
         }
         120 => {       // \xHH... (at least 1 hex digit; checked against prefix bit-width!)
             var acc = 0u64
@@ -365,7 +376,7 @@ pure fn parse_char_escape_checked(
     }
 }
 
-pure fn tokenize_pp_expr(src Text) Result[List[PpExprTok], Text] {
+pure fn tokenize_pp_expr(src Text, opts options.LangOptions) Result[List[PpExprTok], Text] {
     var out List[PpExprTok] = []
     let n = src.len()
     var i = 0
@@ -417,7 +428,7 @@ pure fn tokenize_pp_expr(src Text) Result[List[PpExprTok], Text] {
             if pfx_kind != 0 {
                 if src.byte_at(i) == 92 {
                     i += 1
-                    cv = parse_char_escape_checked(src, i, max_num_val, max_ucn_val)?
+                    cv = parse_char_escape_checked(src, i, max_num_val, max_ucn_val, opts)?
                 } else {
                     cv = pp_decode_utf8_checked(src, i)?
                     if cv > max_ucn_val {
@@ -433,7 +444,7 @@ pure fn tokenize_pp_expr(src Text) Result[List[PpExprTok], Text] {
                 while i < n && src.byte_at(i) != 39 {
                     let elem = if src.byte_at(i) == 92 {
                         i += 1
-                        parse_char_escape_checked(src, i, max_num_val, max_ucn_val)?
+                        parse_char_escape_checked(src, i, max_num_val, max_ucn_val, opts)?
                     } else {
                         let ch_b = src.byte_at(i)
                         i += 1
@@ -770,9 +781,9 @@ pure fn eval_unary(toks List[PpExprTok], inout pos PpExprPos, eval Bool) Result[
     Err(f"unexpected token `{t.text}` in preprocessor `#if` expression")
 }
 
-/// Evaluates an already macro-expanded `#if` / `#elif` expression string.
-pub pure fn eval_pp_if_expr(expr_text Text) Result[Bool, Text] {
-    let toks = tokenize_pp_expr(expr_text)?
+/// Evaluates an already macro-expanded `#if` / `#elif` expression string with language/target options.
+pub pure fn eval_pp_if_expr(expr_text Text, opts options.LangOptions) Result[Bool, Text] {
+    let toks = tokenize_pp_expr(expr_text, opts)?
     if len(toks) <= 1 {
         return Err("empty `#if` expression")
     }

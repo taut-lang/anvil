@@ -467,6 +467,87 @@ pure fn check_type_default_ctor_trait(
     check_record_default_ctor_trait(cu, t.rec_id, req_nothrow, req_trivial, depth + 1)
 }
 
+pure fn ctor_is_accessible(cu CheckedUnit, rec_id Int, cf SemaFunc) Bool {
+    cf.access == front.AccessSpec.Public || cu.cur_owner_rec_id.raw() == rec_id
+}
+
+pure fn expr_is_nothrow(cu CheckedUnit, expr_id Int, depth Int) Bool {
+    if depth > 24 || expr_id < 0 || expr_id >= len(cu.unit.exprs) { return true }
+    let e = cu.unit.exprs[expr_id]
+    match e.kind {
+        front.ExprKind.IntLit | front.ExprKind.FloatLit | front.ExprKind.BoolLit
+            | front.ExprKind.StrLit | front.ExprKind.NullPtr
+            | front.ExprKind.Ident | front.ExprKind.ScopedIdent | front.ExprKind.This
+            | front.ExprKind.SizeofType | front.ExprKind.SizeofExpr
+            | front.ExprKind.AlignofType | front.ExprKind.AlignofExpr
+            | front.ExprKind.Offsetof | front.ExprKind.TypeTrait | front.ExprKind.NoexceptExpr => true
+        front.ExprKind.Throw | front.ExprKind.NewExpr | front.ExprKind.DynamicCast => false
+        front.ExprKind.Unary | front.ExprKind.Cast | front.ExprKind.Member => {
+            expr_is_nothrow(cu, e.a, depth + 1)
+        }
+        front.ExprKind.Binary | front.ExprKind.Assign | front.ExprKind.Comma | front.ExprKind.Index => {
+            expr_is_nothrow(cu, e.a, depth + 1) && expr_is_nothrow(cu, e.b, depth + 1)
+        }
+        front.ExprKind.Cond => {
+            expr_is_nothrow(cu, e.a, depth + 1)
+                && expr_is_nothrow(cu, e.b, depth + 1)
+                && expr_is_nothrow(cu, e.c, depth + 1)
+        }
+        front.ExprKind.InitList => {
+            var i = 0
+            while i < len(e.init_elems) {
+                if !expr_is_nothrow(cu, e.init_elems[i].value, depth + 1) { return false }
+                i += 1
+            }
+            true
+        }
+        front.ExprKind.Call => {
+            var i = 0
+            while i < len(e.args) {
+                if !expr_is_nothrow(cu, e.args[i], depth + 1) { return false }
+                i += 1
+            }
+            match cu.call_target_fn.get(expr_id) {
+                Some(cfid) => {
+                    if cfid >= 0 && cfid < len(cu.funcs) {
+                        return cu.funcs[cfid].is_noexcept
+                    }
+                }
+                None => {}
+            }
+            if e.a >= 0 && e.a < len(cu.unit.exprs) {
+                let cal = cu.unit.exprs[e.a]
+                if cal.kind == front.ExprKind.Ident {
+                    match cu.fn_overloads.get(cal.text_val) {
+                        Some(flst) => {
+                            if len(flst) == 1 && flst[0] >= 0 && flst[0] < len(cu.funcs) {
+                                return cu.funcs[flst[0]].is_noexcept
+                            }
+                        }
+                        None => {}
+                    }
+                }
+            }
+            false
+        }
+        front.ExprKind.CompoundLit => {
+            if e.op == "ctor" {
+                match cu.expr_ctor_target.get(expr_id) {
+                    Some(cfid) => {
+                        if cfid >= 0 && cfid < len(cu.funcs) {
+                            return cu.funcs[cfid].is_noexcept && expr_is_nothrow(cu, e.a, depth + 1)
+                        }
+                    }
+                    None => {}
+                }
+                return false
+            }
+            expr_is_nothrow(cu, e.a, depth + 1)
+        }
+        _ => false
+    }
+}
+
 pure fn check_record_implicit_default_ctor_subobjs(
     cu CheckedUnit,
     rec_id Int,
@@ -499,6 +580,7 @@ pure fn check_record_implicit_default_ctor_subobjs(
         if fl.owner_rec_id == rec_id && fl.name != "__vptr" {
             if fl.init_expr >= 0 {
                 if req_trivial { return false }
+                if req_nothrow && !expr_is_nothrow(cu, fl.init_expr, 0) { return false }
             } else {
                 if !check_type_default_ctor_trait(cu, fl.type_id, req_nothrow, req_trivial, depth + 1) {
                     return false
@@ -537,7 +619,7 @@ pure fn check_record_default_ctor_trait(
     if viable_cnt > 1 { return false }
     if viable_cnt == 1 {
         let cf = cu.funcs[found_fid]
-        if cf.is_deleted { return false }
+        if cf.is_deleted || !ctor_is_accessible(cu, rec_id, cf) { return false }
         if !cf.is_defaulted && !cf.is_synthesized {
             if req_trivial { return false }
             return !req_nothrow || cf.is_noexcept
@@ -641,20 +723,33 @@ pure fn check_record_implicit_copy_move_subobjs(
     true
 }
 
-pure fn ctor_param_binds_self_arg(cu CheckedUnit, cf SemaFunc, is_rval Bool, arg_is_const Bool) Bool {
-    if len(cf.param_types) < 2 { return false }
+/// Ranks a single-arg constructor against a self-typed argument (`is_rval`, `arg_is_const`),
+/// returning `-1` if non-viable or a non-negative conversion score (lower is better).
+pure fn rank_self_ctor_bind(cu CheckedUnit, rec_id Int, cf SemaFunc, is_rval Bool, arg_is_const Bool) Int {
+    let n_user = len(cf.param_types) - 1
+    if n_user < 1 { return -1 }
+    // Any parameters beyond the first must have default arguments!
+    var pi = 1
+    while pi < n_user {
+        if !(pi < len(cf.param_defaults) && cf.param_defaults[pi] >= 0) {
+            return -1
+        }
+        pi += 1
+    }
     let p0 = cu.type_of(cf.param_types[1])
-    if p0.kind == SemaTypeKind.RValueRef {
-        if !is_rval { return false }
-        if arg_is_const && !cu.type_of(p0.inner).is_const { return false }
-        return true
-    }
-    if p0.kind == SemaTypeKind.Ref {
+    if p0.kind == SemaTypeKind.RValueRef && cu.type_of(p0.inner).rec_id == rec_id {
+        if !is_rval { return -1 }
         let p_const = cu.type_of(p0.inner).is_const
-        if (is_rval || arg_is_const) && !p_const { return false }
-        return true
+        if arg_is_const && !p_const { return -1 }
+        return if !arg_is_const && p_const { 1 } else { 0 }
     }
-    false
+    if p0.kind == SemaTypeKind.Ref && cu.type_of(p0.inner).rec_id == rec_id {
+        let p_const = cu.type_of(p0.inner).is_const
+        if (is_rval || arg_is_const) && !p_const { return -1 }
+        if is_rval { return 2 }
+        return if !arg_is_const && p_const { 1 } else { 0 }
+    }
+    -1
 }
 
 pure fn check_record_copy_move_trait(
@@ -670,45 +765,105 @@ pure fn check_record_copy_move_trait(
     let rec = cu.records[rec_id]
     if rec.is_abstract { return false }
 
-    // Select best viable special ctor honoring const-qualification & rvalue/lvalue category!
-    var chosen = -1
-    if is_rval && rec.move_ctor_id >= 0 && rec.move_ctor_id < len(cu.funcs) {
-        let mf = cu.funcs[rec.move_ctor_id]
-        if ctor_param_binds_self_arg(cu, mf, true, arg_is_const) {
-            chosen = rec.move_ctor_id
+    // Scan ALL declared constructors (never just one overwritten copy/move slot!) to detect
+    // declared copy/move constructors and select the unique best viable overload per [over.match.best]!
+    var has_decl_copy = false
+    var has_decl_move = false
+    var best_fid = -1
+    var best_score = 999
+    var best_ties = 0
+    var k = 0
+    while k < len(rec.ctor_ids) {
+        let fid = rec.ctor_ids[k]
+        if fid >= 0 && fid < len(cu.funcs) {
+            let cf = cu.funcs[fid]
+            let n_user = len(cf.param_types) - 1
+            if n_user >= 1 {
+                var rest_default = true
+                var pi = 1
+                while pi < n_user {
+                    if !(pi < len(cf.param_defaults) && cf.param_defaults[pi] >= 0) {
+                        rest_default = false
+                        break
+                    }
+                    pi += 1
+                }
+                if rest_default {
+                    let p0 = cu.type_of(cf.param_types[1])
+                    if p0.kind == SemaTypeKind.Ref && cu.type_of(p0.inner).rec_id == rec_id {
+                        has_decl_copy = true
+                    } else if p0.kind == SemaTypeKind.RValueRef && cu.type_of(p0.inner).rec_id == rec_id {
+                        has_decl_move = true
+                    }
+                }
+            }
+            let sc = rank_self_ctor_bind(cu, rec_id, cf, is_rval, arg_is_const)
+            if sc >= 0 {
+                if sc < best_score {
+                    best_score = sc
+                    best_fid = fid
+                    best_ties = 1
+                } else if sc == best_score {
+                    best_ties += 1
+                }
+            }
+        }
+        k += 1
+    }
+
+    // Also include implicitly-declared copy/move constructors when not suppressed per [class.copy.ctor]:
+    // - Implicit copy ctor `(const Self&)` exists unless a user move ctor is declared (then implicitly deleted!).
+    // - Implicit move ctor `(Self&&)` exists only when no user copy ctor, move ctor, or user dtor is declared.
+    let has_user_dtor = rec.dtor_fn_id >= 0 && rec.dtor_fn_id < len(cu.funcs)
+        && !cu.funcs[rec.dtor_fn_id].is_synthesized
+    if !has_decl_copy {
+        let impl_copy_score = if is_rval { 2 } else if arg_is_const { 0 } else { 1 }
+        if impl_copy_score < best_score {
+            if has_decl_move {
+                return false // implicitly deleted copy ctor wins overload resolution!
+            }
+            best_score = impl_copy_score
+            best_fid = -2 // sentinel: implicit copy ctor
+            best_ties = 1
+        } else if impl_copy_score == best_score {
+            best_ties += 1
         }
     }
-    if chosen < 0 && rec.copy_ctor_id >= 0 && rec.copy_ctor_id < len(cu.funcs) {
-        let cf = cu.funcs[rec.copy_ctor_id]
-        if ctor_param_binds_self_arg(cu, cf, is_rval, arg_is_const) {
-            chosen = rec.copy_ctor_id
-        } else {
-            return false
+    if !has_decl_copy && !has_decl_move && !has_user_dtor && is_rval && !arg_is_const {
+        if 0 < best_score {
+            best_score = 0
+            best_fid = -3 // sentinel: implicit move ctor
+            best_ties = 1
+        } else if 0 == best_score {
+            best_ties += 1
         }
     }
-    if chosen >= 0 {
-        let cf = cu.funcs[chosen]
-        if cf.is_deleted { return false }
-        if !cf.is_defaulted && !cf.is_synthesized {
-            if req_trivial { return false }
-            return !req_nothrow || cf.is_noexcept
-        }
-        let sub_nothrow = req_nothrow && !cf.is_noexcept
-        return check_record_implicit_copy_move_subobjs(
-            cu,
-            rec_id,
-            chosen == rec.move_ctor_id,
-            chosen != rec.move_ctor_id || arg_is_const,
-            sub_nothrow,
-            req_trivial,
-            depth
-        )
+
+    if best_ties != 1 { return false }
+    if best_fid == -2 {
+        return check_record_implicit_copy_move_subobjs(cu, rec_id, false, true, req_nothrow, req_trivial, depth)
     }
-    // No matching user copy/move ctor: C++ [class.copy.ctor]/6 deletes implicit copy ctor when user move ctor exists!
-    if rec.move_ctor_id >= 0 {
-        return false
+    if best_fid == -3 {
+        return check_record_implicit_copy_move_subobjs(cu, rec_id, true, false, req_nothrow, req_trivial, depth)
     }
-    check_record_implicit_copy_move_subobjs(cu, rec_id, is_rval, arg_is_const, req_nothrow, req_trivial, depth)
+    if best_fid < 0 { return false }
+    let cf = cu.funcs[best_fid]
+    if cf.is_deleted || !ctor_is_accessible(cu, rec_id, cf) { return false }
+    if !cf.is_defaulted && !cf.is_synthesized {
+        if req_trivial { return false }
+        return !req_nothrow || cf.is_noexcept
+    }
+    let chosen_is_move = cu.type_of(cf.param_types[1]).kind == SemaTypeKind.RValueRef
+    let sub_nothrow = req_nothrow && !cf.is_noexcept
+    check_record_implicit_copy_move_subobjs(
+        cu,
+        rec_id,
+        chosen_is_move,
+        !chosen_is_move || arg_is_const,
+        sub_nothrow,
+        req_trivial,
+        depth
+    )
 }
 
 /// Evaluates any compiler type-trait intrinsic (`__is_same`, `__is_base_of`, `__is_trivially_copyable`,
@@ -813,8 +968,8 @@ pub pure fn eval_cxx_type_trait(inout cu CheckedUnit, expr_id Int) Int {
                         k += 1
                     }
                     let (cfid, _) = resolve_overload(cu, ccands, atys, alvs, axvs, false)
-                    cfid >= 0 && !cu.funcs[cfid].is_deleted && !req_trivial
-                        && (!req_nothrow || cu.funcs[cfid].is_noexcept)
+                    cfid >= 0 && !cu.funcs[cfid].is_deleted && ctor_is_accessible(cu, t0.rec_id, cu.funcs[cfid])
+                        && !req_trivial && (!req_nothrow || cu.funcs[cfid].is_noexcept)
                 }
             } else if n == 1 {
                 true

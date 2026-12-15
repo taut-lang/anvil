@@ -852,23 +852,30 @@ pure fn classify_indirect_vararg_abi(
     -1
 }
 
-/// Returns true iff `name` is a known standard C/libc/Itanium-runtime symbol that cannot supply
-/// an external user virtual object or external multi-reg/byval callback.
-/// Returns true iff `ty_id` (or its pointee/ref target) is a user-defined record/class type
-/// (i.e. NOT `void`, scalar, `FILE`/`_CarveFile`, or standard C struct like `div_t`/`timespec`).
-pure fn is_user_record_interop_type(cu sema.CheckedUnit, ty_id Int) Bool {
-    var cur = cu.strip_ref(ty_id)
-    var d = 0
-    while cur >= 0 && d < 8 {
-        let t = cu.type_of(cur)
-        if t.kind == sema.SemaTypeKind.Ptr || t.kind == sema.SemaTypeKind.Array {
-            cur = t.inner
-            d += 1
-        } else {
-            break
-        }
-    }
+/// Returns true iff `ty_id` (recursing through pointers, refs, arrays, and function pointers)
+/// references a user-defined record/class type or nested function-pointer callback signature.
+pure fn is_user_record_interop_type(cu sema.CheckedUnit, ty_id Int, depth Int) Bool {
+    if depth > 8 || ty_id < 0 { return true }
+    let cur = cu.strip_ref(ty_id)
     let bt = cu.type_of(cur)
+    if bt.kind == sema.SemaTypeKind.Ptr || bt.kind == sema.SemaTypeKind.Array {
+        return is_user_record_interop_type(cu, bt.inner, depth + 1)
+    }
+    if bt.kind == sema.SemaTypeKind.Func {
+        if is_user_record_interop_type(cu, bt.inner, depth + 1) || cu.is_aggregate(bt.inner) {
+            return true
+        }
+        var pi = 0
+        while pi < len(bt.param_tys) {
+            if is_user_record_interop_type(cu, bt.param_tys[pi], depth + 1)
+                || cu.is_aggregate(bt.param_tys[pi])
+            {
+                return true
+            }
+            pi += 1
+        }
+        return false
+    }
     if (bt.kind == sema.SemaTypeKind.Struct || bt.kind == sema.SemaTypeKind.Union)
         && bt.rec_id >= 0 && bt.rec_id < len(cu.records)
     {
@@ -883,28 +890,41 @@ pure fn is_user_record_interop_type(cu sema.CheckedUnit, ty_id Int) Bool {
     false
 }
 
+pure fn type_contains_fn_ptr(cu sema.CheckedUnit, ty_id Int, depth Int) Bool {
+    if depth > 8 || ty_id < 0 { return true }
+    let bt = cu.type_of(cu.strip_ref(ty_id))
+    if bt.kind == sema.SemaTypeKind.Func { return true }
+    if bt.kind == sema.SemaTypeKind.Ptr || bt.kind == sema.SemaTypeKind.Array {
+        return type_contains_fn_ptr(cu, bt.inner, depth + 1)
+    }
+    false
+}
+
 /// Returns true iff `sf` is an exact, verified standard C/libc/Itanium-runtime declaration
 /// whose link symbol AND signature cannot introduce an external user virtual object or callback.
 pure fn is_verified_stdlib_extern_fn(cu sema.CheckedUnit, sf sema.SemaFunc) Bool {
     let m = sf.mangled_name
-    // Exact C++ global allocator / Itanium EH runtime symbols
+    // Exact C++ global allocator / Itanium EH runtime symbols (NEVER allow arbitrary user `__carve_*` / `__builtin_*`!)
     match m {
         "_Znwm" | "_Znam" | "_ZdlPv" | "_ZdaPv" | "_ZdlPvm" | "_ZdaPvm"
             | "__gxx_personality_v0" | "_Unwind_Resume"
             | "__cxa_allocate_exception" | "__cxa_throw" | "__cxa_rethrow"
             | "__cxa_begin_catch" | "__cxa_end_catch" | "__cxa_pure_virtual"
             | "__cxa_guard_acquire" | "__cxa_guard_release" | "__cxa_guard_abort"
-            | "__cxa_demangle" | "__cxa_atexit" | "__cxa_throw_bad_array_new_length" => { return true }
+            | "__cxa_demangle" | "__cxa_atexit" | "__cxa_throw_bad_array_new_length" => {
+            return !is_user_record_interop_type(cu, sf.ret_type, 0) && !type_contains_fn_ptr(cu, sf.ret_type, 0)
+        }
         _ => {}
     }
-    if m.starts_with("__carve_") || m.starts_with("__builtin_") { return true }
-    // For C libc/POSIX symbols: MUST have unmangled `extern "C"` linkage (`m == sf.name`) AND
-    // NEVER return/accept a user-defined record/class type (blocks `extern B *open();` & `extern "C" B *open();`!).
+    // For C libc/POSIX symbols: MUST have unmangled `extern "C"` linkage (`m == sf.name`),
+    // NEVER return a function pointer, and NEVER return/accept a user-defined record/class type!
     if m != sf.name { return false }
-    if is_user_record_interop_type(cu, sf.ret_type) { return false }
+    if is_user_record_interop_type(cu, sf.ret_type, 0) || type_contains_fn_ptr(cu, sf.ret_type, 0) {
+        return false
+    }
     var pi = 0
     while pi < len(sf.param_types) {
-        if is_user_record_interop_type(cu, sf.param_types[pi]) { return false }
+        if is_user_record_interop_type(cu, sf.param_types[pi], 0) { return false }
         pi += 1
     }
     match m {
@@ -930,9 +950,18 @@ pure fn is_verified_stdlib_extern_fn(cu sema.CheckedUnit, sf sema.SemaFunc) Bool
     }
 }
 
-pure fn is_verified_stdlib_extern_global(name Text) Bool {
-    match name {
-        "stdin" | "stdout" | "stderr" | "__stdinp" | "__stdoutp" | "__stderrp" | "errno" => true
+pure fn is_verified_stdlib_extern_global(cu sema.CheckedUnit, d front.DeclNode) Bool {
+    if len(d.scopes) > 0 { return false }
+    let gty = match cu.global_by_name.get(d.name) {
+        Some(gid) => if gid >= 0 && gid < len(cu.globals) { cu.globals[gid].type_id } else { -1 }
+        None => -1
+    }
+    if gty < 0 || is_user_record_interop_type(cu, gty, 0) || type_contains_fn_ptr(cu, gty, 0) {
+        return false
+    }
+    match d.name {
+        "stdin" | "stdout" | "stderr" | "__stdinp" | "__stdoutp" | "__stderrp" => true
+        "errno" => cu.is_integer(gty)
         _ => false
     }
 }
@@ -945,7 +974,7 @@ pub pure fn tu_has_external_interop(cu sema.CheckedUnit) Bool {
     while di < len(cu.unit.decls) {
         let d = cu.unit.decls[di]
         if d.kind == front.DeclKind.GlobalVar && d.is_extern
-            && !d.file.starts_with("<builtin>/") && !is_verified_stdlib_extern_global(d.name)
+            && !d.file.starts_with("<builtin>/") && !is_verified_stdlib_extern_global(cu, d)
         {
             return true
         }
