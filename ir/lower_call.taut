@@ -237,6 +237,14 @@ pure fn lower_direct_fn_call(
         kir_arg_tys.push(IrTy.Ptr)
     }
 
+    let track_temps = lc.cu.opts.is_cxx && len(arg_exprs) > 0 && !lc.coro.active
+    let prev_raii_depth = len(lc.raii_scopes)
+    let prev_track = lc.in_call_temp_scope
+    if track_temps {
+        lc.raii_scopes.push([])
+        lc.in_call_temp_scope = true
+    }
+
     let n_fixed = len(sf.param_types) - param_offset
     var ai = 0
     while ai < n_fixed {
@@ -319,6 +327,9 @@ pure fn lower_direct_fn_call(
         }
     }
 
+    if track_temps {
+        lc.in_call_temp_scope = prev_track
+    }
     let r0 = emit_call_or_invoke(
         lc,
         sf.mangled_name,
@@ -328,6 +339,39 @@ pure fn lower_direct_fn_call(
         lc.cu.type_of(sf.ret_type).is_signed,
         sf.is_noexcept,
     )
+    if track_temps {
+        let ret_ref_rid = if lc.cu.is_ref(sf.ret_type) {
+            lc.cu.type_of(lc.cu.strip_ref(sf.ret_type)).rec_id
+        } else {
+            -1
+        }
+        if ret_ref_rid < 0 {
+            emit_raii_dtors_down_to(lc, prev_raii_depth)
+            discard lc.raii_scopes.pop()
+        } else if len(lc.raii_scopes) > prev_raii_depth {
+            let entries = lc.raii_scopes[len(lc.raii_scopes) - 1]
+            discard lc.raii_scopes.pop()
+            var ei = len(entries) - 1
+            while ei >= 0 {
+                let ent = entries[ei]
+                if ent.rec_id == ret_ref_rid && len(lc.raii_scopes) > 0 {
+                    let top = len(lc.raii_scopes) - 1
+                    var outer = lc.raii_scopes[top]
+                    outer.push(ent)
+                    lc.raii_scopes[top] = outer
+                } else if ent.dtor_fid >= 0 && ent.dtor_fid < len(lc.cu.funcs) {
+                    let df = lc.cu.funcs[ent.dtor_fid]
+                    var dc = make_ir_inst(0, IrOp.Call, IrTy.Void)
+                    dc.sym_name = df.mangled_name
+                    dc.args = [ent.addr_val.raw()]
+                    dc.arg_tys = [IrTy.Ptr]
+                    dc.ret_tys = []
+                    discard lc_emit(lc, dc)
+                }
+                ei -= 1
+            }
+        }
+    }
 
     if abi.has_sret {
         return (sret_slot, sf.ret_type)

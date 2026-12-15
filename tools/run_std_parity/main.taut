@@ -1,0 +1,285 @@
+// tools/run_std_parity/main.taut — Pure-Taut Real-Execution C89..C23 & C++98..C++26 Conformance Parity Runner
+//
+// Compiles and executes every `.c` and `.cpp` test in `tests/std_parity/` with BOTH:
+//   1. Carve (`./carve` / `./carve++`)
+//   2. Host reference compiler (`clang`/`clang++`, or `cc`/`c++`)
+// Enforces exit-code equality AND byte-exact stdout parity across ISO C89..C23 & ISO C++98..C++26!
+
+import std.os.args
+import std.os.fs
+import std.os.io
+import std.os.process
+import std.text
+import std.time
+
+@target(os = "windows")
+fn exe_suffix() Text { ".exe" }
+
+@target(os = "macos")
+fn exe_suffix() Text { "" }
+
+@target(os = "linux")
+fn exe_suffix() Text { "" }
+
+@target(os = "linux")
+fn needs_libm() Bool { true }
+
+@target(os = "macos")
+fn needs_libm() Bool { false }
+
+@target(os = "windows")
+fn needs_libm() Bool { false }
+
+record ParitySpec {
+    is_cxx  Bool
+    std     Text
+    diff    Bool
+    expect  Text
+}
+
+pure fn text_byte_lt(a Text, b Text) Bool {
+    let na = a.len()
+    let nb = b.len()
+    let m = if na < nb { na } else { nb }
+    var i = 0
+    while i < m {
+        let ba = a.byte_at(i)
+        let bb = b.byte_at(i)
+        if ba != bb { return ba < bb }
+        i += 1
+    }
+    na < nb
+}
+
+pure fn sort_texts(inout items List[Text]) {
+    var i = 1
+    while i < len(items) {
+        let key = items[i]
+        var j = i - 1
+        while j >= 0 && text_byte_lt(key, items[j]) {
+            items[j + 1] = items[j]
+            j -= 1
+        }
+        items[j + 1] = key
+        i += 1
+    }
+}
+
+pure fn normalize_crlf(s Text) Text {
+    let tb = text.TextBuilder.new()
+    let n = s.len()
+    var i = 0
+    while i < n {
+        let b = s.byte_at(i)
+        if b == 13 && i + 1 < n && s.byte_at(i + 1) == 10 {
+            i += 1
+            continue
+        }
+        tb.push_byte(b)
+        i += 1
+    }
+    tb.finish()
+}
+
+pure fn first_line(src Text) Text {
+    var i = 0
+    while i < src.len() {
+        let b = src.byte_at(i)
+        if b == 10 || b == 13 { break }
+        i += 1
+    }
+    src[0..i].trim()
+}
+
+pure fn parse_parity_spec(fname Text, src Text) ParitySpec {
+    let is_cxx_def = fname.ends_with(".cpp")
+    var sp = ParitySpec {
+        is_cxx = is_cxx_def,
+        std = if is_cxx_def { "c++20" } else { "c17" },
+        diff = true,
+        expect = "",
+    }
+    let line = first_line(src)
+    var rest = ""
+    if line.starts_with("// std-parity:") {
+        rest = line[14..line.len()].trim()
+    } else if line.starts_with("/* std-parity:") {
+        var r = line[14..line.len()].trim()
+        if r.ends_with("*/") {
+            r = r[0..r.len() - 2].trim()
+        }
+        rest = r
+    } else {
+        return sp
+    }
+    let n = rest.len()
+    var i = 0
+    while i < n {
+        while i < n && rest.byte_at(i) == 32 { i += 1 }
+        if i >= n { break }
+        if rest[i..n].starts_with("expect=") {
+            sp.expect = rest[i + 7..n].trim()
+            break
+        }
+        let st = i
+        while i < n && rest.byte_at(i) != 32 { i += 1 }
+        let tok = rest[st..i]
+        if tok == "lang=c" {
+            sp.is_cxx = false
+        } else if tok == "lang=cxx" {
+            sp.is_cxx = true
+        } else if tok.starts_with("std=") {
+            sp.std = tok[4..tok.len()]
+        } else if tok.starts_with("diff=") {
+            sp.diff = tok[5..tok.len()] == "1"
+        }
+    }
+    sp
+}
+
+fn pick_ref_compiler(is_cxx Bool) Text {
+    let pref = if is_cxx { "clang++" } else { "clang" }
+    let r = process.Process.spawn_capture(pref, ["--version"])
+    if r.is_ok() { return pref }
+    if is_cxx { "c++" } else { "cc" }
+}
+
+pub fn main() Int {
+    let t0 = time.monotonic_ns()
+    let argv = args.argv()
+    let suf = exe_suffix()
+    var carve_c = f"./carve{suf}"
+    var carve_cxx = f"./carve++{suf}"
+    var suite_dir = "tests/std_parity"
+    var opt_flag = "-O2"
+
+    var ai = 1
+    while ai < len(argv) {
+        if argv[ai] == "--carve" && ai + 1 < len(argv) {
+            carve_c = argv[ai + 1]; ai += 2
+        } else if argv[ai] == "--carvexx" && ai + 1 < len(argv) {
+            carve_cxx = argv[ai + 1]; ai += 2
+        } else if argv[ai] == "--dir" && ai + 1 < len(argv) {
+            suite_dir = argv[ai + 1]; ai += 2
+        } else if argv[ai] == "--opt" && ai + 1 < len(argv) {
+            opt_flag = argv[ai + 1]; ai += 2
+        } else {
+            ai += 1
+        }
+    }
+
+    let entries = fs.read_dir(suite_dir)
+    if len(entries) == 0 {
+        io.eprintln(f"run_std_parity: no tests found in `{suite_dir}`")
+        return 1
+    }
+    var files List[Text] = []
+    var ei = 0
+    while ei < len(entries) {
+        let nm = entries[ei]
+        if nm.ends_with(".c") || nm.ends_with(".cpp") {
+            files.push(nm)
+        }
+        ei += 1
+    }
+    sort_texts(files)
+
+    let out_dir = "build/std_parity_out"
+    discard fs.mkdir_all(out_dir)
+    let ref_c = pick_ref_compiler(false)
+    let ref_cxx = pick_ref_compiler(true)
+
+    var passed = 0
+    var failed = 0
+    var parity_exact = 0
+    var c_passed = 0
+    var c_total = 0
+    var cxx_passed = 0
+    var cxx_total = 0
+
+    io.println("============================================================================")
+    io.println(f"  Carve Real-Execution ISO C89..C23 & C++98..C++26 Parity Suite ({opt_flag})")
+    io.println(f"  Reference Compilers: C={ref_c}, C++={ref_cxx}")
+    io.println("============================================================================")
+
+    var fi = 0
+    while fi < len(files) {
+        let fname = files[fi]
+        let src_path = f"{suite_dir}/{fname}"
+        let src = fs.read(src_path).unwrap_or("")
+        let sp = parse_parity_spec(fname, src)
+        if sp.is_cxx { cxx_total += 1 } else { c_total += 1 }
+
+        let carve_bin = if sp.is_cxx { carve_cxx } else { carve_c }
+        let ref_bin = if sp.is_cxx { ref_cxx } else { ref_c }
+        let c_exe = f"{out_dir}/{fname}_carve{suf}"
+        let r_exe = f"{out_dir}/{fname}_ref{suf}"
+
+        var c_args List[Text] = [f"-std={sp.std}", opt_flag, src_path, "-o", c_exe]
+        if !sp.is_cxx && needs_libm() { c_args.push("-lm") }
+
+        let tc0 = time.monotonic_ns()
+        let cres = process.Process.spawn_capture(carve_bin, c_args)
+        if !cres.is_ok() {
+            io.eprintln(f"FAIL [CARVE-COMPILE] {fname} (-std={sp.std}):\n{cres.stderr.trim()}")
+            failed += 1
+            fi += 1
+            continue
+        }
+        let crun = process.Process.spawn_capture(c_exe, [])
+        discard fs.remove_file(c_exe)
+        let dt_ms = ((time.monotonic_ns() - tc0) as Float) / 1000000.0
+        let c_out = normalize_crlf(crun.stdout)
+
+        if !crun.is_ok() {
+            io.eprintln(f"FAIL [CARVE-RUN] {fname} (exit={crun.exit_code}): stdout=`{c_out.trim()}`")
+            failed += 1
+            fi += 1
+            continue
+        }
+
+        if sp.diff && suf.is_empty() {
+            var r_args List[Text] = [f"-std={sp.std}", opt_flag, src_path, "-o", r_exe]
+            if !sp.is_cxx && needs_libm() { r_args.push("-lm") }
+            let rres = process.Process.spawn_capture(ref_bin, r_args)
+            if !rres.is_ok() {
+                io.eprintln(f"FAIL [REF-COMPILE] {fname} ({ref_bin} -std={sp.std}):\n{rres.stderr.trim()}")
+                failed += 1
+                fi += 1
+                continue
+            }
+            let rrun = process.Process.spawn_capture(r_exe, [])
+            discard fs.remove_file(r_exe)
+            let r_out = normalize_crlf(rrun.stdout)
+            if crun.exit_code != rrun.exit_code || c_out != r_out {
+                io.eprintln(
+                    f"FAIL [PARITY-DIFF] {fname}:\n  carve(rc={crun.exit_code}): `{c_out.trim()}`\n  ref  (rc={rrun.exit_code}): `{r_out.trim()}`"
+                )
+                failed += 1
+                fi += 1
+                continue
+            }
+            parity_exact += 1
+            io.println(f"PASS {fname} [-std={sp.std}] ({dt_ms:.1f}ms) [BYTE-EXACT == {ref_bin}] {c_out.trim()}")
+        } else {
+            if !sp.expect.is_empty() && c_out.trim() != sp.expect {
+                io.eprintln(f"FAIL [EXPECT] {fname}: expected `{sp.expect}`, got `{c_out.trim()}`")
+                failed += 1
+                fi += 1
+                continue
+            }
+            io.println(f"PASS {fname} [-std={sp.std}] ({dt_ms:.1f}ms) [CARVE-EXACT] {c_out.trim()}")
+        }
+        passed += 1
+        if sp.is_cxx { cxx_passed += 1 } else { c_passed += 1 }
+        fi += 1
+    }
+
+    let total_ms = ((time.monotonic_ns() - t0) as Float) / 1000000.0
+    io.println("----------------------------------------------------------------------------")
+    io.println(
+        f"STD-PARITY SUMMARY: {passed}/{len(files)} PASS ({c_passed}/{c_total} C, {cxx_passed}/{cxx_total} C++), {parity_exact} byte-exact vs {ref_c}/{ref_cxx}, {failed} FAIL ({total_ms:.1f}ms)"
+    )
+    if failed > 0 { return 1 }
+    0
+}

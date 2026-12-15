@@ -221,6 +221,9 @@ pub pure fn lower_pass_single_arg(
             let tal = if inner_t.align > 0 { inner_t.align } else { 8 }
             let tmp = lc_alloca(lc, tsz, tal)
             emit_cxx_converting_ctor(lc, tmp, inner_ty, ref_conv_ctor, arg_expr)
+            if lc.in_call_temp_scope {
+                register_local_raii(lc, tmp, inner_ty)
+            }
             cargs.push(tmp)
             catys.push(IrTy.Ptr)
             return
@@ -239,6 +242,11 @@ pub pure fn lower_pass_single_arg(
             lower_lval_addr(lc, arg_expr)
         } else if lc.cu.is_aggregate(arg_raw_ty) || arg_t.kind == sema.SemaTypeKind.Array {
             let (av, _) = lower_expr(lc, arg_expr)
+            if lc.in_call_temp_scope && lc.cu.is_aggregate(arg_raw_ty)
+                && !lc.cu.is_ref(lc.cu.expr_types[arg_expr])
+            {
+                register_local_raii(lc, av, arg_raw_ty)
+            }
             av
         } else {
             let (av, aty) = lower_expr(lc, arg_expr)
@@ -557,6 +565,14 @@ pub pure fn lower_cxx_own_fields_init(
                 lower_call_ctor(lc, f_addr, ffid, [])
             }
         }
+        if (ft.kind == sema.SemaTypeKind.Struct || ft.kind == sema.SemaTypeKind.Union)
+            && ft.rec_id >= 0 && ft.rec_id < len(lc.cu.records)
+        {
+            let fdfid = lc.cu.records[ft.rec_id].dtor_fn_id
+            if fdfid >= 0 {
+                register_ctor_subobj_raii(lc, f_addr, ft.rec_id, fdfid)
+            }
+        }
         fi += 1
     }
 }
@@ -837,32 +853,50 @@ pub pure fn lower_cxx_lambda(inout lc LowerCtx, expr_id Int) (Int, Int) {
                 match lc.cu.find_field(linfo.rec_id, cap.name) {
                     Some(fl) => {
                         let dst = lc_ptr_add_imm(lc, slot, fl.byte_offset)
-                        match lc_lookup_local(lc, cap.name) {
-                            Some(sl) => {
-                                let var_addr = if sl.is_static {
-                                    lc_sym_addr(lc, sl.sym_name)
-                                } else if lc.cu.is_ref(sl.type_id) {
-                                    lc_load_ty(lc, sl.addr_val, lc.cu.ty_void_ptr)
+                        if cap.init_expr >= 0 {
+                            if cap.by_ref {
+                                let r_addr = if sema.is_lvalue_expr(lc.cu, cap.init_expr) {
+                                    lower_lval_addr(lc, cap.init_expr)
                                 } else {
-                                    sl.addr_val
+                                    let (rv, _) = lower_expr(lc, cap.init_expr)
+                                    rv
                                 }
-                                if cap.by_ref {
-                                    var sr = make_ir_inst(0, IrOp.Store, IrTy.Void)
-                                    sr.a0 = dst; sr.a1 = var_addr; sr.aux = psz
-                                    discard lc_emit(lc, sr)
-                                } else {
-                                    let val_ty = lc.cu.strip_ref(sl.type_id)
-                                    if lc.cu.is_aggregate(val_ty) {
-                                        var mc = make_ir_inst(0, IrOp.Memcpy, IrTy.Void)
-                                        mc.a0 = dst; mc.a1 = var_addr; mc.int_val = lc.cu.type_of(val_ty).size
-                                        discard lc_emit(lc, mc)
+                                var sr = make_ir_inst(0, IrOp.Store, IrTy.Void)
+                                sr.a0 = dst; sr.a1 = r_addr; sr.aux = psz
+                                discard lc_emit(lc, sr)
+                            } else {
+                                let (iv, ity) = lower_expr(lc, cap.init_expr)
+                                let fty = lc.cu.strip_ref(fl.type_id)
+                                lc_store_ty(lc, dst, iv, ity, fty)
+                            }
+                        } else {
+                            match lc_lookup_local(lc, cap.name) {
+                                Some(sl) => {
+                                    let var_addr = if sl.is_static {
+                                        lc_sym_addr(lc, sl.sym_name)
+                                    } else if lc.cu.is_ref(sl.type_id) {
+                                        lc_load_ty(lc, sl.addr_val, lc.cu.ty_void_ptr)
                                     } else {
-                                        let v = lc_load_ty(lc, var_addr, val_ty)
-                                        lc_store_ty(lc, dst, v, val_ty, val_ty)
+                                        sl.addr_val
+                                    }
+                                    if cap.by_ref {
+                                        var sr = make_ir_inst(0, IrOp.Store, IrTy.Void)
+                                        sr.a0 = dst; sr.a1 = var_addr; sr.aux = psz
+                                        discard lc_emit(lc, sr)
+                                    } else {
+                                        let val_ty = lc.cu.strip_ref(sl.type_id)
+                                        if lc.cu.is_aggregate(val_ty) {
+                                            var mc = make_ir_inst(0, IrOp.Memcpy, IrTy.Void)
+                                            mc.a0 = dst; mc.a1 = var_addr; mc.int_val = lc.cu.type_of(val_ty).size
+                                            discard lc_emit(lc, mc)
+                                        } else {
+                                            let v = lc_load_ty(lc, var_addr, val_ty)
+                                            lc_store_ty(lc, dst, v, val_ty, val_ty)
+                                        }
                                     }
                                 }
+                                None => {}
                             }
-                            None => {}
                         }
                     }
                     None => {}
@@ -1120,6 +1154,20 @@ pub pure fn lower_cxx_struct_bind(inout lc LowerCtx, stmt_id Int) {
     }
 
     lower_cxx26_struct_bind_pack_or_plain(lc, stmt_id, s, base_addr, btys, boffs)
+}
+
+/// Registers an already-constructed base/member subobject in scope 0 for `[except.ctor]` unwind cleanup.
+pub pure fn register_ctor_subobj_raii(inout lc LowerCtx, slot Int, rec_id Int, dtor_fid Int) {
+    if !can_use_itanium_eh(lc) || dtor_fid < 0 || len(lc.raii_scopes) == 0 { return }
+    var ent = lc.raii_scopes[0]
+    ent.push(RaiiEntry {
+            addr_val = IrInstId.from(slot),
+            rec_id,
+            dtor_fid,
+            is_virtual = false,
+            coro_flag_off = NO_CORO_OFF,
+    })
+    lc.raii_scopes[0] = ent
 }
 
 /// Registers a local object slot for deterministic LIFO RAII destruction if its class has a destructor.

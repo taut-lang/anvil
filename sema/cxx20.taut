@@ -99,11 +99,24 @@ pure fn is_implicitly_convertible(cu CheckedUnit, from_id Int, to_id Int) Bool {
         let (ctor_fid, _) = resolve_overload(cu, ccands, [from_id], [true], [false], false)
         if ctor_fid >= 0 { return true }
     }
-    // Conversion operator `operator bool()` etc.
-    if tf.rec_id >= 0 && tt.kind == SemaTypeKind.Bool {
-        let mcands = collect_method_candidates(cu, tf.rec_id, "operator bool")
+    // Conversion operator `operator bool()`, `operator int()`, `operator double()`, etc.
+    if tf.rec_id >= 0 && t_arith {
+        let cname = match tt.kind {
+            SemaTypeKind.Bool => "operator bool"
+            SemaTypeKind.Double | SemaTypeKind.LDouble => "operator double"
+            SemaTypeKind.Float => "operator float"
+            SemaTypeKind.Long => "operator long"
+            SemaTypeKind.Char | SemaTypeKind.SChar => "operator char"
+            _ => "operator int"
+        }
+        let mcands = collect_method_candidates(cu, tf.rec_id, cname)
         let (conv_fid, _) = resolve_overload(cu, mcands, [], [], [], false)
         if conv_fid >= 0 { return true }
+        if tt.kind != SemaTypeKind.Bool {
+            let icands = collect_method_candidates(cu, tf.rec_id, "operator int")
+            let (ifid, _) = resolve_overload(cu, icands, [], [], [], false)
+            if ifid >= 0 { return true }
+        }
     }
     false
 }
@@ -282,14 +295,8 @@ pub pure fn eval_requires_expr(inout cu CheckedUnit, expr_id Int) Bool {
     cu.in_sfinae_probe = true
     cu.sfinae_failed = false
 
-    var trial = CheckCtx {
-        scopes = [collections.Map[Text, LocalVarInfo].new()],
-        cur_ret_ty = cu.ty_int,
-        cur_rec_id = -1,
-        fn_scopes = [],
-        using_ns = [],
-        deduced_ret_ty = -1,
-    }
+    var trial = make_check_ctx(cu.ty_int, -1, [], [])
+    ctx_push(trial)
 
     var ok = true
     var pi = 0
@@ -483,22 +490,34 @@ pub pure fn is_concept_ref_name(cu CheckedUnit, name Text, scs List[Text]) Bool 
 pure fn count_constraint_atoms(cu CheckedUnit, expr_id Int, depth Int) Int {
     if expr_id < 0 || expr_id >= len(cu.unit.exprs) || depth > 8 { return 0 }
     let e = cu.unit.exprs[expr_id]
-    if e.kind == front.ExprKind.Binary && (e.op == "&&" || e.op == "||") {
+    if e.kind == front.ExprKind.Binary && e.op == "&&" {
         return count_constraint_atoms(cu, e.a, depth + 1) + count_constraint_atoms(cu, e.b, depth + 1)
     }
+    if e.kind == front.ExprKind.Binary && e.op == "||" {
+        // ISO C++20 [temp.constr.order]: a disjunction `A || B` is strictly LESS constrained than `A` or `B`!
+        let la = count_constraint_atoms(cu, e.a, depth + 1)
+        let lb = count_constraint_atoms(cu, e.b, depth + 1)
+        let mn = if la < lb { la } else { lb }
+        return if mn > 1 { mn - 1 } else { 1 }
+    }
     if (e.kind == front.ExprKind.Ident || e.kind == front.ExprKind.ScopedIdent) && len(e.template_args) > 0 {
-        match cu.concepts.get(e.text_val) {
+        let qn = if len(e.scopes) > 0 { join_scopes(e.scopes, e.text_val) } else { e.text_val }
+        let opt_di = match cu.concepts.get(qn) {
+            Some(di) => Some(di)
+            None => cu.concepts.get(e.text_val)
+        }
+        match opt_di {
             Some(di) => {
-                return 1 + count_constraint_atoms(cu, cu.unit.decls[di].init_expr, depth + 1)
+                return count_constraint_atoms(cu, cu.unit.decls[di].init_expr, depth + 1)
             }
-            None => { return 1 }
+            None => { return 2 }
         }
     }
     if e.kind == front.ExprKind.RequiresExpr && e.int_val >= 0 && e.int_val < len(cu.unit.req_exprs) {
         let cnt = len(cu.unit.req_exprs[e.int_val].items)
-        return if cnt > 0 { cnt } else { 1 }
+        return if cnt > 0 { cnt * 2 } else { 2 }
     }
-    1
+    2
 }
 
 /// Checks all template-parameter concept constraints AND `requires`-clause on `d` under `sm`.
@@ -648,6 +667,7 @@ pub pure fn finalize_cxx20_defaulted_cmp(inout cu CheckedUnit, rid Int) {
             is_ctor = false,
             is_dtor = false,
             is_const_method = true,
+            ref_qual = front.RefQual.None,
             is_virtual = false,
             vtable_slot = -1,
             is_override = false,

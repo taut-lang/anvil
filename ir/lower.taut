@@ -67,6 +67,7 @@ record LowerCtx {
     vla_scopes         List[List[Int]] // stack of Alloca-slot IDs holding VLA heap pointers to free at block exit
     fn_alloca_slots    List[Int]       // Alloca-slot IDs holding `__builtin_alloca` pointers to free at fn return
     labels             collections.Map[Text, Int]
+    label_depths       collections.Map[Text, Int]
     label_tag_syms     collections.Map[Text, Text]
     label_tag_vals     List[Int]
     label_tag_bbs      List[Int]
@@ -77,9 +78,14 @@ record LowerCtx {
     switch_stack       List[SwitchCtx]
     stmt_case_bbs      collections.Map[Int, Int] // Stmt ID of Case/Default -> pre-allocated BB
     raii_scopes        List[List[RaiiEntry]]
+    in_call_temp_scope Bool
     eh_frames          List[EhTryFrame]
     in_catch_depth     Int
-    coro               CoroLowerState
+    defined_syms         collections.Set[Text]
+    defined_globs_synced Int
+    defined_mod_fns_sync Int
+    defined_cu_fns_sync  Int
+    coro                 CoroLowerState
 }
 
 pure fn scalar_ir_ty(cu sema.CheckedUnit, ty_id Int) IrTy {
@@ -237,6 +243,7 @@ pure fn lc_const_f32(inout lc LowerCtx, bits Int) Int {
 }
 
 pure fn lc_sym_addr(inout lc LowerCtx, sym Text) Int {
+    sync_defined_syms(lc)
     if !is_defined_local_sym(lc, sym) && !sym.starts_with(".") && !sym.starts_with("__carve_") {
         return lc_load_extern_sym(lc, sym)
     }
@@ -286,6 +293,11 @@ pure fn lc_load_ty(inout lc LowerCtx, addr Int, ty_id Int) Int {
 pure fn lc_store_ty(inout lc LowerCtx, addr Int, val Int, val_ty Int, dst_ty Int) {
     let dt = lc.cu.type_of(dst_ty)
     if lc.cu.is_aggregate(dst_ty) {
+        if lc.cu.is_complex(dst_ty) {
+            let (re, im) = lower_complex_parts(lc, val, val_ty)
+            store_complex_parts(lc, addr, re, im, dst_ty)
+            return
+        }
         let src_ptr = if lc.cu.is_int128(dst_ty) {
             lower_coerce_int128(lc, val, val_ty, dst_ty)
         } else {
@@ -337,18 +349,35 @@ pure fn lc_br(inout lc LowerCtx, cond Int, t_bb Int, f_bb Int) {
     discard lc_emit(lc, ins)
 }
 
+pure fn sync_defined_syms(inout lc LowerCtx) {
+    while lc.defined_globs_synced < len(lc.mod.globals) {
+        lc.defined_syms.insert(lc.mod.globals[lc.defined_globs_synced].name)
+        lc.defined_globs_synced += 1
+    }
+    while lc.defined_cu_fns_sync < len(lc.cu.funcs) {
+        let sf = lc.cu.funcs[lc.defined_cu_fns_sync]
+        if sf.has_body { lc.defined_syms.insert(sf.mangled_name) }
+        lc.defined_cu_fns_sync += 1
+    }
+    while lc.defined_mod_fns_sync < len(lc.mod.funcs) {
+        lc.defined_syms.insert(lc.mod.funcs[lc.defined_mod_fns_sync].name)
+        lc.defined_mod_fns_sync += 1
+    }
+}
+
 pure fn is_defined_local_sym(lc LowerCtx, sym Text) Bool {
-    var i = 0
+    if lc.defined_syms.contains(sym) { return true }
+    var i = lc.defined_globs_synced
     while i < len(lc.mod.globals) {
         if lc.mod.globals[i].name == sym { return true }
         i += 1
     }
-    i = 0
+    i = lc.defined_cu_fns_sync
     while i < len(lc.cu.funcs) {
         if lc.cu.funcs[i].mangled_name == sym && lc.cu.funcs[i].has_body { return true }
         i += 1
     }
-    i = 0
+    i = lc.defined_mod_fns_sync
     while i < len(lc.mod.funcs) {
         if lc.mod.funcs[i].name == sym { return true }
         i += 1
@@ -357,6 +386,7 @@ pure fn is_defined_local_sym(lc LowerCtx, sym Text) Bool {
 }
 
 pure fn lc_global_addr(inout lc LowerCtx, sym Text) Int {
+    sync_defined_syms(lc)
     if lc.win_extern_globals.contains(sym) {
         var call = make_ir_inst(0, IrOp.Call, IrTy.I64)
         call.sym_name = f"__carve_addr_{sym}"
@@ -420,73 +450,6 @@ pure fn lc_lookup_local(lc LowerCtx, name Text) Option[LocalSlot] {
 // =========================================================================
 // Statement & Control-Flow Lowering (incl. Switch / Duff's Device & Goto)
 // =========================================================================
-
-/// Pre-scans all `case` and `default` labels belonging to the enclosing `switch`
-/// (even nested inside `do { ... } while(...)` for Duff's device!), stopping at nested switches.
-pure fn prescan_switch_cases(inout lc LowerCtx, stmt_id Int, inout sw SwitchCtx) {
-    if stmt_id < 0 || stmt_id >= len(lc.cu.unit.stmts) { return }
-    let s = lc.cu.unit.stmts[stmt_id]
-    match s.kind {
-        front.StmtKind.Switch => {
-            // Do NOT descend into a nested switch!
-            return
-        }
-        front.StmtKind.Case => {
-            let bb = lc.cur_f.add_block()
-            lc.stmt_case_bbs.set(stmt_id, bb)
-            let empty_c = collections.Map[Text, Int].new()
-            match sema.eval_const_int(lc.cu, s.expr_a, empty_c) {
-                Some(lo_v) => {
-                    if s.expr_b >= 0 {
-                        match sema.eval_const_int(lc.cu, s.expr_b, empty_c) {
-                            Some(hi_v) if hi_v >= lo_v && hi_v - lo_v <= 4096 => {
-                                var cv = lo_v
-                                while cv <= hi_v {
-                                    sw.case_bbs.set(cv, bb)
-                                    sw.case_vals.push(cv)
-                                    sw.case_targs.push(bb)
-                                    cv += 1
-                                }
-                            }
-                            _ => {
-                                sw.case_bbs.set(lo_v, bb)
-                                sw.case_vals.push(lo_v)
-                                sw.case_targs.push(bb)
-                            }
-                        }
-                    } else {
-                        sw.case_bbs.set(lo_v, bb)
-                        sw.case_vals.push(lo_v)
-                        sw.case_targs.push(bb)
-                    }
-                }
-                None => {}
-            }
-            prescan_switch_cases(lc, s.stmt_a, sw)
-        }
-        front.StmtKind.Default => {
-            let bb = lc.cur_f.add_block()
-            lc.stmt_case_bbs.set(stmt_id, bb)
-            sw.default_bb = IrBlockId.from(bb)
-            prescan_switch_cases(lc, s.stmt_a, sw)
-        }
-        front.StmtKind.Block => {
-            var i = 0
-            while i < len(s.stmts) {
-                prescan_switch_cases(lc, s.stmts[i], sw)
-                i += 1
-            }
-        }
-        front.StmtKind.If | front.StmtKind.For | front.StmtKind.TryCatch => {
-            prescan_switch_cases(lc, s.stmt_a, sw)
-            prescan_switch_cases(lc, s.stmt_b, sw)
-        }
-        front.StmtKind.While | front.StmtKind.DoWhile | front.StmtKind.Label => {
-            prescan_switch_cases(lc, s.stmt_a, sw)
-        }
-        _ => {}
-    }
-}
 
 pure fn lower_stmt(inout lc LowerCtx, stmt_id Int) {
     if stmt_id < 0 || stmt_id >= len(lc.cu.unit.stmts) { return }
@@ -625,6 +588,9 @@ pure fn lower_stmt(inout lc LowerCtx, stmt_id Int) {
                             lower_lval_addr(lc, d.init_expr)
                         } else if lc.cu.is_aggregate(arg_raw_ty) {
                             let (av, _) = lower_expr(lc, d.init_expr)
+                            if !lc.cu.is_ref(lc.cu.expr_types[d.init_expr]) {
+                                register_local_raii(lc, av, arg_raw_ty)
+                            }
                             av
                         } else {
                             let (av, aty) = lower_expr(lc, d.init_expr)
@@ -855,6 +821,10 @@ pure fn lower_stmt(inout lc LowerCtx, stmt_id Int) {
         front.StmtKind.Goto => {
             match lc.labels.get(s.label_name) {
                 Some(bb) => {
+                    let target_d = lc.label_depths.get(s.label_name).unwrap_or(0)
+                    if target_d < len(lc.raii_scopes) {
+                        emit_raii_dtors_down_to(lc, target_d)
+                    }
                     lc_jmp(lc, bb)
                     lc.cur_bb = lc.cur_f.add_block()
                 }
@@ -1019,7 +989,8 @@ pure fn lower_return_stmt(inout lc LowerCtx, expr_id Int) {
     let cur_sf = lc.cu.funcs[lc.cur_fn_idx]
     lower_cxx26_return_post_contracts(lc, cur_sf, rvals)
     // Run deterministic LIFO RAII destructors for ALL active local scopes BEFORE returning (respecting NRVO)!
-    emit_raii_dtors_down_to_except(lc, 0, nrvo_skip_addr)
+    // In a constructor, scope 0 holds already-constructed bases/members for `[except.ctor]` unwind only.
+    emit_raii_dtors_down_to_except(lc, if cur_sf.is_ctor { 1 } else { 0 }, nrvo_skip_addr)
     // If inside a C++ destructor, destroy own class members & base subobjects in reverse order!
     if cur_sf.is_dtor {
         lower_cxx_dtor_epilogue(lc, cur_sf)
@@ -1093,6 +1064,7 @@ pub pure fn lower_unit(cu sema.CheckedUnit, emit_data_reloc Bool) IrModule {
         vla_scopes = [],
         fn_alloca_slots = [],
         labels = collections.Map[Text, Int].new(),
+        label_depths = collections.Map[Text, Int].new(),
         label_tag_syms = collections.Map[Text, Text].new(),
         label_tag_vals = [],
         label_tag_bbs = [],
@@ -1103,8 +1075,13 @@ pub pure fn lower_unit(cu sema.CheckedUnit, emit_data_reloc Bool) IrModule {
         switch_stack = [],
         stmt_case_bbs = collections.Map[Int, Int].new(),
         raii_scopes = [],
+        in_call_temp_scope = false,
         eh_frames = [],
         in_catch_depth = 0,
+        defined_syms = collections.Set[Text].new(),
+        defined_globs_synced = 0,
+        defined_mod_fns_sync = 0,
+        defined_cu_fns_sync = 0,
         coro = make_empty_coro_state(),
     }
 
@@ -1269,6 +1246,7 @@ pub pure fn lower_unit(cu sema.CheckedUnit, emit_data_reloc Bool) IrModule {
         lc.vla_scopes = []
         lc.fn_alloca_slots = []
         lc.labels = collections.Map[Text, Int].new()
+        lc.label_depths = collections.Map[Text, Int].new()
         lc.label_tag_syms = collections.Map[Text, Text].new()
         lc.label_tag_vals = []
         lc.label_tag_bbs = []
@@ -1279,6 +1257,7 @@ pub pure fn lower_unit(cu sema.CheckedUnit, emit_data_reloc Bool) IrModule {
         lc.switch_stack = []
         lc.stmt_case_bbs = collections.Map[Int, Int].new()
         lc.raii_scopes = []
+        lc.in_call_temp_scope = false
         lc.eh_frames = []
         lc.in_catch_depth = 0
 
