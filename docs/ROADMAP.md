@@ -5,7 +5,7 @@ Carve's long-term mission is to be a **formally verified, zero-LLVM, 100% Pure T
 1. **Implements ALL finalized ISO C (C89–C23/C2y) and ISO C++ (C++98–C++26) standards**, with **strict standard-version and feature-flag isolation** via one immutable `LangOptions` truth (so projects pinned to `-std=c89`, `-std=c11`, `-std=c++14`, `-std=c++17`, `-pedantic-errors`, `-fno-exceptions`, `-fno-rtti`, `-fno-concepts`, `-fno-coroutines`, `-fno-modules`, `-fno-contracts`, or `-fno-reflection` get deterministic, fail-closed rejection of disallowed newer features).
 2. **Passes major public & upstream conformance suites** (`c-testsuite` 220/220 -> GCC `c-torture` & `g++.dg` -> upstream `libc++` test suite + unmodified `sqlite3.c`, `zlib`, `nlohmann/json`, `fmt`).
 3. **Beats Clang/LLVM in BOTH compile speed AND runtime performance** (via Carve TBAA / `restrict` / devirtualization / C++26 contracts-to-KIR hints + Kova Wave 14–16 loop nests, SLP vectorization, LTO, and PGO).
-4. **Carries direct-production machine-checked formal verification** (`taut check --strict-overflow`, `taut modelcheck`, direct-production Lean 4 export from live compiler code with `0 sorry`, and Marmot-style source token-hash pinning).
+4. **Carries direct-production machine-checked formal verification** (`taut check` unified `D-08` overflow & narrowing verification, `taut modelcheck`, direct-production Lean 4 export from live compiler code with `0 sorry`, and Marmot-style source token-hash pinning).
 
 ---
 
