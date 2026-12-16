@@ -16,21 +16,17 @@ import std.os.fs
 import std.text
 import options
 
-@distinct
 @derive(Eq, Ord, Hash, Display)
 pub type IncludeDepth = Int
 
-@distinct
 @derive(Eq, Ord, Hash, Display)
 pub type SearchSlotIdx = Int
 
 pub const NO_SEARCH_SLOT SearchSlotIdx = SearchSlotIdx.from(-1)
 
-@distinct
 @derive(Eq, Ord, Hash, Display)
 pub type MacroCounter = Int
 
-@distinct
 @derive(Eq, Ord, Hash, Display)
 pub type ExpandDepth = Int
 
@@ -66,246 +62,349 @@ record PpState {
     expand_steps  Int
 }
 
-/// Expands macro arguments lazily in exact left-to-right replacement-body scan order:
-/// - Non-`#`/non-`##` occurrences of fixed params expand `fixed_exp[pidx]` on first use.
-/// - `__VA_ARGS__` (non-`#`/non-`##`), GNU `, ## __VA_ARGS__`, and `__VA_OPT__(...)` expand `va_exp` on first use.
-/// - `__VA_OPT__(...)` recursively scans its inner body ONLY when `va_exp` is non-empty (0 steps on discarded branch!).
-fn expand_macro_args_in_body_order(
-    body List[PpTok],
-    m PpMacro,
-    raw_args_lines List[List[PpTok]],
-    fixed_start_lines List[Int],
-    va_lines List[PpTok],
-    cur_file Text,
-    cur_arg_line Int,
-    inout st PpState,
-    depth ExpandDepth,
-    inout fixed_exp List[List[PpTok]],
-    inout fixed_done List[Bool],
-    inout va_exp List[PpTok],
-    inout va_done Bool
-) {
-    let n = len(body)
-    var i = 0
-    while i < n {
-        let t = body[i]
-        if m.is_variadic && st.opts.c23_va_opt && t.kind == PpTokKind.Ident && t.text == "__VA_OPT__" {
-            var j = i + 1
-            while j < n && body[j].kind == PpTokKind.Space { j += 1 }
-            if j < n && body[j].kind == PpTokKind.Punct && body[j].text == "(" {
-                var pdep = 1
-                var k = j + 1
-                var opt_body List[PpTok] = []
-                while k < n && pdep > 0 {
-                    let bt = body[k]
-                    if bt.kind == PpTokKind.Punct && bt.text == "(" {
-                        pdep += 1
-                        opt_body.push(bt)
-                    } else if bt.kind == PpTokKind.Punct && bt.text == ")" {
-                        pdep -= 1
-                        if pdep > 0 { opt_body.push(bt) }
+impl PpState {
+    fn new(filename Text, opts options.LangOptions) PpState {
+        PpState {
+            opts,
+            macros = collections.Map[Text, PpMacro].new(),
+            macro_stacks = collections.Map[Text, List[MacroStackEntry]].new(),
+            pragma_once = collections.Set[Text].new(),
+            deps_seen = collections.Set[Text].new(),
+            deps = [],
+            diags = options.DiagBag.new(),
+            counter = MacroCounter.from(0),
+            base_file = filename,
+            include_depth = IncludeDepth.from(0),
+            expand_steps = 0,
+        }
+    }
+
+    /// Expands macro arguments lazily in exact left-to-right replacement-body scan order:
+    /// - Non-`#`/non-`##` occurrences of fixed params expand `fixed_exp[pidx]` on first use.
+    /// - `__VA_ARGS__` (non-`#`/non-`##`), GNU `, ## __VA_ARGS__`, and `__VA_OPT__(...)` expand `va_exp` on first use.
+    /// - `__VA_OPT__(...)` recursively scans its inner body ONLY when `va_exp` is non-empty (0 steps on discarded branch!).
+    fn expand_macro_args_in_body_order(
+        inout self,
+        body List[PpTok],
+        m PpMacro,
+        raw_args_lines List[List[PpTok]],
+        fixed_start_lines List[Int],
+        va_lines List[PpTok],
+        cur_file Text,
+        cur_arg_line Int,
+        depth ExpandDepth,
+        inout fixed_exp List[List[PpTok]],
+        inout fixed_done List[Bool],
+        inout va_exp List[PpTok],
+        inout va_done Bool
+    ) {
+        let n = len(body)
+        var i = 0
+        while i < n {
+            let t = body[i]
+            if m.is_variadic && self.opts.c23_va_opt && t.kind == PpTokKind.Ident && t.text == "__VA_OPT__" {
+                var j = i + 1
+                while j < n && body[j].kind == PpTokKind.Space { j += 1 }
+                if j < n && body[j].kind == PpTokKind.Punct && body[j].text == "(" {
+                    var pdep = 1
+                    var k = j + 1
+                    var opt_body List[PpTok] = []
+                    while k < n && pdep > 0 {
+                        let bt = body[k]
+                        if bt.kind == PpTokKind.Punct && bt.text == "(" {
+                            pdep += 1
+                            opt_body.push(bt)
+                        } else if bt.kind == PpTokKind.Punct && bt.text == ")" {
+                            pdep -= 1
+                            if pdep > 0 { opt_body.push(bt) }
+                        } else {
+                            opt_body.push(bt)
+                        }
+                        k += 1
+                    }
+                    if !va_done {
+                        va_done = true
+                        if len(va_lines) > 0 {
+                            va_exp = trim_pp_spaces(
+                                self.expand_tokens(va_lines, cur_file, cur_arg_line, ExpandDepth.from(depth.raw() + 1))
+                            )
+                            if self.diags.has_errors() { return }
+                        }
+                    }
+                    if len(trim_pp_spaces(va_exp)) > 0 {
+                        self.expand_macro_args_in_body_order(
+                            opt_body,
+                            m,
+                            raw_args_lines,
+                            fixed_start_lines,
+                            va_lines,
+                            cur_file,
+                            cur_arg_line,
+                            depth,
+                            fixed_exp,
+                            fixed_done,
+                            va_exp,
+                            va_done
+                        )
+                        if self.diags.has_errors() { return }
+                    }
+                    i = k
+                    continue
+                }
+            }
+            if t.kind == PpTokKind.Punct && t.text == "," && m.is_variadic {
+                var j = i + 1
+                while j < n && body[j].kind == PpTokKind.Space { j += 1 }
+                if j < n && body[j].kind == PpTokKind.Punct && body[j].text == "##" {
+                    var k = j + 1
+                    while k < n && body[k].kind == PpTokKind.Space { k += 1 }
+                    if k < n && body[k].kind == PpTokKind.Ident && body[k].text == m.va_param {
+                        if !va_done {
+                            va_done = true
+                            if len(va_lines) > 0 {
+                                va_exp = trim_pp_spaces(
+                                    self.expand_tokens(
+                                        va_lines,
+                                        cur_file,
+                                        cur_arg_line,
+                                        ExpandDepth.from(depth.raw() + 1)
+                                    )
+                                )
+                                if self.diags.has_errors() { return }
+                            }
+                        }
+                        i = k + 1
+                        continue
+                    }
+                }
+            }
+            if t.kind == PpTokKind.Punct && t.text == "#" {
+                var j = i + 1
+                while j < n && body[j].kind == PpTokKind.Space { j += 1 }
+                if j < n && body[j].kind == PpTokKind.Ident {
+                    if m.is_variadic && self.opts.c23_va_opt && body[j].text == "__VA_OPT__" {
+                        // `#__VA_OPT__(...)` evaluates `__VA_OPT__` first (skipping completely if empty!).
+                        i = j
+                        continue
+                    }
+                    i = j + 1
+                    continue
+                }
+            }
+            if t.kind == PpTokKind.Ident {
+                var adj_paste = false
+                var p = i - 1
+                while p >= 0 && body[p].kind == PpTokKind.Space { p -= 1 }
+                if p >= 0 && body[p].kind == PpTokKind.Punct && body[p].text == "##" { adj_paste = true }
+                var q = i + 1
+                while q < n && body[q].kind == PpTokKind.Space { q += 1 }
+                if q < n && body[q].kind == PpTokKind.Punct && body[q].text == "##" { adj_paste = true }
+                if !adj_paste {
+                    if m.is_variadic && t.text == m.va_param {
+                        if !va_done {
+                            va_done = true
+                            if len(va_lines) > 0 {
+                                va_exp = trim_pp_spaces(
+                                    self.expand_tokens(
+                                        va_lines,
+                                        cur_file,
+                                        cur_arg_line,
+                                        ExpandDepth.from(depth.raw() + 1)
+                                    )
+                                )
+                                if self.diags.has_errors() { return }
+                            }
+                        }
                     } else {
-                        opt_body.push(bt)
-                    }
-                    k += 1
-                }
-                if !va_done {
-                    va_done = true
-                    if len(va_lines) > 0 {
-                        va_exp = trim_pp_spaces(
-                            expand_tokens(va_lines, cur_file, cur_arg_line, st, ExpandDepth.from(depth.raw() + 1))
-                        )
-                        if st.diags.has_errors() { return }
-                    }
-                }
-                if len(trim_pp_spaces(va_exp)) > 0 {
-                    expand_macro_args_in_body_order(
-                        opt_body,
-                        m,
-                        raw_args_lines,
-                        fixed_start_lines,
-                        va_lines,
-                        cur_file,
-                        cur_arg_line,
-                        st,
-                        depth,
-                        fixed_exp,
-                        fixed_done,
-                        va_exp,
-                        va_done,
-                    )
-                    if st.diags.has_errors() { return }
-                }
-                i = k
-                continue
-            }
-        }
-        if t.kind == PpTokKind.Punct && t.text == "," && m.is_variadic {
-            var j = i + 1
-            while j < n && body[j].kind == PpTokKind.Space { j += 1 }
-            if j < n && body[j].kind == PpTokKind.Punct && body[j].text == "##" {
-                var k = j + 1
-                while k < n && body[k].kind == PpTokKind.Space { k += 1 }
-                if k < n && body[k].kind == PpTokKind.Ident && body[k].text == m.va_param {
-                    if !va_done {
-                        va_done = true
-                        if len(va_lines) > 0 {
-                            va_exp = trim_pp_spaces(
-                                expand_tokens(va_lines, cur_file, cur_arg_line, st, ExpandDepth.from(depth.raw() + 1))
+                        let pidx = find_param_idx(m.params, t.text)
+                        if pidx >= 0 && pidx < len(fixed_done) && !fixed_done[pidx] {
+                            fixed_done[pidx] = true
+                            let ra_lines = if pidx < len(raw_args_lines) { raw_args_lines[pidx] } else { [] }
+                            fixed_exp[pidx] = trim_pp_spaces(
+                                self.expand_tokens(
+                                    ra_lines,
+                                    cur_file,
+                                    fixed_start_lines[pidx],
+                                    ExpandDepth.from(depth.raw() + 1)
+                                )
                             )
-                            if st.diags.has_errors() { return }
+                            if self.diags.has_errors() { return }
                         }
                     }
-                    i = k + 1
-                    continue
                 }
             }
+            i += 1
         }
-        if t.kind == PpTokKind.Punct && t.text == "#" {
-            var j = i + 1
-            while j < n && body[j].kind == PpTokKind.Space { j += 1 }
-            if j < n && body[j].kind == PpTokKind.Ident {
-                if m.is_variadic && st.opts.c23_va_opt && body[j].text == "__VA_OPT__" {
-                    // `#__VA_OPT__(...)` evaluates `__VA_OPT__` first (skipping completely if empty!).
-                    i = j
-                    continue
+    }
+
+    /// Hide-set blue-paint macro expander (terminates unconditionally on cyclic/self-referential macros!).
+    /// Uses an O(N) reversed token stack for Dave Prosser tail-splicing (zero quadratic tail copies; P1-15),
+    /// shares a single cumulative step budget across recursive argument expansions on the same logical line (P2-04),
+    /// and tracks physical `__LINE__` transitions across Phase-2 splices via `PpTokKind.LineSet` (F6).
+    fn expand_tokens(inout self, toks List[PpTok], cur_file Text, cur_line Int, depth ExpandDepth) List[PpTok] {
+        if depth.raw() == 0 {
+            self.expand_steps = 0
+        }
+        if depth.raw() > 128 {
+            self.diags.error("E_PP_MACRO_LIMIT", cur_file, cur_line, 1, "macro expansion nesting depth exceeded (128)")
+            return []
+        }
+        var out List[PpTok] = []
+        var rev_work List[PpTok] = []
+        var init_i = len(toks) - 1
+        while init_i >= 0 {
+            rev_work.push(toks[init_i])
+            init_i -= 1
+        }
+        var tok_line = cur_line
+
+        while len(rev_work) > 0 {
+            let t = rev_work.pop().unwrap_or(PpTok { kind = PpTokKind.None, text = "", hide_set = [] })
+            if t.kind == PpTokKind.LineSet {
+                match Int.parse(t.text) {
+                    Ok(nl) => { tok_line = nl }
+                    Err(_) => {}
                 }
-                i = j + 1
                 continue
             }
-        }
-        if t.kind == PpTokKind.Ident {
-            var adj_paste = false
-            var p = i - 1
-            while p >= 0 && body[p].kind == PpTokKind.Space { p -= 1 }
-            if p >= 0 && body[p].kind == PpTokKind.Punct && body[p].text == "##" { adj_paste = true }
-            var q = i + 1
-            while q < n && body[q].kind == PpTokKind.Space { q += 1 }
-            if q < n && body[q].kind == PpTokKind.Punct && body[q].text == "##" { adj_paste = true }
-            if !adj_paste {
-                if m.is_variadic && t.text == m.va_param {
-                    if !va_done {
-                        va_done = true
-                        if len(va_lines) > 0 {
-                            va_exp = trim_pp_spaces(
-                                expand_tokens(va_lines, cur_file, cur_arg_line, st, ExpandDepth.from(depth.raw() + 1))
-                            )
-                            if st.diags.has_errors() { return }
-                        }
-                    }
-                } else {
-                    let pidx = find_param_idx(m.params, t.text)
-                    if pidx >= 0 && pidx < len(fixed_done) && !fixed_done[pidx] {
-                        fixed_done[pidx] = true
-                        let ra_lines = if pidx < len(raw_args_lines) { raw_args_lines[pidx] } else { [] }
-                        fixed_exp[pidx] = trim_pp_spaces(
-                            expand_tokens(
-                                ra_lines,
-                                cur_file,
-                                fixed_start_lines[pidx],
-                                st,
-                                ExpandDepth.from(depth.raw() + 1)
-                            )
-                        )
-                        if st.diags.has_errors() { return }
-                    }
-                }
-            }
-        }
-        i += 1
-    }
-}
-
-/// Hide-set blue-paint macro expander (terminates unconditionally on cyclic/self-referential macros!).
-/// Uses an O(N) reversed token stack for Dave Prosser tail-splicing (zero quadratic tail copies; P1-15),
-/// shares a single cumulative step budget across recursive argument expansions on the same logical line (P2-04),
-/// and tracks physical `__LINE__` transitions across Phase-2 splices via `PpTokKind.LineSet` (F6).
-fn expand_tokens(
-    toks List[PpTok],
-    cur_file Text,
-    cur_line Int,
-    inout st PpState,
-    depth ExpandDepth
-) List[PpTok] {
-    if depth.raw() == 0 {
-        st.expand_steps = 0
-    }
-    if depth.raw() > 128 {
-        st.diags.error("E_PP_MACRO_LIMIT", cur_file, cur_line, 1, "macro expansion nesting depth exceeded (128)")
-        return []
-    }
-    var out List[PpTok] = []
-    var rev_work List[PpTok] = []
-    var init_i = len(toks) - 1
-    while init_i >= 0 {
-        rev_work.push(toks[init_i])
-        init_i -= 1
-    }
-    var tok_line = cur_line
-
-    while len(rev_work) > 0 {
-        let t = rev_work.pop().unwrap_or(PpTok { kind = PpTokKind.None, text = "", hide_set = [] })
-        if t.kind == PpTokKind.LineSet {
-            match Int.parse(t.text) {
-                Ok(nl) => { tok_line = nl }
-                Err(_) => {}
-            }
-            continue
-        }
-        if t.kind != PpTokKind.Ident {
-            out.push(t)
-            continue
-        }
-
-        // Dynamic predefined macros
-        if t.text == "__LINE__" {
-            out.push(PpTok { kind = PpTokKind.Num, text = Text.from_int(tok_line), hide_set = t.hide_set })
-            continue
-        }
-        if t.text == "__FILE__" {
-            out.push(PpTok { kind = PpTokKind.Str, text = f"\"{cur_file}\"", hide_set = t.hide_set })
-            continue
-        }
-        if t.text == "__BASE_FILE__" {
-            out.push(PpTok { kind = PpTokKind.Str, text = f"\"{st.base_file}\"", hide_set = t.hide_set })
-            continue
-        }
-        if t.text == "__INCLUDE_LEVEL__" {
-            out.push(PpTok { kind = PpTokKind.Num, text = Text.from_int(st.include_depth.raw()), hide_set = t.hide_set })
-            continue
-        }
-        if t.text == "__COUNTER__" {
-            let cv = st.counter.raw()
-            st.counter = MacroCounter.from(cv + 1)
-            out.push(PpTok { kind = PpTokKind.Num, text = Text.from_int(cv), hide_set = t.hide_set })
-            continue
-        }
-        if t.text == "__DATE__" {
-            out.push(PpTok { kind = PpTokKind.Str, text = "\"Dec 12 2026\"", hide_set = t.hide_set })
-            continue
-        }
-        if t.text == "__TIME__" {
-            out.push(PpTok { kind = PpTokKind.Str, text = "\"00:00:00\"", hide_set = t.hide_set })
-            continue
-        }
-
-        // Blue-paint hide-set check: NEVER re-expand a macro already in its own hide-set!
-        if str_list_contains(t.hide_set, t.text) {
-            out.push(t)
-            continue
-        }
-
-        let m = match st.macros.get(t.text) {
-            Some(mac) => mac
-            None => {
+            if t.kind != PpTokKind.Ident {
                 out.push(t)
                 continue
             }
-        }
 
-        if !m.is_func {
-            if st.expand_steps >= 262144 {
-                st.diags.error(
+            // Dynamic predefined macros
+            if t.text == "__LINE__" {
+                out.push(PpTok { kind = PpTokKind.Num, text = Text.from_int(tok_line), hide_set = t.hide_set })
+                continue
+            }
+            if t.text == "__FILE__" {
+                out.push(PpTok { kind = PpTokKind.Str, text = f"\"{cur_file}\"", hide_set = t.hide_set })
+                continue
+            }
+            if t.text == "__BASE_FILE__" {
+                out.push(PpTok { kind = PpTokKind.Str, text = f"\"{self.base_file}\"", hide_set = t.hide_set })
+                continue
+            }
+            if t.text == "__INCLUDE_LEVEL__" {
+                out.push(PpTok { kind = PpTokKind.Num, text = Text.from_int(self.include_depth.raw()), hide_set = t.hide_set })
+                continue
+            }
+            if t.text == "__COUNTER__" {
+                let cv = self.counter.raw()
+                self.counter = MacroCounter.from(cv + 1)
+                out.push(PpTok { kind = PpTokKind.Num, text = Text.from_int(cv), hide_set = t.hide_set })
+                continue
+            }
+            if t.text == "__DATE__" {
+                out.push(PpTok { kind = PpTokKind.Str, text = "\"Dec 12 2026\"", hide_set = t.hide_set })
+                continue
+            }
+            if t.text == "__TIME__" {
+                out.push(PpTok { kind = PpTokKind.Str, text = "\"00:00:00\"", hide_set = t.hide_set })
+                continue
+            }
+
+            // Blue-paint hide-set check: NEVER re-expand a macro already in its own hide-set!
+            if str_list_contains(t.hide_set, t.text) {
+                out.push(t)
+                continue
+            }
+
+            let m = match self.macros.get(t.text) {
+                Some(mac) => mac
+                None => {
+                    out.push(t)
+                    continue
+                }
+            }
+
+            if !m.is_func {
+                if self.expand_steps >= 262144 {
+                    self.diags.error(
+                        "E_PP_MACRO_LIMIT",
+                        cur_file,
+                        tok_line,
+                        1,
+                        f"macro expansion step limit (262144) exceeded while expanding `{t.text}`",
+                    )
+                    return []
+                }
+                // Object-like macro expansion: execute any `##` in body, paint hide-set, push onto top of `rev_work` (O(|sub|)!)
+                let new_hs = hide_set_add(t.hide_set, m.name)
+                let sub = m.subst_body([], [], [], [], self.opts)
+                var sk = len(sub) - 1
+                while sk >= 0 {
+                    var bt = sub[sk]
+                    bt.hide_set = hide_set_union(bt.hide_set, new_hs)
+                    rev_work.push(bt)
+                    sk -= 1
+                }
+                self.expand_steps += 1
+                continue
+            }
+
+            // Function-like macro: must be followed by `(` (ignoring whitespace & LineSet) on top of `rev_work`
+            var j = len(rev_work) - 1
+            while j >= 0 && (rev_work[j].kind == PpTokKind.Space || rev_work[j].kind == PpTokKind.LineSet) { j -= 1 }
+            if j < 0 || rev_work[j].kind != PpTokKind.Punct || rev_work[j].text != "(" {
+                out.push(t)
+                continue
+            }
+
+            // Parse comma-separated macro arguments balancing parentheses (walking downward on `rev_work`)
+            j -= 1 // skip '('
+            var raw_args_lines List[List[PpTok]] = []
+            var cur_arg List[PpTok] = []
+            var paren_depth = 1
+            var rparen_hs List[Text] = []
+            var closed = false
+            while j >= 0 && paren_depth > 0 {
+                let at = rev_work[j]
+                if at.kind == PpTokKind.Punct && at.text == "(" {
+                    paren_depth += 1
+                    cur_arg.push(at)
+                } else if at.kind == PpTokKind.Punct && at.text == ")" {
+                    paren_depth -= 1
+                    if paren_depth == 0 {
+                        rparen_hs = at.hide_set
+                        closed = true
+                    } else {
+                        cur_arg.push(at)
+                    }
+                } else if at.kind == PpTokKind.Punct && at.text == "," && paren_depth == 1 {
+                    raw_args_lines.push(cur_arg)
+                    cur_arg = []
+                } else {
+                    cur_arg.push(at)
+                }
+                j -= 1
+            }
+            if !closed {
+                out.push(t)
+                continue
+            }
+            // Pop consumed `( ... )` tokens from `rev_work` in O(arg_len), updating `tok_line` on any crossed `LineSet`
+            var arg_start_line = tok_line
+            var saw_open_paren = false
+            while len(rev_work) > j + 1 {
+                let popped = rev_work.pop().unwrap_or(PpTok { kind = PpTokKind.None, text = "", hide_set = [] })
+                if popped.kind == PpTokKind.LineSet {
+                    match Int.parse(popped.text) {
+                        Ok(nl) => {
+                            tok_line = nl
+                            if !saw_open_paren { arg_start_line = nl }
+                        }
+                        Err(_) => {}
+                    }
+                } else if !saw_open_paren && popped.kind == PpTokKind.Punct && popped.text == "(" {
+                    saw_open_paren = true
+                }
+            }
+            if len(m.params) > 0 || m.is_variadic || len(trim_pp_spaces(strip_pp_linesets(cur_arg))) > 0 {
+                raw_args_lines.push(cur_arg)
+            }
+            if self.expand_steps >= 262144 {
+                self.diags.error(
                     "E_PP_MACRO_LIMIT",
                     cur_file,
                     tok_line,
@@ -314,181 +413,97 @@ fn expand_tokens(
                 )
                 return []
             }
-            // Object-like macro expansion: execute any `##` in body, paint hide-set, push onto top of `rev_work` (O(|sub|)!)
-            let new_hs = hide_set_add(t.hide_set, m.name)
-            let sub = subst_macro_body(m, [], [], [], [], st.opts)
-            var sk = len(sub) - 1
+            // Reserve this invocation's expansion step up-front before expanding any needed arguments!
+            self.expand_steps += 1
+
+            // Split raw fixed args vs raw variadic tail and record each argument's starting physical line.
+            let nfixed = len(m.params)
+            var fixed_raw List[List[PpTok]] = []
+            var fixed_start_lines List[Int] = []
+            var cur_arg_line = arg_start_line
+            var ai = 0
+            while ai < nfixed {
+                let ra_lines = if ai < len(raw_args_lines) { raw_args_lines[ai] } else { [] }
+                fixed_raw.push(trim_pp_spaces(strip_pp_linesets(ra_lines)))
+                fixed_start_lines.push(cur_arg_line)
+                var rli = 0
+                while rli < len(ra_lines) {
+                    if ra_lines[rli].kind == PpTokKind.LineSet {
+                        match Int.parse(ra_lines[rli].text) {
+                            Ok(nl) => { cur_arg_line = nl }
+                            Err(_) => {}
+                        }
+                    }
+                    rli += 1
+                }
+                ai += 1
+            }
+            var va_raw List[PpTok] = []
+            var va_lines List[PpTok] = []
+            if m.is_variadic && len(raw_args_lines) > nfixed {
+                var vi = nfixed
+                while vi < len(raw_args_lines) {
+                    if vi > nfixed {
+                        va_raw.push(PpTok { kind = PpTokKind.Punct, text = ",", hide_set = [] })
+                        va_raw.push(PpTok { kind = PpTokKind.Space, text = " ", hide_set = [] })
+                        va_lines.push(PpTok { kind = PpTokKind.Punct, text = ",", hide_set = [] })
+                        va_lines.push(PpTok { kind = PpTokKind.Space, text = " ", hide_set = [] })
+                    }
+                    let v_clean = trim_pp_spaces(strip_pp_linesets(raw_args_lines[vi]))
+                    var vk = 0
+                    while vk < len(v_clean) {
+                        va_raw.push(v_clean[vk])
+                        vk += 1
+                    }
+                    vk = 0
+                    while vk < len(raw_args_lines[vi]) {
+                        va_lines.push(raw_args_lines[vi][vk])
+                        vk += 1
+                    }
+                    vi += 1
+                }
+            }
+            // Expand arguments lazily in exact left-to-right replacement-body order (skipping `#`/`##` and
+            // discarded `__VA_OPT__` branches so both `__COUNTER__` ordering and step budgets stay exact!).
+            var fixed_exp List[List[PpTok]] = []
+            var fixed_done List[Bool] = []
+            ai = 0
+            while ai < nfixed {
+                fixed_exp.push([])
+                fixed_done.push(false)
+                ai += 1
+            }
+            var va_exp List[PpTok] = []
+            var va_done = false
+            self.expand_macro_args_in_body_order(
+                m.body,
+                m,
+                raw_args_lines,
+                fixed_start_lines,
+                va_lines,
+                cur_file,
+                cur_arg_line,
+                depth,
+                fixed_exp,
+                fixed_done,
+                va_exp,
+                va_done
+            )
+            if self.diags.has_errors() { return [] }
+
+            let combined_hs = hide_set_add(hide_set_intersect(t.hide_set, rparen_hs), m.name)
+            let sub_toks = m.subst_body(fixed_raw, fixed_exp, va_raw, va_exp, self.opts)
+            // Push painted replacement tokens directly onto `rev_work` in O(|sub_toks|) — ZERO tail copying!
+            var sk = len(sub_toks) - 1
             while sk >= 0 {
-                var bt = sub[sk]
-                bt.hide_set = hide_set_union(bt.hide_set, new_hs)
+                var bt = sub_toks[sk]
+                bt.hide_set = hide_set_union(bt.hide_set, combined_hs)
                 rev_work.push(bt)
                 sk -= 1
             }
-            st.expand_steps += 1
-            continue
         }
-
-        // Function-like macro: must be followed by `(` (ignoring whitespace & LineSet) on top of `rev_work`
-        var j = len(rev_work) - 1
-        while j >= 0 && (rev_work[j].kind == PpTokKind.Space || rev_work[j].kind == PpTokKind.LineSet) { j -= 1 }
-        if j < 0 || rev_work[j].kind != PpTokKind.Punct || rev_work[j].text != "(" {
-            out.push(t)
-            continue
-        }
-
-        // Parse comma-separated macro arguments balancing parentheses (walking downward on `rev_work`)
-        j -= 1 // skip '('
-        var raw_args_lines List[List[PpTok]] = []
-        var cur_arg List[PpTok] = []
-        var paren_depth = 1
-        var rparen_hs List[Text] = []
-        var closed = false
-        while j >= 0 && paren_depth > 0 {
-            let at = rev_work[j]
-            if at.kind == PpTokKind.Punct && at.text == "(" {
-                paren_depth += 1
-                cur_arg.push(at)
-            } else if at.kind == PpTokKind.Punct && at.text == ")" {
-                paren_depth -= 1
-                if paren_depth == 0 {
-                    rparen_hs = at.hide_set
-                    closed = true
-                } else {
-                    cur_arg.push(at)
-                }
-            } else if at.kind == PpTokKind.Punct && at.text == "," && paren_depth == 1 {
-                raw_args_lines.push(cur_arg)
-                cur_arg = []
-            } else {
-                cur_arg.push(at)
-            }
-            j -= 1
-        }
-        if !closed {
-            out.push(t)
-            continue
-        }
-        // Pop consumed `( ... )` tokens from `rev_work` in O(arg_len), updating `tok_line` on any crossed `LineSet`
-        var arg_start_line = tok_line
-        var saw_open_paren = false
-        while len(rev_work) > j + 1 {
-            let popped = rev_work.pop().unwrap_or(PpTok { kind = PpTokKind.None, text = "", hide_set = [] })
-            if popped.kind == PpTokKind.LineSet {
-                match Int.parse(popped.text) {
-                    Ok(nl) => {
-                        tok_line = nl
-                        if !saw_open_paren { arg_start_line = nl }
-                    }
-                    Err(_) => {}
-                }
-            } else if !saw_open_paren && popped.kind == PpTokKind.Punct && popped.text == "(" {
-                saw_open_paren = true
-            }
-        }
-        if len(m.params) > 0 || m.is_variadic || len(trim_pp_spaces(strip_pp_linesets(cur_arg))) > 0 {
-            raw_args_lines.push(cur_arg)
-        }
-        if st.expand_steps >= 262144 {
-            st.diags.error(
-                "E_PP_MACRO_LIMIT",
-                cur_file,
-                tok_line,
-                1,
-                f"macro expansion step limit (262144) exceeded while expanding `{t.text}`",
-            )
-            return []
-        }
-        // Reserve this invocation's expansion step up-front before expanding any needed arguments!
-        st.expand_steps += 1
-
-        // Split raw fixed args vs raw variadic tail and record each argument's starting physical line.
-        let nfixed = len(m.params)
-        var fixed_raw List[List[PpTok]] = []
-        var fixed_start_lines List[Int] = []
-        var cur_arg_line = arg_start_line
-        var ai = 0
-        while ai < nfixed {
-            let ra_lines = if ai < len(raw_args_lines) { raw_args_lines[ai] } else { [] }
-            fixed_raw.push(trim_pp_spaces(strip_pp_linesets(ra_lines)))
-            fixed_start_lines.push(cur_arg_line)
-            var rli = 0
-            while rli < len(ra_lines) {
-                if ra_lines[rli].kind == PpTokKind.LineSet {
-                    match Int.parse(ra_lines[rli].text) {
-                        Ok(nl) => { cur_arg_line = nl }
-                        Err(_) => {}
-                    }
-                }
-                rli += 1
-            }
-            ai += 1
-        }
-        var va_raw List[PpTok] = []
-        var va_lines List[PpTok] = []
-        if m.is_variadic && len(raw_args_lines) > nfixed {
-            var vi = nfixed
-            while vi < len(raw_args_lines) {
-                if vi > nfixed {
-                    va_raw.push(PpTok { kind = PpTokKind.Punct, text = ",", hide_set = [] })
-                    va_raw.push(PpTok { kind = PpTokKind.Space, text = " ", hide_set = [] })
-                    va_lines.push(PpTok { kind = PpTokKind.Punct, text = ",", hide_set = [] })
-                    va_lines.push(PpTok { kind = PpTokKind.Space, text = " ", hide_set = [] })
-                }
-                let v_clean = trim_pp_spaces(strip_pp_linesets(raw_args_lines[vi]))
-                var vk = 0
-                while vk < len(v_clean) {
-                    va_raw.push(v_clean[vk])
-                    vk += 1
-                }
-                vk = 0
-                while vk < len(raw_args_lines[vi]) {
-                    va_lines.push(raw_args_lines[vi][vk])
-                    vk += 1
-                }
-                vi += 1
-            }
-        }
-        // Expand arguments lazily in exact left-to-right replacement-body order (skipping `#`/`##` and
-        // discarded `__VA_OPT__` branches so both `__COUNTER__` ordering and step budgets stay exact!).
-        var fixed_exp List[List[PpTok]] = []
-        var fixed_done List[Bool] = []
-        ai = 0
-        while ai < nfixed {
-            fixed_exp.push([])
-            fixed_done.push(false)
-            ai += 1
-        }
-        var va_exp List[PpTok] = []
-        var va_done = false
-        expand_macro_args_in_body_order(
-            m.body,
-            m,
-            raw_args_lines,
-            fixed_start_lines,
-            va_lines,
-            cur_file,
-            cur_arg_line,
-            st,
-            depth,
-            fixed_exp,
-            fixed_done,
-            va_exp,
-            va_done,
-        )
-        if st.diags.has_errors() { return [] }
-
-        let combined_hs = hide_set_add(hide_set_intersect(t.hide_set, rparen_hs), m.name)
-        let sub_toks = subst_macro_body(m, fixed_raw, fixed_exp, va_raw, va_exp, st.opts)
-        // Push painted replacement tokens directly onto `rev_work` in O(|sub_toks|) — ZERO tail copying!
-        var sk = len(sub_toks) - 1
-        while sk >= 0 {
-            var bt = sub_toks[sk]
-            bt.hide_set = hide_set_union(bt.hide_set, combined_hs)
-            rev_work.push(bt)
-            sk -= 1
-        }
+        out
     }
-    out
 }
 
 pure fn parent_dir_of(path Text) Text {
@@ -581,109 +596,111 @@ fn resolve_include_file(
     None
 }
 
-/// Evaluates `defined(X)`, `defined X`, `__has_include(...)`, and `__has_include_next(...)` before macro expansion in `#if`.
-fn expand_if_condition(
-    cond_str Text,
-    bumps List[(Int, Int)],
-    start_line Int,
-    line_delta Int,
-    cur_file Text,
-    cur_slot SearchSlotIdx,
-    inout st PpState
-) Text {
-    let raw = lex_pp_tokens_with_bumps(cond_str, bumps, start_line, line_delta, st.opts)
-    var stage1 List[PpTok] = []
-    let n = len(raw)
-    var i = 0
-    while i < n {
-        let t = raw[i]
-        if t.kind == PpTokKind.Ident && t.text == "defined" {
-            var j = i + 1
-            while j < n && (raw[j].kind == PpTokKind.Space || raw[j].kind == PpTokKind.LineSet) {
-                if raw[j].kind == PpTokKind.LineSet { stage1.push(raw[j]) }
-                j += 1
-            }
-            var has_lp = false
-            if j < n && raw[j].kind == PpTokKind.Punct && raw[j].text == "(" {
-                has_lp = true
-                j += 1
+impl PpState {
+    /// Evaluates `defined(X)`, `defined X`, `__has_include(...)`, and `__has_include_next(...)` before macro expansion in `#if`.
+    fn expand_if_condition(
+        inout self,
+        cond_str Text,
+        bumps List[(Int, Int)],
+        start_line Int,
+        line_delta Int,
+        cur_file Text,
+        cur_slot SearchSlotIdx
+    ) Text {
+        let raw = lex_pp_tokens_with_bumps(cond_str, bumps, start_line, line_delta, self.opts)
+        var stage1 List[PpTok] = []
+        let n = len(raw)
+        var i = 0
+        while i < n {
+            let t = raw[i]
+            if t.kind == PpTokKind.Ident && t.text == "defined" {
+                var j = i + 1
                 while j < n && (raw[j].kind == PpTokKind.Space || raw[j].kind == PpTokKind.LineSet) {
                     if raw[j].kind == PpTokKind.LineSet { stage1.push(raw[j]) }
                     j += 1
                 }
-            }
-            var is_def = false
-            if j < n && raw[j].kind == PpTokKind.Ident {
-                let nm = raw[j].text
-                is_def = st.macros.get(nm).is_some()
-                    || nm == "__LINE__" || nm == "__FILE__" || nm == "__DATE__"
-                    || nm == "__TIME__" || nm == "__COUNTER__"
-                j += 1
-            }
-            if has_lp {
-                while j < n && (raw[j].kind == PpTokKind.Space || raw[j].kind == PpTokKind.LineSet) {
-                    if raw[j].kind == PpTokKind.LineSet { stage1.push(raw[j]) }
+                var has_lp = false
+                if j < n && raw[j].kind == PpTokKind.Punct && raw[j].text == "(" {
+                    has_lp = true
                     j += 1
-                }
-                if j < n && raw[j].kind == PpTokKind.Punct && raw[j].text == ")" { j += 1 }
-            }
-            stage1.push(PpTok { kind = PpTokKind.Num, text = if is_def { "1" } else { "0" }, hide_set = [] })
-            i = j
-            continue
-        }
-        if t.kind == PpTokKind.Ident && (t.text == "__has_include" || t.text == "__has_include_next") {
-            let is_hn = t.text == "__has_include_next"
-            var j = i + 1
-            while j < n && (raw[j].kind == PpTokKind.Space || raw[j].kind == PpTokKind.LineSet) {
-                if raw[j].kind == PpTokKind.LineSet { stage1.push(raw[j]) }
-                j += 1
-            }
-            if j < n && raw[j].kind == PpTokKind.Punct && raw[j].text == "(" {
-                j += 1
-                var inner = text.TextBuilder.new()
-                while j < n && !(raw[j].kind == PpTokKind.Punct && raw[j].text == ")") {
-                    if raw[j].kind == PpTokKind.LineSet {
-                        stage1.push(raw[j])
-                    } else {
-                        inner.push(raw[j].text)
-                    }
-                    j += 1
-                }
-                if j < n { j += 1 }
-                let spec = inner.finish().trim()
-                var found = false
-                if spec.len() >= 2 {
-                    let b0 = spec.byte_at(0)
-                    let b1 = spec.byte_at(spec.len() - 1)
-                    if (b0 == 34 && b1 == 34) || (b0 == 60 && b1 == 62) {
-                        let hn = spec[1..spec.len() - 1]
-                        let slot_arg = if is_hn { cur_slot } else { NO_SEARCH_SLOT }
-                        found = resolve_include_file(hn, b0 == 60, cur_file, is_hn, slot_arg, st.opts).is_some()
+                    while j < n && (raw[j].kind == PpTokKind.Space || raw[j].kind == PpTokKind.LineSet) {
+                        if raw[j].kind == PpTokKind.LineSet { stage1.push(raw[j]) }
+                        j += 1
                     }
                 }
-                stage1.push(PpTok { kind = PpTokKind.Num, text = if found { "1" } else { "0" }, hide_set = [] })
+                var is_def = false
+                if j < n && raw[j].kind == PpTokKind.Ident {
+                    let nm = raw[j].text
+                    is_def = self.macros.get(nm).is_some()
+                        || nm == "__LINE__" || nm == "__FILE__" || nm == "__DATE__"
+                        || nm == "__TIME__" || nm == "__COUNTER__"
+                    j += 1
+                }
+                if has_lp {
+                    while j < n && (raw[j].kind == PpTokKind.Space || raw[j].kind == PpTokKind.LineSet) {
+                        if raw[j].kind == PpTokKind.LineSet { stage1.push(raw[j]) }
+                        j += 1
+                    }
+                    if j < n && raw[j].kind == PpTokKind.Punct && raw[j].text == ")" { j += 1 }
+                }
+                stage1.push(PpTok { kind = PpTokKind.Num, text = if is_def { "1" } else { "0" }, hide_set = [] })
                 i = j
                 continue
             }
-        }
-        match try_eval_pp_query(raw, i, st.opts) {
-            Some((qv, next_i)) => {
-                var qk = i + 1
-                while qk < next_i {
-                    if raw[qk].kind == PpTokKind.LineSet { stage1.push(raw[qk]) }
-                    qk += 1
+            if t.kind == PpTokKind.Ident && (t.text == "__has_include" || t.text == "__has_include_next") {
+                let is_hn = t.text == "__has_include_next"
+                var j = i + 1
+                while j < n && (raw[j].kind == PpTokKind.Space || raw[j].kind == PpTokKind.LineSet) {
+                    if raw[j].kind == PpTokKind.LineSet { stage1.push(raw[j]) }
+                    j += 1
                 }
-                stage1.push(PpTok { kind = PpTokKind.Num, text = Text.from_int(qv), hide_set = [] })
-                i = next_i
-                continue
+                if j < n && raw[j].kind == PpTokKind.Punct && raw[j].text == "(" {
+                    j += 1
+                    var inner = text.TextBuilder.new()
+                    while j < n && !(raw[j].kind == PpTokKind.Punct && raw[j].text == ")") {
+                        if raw[j].kind == PpTokKind.LineSet {
+                            stage1.push(raw[j])
+                        } else {
+                            inner.push(raw[j].text)
+                        }
+                        j += 1
+                    }
+                    if j < n { j += 1 }
+                    let spec = inner.finish().trim()
+                    var found = false
+                    if spec.len() >= 2 {
+                        let b0 = spec.byte_at(0)
+                        let b1 = spec.byte_at(spec.len() - 1)
+                        if (b0 == 34 && b1 == 34) || (b0 == 60 && b1 == 62) {
+                            let hn = spec[1..spec.len() - 1]
+                            let slot_arg = if is_hn { cur_slot } else { NO_SEARCH_SLOT }
+                            found = resolve_include_file(hn, b0 == 60, cur_file, is_hn, slot_arg, self.opts).is_some()
+                        }
+                    }
+                    stage1.push(PpTok { kind = PpTokKind.Num, text = if found { "1" } else { "0" }, hide_set = [] })
+                    i = j
+                    continue
+                }
             }
-            None => {}
+            match try_eval_pp_query(raw, i, self.opts) {
+                Some((qv, next_i)) => {
+                    var qk = i + 1
+                    while qk < next_i {
+                        if raw[qk].kind == PpTokKind.LineSet { stage1.push(raw[qk]) }
+                        qk += 1
+                    }
+                    stage1.push(PpTok { kind = PpTokKind.Num, text = Text.from_int(qv), hide_set = [] })
+                    i = next_i
+                    continue
+                }
+                None => {}
+            }
+            stage1.push(t)
+            i += 1
         }
-        stage1.push(t)
-        i += 1
+        let expanded = self.expand_tokens(stage1, cur_file, start_line + line_delta, ExpandDepth.from(0))
+        pp_tokens_to_text(expanded)
     }
-    let expanded = expand_tokens(stage1, cur_file, start_line + line_delta, st, ExpandDepth.from(0))
-    pp_tokens_to_text(expanded)
 }
 
 pure fn parse_define_directive(rest Text, opts options.LangOptions) Option[PpMacro] {
@@ -796,192 +813,423 @@ pure fn prepare_logical_lines(
     split_logical_lines(p3, sp3, allow_raw)
 }
 
-fn preprocess_source_inner(
-    src Text,
-    filename Text,
-    search_slot SearchSlotIdx,
-    inout st PpState,
-    out text.TextBuilder
-) {
-    if st.include_depth.raw() > 64 {
-        st.diags.error("E_PP_INCLUDE_DEPTH", filename, 1, 1, "#include nesting depth exceeds 64")
-        return
-    }
-    let lines = prepare_logical_lines(src, filename, st.opts, st.diags)
-
-    var cond_stack List[CondFrame] = []
-    var virt_file = filename
-    var line_delta = 0
-
-    var li = 0
-    while li < len(lines) {
-        let ll = lines[li]
-        let raw_line = ll.text
-        let phys_line = ll.start_line
-        let line_span = if ll.end_line >= ll.start_line { ll.end_line - ll.start_line + 1 } else { 1 }
-        let cur_line = phys_line + line_delta
-        let trimmed = raw_line.trim_start()
-        let active = cond_is_active(cond_stack)
-
-        // Check directive (`#` or digraph `%:`) tracking exact byte offset of `rest` for splice bumps
-        let raw_n = raw_line.len()
-        var raw_pos = 0
-        while raw_pos < raw_n
-            && (raw_line.byte_at(raw_pos) == 32 || raw_line.byte_at(raw_pos) == 9
-            || raw_line.byte_at(raw_pos) == 11 || raw_line.byte_at(raw_pos) == 12)
-        {
-            raw_pos += 1
+impl PpState {
+    fn preprocess_source_inner(inout self, src Text, filename Text, search_slot SearchSlotIdx, out text.TextBuilder) {
+        if self.include_depth.raw() > 64 {
+            self.diags.error("E_PP_INCLUDE_DEPTH", filename, 1, 1, "#include nesting depth exceeds 64")
+            return
         }
-        var is_dir = false
-        var after_hash_off = raw_pos
-        if raw_pos < raw_n && raw_line.byte_at(raw_pos) == 35 {
-            is_dir = true
-            after_hash_off = raw_pos + 1
-        } else if st.opts.digraphs && raw_pos + 1 < raw_n && raw_line.byte_at(raw_pos) == 37
-            && raw_line.byte_at(raw_pos + 1) == 58
-            && !(raw_pos + 3 < raw_n && raw_line.byte_at(raw_pos + 2) == 37 && raw_line.byte_at(raw_pos + 3) == 58)
-        {
-            is_dir = true
-            after_hash_off = raw_pos + 2
-        }
+        let lines = prepare_logical_lines(src, filename, self.opts, self.diags)
 
-        if is_dir {
-            while after_hash_off < raw_n
-                && (raw_line.byte_at(after_hash_off) == 32 || raw_line.byte_at(after_hash_off) == 9
-                || raw_line.byte_at(after_hash_off) == 11 || raw_line.byte_at(after_hash_off) == 12)
+        var cond_stack List[CondFrame] = []
+        var virt_file = filename
+        var line_delta = 0
+
+        var li = 0
+        while li < len(lines) {
+            let ll = lines[li]
+            let raw_line = ll.text
+            let phys_line = ll.start_line
+            let line_span = if ll.end_line >= ll.start_line { ll.end_line - ll.start_line + 1 } else { 1 }
+            let cur_line = phys_line + line_delta
+            let trimmed = raw_line.trim_start()
+            let active = cond_is_active(cond_stack)
+
+            // Check directive (`#` or digraph `%:`) tracking exact byte offset of `rest` for splice bumps
+            let raw_n = raw_line.len()
+            var raw_pos = 0
+            while raw_pos < raw_n
+                && (raw_line.byte_at(raw_pos) == 32 || raw_line.byte_at(raw_pos) == 9
+                || raw_line.byte_at(raw_pos) == 11 || raw_line.byte_at(raw_pos) == 12)
             {
-                after_hash_off += 1
+                raw_pos += 1
             }
-            var kw_end = after_hash_off
-            while kw_end < raw_n && pp_is_alnum(raw_line.byte_at(kw_end)) {
-                kw_end += 1
-            }
-            let dkw = raw_line[after_hash_off..kw_end]
-            var rest_off = kw_end
-            while rest_off < raw_n
-                && (raw_line.byte_at(rest_off) == 32 || raw_line.byte_at(rest_off) == 9
-                || raw_line.byte_at(rest_off) == 11 || raw_line.byte_at(rest_off) == 12)
+            var is_dir = false
+            var after_hash_off = raw_pos
+            if raw_pos < raw_n && raw_line.byte_at(raw_pos) == 35 {
+                is_dir = true
+                after_hash_off = raw_pos + 1
+            } else if self.opts.digraphs && raw_pos + 1 < raw_n && raw_line.byte_at(raw_pos) == 37
+                && raw_line.byte_at(raw_pos + 1) == 58
+                && !(raw_pos + 3 < raw_n && raw_line.byte_at(raw_pos + 2) == 37 && raw_line.byte_at(raw_pos + 3) == 58)
             {
-                rest_off += 1
-            }
-            let rest = if rest_off < raw_n { raw_line[rest_off..raw_n].trim_end() } else { "" }
-            var rest_bumps List[(Int, Int)] = []
-            var rbi = 0
-            while rbi < len(ll.bumps) {
-                let (bo, bl) = ll.bumps[rbi]
-                rest_bumps.push((if bo > rest_off { bo - rest_off } else { 0 }, bl))
-                rbi += 1
+                is_dir = true
+                after_hash_off = raw_pos + 2
             }
 
-            // Conditional directives are processed even inside inactive branches (to track nesting!)
-            if dkw == "if" || dkw == "ifdef" || dkw == "ifndef" {
-                var taken = false
-                if active {
-                    if dkw == "ifdef" {
-                        let nm = rest.trim()
-                        taken = st.macros.get(nm).is_some()
-                    } else if dkw == "ifndef" {
-                        let nm = rest.trim()
-                        taken = st.macros.get(nm).is_none()
-                    } else {
-                        let exp = expand_if_condition(
-                            rest,
-                            rest_bumps,
-                            phys_line,
-                            line_delta,
-                            virt_file,
-                            search_slot,
-                            st
-                        )
-                        match eval_pp_if_expr(exp, st.opts) {
-                            Ok(b) => { taken = b }
-                            Err(msg) => {
-                                st.diags.error("E_PP_IF_EXPR", virt_file, cur_line, 1, msg)
-                            }
-                        }
-                    }
+            if is_dir {
+                while after_hash_off < raw_n
+                    && (raw_line.byte_at(after_hash_off) == 32 || raw_line.byte_at(after_hash_off) == 9
+                    || raw_line.byte_at(after_hash_off) == 11 || raw_line.byte_at(after_hash_off) == 12)
+                {
+                    after_hash_off += 1
                 }
-                cond_stack.push(CondFrame {
-                        parent_active = active,
-                        this_active = active && taken,
-                        any_taken = taken,
-                        saw_else = false,
-                })
-                push_newlines(out, line_span)
-                li += 1
-                continue
-            }
-            if dkw == "elif" || dkw == "elifdef" || dkw == "elifndef" {
-                if len(cond_stack) == 0 {
-                    st.diags.error("E_PP_ELIF", virt_file, cur_line, 1, f"`#{dkw}` without matching `#if`")
-                } else {
-                    if (dkw == "elifdef" || dkw == "elifndef") && st.opts.std_year < 2023 {
-                        st.diags.pedantic_ext(
-                            st.opts,
-                            "E_C23_ELIFDEF",
-                            virt_file,
-                            cur_line,
-                            1,
-                            f"`#{dkw}` is a C23/C++23 extension",
-                        )
-                    }
-                    let top_idx = len(cond_stack) - 1
-                    var fr = cond_stack[top_idx]
-                    if fr.parent_active && !fr.any_taken && !fr.saw_else {
-                        var taken = false
-                        if dkw == "elifdef" {
-                            taken = st.macros.get(rest.trim()).is_some()
-                        } else if dkw == "elifndef" {
-                            taken = st.macros.get(rest.trim()).is_none()
+                var kw_end = after_hash_off
+                while kw_end < raw_n && pp_is_alnum(raw_line.byte_at(kw_end)) {
+                    kw_end += 1
+                }
+                let dkw = raw_line[after_hash_off..kw_end]
+                var rest_off = kw_end
+                while rest_off < raw_n
+                    && (raw_line.byte_at(rest_off) == 32 || raw_line.byte_at(rest_off) == 9
+                    || raw_line.byte_at(rest_off) == 11 || raw_line.byte_at(rest_off) == 12)
+                {
+                    rest_off += 1
+                }
+                let rest = if rest_off < raw_n { raw_line[rest_off..raw_n].trim_end() } else { "" }
+                var rest_bumps List[(Int, Int)] = []
+                var rbi = 0
+                while rbi < len(ll.bumps) {
+                    let (bo, bl) = ll.bumps[rbi]
+                    rest_bumps.push((if bo > rest_off { bo - rest_off } else { 0 }, bl))
+                    rbi += 1
+                }
+
+                // Conditional directives are processed even inside inactive branches (to track nesting!)
+                if dkw == "if" || dkw == "ifdef" || dkw == "ifndef" {
+                    var taken = false
+                    if active {
+                        if dkw == "ifdef" {
+                            let nm = rest.trim()
+                            taken = self.macros.get(nm).is_some()
+                        } else if dkw == "ifndef" {
+                            let nm = rest.trim()
+                            taken = self.macros.get(nm).is_none()
                         } else {
-                            let exp = expand_if_condition(
+                            let exp = self.expand_if_condition(
                                 rest,
                                 rest_bumps,
                                 phys_line,
                                 line_delta,
                                 virt_file,
-                                search_slot,
-                                st
+                                search_slot
                             )
-                            match eval_pp_if_expr(exp, st.opts) {
+                            match eval_pp_if_expr(exp, self.opts) {
                                 Ok(b) => { taken = b }
                                 Err(msg) => {
-                                    st.diags.error("E_PP_IF_EXPR", virt_file, cur_line, 1, msg)
+                                    self.diags.error("E_PP_IF_EXPR", virt_file, cur_line, 1, msg)
                                 }
                             }
                         }
-                        fr.this_active = taken
-                        if taken { fr.any_taken = true }
-                    } else {
-                        fr.this_active = false
                     }
-                    cond_stack[top_idx] = fr
+                    cond_stack.push(CondFrame {
+                            parent_active = active,
+                            this_active = active && taken,
+                            any_taken = taken,
+                            saw_else = false,
+                    })
+                    push_newlines(out, line_span)
+                    li += 1
+                    continue
                 }
-                push_newlines(out, line_span)
-                li += 1
-                continue
-            }
-            if dkw == "else" {
-                if len(cond_stack) == 0 {
-                    st.diags.error("E_PP_ELSE", virt_file, cur_line, 1, "`#else` without matching `#if`")
-                } else {
-                    let top_idx = len(cond_stack) - 1
-                    var fr = cond_stack[top_idx]
-                    fr.this_active = fr.parent_active && !fr.any_taken && !fr.saw_else
-                    fr.saw_else = true
-                    fr.any_taken = true
-                    cond_stack[top_idx] = fr
+                if dkw == "elif" || dkw == "elifdef" || dkw == "elifndef" {
+                    if len(cond_stack) == 0 {
+                        self.diags.error("E_PP_ELIF", virt_file, cur_line, 1, f"`#{dkw}` without matching `#if`")
+                    } else {
+                        if (dkw == "elifdef" || dkw == "elifndef") && self.opts.std_year < 2023 {
+                            self.diags.pedantic_ext(
+                                self.opts,
+                                "E_C23_ELIFDEF",
+                                virt_file,
+                                cur_line,
+                                1,
+                                f"`#{dkw}` is a C23/C++23 extension",
+                            )
+                        }
+                        let top_idx = len(cond_stack) - 1
+                        var fr = cond_stack[top_idx]
+                        if fr.parent_active && !fr.any_taken && !fr.saw_else {
+                            var taken = false
+                            if dkw == "elifdef" {
+                                taken = self.macros.get(rest.trim()).is_some()
+                            } else if dkw == "elifndef" {
+                                taken = self.macros.get(rest.trim()).is_none()
+                            } else {
+                                let exp = self.expand_if_condition(
+                                    rest,
+                                    rest_bumps,
+                                    phys_line,
+                                    line_delta,
+                                    virt_file,
+                                    search_slot
+                                )
+                                match eval_pp_if_expr(exp, self.opts) {
+                                    Ok(b) => { taken = b }
+                                    Err(msg) => {
+                                        self.diags.error("E_PP_IF_EXPR", virt_file, cur_line, 1, msg)
+                                    }
+                                }
+                            }
+                            fr.this_active = taken
+                            if taken { fr.any_taken = true }
+                        } else {
+                            fr.this_active = false
+                        }
+                        cond_stack[top_idx] = fr
+                    }
+                    push_newlines(out, line_span)
+                    li += 1
+                    continue
                 }
-                push_newlines(out, line_span)
-                li += 1
-                continue
-            }
-            if dkw == "endif" {
-                if len(cond_stack) == 0 {
-                    st.diags.error("E_PP_ENDIF", virt_file, cur_line, 1, "`#endif` without matching `#if`")
-                } else {
-                    discard cond_stack.pop()
+                if dkw == "else" {
+                    if len(cond_stack) == 0 {
+                        self.diags.error("E_PP_ELSE", virt_file, cur_line, 1, "`#else` without matching `#if`")
+                    } else {
+                        let top_idx = len(cond_stack) - 1
+                        var fr = cond_stack[top_idx]
+                        fr.this_active = fr.parent_active && !fr.any_taken && !fr.saw_else
+                        fr.saw_else = true
+                        fr.any_taken = true
+                        cond_stack[top_idx] = fr
+                    }
+                    push_newlines(out, line_span)
+                    li += 1
+                    continue
                 }
+                if dkw == "endif" {
+                    if len(cond_stack) == 0 {
+                        self.diags.error("E_PP_ENDIF", virt_file, cur_line, 1, "`#endif` without matching `#if`")
+                    } else {
+                        discard cond_stack.pop()
+                    }
+                    push_newlines(out, line_span)
+                    li += 1
+                    continue
+                }
+
+                if !active {
+                    push_newlines(out, line_span)
+                    li += 1
+                    continue
+                }
+
+                // Active directives
+                if dkw == "define" {
+                    match parse_define_directive(rest, self.opts) {
+                        Some(mac) => { self.macros.set(mac.name, mac) }
+                        None => {
+                            self.diags.error("E_PP_DEFINE", virt_file, cur_line, 1, "malformed `#define` directive")
+                        }
+                    }
+                    push_newlines(out, line_span)
+                    li += 1
+                    continue
+                }
+                if dkw == "undef" {
+                    let nm = rest.trim()
+                    if !nm.is_empty() {
+                        discard self.macros.remove(nm)
+                    }
+                    push_newlines(out, line_span)
+                    li += 1
+                    continue
+                }
+                if dkw == "include" || dkw == "include_next" {
+                    let is_next = dkw == "include_next"
+                    if is_next && !self.opts.gnu_extensions {
+                        self.diags.pedantic_ext(
+                            self.opts,
+                            "E_GNU_INCLUDE_NEXT",
+                            virt_file,
+                            cur_line,
+                            1,
+                            "`#include_next` is a GNU extension",
+                        )
+                    }
+                    var inc_spec = rest.trim()
+                    if !(inc_spec.starts_with("\"") || inc_spec.starts_with("<")) {
+                        // Computed macro include: `#include HEADER`
+                        let tks = self.expand_tokens(
+                            lex_pp_tokens(inc_spec, self.opts),
+                            virt_file,
+                            cur_line,
+                            ExpandDepth.from(0)
+                        )
+                        inc_spec = pp_tokens_to_text(tks).trim()
+                    }
+                    if inc_spec.len() >= 2
+                        && ((inc_spec.starts_with("\"") && inc_spec.ends_with("\""))
+                        || (inc_spec.starts_with("<") && inc_spec.ends_with(">")))
+                    {
+                        let is_angled = inc_spec.starts_with("<")
+                        let hname = inc_spec[1..inc_spec.len() - 1]
+                        match resolve_include_file(hname, is_angled, filename, is_next, search_slot, self.opts) {
+                            Some((rpath, hsrc, is_sys, slot)) => {
+                                if !is_sys || self.opts.dep_mode == options.DepMode.M
+                                    || self.opts.dep_mode == options.DepMode.MD
+                                {
+                                    if !rpath.starts_with("<builtin>/") && !self.deps_seen.contains(rpath) {
+                                        self.deps_seen.insert(rpath)
+                                        self.deps.push(rpath)
+                                    }
+                                }
+                                if !self.pragma_once.contains(rpath) {
+                                    self.include_depth = IncludeDepth.from(self.include_depth.raw() + 1)
+                                    out.push(f"# 1 \"{rpath}\"\n")
+                                    self.preprocess_source_inner(hsrc, rpath, slot, out)
+                                    self.include_depth = IncludeDepth.from(self.include_depth.raw() - 1)
+                                    out.push(f"# {ll.end_line + line_delta + 1} \"{virt_file}\"\n")
+                                }
+                            }
+                            None => {
+                                self.diags.error(
+                                    "E_PP_INCLUDE",
+                                    virt_file,
+                                    cur_line,
+                                    1,
+                                    f"file not found: `{inc_spec}`",
+                                )
+                            }
+                        }
+                    } else {
+                        self.diags.error("E_PP_INCLUDE", virt_file, cur_line, 1, f"invalid `#include` target `{rest}`")
+                    }
+                    li += 1
+                    continue
+                }
+                if dkw == "pragma" {
+                    let pr = rest.trim()
+                    if pr == "once" {
+                        self.pragma_once.insert(filename)
+                    } else if pr.starts_with("pack") {
+                        // Emit internal marker token so the parser updates `#pragma pack` stack accurately!
+                        let arg = pr[4..pr.len()].trim()
+                        out.push(f"__carve_pragma_pack{arg}")
+                        push_newlines(out, line_span)
+                        li += 1
+                        continue
+                    } else if pr.starts_with("push_macro") {
+                        let mname = extract_pragma_quoted_arg(pr)
+                        if !mname.is_empty() {
+                            var stk = self.macro_stacks.get(mname).unwrap_or([])
+                            let entry = match self.macros.get(mname) {
+                                Some(mc) => MacroStackEntry { is_defined = true, mac = mc }
+                                None => MacroStackEntry {
+                                    is_defined = false,
+                                    mac = PpMacro { name = mname, is_func = false, params = [], is_variadic = false, va_param = "", body = [] },
+                                }
+                            }
+                            stk.push(entry)
+                            self.macro_stacks.set(mname, stk)
+                        }
+                    } else if pr.starts_with("pop_macro") {
+                        let mname = extract_pragma_quoted_arg(pr)
+                        if !mname.is_empty() {
+                            var stk = self.macro_stacks.get(mname).unwrap_or([])
+                            if len(stk) > 0 {
+                                let top = stk[len(stk) - 1]
+                                discard stk.pop()
+                                self.macro_stacks.set(mname, stk)
+                                if top.is_defined {
+                                    self.macros.set(mname, top.mac)
+                                } else {
+                                    discard self.macros.remove(mname)
+                                }
+                            }
+                        }
+                    }
+                    push_newlines(out, line_span)
+                    li += 1
+                    continue
+                }
+                if dkw == "line" {
+                    let exp_toks = self.expand_tokens(
+                        lex_pp_tokens(rest, self.opts),
+                        virt_file,
+                        cur_line,
+                        ExpandDepth.from(0)
+                    )
+                    let exp = pp_tokens_to_text(exp_toks).trim()
+                    var num_end = 0
+                    while num_end < exp.len() && pp_is_digit(exp.byte_at(num_end)) {
+                        num_end += 1
+                    }
+                    if num_end > 0 {
+                        let (new_ln, _) = parse_c_int_literal(exp[..num_end])
+                        line_delta = new_ln - (ll.end_line + 1)
+                        let tail = exp[num_end..exp.len()].trim()
+                        if tail.len() >= 2 && tail.starts_with("\"") && tail.ends_with("\"") {
+                            virt_file = tail[1..tail.len() - 1]
+                        }
+                        out.push(f"# {new_ln} \"{virt_file}\"\n")
+                    } else {
+                        push_newlines(out, line_span)
+                    }
+                    li += 1
+                    continue
+                }
+                if dkw == "error" {
+                    self.diags.error("E_PP_ERROR", virt_file, cur_line, 1, f"#error {rest}")
+                    push_newlines(out, line_span)
+                    li += 1
+                    continue
+                }
+                if dkw == "warning" {
+                    if self.opts.std_year < 2023 && !self.opts.gnu_extensions {
+                        self.diags.pedantic_ext(
+                            self.opts,
+                            "E_C23_WARNING",
+                            virt_file,
+                            cur_line,
+                            1,
+                            "`#warning` is a C23/C++23 extension",
+                        )
+                    }
+                    self.diags.warning(self.opts, "W_PP_WARNING", "cpp", virt_file, cur_line, 1, f"#warning {rest}")
+                    push_newlines(out, line_span)
+                    li += 1
+                    continue
+                }
+                if dkw == "embed" {
+                    if !self.opts.c23_embed {
+                        self.diags.pedantic_ext(
+                            self.opts,
+                            "E_C23_EMBED",
+                            virt_file,
+                            cur_line,
+                            1,
+                            "`#embed` requires C23 (`-std=c23`)",
+                        )
+                    }
+                    let espec = rest.trim()
+                    if espec.len() >= 2 && (espec.starts_with("\"") || espec.starts_with("<")) {
+                        let close_ch = if espec.starts_with("\"") { 34 } else { 62 }
+                        var end_q = 1
+                        while end_q < espec.len() && espec.byte_at(end_q) != close_ch {
+                            end_q += 1
+                        }
+                        let ename = espec[1..end_q]
+                        let full = f"{parent_dir_of(filename)}/{ename}"
+                        let target_p = if fs.is_file(full) { full } else { ename }
+                        match fs.read_bytes(target_p) {
+                            Ok(bs) => {
+                                var bi = 0
+                                while bi < bs.len() {
+                                    if bi > 0 { out.push(", ") }
+                                    out.push(Text.from_int(bs[bi].as(Int)))
+                                    bi += 1
+                                }
+                                out.push("\n")
+                            }
+                            Err(_) => {
+                                self.diags.error(
+                                    "E_PP_EMBED",
+                                    virt_file,
+                                    cur_line,
+                                    1,
+                                    f"`#embed` file not found: `{ename}`"
+                                )
+                                out.push("\n")
+                            }
+                        }
+                    } else {
+                        self.diags.error("E_PP_EMBED", virt_file, cur_line, 1, "malformed `#embed` directive")
+                        out.push("\n")
+                    }
+                    li += 1
+                    continue
+                }
+                // Empty `#` null directive or unknown pragma
                 push_newlines(out, line_span)
                 li += 1
                 continue
@@ -993,269 +1241,48 @@ fn preprocess_source_inner(
                 continue
             }
 
-            // Active directives
-            if dkw == "define" {
-                match parse_define_directive(rest, st.opts) {
-                    Some(mac) => { st.macros.set(mac.name, mac) }
-                    None => {
-                        st.diags.error("E_PP_DEFINE", virt_file, cur_line, 1, "malformed `#define` directive")
-                    }
-                }
-                push_newlines(out, line_span)
-                li += 1
-                continue
-            }
-            if dkw == "undef" {
-                let nm = rest.trim()
-                if !nm.is_empty() {
-                    discard st.macros.remove(nm)
-                }
-                push_newlines(out, line_span)
-                li += 1
-                continue
-            }
-            if dkw == "include" || dkw == "include_next" {
-                let is_next = dkw == "include_next"
-                if is_next && !st.opts.gnu_extensions {
-                    st.diags.pedantic_ext(
-                        st.opts,
-                        "E_GNU_INCLUDE_NEXT",
-                        virt_file,
-                        cur_line,
-                        1,
-                        "`#include_next` is a GNU extension",
-                    )
-                }
-                var inc_spec = rest.trim()
-                if !(inc_spec.starts_with("\"") || inc_spec.starts_with("<")) {
-                    // Computed macro include: `#include HEADER`
-                    let tks = expand_tokens(
-                        lex_pp_tokens(inc_spec, st.opts),
-                        virt_file,
-                        cur_line,
-                        st,
-                        ExpandDepth.from(0)
-                    )
-                    inc_spec = pp_tokens_to_text(tks).trim()
-                }
-                if inc_spec.len() >= 2
-                    && ((inc_spec.starts_with("\"") && inc_spec.ends_with("\""))
-                    || (inc_spec.starts_with("<") && inc_spec.ends_with(">")))
-                {
-                    let is_angled = inc_spec.starts_with("<")
-                    let hname = inc_spec[1..inc_spec.len() - 1]
-                    match resolve_include_file(hname, is_angled, filename, is_next, search_slot, st.opts) {
-                        Some((rpath, hsrc, is_sys, slot)) => {
-                            if !is_sys || st.opts.dep_mode == options.DepMode.M
-                                || st.opts.dep_mode == options.DepMode.MD
-                            {
-                                if !rpath.starts_with("<builtin>/") && !st.deps_seen.contains(rpath) {
-                                    st.deps_seen.insert(rpath)
-                                    st.deps.push(rpath)
-                                }
-                            }
-                            if !st.pragma_once.contains(rpath) {
-                                st.include_depth = IncludeDepth.from(st.include_depth.raw() + 1)
-                                out.push(f"# 1 \"{rpath}\"\n")
-                                preprocess_source_inner(hsrc, rpath, slot, st, out)
-                                st.include_depth = IncludeDepth.from(st.include_depth.raw() - 1)
-                                out.push(f"# {ll.end_line + line_delta + 1} \"{virt_file}\"\n")
-                            }
-                        }
-                        None => {
-                            st.diags.error(
-                                "E_PP_INCLUDE",
-                                virt_file,
-                                cur_line,
-                                1,
-                                f"file not found: `{inc_spec}`",
-                            )
-                        }
-                    }
-                } else {
-                    st.diags.error("E_PP_INCLUDE", virt_file, cur_line, 1, f"invalid `#include` target `{rest}`")
+            // Normal code line: tokenize with physical line bumps & join continuation lines for multi-line function-like macro calls!
+            var toks = lex_pp_tokens_with_bumps(raw_line, ll.bumps, ll.start_line, line_delta, self.opts)
+            var total_span = line_span
+            while has_unclosed_func_macro(toks, self.macros) && li + 1 < len(lines) {
+                let nxt = lines[li + 1]
+                let nxt_tr = nxt.text.trim_start()
+                if nxt_tr.starts_with("#") || (self.opts.digraphs && nxt_tr.starts_with("%:")) {
+                    break
                 }
                 li += 1
-                continue
-            }
-            if dkw == "pragma" {
-                let pr = rest.trim()
-                if pr == "once" {
-                    st.pragma_once.insert(filename)
-                } else if pr.starts_with("pack") {
-                    // Emit internal marker token so the parser updates `#pragma pack` stack accurately!
-                    let arg = pr[4..pr.len()].trim()
-                    out.push(f"__carve_pragma_pack{arg}")
-                    push_newlines(out, line_span)
-                    li += 1
-                    continue
-                } else if pr.starts_with("push_macro") {
-                    let mname = extract_pragma_quoted_arg(pr)
-                    if !mname.is_empty() {
-                        var stk = st.macro_stacks.get(mname).unwrap_or([])
-                        let entry = match st.macros.get(mname) {
-                            Some(mc) => MacroStackEntry { is_defined = true, mac = mc }
-                            None => MacroStackEntry {
-                                is_defined = false,
-                                mac = PpMacro { name = mname, is_func = false, params = [], is_variadic = false, va_param = "", body = [] },
-                            }
-                        }
-                        stk.push(entry)
-                        st.macro_stacks.set(mname, stk)
-                    }
-                } else if pr.starts_with("pop_macro") {
-                    let mname = extract_pragma_quoted_arg(pr)
-                    if !mname.is_empty() {
-                        var stk = st.macro_stacks.get(mname).unwrap_or([])
-                        if len(stk) > 0 {
-                            let top = stk[len(stk) - 1]
-                            discard stk.pop()
-                            st.macro_stacks.set(mname, stk)
-                            if top.is_defined {
-                                st.macros.set(mname, top.mac)
-                            } else {
-                                discard st.macros.remove(mname)
-                            }
-                        }
-                    }
+                let nxt_span = if nxt.end_line >= nxt.start_line { nxt.end_line - nxt.start_line + 1 } else { 1 }
+                total_span += nxt_span
+                toks.push(PpTok { kind = PpTokKind.Space, text = " ", hide_set = [] })
+                toks.push(PpTok {
+                        kind = PpTokKind.LineSet,
+                        text = Text.from_int(nxt.start_line + line_delta),
+                        hide_set = [],
+                })
+                let more = lex_pp_tokens_with_bumps(nxt.text, nxt.bumps, nxt.start_line, line_delta, self.opts)
+                var mi = 0
+                while mi < len(more) {
+                    toks.push(more[mi])
+                    mi += 1
                 }
-                push_newlines(out, line_span)
-                li += 1
-                continue
             }
-            if dkw == "line" {
-                let exp_toks = expand_tokens(lex_pp_tokens(rest, st.opts), virt_file, cur_line, st, ExpandDepth.from(0))
-                let exp = pp_tokens_to_text(exp_toks).trim()
-                var num_end = 0
-                while num_end < exp.len() && pp_is_digit(exp.byte_at(num_end)) {
-                    num_end += 1
-                }
-                if num_end > 0 {
-                    let (new_ln, _) = parse_c_int_literal(exp[..num_end])
-                    line_delta = new_ln - (ll.end_line + 1)
-                    let tail = exp[num_end..exp.len()].trim()
-                    if tail.len() >= 2 && tail.starts_with("\"") && tail.ends_with("\"") {
-                        virt_file = tail[1..tail.len() - 1]
-                    }
-                    out.push(f"# {new_ln} \"{virt_file}\"\n")
-                } else {
-                    push_newlines(out, line_span)
-                }
-                li += 1
-                continue
-            }
-            if dkw == "error" {
-                st.diags.error("E_PP_ERROR", virt_file, cur_line, 1, f"#error {rest}")
-                push_newlines(out, line_span)
-                li += 1
-                continue
-            }
-            if dkw == "warning" {
-                if st.opts.std_year < 2023 && !st.opts.gnu_extensions {
-                    st.diags.pedantic_ext(
-                        st.opts,
-                        "E_C23_WARNING",
-                        virt_file,
-                        cur_line,
-                        1,
-                        "`#warning` is a C23/C++23 extension",
-                    )
-                }
-                st.diags.warning(st.opts, "W_PP_WARNING", "cpp", virt_file, cur_line, 1, f"#warning {rest}")
-                push_newlines(out, line_span)
-                li += 1
-                continue
-            }
-            if dkw == "embed" {
-                if !st.opts.c23_embed {
-                    st.diags.pedantic_ext(
-                        st.opts,
-                        "E_C23_EMBED",
-                        virt_file,
-                        cur_line,
-                        1,
-                        "`#embed` requires C23 (`-std=c23`)",
-                    )
-                }
-                let espec = rest.trim()
-                if espec.len() >= 2 && (espec.starts_with("\"") || espec.starts_with("<")) {
-                    let close_ch = if espec.starts_with("\"") { 34 } else { 62 }
-                    var end_q = 1
-                    while end_q < espec.len() && espec.byte_at(end_q) != close_ch {
-                        end_q += 1
-                    }
-                    let ename = espec[1..end_q]
-                    let full = f"{parent_dir_of(filename)}/{ename}"
-                    let target_p = if fs.is_file(full) { full } else { ename }
-                    match fs.read_bytes(target_p) {
-                        Ok(bs) => {
-                            var bi = 0
-                            while bi < bs.len() {
-                                if bi > 0 { out.push(", ") }
-                                out.push(Text.from_int(bs[bi] as Int))
-                                bi += 1
-                            }
-                            out.push("\n")
-                        }
-                        Err(_) => {
-                            st.diags.error("E_PP_EMBED", virt_file, cur_line, 1, f"`#embed` file not found: `{ename}`")
-                            out.push("\n")
-                        }
-                    }
-                } else {
-                    st.diags.error("E_PP_EMBED", virt_file, cur_line, 1, "malformed `#embed` directive")
-                    out.push("\n")
-                }
-                li += 1
-                continue
-            }
-            // Empty `#` null directive or unknown pragma
-            push_newlines(out, line_span)
+            let exp = strip_expanded_pragmas(self.expand_tokens(toks, virt_file, cur_line, ExpandDepth.from(0)))
+            let emitted = pp_tokens_to_text(exp)
+            out.push(emitted)
+            let rem_nls = total_span - count_newlines(emitted)
+            push_newlines(out, if rem_nls > 0 { rem_nls } else { 1 })
             li += 1
-            continue
         }
 
-        if !active {
-            push_newlines(out, line_span)
-            li += 1
-            continue
+        if len(cond_stack) > 0 {
+            self.diags.error(
+                "E_PP_UNTERMINATED_IF",
+                virt_file,
+                len(lines),
+                1,
+                "unterminated `#if` conditional directive"
+            )
         }
-
-        // Normal code line: tokenize with physical line bumps & join continuation lines for multi-line function-like macro calls!
-        var toks = lex_pp_tokens_with_bumps(raw_line, ll.bumps, ll.start_line, line_delta, st.opts)
-        var total_span = line_span
-        while has_unclosed_func_macro(toks, st.macros) && li + 1 < len(lines) {
-            let nxt = lines[li + 1]
-            let nxt_tr = nxt.text.trim_start()
-            if nxt_tr.starts_with("#") || (st.opts.digraphs && nxt_tr.starts_with("%:")) {
-                break
-            }
-            li += 1
-            let nxt_span = if nxt.end_line >= nxt.start_line { nxt.end_line - nxt.start_line + 1 } else { 1 }
-            total_span += nxt_span
-            toks.push(PpTok { kind = PpTokKind.Space, text = " ", hide_set = [] })
-            toks.push(PpTok {
-                    kind = PpTokKind.LineSet,
-                    text = Text.from_int(nxt.start_line + line_delta),
-                    hide_set = [],
-            })
-            let more = lex_pp_tokens_with_bumps(nxt.text, nxt.bumps, nxt.start_line, line_delta, st.opts)
-            var mi = 0
-            while mi < len(more) {
-                toks.push(more[mi])
-                mi += 1
-            }
-        }
-        let exp = strip_expanded_pragmas(expand_tokens(toks, virt_file, cur_line, st, ExpandDepth.from(0)))
-        let emitted = pp_tokens_to_text(exp)
-        out.push(emitted)
-        let rem_nls = total_span - count_newlines(emitted)
-        push_newlines(out, if rem_nls > 0 { rem_nls } else { 1 })
-        li += 1
-    }
-
-    if len(cond_stack) > 0 {
-        st.diags.error("E_PP_UNTERMINATED_IF", virt_file, len(lines), 1, "unterminated `#if` conditional directive")
     }
 }
 
@@ -1305,22 +1332,10 @@ pure fn extract_pragma_quoted_arg(pr Text) Text {
 
 /// Runs the complete 8-phase preprocessor on `(filename, src)` under `opts`.
 pub fn preprocess_source(filename Text, src Text, opts options.LangOptions) PreprocResult {
-    var st = PpState {
-        opts,
-        macros = collections.Map[Text, PpMacro].new(),
-        macro_stacks = collections.Map[Text, List[MacroStackEntry]].new(),
-        pragma_once = collections.Set[Text].new(),
-        deps_seen = collections.Set[Text].new(),
-        deps = [],
-        diags = options.DiagBag.new(),
-        counter = MacroCounter.from(0),
-        base_file = filename,
-        include_depth = IncludeDepth.from(0),
-        expand_steps = 0,
-    }
+    var st = PpState.new(filename, opts)
 
     // 1. Install standard & target predefined macros
-    let predefs = options.synthesize_predefined_macros(opts)
+    let predefs = opts.synthesize_predefined_macros()
     var i = 0
     while i < len(predefs) {
         let pm = predefs[i]
@@ -1374,7 +1389,7 @@ pub fn preprocess_source(filename Text, src Text, opts options.LangOptions) Prep
         let inc_f = opts.force_includes[i]
         match fs.read(inc_f) {
             Ok(fsrc) => {
-                preprocess_source_inner(fsrc, inc_f, NO_SEARCH_SLOT, st, out)
+                st.preprocess_source_inner(fsrc, inc_f, NO_SEARCH_SLOT, out)
             }
             Err(_) => {
                 st.diags.error("E_PP_INCLUDE", filename, 1, 1, f"cannot open `-include` file `{inc_f}`")
@@ -1384,7 +1399,7 @@ pub fn preprocess_source(filename Text, src Text, opts options.LangOptions) Prep
     }
 
     // 5. Preprocess primary translation unit
-    preprocess_source_inner(src, filename, NO_SEARCH_SLOT, st, out)
+    st.preprocess_source_inner(src, filename, NO_SEARCH_SLOT, out)
 
     PreprocResult {
         output = out.finish(),

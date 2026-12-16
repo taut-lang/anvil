@@ -5,6 +5,7 @@
 // `constexpr` variables, and exact integer cast truncation/sign-extension.
 
 import std.collections
+import std.core.{Default}
 import spec
 import front
 
@@ -36,448 +37,444 @@ pub pure fn cast_const_int(val Int, ty SemaType) Int {
     }
 }
 
-/// Evaluates `offsetof(type, member)` and null-base index patterns like `&(((type *)0)->member)`
-/// or `((void*)&((char*)0)[idx])` (e.g. `SQLITE_INT_TO_PTR`) at compile time.
-pure fn try_eval_offsetof(inout cu CheckedUnit, expr_id Int) Option[Int] {
-    if expr_id < 0 || expr_id >= len(cu.unit.exprs) { return None }
-    let e = cu.unit.exprs[expr_id]
-    if e.kind == front.ExprKind.Cast {
-        return try_eval_offsetof(cu, e.a)
-    }
-    if e.kind != front.ExprKind.Unary || e.op != "&" {
-        return None
-    }
-    if e.a < 0 || e.a >= len(cu.unit.exprs) { return None }
-    let m0 = cu.unit.exprs[e.a]
-    if m0.kind != front.ExprKind.Member && m0.kind != front.ExprKind.Index { return None }
-    var cur_e = e.a
-    var step_is_idx List[Bool] = []
-    var step_fields List[Text] = []
-    var step_idxs List[Int] = []
-    while cur_e >= 0 && cur_e < len(cu.unit.exprs) {
-        let ce = cu.unit.exprs[cur_e]
-        if ce.kind == front.ExprKind.Member {
-            step_is_idx.push(false)
-            step_fields.push(ce.text_val)
-            step_idxs.push(-1)
-            cur_e = ce.a
-        } else if ce.kind == front.ExprKind.Index {
-            step_is_idx.push(true)
-            step_fields.push("")
-            step_idxs.push(ce.b)
-            cur_e = ce.a
-        } else {
-            break
+impl CheckedUnit {
+    /// Evaluates `offsetof(type, member)` and null-base index patterns like `&(((type *)0)->member)`
+    /// or `((void*)&((char*)0)[idx])` (e.g. `SQLITE_INT_TO_PTR`) at compile time.
+    pure fn try_eval_offsetof(inout self, expr_id Int) Option[Int] {
+        if expr_id < 0 || expr_id >= len(self.unit.exprs) { return None }
+        let e = self.unit.exprs[expr_id]
+        if e.kind == front.ExprKind.Cast {
+            return self.try_eval_offsetof(e.a)
         }
-    }
-    if cur_e < 0 || cur_e >= len(cu.unit.exprs) { return None }
-    let base_e = cu.unit.exprs[cur_e]
-    if base_e.kind != front.ExprKind.Cast { return None }
-    let empty_c = collections.Map[Text, Int].new()
-    var cur_off = eval_const_int(cu, base_e.a, empty_c)?
-    let pty = resolve_ast_type(cu, base_e.type_id)
-    let pt = cu.type_of(pty)
-    if pt.kind != SemaTypeKind.Ptr { return None }
-    var rec_ty_id = pt.inner
-    var ci = len(step_is_idx) - 1
-    while ci >= 0 {
-        if step_is_idx[ci] {
-            let idx_v = eval_const_int(cu, step_idxs[ci], empty_c)?
-            if ci == len(step_is_idx) - 1 {
-                // Direct pointer indexing `((T*)0)[idx]`
-                let esz = cu.type_of(rec_ty_id).size
-                let eff = if esz > 0 { esz } else { 1 }
-                cur_off = cur_off.wrapping_add(idx_v.wrapping_mul(eff))
+        if e.kind != front.ExprKind.Unary || e.op != "&" {
+            return None
+        }
+        if e.a < 0 || e.a >= len(self.unit.exprs) { return None }
+        let m0 = self.unit.exprs[e.a]
+        if m0.kind != front.ExprKind.Member && m0.kind != front.ExprKind.Index { return None }
+        var cur_e = e.a
+        var step_is_idx List[Bool] = []
+        var step_fields List[Text] = []
+        var step_idxs List[Int] = []
+        while cur_e >= 0 && cur_e < len(self.unit.exprs) {
+            let ce = self.unit.exprs[cur_e]
+            if ce.kind == front.ExprKind.Member {
+                step_is_idx.push(false)
+                step_fields.push(ce.text_val)
+                step_idxs.push(-1)
+                cur_e = ce.a
+            } else if ce.kind == front.ExprKind.Index {
+                step_is_idx.push(true)
+                step_fields.push("")
+                step_idxs.push(ce.b)
+                cur_e = ce.a
             } else {
-                let at = cu.type_of(rec_ty_id)
-                if at.kind != SemaTypeKind.Array && at.kind != SemaTypeKind.Ptr { return None }
-                let elem_ty = at.inner
-                let esz = cu.type_of(elem_ty).size
-                let eff = if esz > 0 { esz } else { 1 }
-                cur_off = cur_off.wrapping_add(idx_v.wrapping_mul(eff))
-                rec_ty_id = elem_ty
-            }
-        } else {
-            let rt = cu.type_of(rec_ty_id)
-            if rt.rec_id < 0 { return None }
-            match cu.find_field(rt.rec_id, step_fields[ci]) {
-                Some(f) => {
-                    cur_off = cur_off.wrapping_add(f.byte_offset)
-                    rec_ty_id = f.type_id
-                }
-                None => { return None }
+                break
             }
         }
-        ci -= 1
-    }
-    Some(cur_off)
-}
-
-/// Evaluates an integer constant expression in `CheckedUnit` with exact width & signedness (`P1-02`).
-pub pure fn eval_const_int(
-    inout cu CheckedUnit,
-    expr_id Int,
-    local_consts collections.Map[Text, Int]
-) Option[Int] {
-    let cv = eval_const_val(cu, expr_id, local_consts)?
-    if cv.kind == ConstKind.Float {
-        return None
-    }
-    Some(cv.int_val)
-}
-
-/// Evaluates non-compound leaf integer constant expressions (idents, sizeof, constexpr calls, traits).
-pure fn eval_const_int_leaf(
-    inout cu CheckedUnit,
-    expr_id Int,
-    local_consts collections.Map[Text, Int]
-) Option[Int] {
-    if expr_id < 0 || expr_id >= len(cu.unit.exprs) {
-        return None
-    }
-    let e = cu.unit.exprs[expr_id]
-    match e.kind {
-        front.ExprKind.IntLit | front.ExprKind.BoolLit => Some(e.int_val)
-        front.ExprKind.NullPtr => Some(0)
-        front.ExprKind.Ident => {
-            if cu.opts.cxx_concepts && len(e.template_args) > 0 && is_concept_ref_name(cu, e.text_val, []) {
-                return Some(if eval_concept_id(cu, e.text_val, [], e.template_args) { 1 } else { 0 })
-            }
-            match local_consts.get(e.text_val) {
-                Some(v) => { return Some(v) }
-                None => {}
-            }
-            match cu.meta_const_env.get(e.text_val) {
-                Some(v) => { return Some(v.raw()) }
-                None => {}
-            }
-            match cu.enumerator_vals.get(e.text_val) {
-                Some(v) => { return Some(v) }
-                None => {}
-            }
-            if cu.cur_owner_rec_id.raw() >= 0 && cu.cur_owner_rec_id.raw() < len(cu.records) {
-                let owr = cu.records[cu.cur_owner_rec_id.raw()]
-                let own_qn = join_scopes(append_text(owr.scopes, owr.name), e.text_val)
-                match cu.global_by_name.get(own_qn) {
-                    Some(gid) => {
-                        let g = cu.globals[gid]
-                        if g.has_const_val && (g.is_const || g.is_constexpr) {
-                            return Some(g.const_val)
-                        }
+        if cur_e < 0 || cur_e >= len(self.unit.exprs) { return None }
+        let base_e = self.unit.exprs[cur_e]
+        if base_e.kind != front.ExprKind.Cast { return None }
+        let empty_c = collections.Map[Text, Int].new()
+        var cur_off = self.eval_const_int(base_e.a, empty_c)?
+        let pty = self.resolve_ast_type(base_e.type_id)
+        let pt = self.type_of(pty)
+        if pt.kind != SemaTypeKind.Ptr { return None }
+        var rec_ty_id = pt.inner
+        var ci = len(step_is_idx) - 1
+        while ci >= 0 {
+            if step_is_idx[ci] {
+                let idx_v = self.eval_const_int(step_idxs[ci], empty_c)?
+                if ci == len(step_is_idx) - 1 {
+                    // Direct pointer indexing `((T*)0)[idx]`
+                    let esz = self.type_of(rec_ty_id).size
+                    let eff = if esz > 0 { esz } else { 1 }
+                    cur_off = cur_off.wrapping_add(idx_v.wrapping_mul(eff))
+                } else {
+                    let at = self.type_of(rec_ty_id)
+                    if at.kind != SemaTypeKind.Array && at.kind != SemaTypeKind.Ptr { return None }
+                    let elem_ty = at.inner
+                    let esz = self.type_of(elem_ty).size
+                    let eff = if esz > 0 { esz } else { 1 }
+                    cur_off = cur_off.wrapping_add(idx_v.wrapping_mul(eff))
+                    rec_ty_id = elem_ty
+                }
+            } else {
+                let rt = self.type_of(rec_ty_id)
+                if rt.rec_id < 0 { return None }
+                match self.find_field(rt.rec_id, step_fields[ci]) {
+                    Some(f) => {
+                        cur_off = cur_off.wrapping_add(f.byte_offset)
+                        rec_ty_id = f.type_id
                     }
-                    None => {}
+                    None => { return None }
                 }
             }
-            match cu.global_by_name.get(e.text_val) {
-                Some(gid) => {
-                    let g = cu.globals[gid]
-                    if g.has_const_val && (g.is_const || g.is_constexpr) {
-                        return Some(g.const_val)
-                    }
-                    None
-                }
-                None => None
-            }
+            ci -= 1
         }
-        front.ExprKind.ScopedIdent => {
-            if cu.opts.cxx_concepts && len(e.template_args) > 0 && is_concept_ref_name(cu, e.text_val, e.scopes) {
-                return Some(if eval_concept_id(cu, e.text_val, e.scopes, e.template_args) { 1 } else { 0 })
-            }
-            var eff_scopes = e.scopes
-            if len(e.template_args) > 0 && len(e.scopes) >= 1 {
-                let tpl_name = e.scopes[len(e.scopes) - 1]
-                var pfx_sc List[Text] = []
-                var pi = 0
-                while pi + 1 < len(e.scopes) {
-                    pfx_sc.push(e.scopes[pi])
-                    pi += 1
+        Some(cur_off)
+    }
+
+    /// Evaluates an integer constant expression in `CheckedUnit` with exact width & signedness (`P1-02`).
+    pub pure fn eval_const_int(inout self, expr_id Int, local_consts collections.Map[Text, Int]) Option[Int] {
+        let cv = self.eval_const_val(expr_id, local_consts)?
+        if cv.kind == ConstKind.Float {
+            return None
+        }
+        Some(cv.int_val)
+    }
+
+    /// Evaluates non-compound leaf integer constant expressions (idents, sizeof, constexpr calls, traits).
+    pure fn eval_const_int_leaf(inout self, expr_id Int, local_consts collections.Map[Text, Int]) Option[Int] {
+        if expr_id < 0 || expr_id >= len(self.unit.exprs) {
+            return None
+        }
+        let e = self.unit.exprs[expr_id]
+        match e.kind {
+            front.ExprKind.IntLit | front.ExprKind.BoolLit => Some(e.int_val)
+            front.ExprKind.NullPtr => Some(0)
+            front.ExprKind.Ident => {
+                if self.opts.cxx_concepts && len(e.template_args) > 0 && self.is_concept_ref_name(e.text_val, []) {
+                    return Some(if self.eval_concept_id(e.text_val, [], e.template_args) { 1 } else { 0 })
                 }
-                let eff_tpl = resolve_nested_tpl_name(cu, pfx_sc, tpl_name)
-                let ts_ty = instantiate_template_spec_type(cu, eff_tpl, e.template_args, e.file, e.line, e.col)
-                let trid = cu.type_of(ts_ty).rec_id
-                if trid >= 0 && trid < len(cu.records) {
-                    let r = cu.records[trid]
-                    eff_scopes = append_text(r.scopes, r.name)
-                }
-            } else if len(eff_scopes) >= 1 {
-                eff_scopes = expand_scoped_typedef_prefix(cu, eff_scopes)
-            }
-            let cands = expand_inline_ns_candidates(cu, eff_scopes)
-            var ci = 0
-            while ci < len(cands) {
-                let qname = join_scopes(cands[ci], e.text_val)
-                match cu.enumerator_vals.get(qname) {
+                match local_consts.get(e.text_val) {
                     Some(v) => { return Some(v) }
                     None => {}
                 }
-                match cu.global_by_name.get(qname) {
+                match self.meta_const_env.get(e.text_val) {
+                    Some(v) => { return Some(v.raw()) }
+                    None => {}
+                }
+                match self.enumerator_vals.get(e.text_val) {
+                    Some(v) => { return Some(v) }
+                    None => {}
+                }
+                if self.cur_owner_rec_id.raw() >= 0 && self.cur_owner_rec_id.raw() < len(self.records) {
+                    let owr = self.records[self.cur_owner_rec_id.raw()]
+                    let own_qn = join_scopes(append_text(owr.scopes, owr.name), e.text_val)
+                    match self.global_by_name.get(own_qn) {
+                        Some(gid) => {
+                            let g = self.globals[gid]
+                            if g.has_const_val && (g.is_const || g.is_constexpr) {
+                                return Some(g.const_val)
+                            }
+                        }
+                        None => {}
+                    }
+                }
+                match self.global_by_name.get(e.text_val) {
                     Some(gid) => {
-                        let g = cu.globals[gid]
+                        let g = self.globals[gid]
                         if g.has_const_val && (g.is_const || g.is_constexpr) {
                             return Some(g.const_val)
                         }
+                        None
                     }
-                    None => {}
+                    None => None
                 }
-                ci += 1
             }
-            None
-        }
-        front.ExprKind.Offsetof => {
-            var cur_ty = resolve_ast_type(cu, e.type_id)
-            var total_off = 0
-            var di = 0
-            while di < len(e.desigs) {
-                let dg = e.desigs[di]
-                if dg.is_field {
-                    let rt = cu.type_of(cur_ty)
-                    if rt.rec_id < 0 { return None }
-                    match cu.find_field(rt.rec_id, dg.field) {
-                        Some(f) => {
-                            total_off += f.byte_offset
-                            cur_ty = f.type_id
+            front.ExprKind.ScopedIdent => {
+                if self.opts.cxx_concepts && len(e.template_args) > 0
+                    && self.is_concept_ref_name(e.text_val, e.scopes) {
+                    return Some(if self.eval_concept_id(e.text_val, e.scopes, e.template_args) { 1 } else { 0 })
+                }
+                var eff_scopes = e.scopes
+                if len(e.template_args) > 0 && len(e.scopes) >= 1 {
+                    let tpl_name = e.scopes[len(e.scopes) - 1]
+                    var pfx_sc List[Text] = []
+                    var pi = 0
+                    while pi + 1 < len(e.scopes) {
+                        pfx_sc.push(e.scopes[pi])
+                        pi += 1
+                    }
+                    let eff_tpl = self.resolve_nested_tpl_name(pfx_sc, tpl_name)
+                    let ts_ty = self.instantiate_template_spec_type(eff_tpl, e.template_args, e.file, e.line, e.col)
+                    let trid = self.type_of(ts_ty).rec_id
+                    if trid >= 0 && trid < len(self.records) {
+                        let r = self.records[trid]
+                        eff_scopes = append_text(r.scopes, r.name)
+                    }
+                } else if len(eff_scopes) >= 1 {
+                    eff_scopes = self.expand_scoped_typedef_prefix(eff_scopes)
+                }
+                let cands = self.expand_inline_ns_candidates(eff_scopes)
+                var ci = 0
+                while ci < len(cands) {
+                    let qname = join_scopes(cands[ci], e.text_val)
+                    match self.enumerator_vals.get(qname) {
+                        Some(v) => { return Some(v) }
+                        None => {}
+                    }
+                    match self.global_by_name.get(qname) {
+                        Some(gid) => {
+                            let g = self.globals[gid]
+                            if g.has_const_val && (g.is_const || g.is_constexpr) {
+                                return Some(g.const_val)
+                            }
                         }
-                        None => { return None }
+                        None => {}
                     }
-                } else {
-                    let idx_v = eval_const_int(cu, dg.idx_expr, local_consts)?
-                    let at = cu.type_of(cur_ty)
-                    if at.kind != SemaTypeKind.Array || at.inner < 0 { return None }
-                    let esz = cu.type_of(at.inner).size
-                    total_off += idx_v * esz
-                    cur_ty = at.inner
+                    ci += 1
                 }
-                di += 1
-            }
-            Some(total_off)
-        }
-        front.ExprKind.SizeofType => {
-            let tid_raw = resolve_ast_type(cu, e.type_id)
-            let tid = cu.strip_ref(tid_raw)
-            if cu.is_vla_type(tid) { return None }
-            Some(cu.type_of(tid).size)
-        }
-        front.ExprKind.SizeofExpr => {
-            let tid_raw = infer_expr_type_quick(cu, e.a)
-            let tid = cu.strip_ref(tid_raw)
-            if cu.is_vla_type(tid) { return None }
-            Some(cu.type_of(tid).size)
-        }
-        front.ExprKind.NoexceptExpr => {
-            Some(if expr_is_noexcept(cu, e.a) { 1 } else { 0 })
-        }
-        front.ExprKind.Call => {
-            if e.a >= 0 && e.a < len(cu.unit.exprs) && cu.unit.exprs[e.a].kind == front.ExprKind.Ident {
-                let bname = cu.unit.exprs[e.a].text_val
-                if bname == "__builtin_is_constant_evaluated" {
-                    return Some(1)
-                }
-                if (bname == "__builtin_popcount" || bname == "__builtin_popcountl"
-                    || bname == "__builtin_popcountll" || bname == "__builtin_popcountg") && len(e.args) >= 1
-                {
-                    let av = eval_const_int(cu, e.args[0], local_consts)?
-                    let aty_id = infer_expr_type_quick(cu, e.args[0])
-                    let aty = cu.type_of(aty_id)
-                    let bits = if bname == "__builtin_popcountg" && aty.size > 0 && aty.size <= 8 {
-                        aty.size * 8
-                    } else if bname == "__builtin_popcount" {
-                        32
-                    } else {
-                        64
-                    }
-                    var cnt = 0
-                    var bi = 0
-                    while bi < bits {
-                        if ((av >> bi) & 1) != 0 { cnt += 1 }
-                        bi += 1
-                    }
-                    return Some(cnt)
-                }
-            }
-            match try_eval_meta_const_int_call(cu, expr_id) {
-                Some(mv) => Some(mv)
-                None => eval_constexpr_call(cu, expr_id, local_consts, [], 0)
-            }
-        }
-        front.ExprKind.CompoundLit if e.op == "ctor" => {
-            let tid = resolve_ast_type(cu, e.type_id)
-            let tt = cu.type_of(tid)
-            if cu.is_integer(tid) && e.a >= 0 && e.a < len(cu.unit.exprs) {
-                let il = cu.unit.exprs[e.a]
-                if len(il.init_elems) == 0 {
-                    return Some(0)
-                }
-                if len(il.init_elems) == 1 {
-                    let iv = eval_const_int(cu, il.init_elems[0].value, local_consts)?
-                    return Some(cast_const_int(iv, tt))
-                }
-            }
-            None
-        }
-        front.ExprKind.AutoDecayCopy => eval_const_int(cu, e.a, local_consts)
-        front.ExprKind.Reflect => Some(eval_refl_handle(cu, expr_id))
-        front.ExprKind.SizeofPack => {
-            match cu.struct_bind_packs.get(e.text_val) {
-                Some(ps) => Some(len(ps))
-                None => None
-            }
-        }
-        front.ExprKind.AlignofType => {
-            let tid = resolve_ast_type(cu, e.type_id)
-            Some(cu.type_of(tid).align)
-        }
-        front.ExprKind.AlignofExpr => {
-            let tid = infer_expr_type_quick(cu, e.a)
-            Some(cu.type_of(tid).align)
-        }
-        front.ExprKind.Cast => {
-            match try_eval_offsetof(cu, expr_id) {
-                Some(off) => { return Some(off) }
-                None => {}
-            }
-            let inner = eval_const_int(cu, e.a, local_consts)?
-            let tid = resolve_ast_type(cu, e.type_id)
-            Some(cast_const_int(inner, cu.type_of(tid)))
-        }
-        front.ExprKind.Unary => {
-            if e.op == "&" {
-                return try_eval_offsetof(cu, expr_id)
-            }
-            let v = eval_const_int(cu, e.a, local_consts)?
-            match e.op {
-                "+" => Some(v)
-                "-" => Some(0.wrapping_sub(v))
-                "~" => Some(v ^ -1)
-                "!" => Some(if v == 0 { 1 } else { 0 })
-                _ => None
-            }
-        }
-        front.ExprKind.Binary => {
-            let lv = eval_const_int(cu, e.a, local_consts)?
-            if e.op == "&&" {
-                if lv == 0 { return Some(0) }
-                let rv = eval_const_int(cu, e.b, local_consts)?
-                return Some(if rv != 0 { 1 } else { 0 })
-            }
-            if e.op == "||" {
-                if lv != 0 { return Some(1) }
-                let rv = eval_const_int(cu, e.b, local_consts)?
-                return Some(if rv != 0 { 1 } else { 0 })
-            }
-            let rv = eval_const_int(cu, e.b, local_consts)?
-            match e.op {
-                "+" => Some(lv.wrapping_add(rv))
-                "-" => Some(lv.wrapping_sub(rv))
-                "*" => Some(lv.wrapping_mul(rv))
-                "/" => if rv == 0 { None } else { Some(lv / rv) }
-                "%" => if rv == 0 { None } else { Some(lv % rv) }
-                "&" => Some(lv & rv)
-                "|" => Some(lv | rv)
-                "^" => Some(lv ^ rv)
-                "<<" => Some(lv << (rv & 63))
-                ">>" => Some(lv >> (rv & 63))
-                "==" => Some(if lv == rv { 1 } else { 0 })
-                "!=" => Some(if lv != rv { 1 } else { 0 })
-                "<" => Some(if lv < rv { 1 } else { 0 })
-                "<=" => Some(if lv <= rv { 1 } else { 0 })
-                ">" => Some(if lv > rv { 1 } else { 0 })
-                ">=" => Some(if lv >= rv { 1 } else { 0 })
-                "<=>" => Some(spec.spaceship_cmp3_int(lv, rv))
-                _ => None
-            }
-        }
-        front.ExprKind.Cond => {
-            let cv = eval_const_int(cu, e.a, local_consts)?
-            if cv != 0 {
-                if e.b < 0 { Some(cv) } else { eval_const_int(cu, e.b, local_consts) }
-            } else {
-                eval_const_int(cu, e.c, local_consts)
-            }
-        }
-        front.ExprKind.RequiresExpr => Some(if eval_requires_expr(cu, expr_id) { 1 } else { 0 })
-        front.ExprKind.TypeTrait => Some(eval_cxx_type_trait(cu, expr_id))
-        front.ExprKind.GenericSel => {
-            let sel = resolve_generic_selection(cu, expr_id)
-            if sel >= 0 {
-                eval_const_int(cu, sel, local_consts)
-            } else {
                 None
             }
-        }
-        _ => None
-    }
-}
-
-/// Checks whether an expression is `noexcept` at compile time (`noexcept(expr)`).
-pub pure fn expr_is_noexcept(cu CheckedUnit, expr_id Int) Bool {
-    if expr_id < 0 || expr_id >= len(cu.unit.exprs) { return true }
-    let e = cu.unit.exprs[expr_id]
-    match e.kind {
-        front.ExprKind.Throw | front.ExprKind.DynamicCast => false
-        front.ExprKind.Call => {
-            var fid = cu.call_target_fn.get(expr_id).unwrap_or(-1)
-            if fid < 0 && e.a >= 0 && e.a < len(cu.unit.exprs) {
-                let ce = cu.unit.exprs[e.a]
-                if ce.kind == front.ExprKind.Ident {
-                    fid = cu.fn_by_name.get(ce.text_val).unwrap_or(-1)
-                } else if ce.kind == front.ExprKind.ScopedIdent {
-                    fid = cu.fn_by_name.get(join_scopes(ce.scopes, ce.text_val)).unwrap_or(-1)
+            front.ExprKind.Offsetof => {
+                var cur_ty = self.resolve_ast_type(e.type_id)
+                var total_off = 0
+                var di = 0
+                while di < len(e.desigs) {
+                    let dg = e.desigs[di]
+                    if dg.is_field {
+                        let rt = self.type_of(cur_ty)
+                        if rt.rec_id < 0 { return None }
+                        match self.find_field(rt.rec_id, dg.field) {
+                            Some(f) => {
+                                total_off += f.byte_offset
+                                cur_ty = f.type_id
+                            }
+                            None => { return None }
+                        }
+                    } else {
+                        let idx_v = self.eval_const_int(dg.idx_expr, local_consts)?
+                        let at = self.type_of(cur_ty)
+                        if at.kind != SemaTypeKind.Array || at.inner < 0 { return None }
+                        let esz = self.type_of(at.inner).size
+                        total_off += idx_v * esz
+                        cur_ty = at.inner
+                    }
+                    di += 1
+                }
+                Some(total_off)
+            }
+            front.ExprKind.SizeofType => {
+                let tid_raw = self.resolve_ast_type(e.type_id)
+                let tid = self.strip_ref(tid_raw)
+                if self.is_vla_type(tid) { return None }
+                Some(self.type_of(tid).size)
+            }
+            front.ExprKind.SizeofExpr => {
+                let tid_raw = self.infer_expr_type_quick(e.a)
+                let tid = self.strip_ref(tid_raw)
+                if self.is_vla_type(tid) { return None }
+                Some(self.type_of(tid).size)
+            }
+            front.ExprKind.NoexceptExpr => {
+                Some(if self.expr_is_noexcept(e.a) { 1 } else { 0 })
+            }
+            front.ExprKind.Call => {
+                if e.a >= 0 && e.a < len(self.unit.exprs) && self.unit.exprs[e.a].kind == front.ExprKind.Ident {
+                    let bname = self.unit.exprs[e.a].text_val
+                    if bname == "__builtin_is_constant_evaluated" {
+                        return Some(1)
+                    }
+                    if (bname == "__builtin_popcount" || bname == "__builtin_popcountl"
+                        || bname == "__builtin_popcountll" || bname == "__builtin_popcountg") && len(e.args) >= 1
+                    {
+                        let av = self.eval_const_int(e.args[0], local_consts)?
+                        let aty_id = self.infer_expr_type_quick(e.args[0])
+                        let aty = self.type_of(aty_id)
+                        let bits = if bname == "__builtin_popcountg" && aty.size > 0 && aty.size <= 8 {
+                            aty.size * 8
+                        } else if bname == "__builtin_popcount" {
+                            32
+                        } else {
+                            64
+                        }
+                        var cnt = 0
+                        var bi = 0
+                        while bi < bits {
+                            if ((av >> bi) & 1) != 0 { cnt += 1 }
+                            bi += 1
+                        }
+                        return Some(cnt)
+                    }
+                }
+                match self.try_eval_meta_const_int_call(expr_id) {
+                    Some(mv) => Some(mv)
+                    None => self.eval_constexpr_call(expr_id, local_consts, [], 0)
                 }
             }
-            if fid >= 0 && fid < len(cu.funcs) {
-                if !cu.funcs[fid].is_noexcept { return false }
+            front.ExprKind.CompoundLit if e.op == "ctor" => {
+                let tid = self.resolve_ast_type(e.type_id)
+                let tt = self.type_of(tid)
+                if self.is_integer(tid) && e.a >= 0 && e.a < len(self.unit.exprs) {
+                    let il = self.unit.exprs[e.a]
+                    if len(il.init_elems) == 0 {
+                        return Some(0)
+                    }
+                    if len(il.init_elems) == 1 {
+                        let iv = self.eval_const_int(il.init_elems[0].value, local_consts)?
+                        return Some(cast_const_int(iv, tt))
+                    }
+                }
+                None
             }
-            var i = 0
-            while i < len(e.args) {
-                if !expr_is_noexcept(cu, e.args[i]) { return false }
-                i += 1
+            front.ExprKind.AutoDecayCopy => self.eval_const_int(e.a, local_consts)
+            front.ExprKind.Reflect => Some(self.eval_refl_handle(expr_id))
+            front.ExprKind.SizeofPack => {
+                match self.struct_bind_packs.get(e.text_val) {
+                    Some(ps) => Some(len(ps))
+                    None => None
+                }
             }
-            true
+            front.ExprKind.AlignofType => {
+                let tid = self.resolve_ast_type(e.type_id)
+                Some(self.type_of(tid).align)
+            }
+            front.ExprKind.AlignofExpr => {
+                let tid = self.infer_expr_type_quick(e.a)
+                Some(self.type_of(tid).align)
+            }
+            front.ExprKind.Cast => {
+                match self.try_eval_offsetof(expr_id) {
+                    Some(off) => { return Some(off) }
+                    None => {}
+                }
+                let inner = self.eval_const_int(e.a, local_consts)?
+                let tid = self.resolve_ast_type(e.type_id)
+                Some(cast_const_int(inner, self.type_of(tid)))
+            }
+            front.ExprKind.Unary => {
+                if e.op == "&" {
+                    return self.try_eval_offsetof(expr_id)
+                }
+                let v = self.eval_const_int(e.a, local_consts)?
+                match e.op {
+                    "+" => Some(v)
+                    "-" => Some(0.wrapping_sub(v))
+                    "~" => Some(v ^ -1)
+                    "!" => Some(if v == 0 { 1 } else { 0 })
+                    _ => None
+                }
+            }
+            front.ExprKind.Binary => {
+                let lv = self.eval_const_int(e.a, local_consts)?
+                if e.op == "&&" {
+                    if lv == 0 { return Some(0) }
+                    let rv = self.eval_const_int(e.b, local_consts)?
+                    return Some(if rv != 0 { 1 } else { 0 })
+                }
+                if e.op == "||" {
+                    if lv != 0 { return Some(1) }
+                    let rv = self.eval_const_int(e.b, local_consts)?
+                    return Some(if rv != 0 { 1 } else { 0 })
+                }
+                let rv = self.eval_const_int(e.b, local_consts)?
+                match e.op {
+                    "+" => Some(lv.wrapping_add(rv))
+                    "-" => Some(lv.wrapping_sub(rv))
+                    "*" => Some(lv.wrapping_mul(rv))
+                    "/" => if rv == 0 { None } else { Some(lv / rv) }
+                    "%" => if rv == 0 { None } else { Some(lv % rv) }
+                    "&" => Some(lv & rv)
+                    "|" => Some(lv | rv)
+                    "^" => Some(lv ^ rv)
+                    "<<" => Some(lv << (rv & 63))
+                    ">>" => Some(lv >> (rv & 63))
+                    "==" => Some(if lv == rv { 1 } else { 0 })
+                    "!=" => Some(if lv != rv { 1 } else { 0 })
+                    "<" => Some(if lv < rv { 1 } else { 0 })
+                    "<=" => Some(if lv <= rv { 1 } else { 0 })
+                    ">" => Some(if lv > rv { 1 } else { 0 })
+                    ">=" => Some(if lv >= rv { 1 } else { 0 })
+                    "<=>" => Some(spec.spaceship_cmp3_int(lv, rv))
+                    _ => None
+                }
+            }
+            front.ExprKind.Cond => {
+                let cv = self.eval_const_int(e.a, local_consts)?
+                if cv != 0 {
+                    if e.b < 0 { Some(cv) } else { self.eval_const_int(e.b, local_consts) }
+                } else {
+                    self.eval_const_int(e.c, local_consts)
+                }
+            }
+            front.ExprKind.RequiresExpr => Some(if self.eval_requires_expr(expr_id) { 1 } else { 0 })
+            front.ExprKind.TypeTrait => Some(self.eval_cxx_type_trait(expr_id))
+            front.ExprKind.GenericSel => {
+                let sel = self.resolve_generic_selection(expr_id)
+                if sel >= 0 {
+                    self.eval_const_int(sel, local_consts)
+                } else {
+                    None
+                }
+            }
+            _ => None
         }
-        front.ExprKind.Binary | front.ExprKind.Comma | front.ExprKind.Assign => {
-            expr_is_noexcept(cu, e.a) && expr_is_noexcept(cu, e.b)
-        }
-        front.ExprKind.Unary | front.ExprKind.Cast => expr_is_noexcept(cu, e.a)
-        front.ExprKind.Cond => expr_is_noexcept(cu, e.a) && expr_is_noexcept(cu, e.b) && expr_is_noexcept(cu, e.c)
-        _ => true
     }
-}
 
-pure fn find_constexpr_fn(cu CheckedUnit, name Text, scopes List[Text], cur_scopes List[Text]) Int {
-    if len(scopes) > 0 {
-        let qn = join_scopes(scopes, name)
-        let f0 = cu.fn_by_name.get(qn).unwrap_or(-1)
-        if f0 >= 0 { return f0 }
-    }
-    var plen = len(cur_scopes)
-    while plen > 0 {
-        var pref List[Text] = []
-        var pi = 0
-        while pi < plen {
-            pref.push(cur_scopes[pi])
-            pi += 1
+    /// Checks whether an expression is `noexcept` at compile time (`noexcept(expr)`).
+    pub pure fn expr_is_noexcept(self, expr_id Int) Bool {
+        if expr_id < 0 || expr_id >= len(self.unit.exprs) { return true }
+        let e = self.unit.exprs[expr_id]
+        match e.kind {
+            front.ExprKind.Throw | front.ExprKind.DynamicCast => false
+            front.ExprKind.Call => {
+                var fid = self.call_target_fn.get(expr_id).unwrap_or(-1)
+                if fid < 0 && e.a >= 0 && e.a < len(self.unit.exprs) {
+                    let ce = self.unit.exprs[e.a]
+                    if ce.kind == front.ExprKind.Ident {
+                        fid = self.fn_by_name.get(ce.text_val).unwrap_or(-1)
+                    } else if ce.kind == front.ExprKind.ScopedIdent {
+                        fid = self.fn_by_name.get(join_scopes(ce.scopes, ce.text_val)).unwrap_or(-1)
+                    }
+                }
+                if fid >= 0 && fid < len(self.funcs) {
+                    if !self.funcs[fid].is_noexcept { return false }
+                }
+                var i = 0
+                while i < len(e.args) {
+                    if !self.expr_is_noexcept(e.args[i]) { return false }
+                    i += 1
+                }
+                true
+            }
+            front.ExprKind.Binary | front.ExprKind.Comma | front.ExprKind.Assign => {
+                self.expr_is_noexcept(e.a) && self.expr_is_noexcept(e.b)
+            }
+            front.ExprKind.Unary | front.ExprKind.Cast => self.expr_is_noexcept(e.a)
+            front.ExprKind.Cond => self.expr_is_noexcept(e.a) && self.expr_is_noexcept(e.b)
+                && self.expr_is_noexcept(e.c)
+            _ => true
         }
-        var si = 0
-        while si < len(scopes) {
-            pref.push(scopes[si])
-            si += 1
-        }
-        let f1 = cu.fn_by_name.get(join_scopes(pref, name)).unwrap_or(-1)
-        if f1 >= 0 { return f1 }
-        plen -= 1
     }
-    let f2 = cu.fn_by_name.get(name).unwrap_or(-1)
-    if f2 >= 0 { return f2 }
-    // Fallback: match unique constexpr/consteval fn inside active namespaces (e.g. during global static_assert)
-    var fi = 0
-    while fi < len(cu.funcs) {
-        let cf = cu.funcs[fi]
-        if cf.name == name && (cf.is_constexpr || cu.consteval_fns.contains(FuncId.from(fi))) && cf.has_body {
-            return fi
+
+    pure fn find_constexpr_fn(self, name Text, scopes List[Text], cur_scopes List[Text]) Int {
+        if len(scopes) > 0 {
+            let qn = join_scopes(scopes, name)
+            let f0 = self.fn_by_name.get(qn).unwrap_or(-1)
+            if f0 >= 0 { return f0 }
         }
-        fi += 1
+        var plen = len(cur_scopes)
+        while plen > 0 {
+            var pref List[Text] = []
+            var pi = 0
+            while pi < plen {
+                pref.push(cur_scopes[pi])
+                pi += 1
+            }
+            var si = 0
+            while si < len(scopes) {
+                pref.push(scopes[si])
+                si += 1
+            }
+            let f1 = self.fn_by_name.get(join_scopes(pref, name)).unwrap_or(-1)
+            if f1 >= 0 { return f1 }
+            plen -= 1
+        }
+        let f2 = self.fn_by_name.get(name).unwrap_or(-1)
+        if f2 >= 0 { return f2 }
+        // Fallback: match unique constexpr/consteval fn inside active namespaces (e.g. during global static_assert)
+        var fi = 0
+        while fi < len(self.funcs) {
+            let cf = self.funcs[fi]
+            if cf.name == name && (cf.is_constexpr || self.consteval_fns.contains(FuncId.from(fi))) && cf.has_body {
+                return fi
+            }
+            fi += 1
+        }
+        -1
     }
-    -1
 }
 
 record ConstexprHeap {
@@ -492,537 +489,551 @@ record ConstexprHeap {
     caught_ty   Int
 }
 
-/// Checks if a C++26 P3068R6 `catch` clause type matches a thrown constexpr value type.
-pure fn ce_catch_matches(inout cu CheckedUnit, catch_ast_ty Int, exc_ty Int) Bool {
-    if catch_ast_ty < 0 || exc_ty < 0 { return true }
-    let cty_raw = resolve_ast_type(cu, catch_ast_ty)
-    let cty = cu.strip_ref(cty_raw)
-    let ety = cu.strip_ref(exc_ty)
-    if cu.types_equal_unqual(cty, ety) { return true }
-    let ct = cu.type_of(cty)
-    let et = cu.type_of(ety)
-    if ct.kind == SemaTypeKind.Ptr && et.kind == SemaTypeKind.Ptr { return true }
-    if cu.is_integer(cty) && cu.is_integer(ety) && ct.size == et.size && ct.is_signed == et.is_signed {
-        return true
+impl CheckedUnit {
+    /// Checks if a C++26 P3068R6 `catch` clause type matches a thrown constexpr value type.
+    pure fn ce_catch_matches(inout self, catch_ast_ty Int, exc_ty Int) Bool {
+        if catch_ast_ty < 0 || exc_ty < 0 { return true }
+        let cty_raw = self.resolve_ast_type(catch_ast_ty)
+        let cty = self.strip_ref(cty_raw)
+        let ety = self.strip_ref(exc_ty)
+        if self.types_equal_unqual(cty, ety) { return true }
+        let ct = self.type_of(cty)
+        let et = self.type_of(ety)
+        if ct.kind == SemaTypeKind.Ptr && et.kind == SemaTypeKind.Ptr { return true }
+        if self.is_integer(cty) && self.is_integer(ety) && ct.size == et.size && ct.is_signed == et.is_signed {
+            return true
+        }
+        false
     }
-    false
-}
 
-/// Evaluates a C++26 P3068R6 `throw expr` / `throw;` inside a constant expression.
-pure fn ce_eval_throw(
-    inout cu CheckedUnit,
-    e front.ExprNode,
-    env collections.Map[Text, Int],
-    inout heap ConstexprHeap,
-    cur_scopes List[Text],
-    depth Int
-) {
-    let yr = if cu.opts.std_year >= 1989 && cu.opts.std_year <= 2026 { cu.opts.std_year } else { 1989 }
-    if spec.constexpr_eh_allowed(if cu.opts.is_cxx { 1 } else { 0 }, yr) == 0 {
-        cu.diags.error(
-            "E_CXX26_CONSTEXPR_EH",
-            e.file,
-            e.line,
-            e.col,
-            "throwing an exception in a constant expression requires C++26 (`-std=c++26`)",
-        )
+    /// Evaluates a C++26 P3068R6 `throw expr` / `throw;` inside a constant expression.
+    pure fn ce_eval_throw(
+        inout self,
+        e front.ExprNode,
+        env collections.Map[Text, Int],
+        inout heap ConstexprHeap,
+        cur_scopes List[Text],
+        depth Int
+    ) {
+        let yr = if self.opts.std_year >= 1989 && self.opts.std_year <= 2026 { self.opts.std_year } else { 1989 }
+        if spec.constexpr_eh_allowed(if self.opts.is_cxx { 1 } else { 0 }, yr) == 0 {
+            self.diags.error(
+                "E_CXX26_CONSTEXPR_EH",
+                e.file,
+                e.line,
+                e.col,
+                "throwing an exception in a constant expression requires C++26 (`-std=c++26`)",
+            )
+            heap.has_exc = true
+            heap.exc_aborted = true
+            return
+        }
+        if e.a < 0 {
+            // Rethrow active caught exception (`throw;`)
+            heap.has_exc = true
+            heap.exc_val = heap.caught_val
+            heap.exc_ty = heap.caught_ty
+            return
+        }
+        let tv = self.eval_const_int_depth(e.a, env, heap, cur_scopes, depth + 1).unwrap_or(0)
+        if heap.has_exc { return }
+        let tty = if e.a < len(self.expr_types) && self.expr_types[e.a] >= 0 {
+            self.expr_types[e.a]
+        } else {
+            self.infer_expr_type_quick(e.a)
+        }
         heap.has_exc = true
-        heap.exc_aborted = true
-        return
-    }
-    if e.a < 0 {
-        // Rethrow active caught exception (`throw;`)
-        heap.has_exc = true
-        heap.exc_val = heap.caught_val
-        heap.exc_ty = heap.caught_ty
-        return
-    }
-    let tv = eval_const_int_depth(cu, e.a, env, heap, cur_scopes, depth + 1).unwrap_or(0)
-    if heap.has_exc { return }
-    let tty = if e.a < len(cu.expr_types) && cu.expr_types[e.a] >= 0 {
-        cu.expr_types[e.a]
-    } else {
-        infer_expr_type_quick(cu, e.a)
-    }
-    heap.has_exc = true
-    heap.exc_val = tv
-    heap.exc_ty = tty
-}
-
-pure fn ce_heap_alloc(inout heap ConstexprHeap, count Int, init_v Int) Int {
-    let bid = len(heap.blocks)
-    var arr List[Int] = []
-    var i = 0
-    let cap = if count > 0 && count <= 1024 { count } else { 1 }
-    while i < cap {
-        arr.push(init_v)
-        i += 1
-    }
-    heap.blocks.push(arr)
-    heap.freed.push(false)
-    heap.is_ro.push(false)
-    1048576 + bid * 4096
-}
-
-pure fn ce_heap_alloc_str(inout heap ConstexprHeap, s Text) Int {
-    let bid = len(heap.blocks)
-    var arr List[Int] = []
-    var i = 0
-    let n = s.len()
-    while i < n && i < 2048 {
-        arr.push(s.byte_at(i))
-        i += 1
-    }
-    arr.push(0)
-    heap.blocks.push(arr)
-    heap.freed.push(false)
-    heap.is_ro.push(true)
-    1048576 + bid * 4096
-}
-
-pure fn ce_heap_read(heap ConstexprHeap, ptr Int) Option[Int] {
-    if ptr < 1048576 { return None }
-    let rel = ptr - 1048576
-    let bid = rel / 4096
-    let idx = rel % 4096
-    if bid < 0 || bid >= len(heap.blocks) || heap.freed[bid] { return None }
-    if idx < 0 || idx >= len(heap.blocks[bid]) { return None }
-    Some(heap.blocks[bid][idx])
-}
-
-pure fn ce_heap_write(inout heap ConstexprHeap, ptr Int, val Int) Bool {
-    if ptr < 1048576 { return false }
-    let rel = ptr - 1048576
-    let bid = rel / 4096
-    let idx = rel % 4096
-    if bid < 0 || bid >= len(heap.blocks) || heap.freed[bid] { return false }
-    if idx < 0 || idx >= len(heap.blocks[bid]) { return false }
-    var blk = heap.blocks[bid]
-    blk[idx] = val
-    heap.blocks[bid] = blk
-    true
-}
-
-pure fn ce_heap_free(inout heap ConstexprHeap, ptr Int) Bool {
-    if ptr == 0 { return true }
-    if ptr < 1048576 { return false }
-    let rel = ptr - 1048576
-    let bid = rel / 4096
-    let idx = rel % 4096
-    if bid < 0 || bid >= len(heap.blocks) || idx != 0 || heap.freed[bid] { return false }
-    heap.freed[bid] = true
-    true
-}
-
-pure fn ce_heap_all_freed(heap ConstexprHeap) Bool {
-    var i = 0
-    while i < len(heap.freed) {
-        if !heap.freed[i] && (i >= len(heap.is_ro) || !heap.is_ro[i]) { return false }
-        i += 1
-    }
-    true
-}
-
-/// Bounded compile-time interpreter for `constexpr`/`consteval` functions (`static_assert(fact(5) == 120)`),
-/// including C++20 transient `constexpr new` / `delete` dynamic allocation & `const char*` string literals!
-pure fn eval_constexpr_call(
-    inout cu CheckedUnit,
-    expr_id Int,
-    local_consts collections.Map[Text, Int],
-    cur_scopes List[Text],
-    depth Int
-) Option[Int] {
-    var heap = ConstexprHeap {
-        blocks = [],
-        freed = [],
-        is_ro = [],
-        has_exc = false,
-        exc_aborted = false,
-        exc_val = 0,
-        exc_ty = -1,
-        caught_val = 0,
-        caught_ty = -1,
-    }
-    let res = eval_constexpr_call_with_heap(cu, expr_id, local_consts, heap, cur_scopes, depth)?
-    if heap.has_exc { return None }
-    if ce_heap_all_freed(heap) { Some(res) } else { None }
-}
-
-pure fn eval_constexpr_call_with_heap(
-    inout cu CheckedUnit,
-    expr_id Int,
-    local_consts collections.Map[Text, Int],
-    inout heap ConstexprHeap,
-    cur_scopes List[Text],
-    depth Int
-) Option[Int] {
-    if depth >= 32 || expr_id < 0 || expr_id >= len(cu.unit.exprs) { return None }
-    let e = cu.unit.exprs[expr_id]
-    var fid = cu.call_target_fn.get(expr_id).unwrap_or(-1)
-    if fid < 0 && e.a >= 0 && e.a < len(cu.unit.exprs) {
-        let ce = cu.unit.exprs[e.a]
-        if ce.kind == front.ExprKind.Ident {
-            if len(e.template_args) > 0 && cu.template_funcs.contains_key(ce.text_val) {
-                var arg_tys List[Int] = []
-                var arg_lvs List[Bool] = []
-                var arg_xvs List[Bool] = []
-                var ai = 0
-                while ai < len(e.args) {
-                    arg_tys.push(cu.ty_int); arg_lvs.push(false); arg_xvs.push(false)
-                    ai += 1
-                }
-                fid = instantiate_func_template(
-                    cu,
-                    cu.template_funcs.get(ce.text_val).unwrap_or([]),
-                    -1,
-                    e.template_args,
-                    arg_tys,
-                    arg_lvs,
-                    arg_xvs,
-                    e.file,
-                    e.line,
-                    e.col,
-                )
-            }
-            if fid < 0 { fid = find_constexpr_fn(cu, ce.text_val, [], cur_scopes) }
-        } else if ce.kind == front.ExprKind.ScopedIdent {
-            let qn = join_scopes(ce.scopes, ce.text_val)
-            if len(e.template_args) > 0 && cu.template_funcs.contains_key(qn) {
-                var arg_tys List[Int] = []
-                var arg_lvs List[Bool] = []
-                var arg_xvs List[Bool] = []
-                var ai = 0
-                while ai < len(e.args) {
-                    arg_tys.push(cu.ty_int); arg_lvs.push(false); arg_xvs.push(false)
-                    ai += 1
-                }
-                fid = instantiate_func_template(
-                    cu,
-                    cu.template_funcs.get(qn).unwrap_or([]),
-                    -1,
-                    e.template_args,
-                    arg_tys,
-                    arg_lvs,
-                    arg_xvs,
-                    e.file,
-                    e.line,
-                    e.col,
-                )
-            }
-            if fid < 0 { fid = find_constexpr_fn(cu, ce.text_val, ce.scopes, cur_scopes) }
-        }
-    }
-    if fid < 0 || fid >= len(cu.funcs) { return None }
-    let f = cu.funcs[fid]
-    if (!f.is_constexpr && !cu.consteval_fns.contains(FuncId.from(fid))) || !f.has_body || f.body_stmt < 0 {
-        return None
-    }
-    if len(e.args) != len(f.param_names) { return None }
-
-    var env = collections.Map[Text, Int].new()
-    var i = 0
-    while i < len(e.args) {
-        let av = eval_const_int_depth(cu, e.args[i], local_consts, heap, cur_scopes, depth + 1)?
-        let pty = if i < len(f.param_types) { cu.type_of(f.param_types[i]) } else { cu.type_of(cu.ty_int) }
-        env.set(f.param_names[i], if pty.kind == SemaTypeKind.Ptr { av } else { cast_const_int(av, pty) })
-        i += 1
-    }
-    var fuel = 2048
-    let (has_ret, ret_val) = eval_constexpr_stmt(cu, f.body_stmt, env, heap, f.scopes, depth + 1, fuel)
-    if heap.has_exc { return None }
-    if has_ret { Some(cast_const_int(ret_val, cu.type_of(f.ret_type))) } else { None }
-}
-
-pure fn eval_const_int_depth(
-    inout cu CheckedUnit,
-    expr_id Int,
-    env collections.Map[Text, Int],
-    inout heap ConstexprHeap,
-    cur_scopes List[Text],
-    depth Int
-) Option[Int] {
-    if depth >= 32 || expr_id < 0 || expr_id >= len(cu.unit.exprs) || heap.has_exc { return None }
-    let e = cu.unit.exprs[expr_id]
-    match e.kind {
-        front.ExprKind.Throw => {
-            ce_eval_throw(cu, e, env, heap, cur_scopes, depth)
-            None
-        }
-        front.ExprKind.StrLit => Some(ce_heap_alloc_str(heap, e.text_val))
-        front.ExprKind.Call => eval_constexpr_call_with_heap(cu, expr_id, env, heap, cur_scopes, depth)
-        front.ExprKind.NewExpr => {
-            if !cu.opts.is_cxx || cu.opts.std_year < 2020 { return None }
-            let cnt = if e.a >= 0 {
-                eval_const_int_depth(cu, e.a, env, heap, cur_scopes, depth + 1).unwrap_or(1)
-            } else {
-                1
-            }
-            let init_v = if len(e.args) > 0 {
-                eval_const_int_depth(cu, e.args[0], env, heap, cur_scopes, depth + 1).unwrap_or(0)
-            } else {
-                0
-            }
-            Some(ce_heap_alloc(heap, cnt, init_v))
-        }
-        front.ExprKind.DeleteExpr => {
-            if !cu.opts.is_cxx || cu.opts.std_year < 2020 { return None }
-            let pv = eval_const_int_depth(cu, e.a, env, heap, cur_scopes, depth + 1)?
-            if ce_heap_free(heap, pv) { Some(0) } else { None }
-        }
-        front.ExprKind.Index => {
-            let bp = eval_const_int_depth(cu, e.a, env, heap, cur_scopes, depth + 1)?
-            let iv = eval_const_int_depth(cu, e.b, env, heap, cur_scopes, depth + 1)?
-            ce_heap_read(heap, bp + iv)
-        }
-        front.ExprKind.Unary => {
-            if e.op == "*" {
-                let bp = eval_const_int_depth(cu, e.a, env, heap, cur_scopes, depth + 1)?
-                return ce_heap_read(heap, bp)
-            }
-            let sub = eval_const_int_depth(cu, e.a, env, heap, cur_scopes, depth + 1)?
-            match e.op {
-                "+" => Some(sub)
-                "-" => Some(0.wrapping_sub(sub))
-                "~" => Some(sub ^ -1)
-                "!" => Some(if sub == 0 { 1 } else { 0 })
-                _ => eval_const_int(cu, expr_id, env)
-            }
-        }
-        front.ExprKind.Binary => {
-            let lv = eval_const_int_depth(cu, e.a, env, heap, cur_scopes, depth + 1)?
-            if e.op == "&&" {
-                if lv == 0 { return Some(0) }
-                let rv = eval_const_int_depth(cu, e.b, env, heap, cur_scopes, depth + 1)?
-                return Some(if rv != 0 { 1 } else { 0 })
-            }
-            if e.op == "||" {
-                if lv != 0 { return Some(1) }
-                let rv = eval_const_int_depth(cu, e.b, env, heap, cur_scopes, depth + 1)?
-                return Some(if rv != 0 { 1 } else { 0 })
-            }
-            let rv = eval_const_int_depth(cu, e.b, env, heap, cur_scopes, depth + 1)?
-            match e.op {
-                "+" => Some(lv.wrapping_add(rv))
-                "-" => Some(lv.wrapping_sub(rv))
-                "*" => Some(lv.wrapping_mul(rv))
-                "/" => if rv == 0 { None } else { Some(lv / rv) }
-                "%" => if rv == 0 { None } else { Some(lv % rv) }
-                "<<" => Some(lv << (rv & 63))
-                ">>" => Some(lv >> (rv & 63))
-                "&" => Some(lv & rv)
-                "|" => Some(lv | rv)
-                "^" => Some(lv ^ rv)
-                "==" => Some(if lv == rv { 1 } else { 0 })
-                "!=" => Some(if lv != rv { 1 } else { 0 })
-                "<" => Some(if lv < rv { 1 } else { 0 })
-                "<=" => Some(if lv <= rv { 1 } else { 0 })
-                ">" => Some(if lv > rv { 1 } else { 0 })
-                ">=" => Some(if lv >= rv { 1 } else { 0 })
-                _ => None
-            }
-        }
-        front.ExprKind.Cond => {
-            let cv = eval_const_int_depth(cu, e.a, env, heap, cur_scopes, depth + 1)?
-            eval_const_int_depth(cu, if cv != 0 { e.b } else { e.c }, env, heap, cur_scopes, depth + 1)
-        }
-        front.ExprKind.Cast => {
-            let sub = eval_const_int_depth(cu, e.a, env, heap, cur_scopes, depth + 1)?
-            let ty = resolve_ast_type(cu, e.type_id)
-            Some(cast_const_int(sub, cu.type_of(ty)))
-        }
-        _ => eval_const_int(cu, expr_id, env)
+        heap.exc_val = tv
+        heap.exc_ty = tty
     }
 }
 
-pure fn eval_constexpr_stmt(
-    inout cu CheckedUnit,
-    stmt_id Int,
-    inout env collections.Map[Text, Int],
-    inout heap ConstexprHeap,
-    cur_scopes List[Text],
-    depth Int,
-    inout fuel Int
-) (Bool, Int) {
-    if fuel <= 0 || stmt_id < 0 || stmt_id >= len(cu.unit.stmts) || heap.has_exc { return (false, 0) }
-    fuel -= 1
-    let s = cu.unit.stmts[stmt_id]
-    match s.kind {
-        front.StmtKind.Block => {
-            var i = 0
-            while i < len(s.stmts) && fuel > 0 && !heap.has_exc {
-                let (hr, rv) = eval_constexpr_stmt(cu, s.stmts[i], env, heap, cur_scopes, depth, fuel)
-                if hr || heap.has_exc { return (hr, rv) }
-                i += 1
-            }
-            (false, 0)
+impl ConstexprHeap {
+    pure fn new() ConstexprHeap {
+        ConstexprHeap {
+            blocks = [],
+            freed = [],
+            is_ro = [],
+            has_exc = false,
+            exc_aborted = false,
+            exc_val = 0,
+            exc_ty = -1,
+            caught_val = 0,
+            caught_ty = -1,
         }
-        front.StmtKind.TryCatch => {
-            let (hr, rv) = eval_constexpr_stmt(cu, s.stmt_a, env, heap, cur_scopes, depth, fuel)
-            if !heap.has_exc {
-                return (hr, rv)
-            }
-            if heap.exc_aborted { return (false, 0) }
-            var ci = 0
-            while ci < len(s.catches) {
-                let cc = s.catches[ci]
-                if cc.is_catch_all || ce_catch_matches(cu, cc.type_id, heap.exc_ty) {
-                    let prev_cv = heap.caught_val
-                    let prev_ct = heap.caught_ty
-                    heap.caught_val = heap.exc_val
-                    heap.caught_ty = heap.exc_ty
-                    heap.has_exc = false
-                    if !cc.is_catch_all && !cc.var_name.is_empty() {
-                        let cv_v = if cc.type_id >= 0 {
-                            let cty_raw = resolve_ast_type(cu, cc.type_id)
-                            let cty = cu.strip_ref(cty_raw)
-                            let ct = cu.type_of(cty)
-                            if ct.kind == SemaTypeKind.Ptr { heap.caught_val } else { cast_const_int(heap.caught_val, ct) }
-                        } else {
-                            heap.caught_val
-                        }
-                        env.set(cc.var_name, cv_v)
+    }
+
+    pure fn default() ConstexprHeap {
+        ConstexprHeap.new()
+    }
+
+    pure fn alloc(inout self, count Int, init_v Int) Int {
+        let bid = len(self.blocks)
+        var arr List[Int] = []
+        var i = 0
+        let cap = if count > 0 && count <= 1024 { count } else { 1 }
+        while i < cap {
+            arr.push(init_v)
+            i += 1
+        }
+        self.blocks.push(arr)
+        self.freed.push(false)
+        self.is_ro.push(false)
+        1048576 + bid * 4096
+    }
+
+    pure fn alloc_str(inout self, s Text) Int {
+        let bid = len(self.blocks)
+        var arr List[Int] = []
+        var i = 0
+        let n = s.len()
+        while i < n && i < 2048 {
+            arr.push(s.byte_at(i))
+            i += 1
+        }
+        arr.push(0)
+        self.blocks.push(arr)
+        self.freed.push(false)
+        self.is_ro.push(true)
+        1048576 + bid * 4096
+    }
+
+    pure fn read(self, ptr Int) Option[Int] {
+        if ptr < 1048576 { return None }
+        let rel = ptr - 1048576
+        let bid = rel / 4096
+        let idx = rel % 4096
+        if bid < 0 || bid >= len(self.blocks) || self.freed[bid] { return None }
+        if idx < 0 || idx >= len(self.blocks[bid]) { return None }
+        Some(self.blocks[bid][idx])
+    }
+
+    pure fn write(inout self, ptr Int, val Int) Bool {
+        if ptr < 1048576 { return false }
+        let rel = ptr - 1048576
+        let bid = rel / 4096
+        let idx = rel % 4096
+        if bid < 0 || bid >= len(self.blocks) || self.freed[bid] { return false }
+        if idx < 0 || idx >= len(self.blocks[bid]) { return false }
+        var blk = self.blocks[bid]
+        blk[idx] = val
+        self.blocks[bid] = blk
+        true
+    }
+
+    pure fn free(inout self, ptr Int) Bool {
+        if ptr == 0 { return true }
+        if ptr < 1048576 { return false }
+        let rel = ptr - 1048576
+        let bid = rel / 4096
+        let idx = rel % 4096
+        if bid < 0 || bid >= len(self.blocks) || idx != 0 || self.freed[bid] { return false }
+        self.freed[bid] = true
+        true
+    }
+
+    pure fn all_freed(self) Bool {
+        var i = 0
+        while i < len(self.freed) {
+            if !self.freed[i] && (i >= len(self.is_ro) || !self.is_ro[i]) { return false }
+            i += 1
+        }
+        true
+    }
+}
+
+impl Default for ConstexprHeap {}
+
+impl CheckedUnit {
+    /// Bounded compile-time interpreter for `constexpr`/`consteval` functions (`static_assert(fact(5) == 120)`),
+    /// including C++20 transient `constexpr new` / `delete` dynamic allocation & `const char*` string literals!
+    pure fn eval_constexpr_call(
+        inout self,
+        expr_id Int,
+        local_consts collections.Map[Text, Int],
+        cur_scopes List[Text],
+        depth Int
+    ) Option[Int] {
+        var heap = ConstexprHeap.new()
+        let res = self.eval_constexpr_call_with_heap(expr_id, local_consts, heap, cur_scopes, depth)?
+        if heap.has_exc { return None }
+        if heap.all_freed() { Some(res) } else { None }
+    }
+
+    pure fn eval_constexpr_call_with_heap(
+        inout self,
+        expr_id Int,
+        local_consts collections.Map[Text, Int],
+        inout heap ConstexprHeap,
+        cur_scopes List[Text],
+        depth Int
+    ) Option[Int] {
+        if depth >= 32 || expr_id < 0 || expr_id >= len(self.unit.exprs) { return None }
+        let e = self.unit.exprs[expr_id]
+        var fid = self.call_target_fn.get(expr_id).unwrap_or(-1)
+        if fid < 0 && e.a >= 0 && e.a < len(self.unit.exprs) {
+            let ce = self.unit.exprs[e.a]
+            if ce.kind == front.ExprKind.Ident {
+                if len(e.template_args) > 0 && self.template_funcs.contains_key(ce.text_val) {
+                    var arg_tys List[Int] = []
+                    var arg_lvs List[Bool] = []
+                    var arg_xvs List[Bool] = []
+                    var ai = 0
+                    while ai < len(e.args) {
+                        arg_tys.push(self.ty_int); arg_lvs.push(false); arg_xvs.push(false)
+                        ai += 1
                     }
-                    let (chr, crv) = eval_constexpr_stmt(cu, cc.body_stmt, env, heap, cur_scopes, depth, fuel)
-                    heap.caught_val = prev_cv
-                    heap.caught_ty = prev_ct
-                    return (chr, crv)
+                    fid = self.instantiate_func_template(
+                        self.template_funcs.get(ce.text_val).unwrap_or([]),
+                        -1,
+                        e.template_args,
+                        arg_tys,
+                        arg_lvs,
+                        arg_xvs,
+                        e.file,
+                        e.line,
+                        e.col
+                    )
                 }
-                ci += 1
+                if fid < 0 { fid = self.find_constexpr_fn(ce.text_val, [], cur_scopes) }
+            } else if ce.kind == front.ExprKind.ScopedIdent {
+                let qn = join_scopes(ce.scopes, ce.text_val)
+                if len(e.template_args) > 0 && self.template_funcs.contains_key(qn) {
+                    var arg_tys List[Int] = []
+                    var arg_lvs List[Bool] = []
+                    var arg_xvs List[Bool] = []
+                    var ai = 0
+                    while ai < len(e.args) {
+                        arg_tys.push(self.ty_int); arg_lvs.push(false); arg_xvs.push(false)
+                        ai += 1
+                    }
+                    fid = self.instantiate_func_template(
+                        self.template_funcs.get(qn).unwrap_or([]),
+                        -1,
+                        e.template_args,
+                        arg_tys,
+                        arg_lvs,
+                        arg_xvs,
+                        e.file,
+                        e.line,
+                        e.col
+                    )
+                }
+                if fid < 0 { fid = self.find_constexpr_fn(ce.text_val, ce.scopes, cur_scopes) }
             }
-            (false, 0)
         }
-        front.StmtKind.Return => {
-            if s.expr_a < 0 { return (true, 0) }
-            match eval_const_int_depth(cu, s.expr_a, env, heap, cur_scopes, depth) {
-                Some(v) => if heap.has_exc { (false, 0) } else { (true, v) }
-                None => (false, 0)
+        if fid < 0 || fid >= len(self.funcs) { return None }
+        let f = self.funcs[fid]
+        if (!f.is_constexpr && !self.consteval_fns.contains(FuncId.from(fid))) || !f.has_body || f.body_stmt < 0 {
+            return None
+        }
+        if len(e.args) != len(f.param_names) { return None }
+
+        var env = collections.Map[Text, Int].new()
+        var i = 0
+        while i < len(e.args) {
+            let av = self.eval_const_int_depth(e.args[i], local_consts, heap, cur_scopes, depth + 1)?
+            let pty = if i < len(f.param_types) { self.type_of(f.param_types[i]) } else { self.type_of(self.ty_int) }
+            env.set(f.param_names[i], if pty.kind == SemaTypeKind.Ptr { av } else { cast_const_int(av, pty) })
+            i += 1
+        }
+        var fuel = 2048
+        let (has_ret, ret_val) = self.eval_constexpr_stmt(f.body_stmt, env, heap, f.scopes, depth + 1, fuel)
+        if heap.has_exc { return None }
+        if has_ret { Some(cast_const_int(ret_val, self.type_of(f.ret_type))) } else { None }
+    }
+
+    pure fn eval_const_int_depth(
+        inout self,
+        expr_id Int,
+        env collections.Map[Text, Int],
+        inout heap ConstexprHeap,
+        cur_scopes List[Text],
+        depth Int
+    ) Option[Int] {
+        if depth >= 32 || expr_id < 0 || expr_id >= len(self.unit.exprs) || heap.has_exc { return None }
+        let e = self.unit.exprs[expr_id]
+        match e.kind {
+            front.ExprKind.Throw => {
+                self.ce_eval_throw(e, env, heap, cur_scopes, depth)
+                None
             }
-        }
-        front.StmtKind.VarDecl => {
-            var di = 0
-            while di < len(s.decls) && !heap.has_exc {
-                let d = s.decls[di]
-                let v = if d.init_expr >= 0 {
-                    eval_const_int_depth(cu, d.init_expr, env, heap, cur_scopes, depth).unwrap_or(0)
+            front.ExprKind.StrLit => Some(heap.alloc_str(e.text_val))
+            front.ExprKind.Call => self.eval_constexpr_call_with_heap(expr_id, env, heap, cur_scopes, depth)
+            front.ExprKind.NewExpr => {
+                if !self.opts.is_cxx || self.opts.std_year < 2020 { return None }
+                let cnt = if e.a >= 0 {
+                    self.eval_const_int_depth(e.a, env, heap, cur_scopes, depth + 1).unwrap_or(1)
+                } else {
+                    1
+                }
+                let init_v = if len(e.args) > 0 {
+                    self.eval_const_int_depth(e.args[0], env, heap, cur_scopes, depth + 1).unwrap_or(0)
                 } else {
                     0
                 }
-                if heap.has_exc { return (false, 0) }
-                let dty = resolve_ast_type(cu, d.type_id)
-                let dt = cu.type_of(dty)
-                if dt.kind == SemaTypeKind.Ptr {
-                    env.set(d.name, v)
-                } else {
-                    env.set(d.name, cast_const_int(v, dt))
-                }
-                di += 1
+                Some(heap.alloc(cnt, init_v))
             }
-            (false, 0)
-        }
-        front.StmtKind.Expr => {
-            if s.expr_a >= 0 && s.expr_a < len(cu.unit.exprs) {
-                let ex = cu.unit.exprs[s.expr_a]
-                if ex.kind == front.ExprKind.Throw {
-                    ce_eval_throw(cu, ex, env, heap, cur_scopes, depth)
-                } else if ex.kind == front.ExprKind.Call {
-                    discard eval_constexpr_call_with_heap(cu, s.expr_a, env, heap, cur_scopes, depth)
-                } else if ex.kind == front.ExprKind.DeleteExpr {
-                    discard eval_const_int_depth(cu, s.expr_a, env, heap, cur_scopes, depth)
-                } else if ex.kind == front.ExprKind.Assign && ex.a >= 0 {
-                    let lhs = cu.unit.exprs[ex.a]
-                    let rhs = eval_const_int_depth(cu, ex.b, env, heap, cur_scopes, depth).unwrap_or(0)
-                    if heap.has_exc { return (false, 0) }
-                    if lhs.kind == front.ExprKind.Ident {
-                        let nm = lhs.text_val
-                        let cur = env.get(nm).unwrap_or(0)
-                        let nv = match ex.op {
-                            "=" => rhs
-                            "+=" => cur.wrapping_add(rhs)
-                            "-=" => cur.wrapping_sub(rhs)
-                            "*=" => cur.wrapping_mul(rhs)
-                            _ => rhs
-                        }
-                        env.set(nm, nv)
-                    } else if lhs.kind == front.ExprKind.Index {
-                        let bp = eval_const_int_depth(cu, lhs.a, env, heap, cur_scopes, depth).unwrap_or(0)
-                        let iv = eval_const_int_depth(cu, lhs.b, env, heap, cur_scopes, depth).unwrap_or(0)
-                        let cur = ce_heap_read(heap, bp + iv).unwrap_or(0)
-                        let nv = if ex.op == "+=" { cur.wrapping_add(rhs) } else if ex.op == "-=" { cur.wrapping_sub(rhs) } else if ex.op == "*=" { cur.wrapping_mul(rhs) } else { rhs }
-                        discard ce_heap_write(heap, bp + iv, nv)
-                    } else if lhs.kind == front.ExprKind.Unary && lhs.op == "*" {
-                        let bp = eval_const_int_depth(cu, lhs.a, env, heap, cur_scopes, depth).unwrap_or(0)
-                        let cur = ce_heap_read(heap, bp).unwrap_or(0)
-                        let nv = if ex.op == "+=" { cur.wrapping_add(rhs) } else if ex.op == "-=" { cur.wrapping_sub(rhs) } else if ex.op == "*=" { cur.wrapping_mul(rhs) } else { rhs }
-                        discard ce_heap_write(heap, bp, nv)
-                    }
-                } else if ex.kind == front.ExprKind.Unary && ex.a >= 0
-                    && cu.unit.exprs[ex.a].kind == front.ExprKind.Ident {
-                    let nm = cu.unit.exprs[ex.a].text_val
-                    let cur = env.get(nm).unwrap_or(0)
-                    if ex.op == "++pre" || ex.op == "++post" { env.set(nm, cur.wrapping_add(1)) }
-                    else if ex.op == "--pre" || ex.op == "--post" { env.set(nm, cur.wrapping_sub(1)) }
+            front.ExprKind.DeleteExpr => {
+                if !self.opts.is_cxx || self.opts.std_year < 2020 { return None }
+                let pv = self.eval_const_int_depth(e.a, env, heap, cur_scopes, depth + 1)?
+                if heap.free(pv) { Some(0) } else { None }
+            }
+            front.ExprKind.Index => {
+                let bp = self.eval_const_int_depth(e.a, env, heap, cur_scopes, depth + 1)?
+                let iv = self.eval_const_int_depth(e.b, env, heap, cur_scopes, depth + 1)?
+                heap.read(bp + iv)
+            }
+            front.ExprKind.Unary => {
+                if e.op == "*" {
+                    let bp = self.eval_const_int_depth(e.a, env, heap, cur_scopes, depth + 1)?
+                    return heap.read(bp)
+                }
+                let sub = self.eval_const_int_depth(e.a, env, heap, cur_scopes, depth + 1)?
+                match e.op {
+                    "+" => Some(sub)
+                    "-" => Some(0.wrapping_sub(sub))
+                    "~" => Some(sub ^ -1)
+                    "!" => Some(if sub == 0 { 1 } else { 0 })
+                    _ => self.eval_const_int(expr_id, env)
                 }
             }
-            (false, 0)
+            front.ExprKind.Binary => {
+                let lv = self.eval_const_int_depth(e.a, env, heap, cur_scopes, depth + 1)?
+                if e.op == "&&" {
+                    if lv == 0 { return Some(0) }
+                    let rv = self.eval_const_int_depth(e.b, env, heap, cur_scopes, depth + 1)?
+                    return Some(if rv != 0 { 1 } else { 0 })
+                }
+                if e.op == "||" {
+                    if lv != 0 { return Some(1) }
+                    let rv = self.eval_const_int_depth(e.b, env, heap, cur_scopes, depth + 1)?
+                    return Some(if rv != 0 { 1 } else { 0 })
+                }
+                let rv = self.eval_const_int_depth(e.b, env, heap, cur_scopes, depth + 1)?
+                match e.op {
+                    "+" => Some(lv.wrapping_add(rv))
+                    "-" => Some(lv.wrapping_sub(rv))
+                    "*" => Some(lv.wrapping_mul(rv))
+                    "/" => if rv == 0 { None } else { Some(lv / rv) }
+                    "%" => if rv == 0 { None } else { Some(lv % rv) }
+                    "<<" => Some(lv << (rv & 63))
+                    ">>" => Some(lv >> (rv & 63))
+                    "&" => Some(lv & rv)
+                    "|" => Some(lv | rv)
+                    "^" => Some(lv ^ rv)
+                    "==" => Some(if lv == rv { 1 } else { 0 })
+                    "!=" => Some(if lv != rv { 1 } else { 0 })
+                    "<" => Some(if lv < rv { 1 } else { 0 })
+                    "<=" => Some(if lv <= rv { 1 } else { 0 })
+                    ">" => Some(if lv > rv { 1 } else { 0 })
+                    ">=" => Some(if lv >= rv { 1 } else { 0 })
+                    _ => None
+                }
+            }
+            front.ExprKind.Cond => {
+                let cv = self.eval_const_int_depth(e.a, env, heap, cur_scopes, depth + 1)?
+                self.eval_const_int_depth(if cv != 0 { e.b } else { e.c }, env, heap, cur_scopes, depth + 1)
+            }
+            front.ExprKind.Cast => {
+                let sub = self.eval_const_int_depth(e.a, env, heap, cur_scopes, depth + 1)?
+                let ty = self.resolve_ast_type(e.type_id)
+                Some(cast_const_int(sub, self.type_of(ty)))
+            }
+            _ => self.eval_const_int(expr_id, env)
         }
-        front.StmtKind.If | front.StmtKind.IfConstexpr => {
-            let cv = eval_const_int_depth(cu, s.expr_a, env, heap, cur_scopes, depth).unwrap_or(0)
-            if heap.has_exc { return (false, 0) }
-            if cv != 0 {
-                eval_constexpr_stmt(cu, s.stmt_a, env, heap, cur_scopes, depth, fuel)
-            } else if s.stmt_b >= 0 {
-                eval_constexpr_stmt(cu, s.stmt_b, env, heap, cur_scopes, depth, fuel)
-            } else {
+    }
+
+    pure fn eval_constexpr_stmt(
+        inout self,
+        stmt_id Int,
+        inout env collections.Map[Text, Int],
+        inout heap ConstexprHeap,
+        cur_scopes List[Text],
+        depth Int,
+        inout fuel Int
+    ) (Bool, Int) {
+        if fuel <= 0 || stmt_id < 0 || stmt_id >= len(self.unit.stmts) || heap.has_exc { return (false, 0) }
+        fuel -= 1
+        let s = self.unit.stmts[stmt_id]
+        match s.kind {
+            front.StmtKind.Block => {
+                var i = 0
+                while i < len(s.stmts) && fuel > 0 && !heap.has_exc {
+                    let (hr, rv) = self.eval_constexpr_stmt(s.stmts[i], env, heap, cur_scopes, depth, fuel)
+                    if hr || heap.has_exc { return (hr, rv) }
+                    i += 1
+                }
                 (false, 0)
             }
-        }
-        front.StmtKind.IfConsteval => {
-            // Inside compile-time constant evaluation: `if consteval` takes `stmt_a`, `if !consteval` takes `stmt_b`!
-            if !s.is_const_bind {
-                if s.stmt_a >= 0 { eval_constexpr_stmt(cu, s.stmt_a, env, heap, cur_scopes, depth, fuel) } else { (false, 0) }
-            } else {
-                if s.stmt_b >= 0 { eval_constexpr_stmt(cu, s.stmt_b, env, heap, cur_scopes, depth, fuel) } else { (false, 0) }
-            }
-        }
-        front.StmtKind.Assume | front.StmtKind.ContractAssert => (false, 0)
-        front.StmtKind.While => {
-            while fuel > 0 && !heap.has_exc {
-                let cv = eval_const_int_depth(cu, s.expr_a, env, heap, cur_scopes, depth).unwrap_or(0)
-                if heap.has_exc || cv == 0 { break }
-                let (hr, rv) = eval_constexpr_stmt(cu, s.stmt_a, env, heap, cur_scopes, depth, fuel)
-                if hr || heap.has_exc { return (hr, rv) }
-            }
-            (false, 0)
-        }
-        front.StmtKind.For => {
-            if s.stmt_a >= 0 { discard eval_constexpr_stmt(cu, s.stmt_a, env, heap, cur_scopes, depth, fuel) }
-            while fuel > 0 && !heap.has_exc {
-                if s.expr_b >= 0 {
-                    let cv = eval_const_int_depth(cu, s.expr_b, env, heap, cur_scopes, depth).unwrap_or(0)
-                    if heap.has_exc || cv == 0 { break }
+            front.StmtKind.TryCatch => {
+                let (hr, rv) = self.eval_constexpr_stmt(s.stmt_a, env, heap, cur_scopes, depth, fuel)
+                if !heap.has_exc {
+                    return (hr, rv)
                 }
-                let (hr, rv) = eval_constexpr_stmt(cu, s.stmt_b, env, heap, cur_scopes, depth, fuel)
-                if hr || heap.has_exc { return (hr, rv) }
-                if s.expr_c >= 0 {
-                    let st = cu.unit.exprs[s.expr_c]
-                    if st.kind == front.ExprKind.Unary && st.a >= 0
-                        && cu.unit.exprs[st.a].kind == front.ExprKind.Ident {
-                        let nm = cu.unit.exprs[st.a].text_val
+                if heap.exc_aborted { return (false, 0) }
+                var ci = 0
+                while ci < len(s.catches) {
+                    let cc = s.catches[ci]
+                    if cc.is_catch_all || self.ce_catch_matches(cc.type_id, heap.exc_ty) {
+                        let prev_cv = heap.caught_val
+                        let prev_ct = heap.caught_ty
+                        heap.caught_val = heap.exc_val
+                        heap.caught_ty = heap.exc_ty
+                        heap.has_exc = false
+                        if !cc.is_catch_all && !cc.var_name.is_empty() {
+                            let cv_v = if cc.type_id >= 0 {
+                                let cty_raw = self.resolve_ast_type(cc.type_id)
+                                let cty = self.strip_ref(cty_raw)
+                                let ct = self.type_of(cty)
+                                if ct.kind == SemaTypeKind.Ptr { heap.caught_val } else { cast_const_int(heap.caught_val, ct) }
+                            } else {
+                                heap.caught_val
+                            }
+                            env.set(cc.var_name, cv_v)
+                        }
+                        let (chr, crv) = self.eval_constexpr_stmt(cc.body_stmt, env, heap, cur_scopes, depth, fuel)
+                        heap.caught_val = prev_cv
+                        heap.caught_ty = prev_ct
+                        return (chr, crv)
+                    }
+                    ci += 1
+                }
+                (false, 0)
+            }
+            front.StmtKind.Return => {
+                if s.expr_a < 0 { return (true, 0) }
+                match self.eval_const_int_depth(s.expr_a, env, heap, cur_scopes, depth) {
+                    Some(v) => if heap.has_exc { (false, 0) } else { (true, v) }
+                    None => (false, 0)
+                }
+            }
+            front.StmtKind.VarDecl => {
+                var di = 0
+                while di < len(s.decls) && !heap.has_exc {
+                    let d = s.decls[di]
+                    let v = if d.init_expr >= 0 {
+                        self.eval_const_int_depth(d.init_expr, env, heap, cur_scopes, depth).unwrap_or(0)
+                    } else {
+                        0
+                    }
+                    if heap.has_exc { return (false, 0) }
+                    let dty = self.resolve_ast_type(d.type_id)
+                    let dt = self.type_of(dty)
+                    if dt.kind == SemaTypeKind.Ptr {
+                        env.set(d.name, v)
+                    } else {
+                        env.set(d.name, cast_const_int(v, dt))
+                    }
+                    di += 1
+                }
+                (false, 0)
+            }
+            front.StmtKind.Expr => {
+                if s.expr_a >= 0 && s.expr_a < len(self.unit.exprs) {
+                    let ex = self.unit.exprs[s.expr_a]
+                    if ex.kind == front.ExprKind.Throw {
+                        self.ce_eval_throw(ex, env, heap, cur_scopes, depth)
+                    } else if ex.kind == front.ExprKind.Call {
+                        discard self.eval_constexpr_call_with_heap(s.expr_a, env, heap, cur_scopes, depth)
+                    } else if ex.kind == front.ExprKind.DeleteExpr {
+                        discard self.eval_const_int_depth(s.expr_a, env, heap, cur_scopes, depth)
+                    } else if ex.kind == front.ExprKind.Assign && ex.a >= 0 {
+                        let lhs = self.unit.exprs[ex.a]
+                        let rhs = self.eval_const_int_depth(ex.b, env, heap, cur_scopes, depth).unwrap_or(0)
+                        if heap.has_exc { return (false, 0) }
+                        if lhs.kind == front.ExprKind.Ident {
+                            let nm = lhs.text_val
+                            let cur = env.get(nm).unwrap_or(0)
+                            let nv = match ex.op {
+                                "=" => rhs
+                                "+=" => cur.wrapping_add(rhs)
+                                "-=" => cur.wrapping_sub(rhs)
+                                "*=" => cur.wrapping_mul(rhs)
+                                _ => rhs
+                            }
+                            env.set(nm, nv)
+                        } else if lhs.kind == front.ExprKind.Index {
+                            let bp = self.eval_const_int_depth(lhs.a, env, heap, cur_scopes, depth).unwrap_or(0)
+                            let iv = self.eval_const_int_depth(lhs.b, env, heap, cur_scopes, depth).unwrap_or(0)
+                            let cur = heap.read(bp + iv).unwrap_or(0)
+                            let nv = if ex.op == "+=" { cur.wrapping_add(rhs) } else if ex.op == "-=" { cur.wrapping_sub(rhs) } else if ex.op == "*=" { cur.wrapping_mul(rhs) } else { rhs }
+                            discard heap.write(bp + iv, nv)
+                        } else if lhs.kind == front.ExprKind.Unary && lhs.op == "*" {
+                            let bp = self.eval_const_int_depth(lhs.a, env, heap, cur_scopes, depth).unwrap_or(0)
+                            let cur = heap.read(bp).unwrap_or(0)
+                            let nv = if ex.op == "+=" { cur.wrapping_add(rhs) } else if ex.op == "-=" { cur.wrapping_sub(rhs) } else if ex.op == "*=" { cur.wrapping_mul(rhs) } else { rhs }
+                            discard heap.write(bp, nv)
+                        }
+                    } else if ex.kind == front.ExprKind.Unary && ex.a >= 0
+                        && self.unit.exprs[ex.a].kind == front.ExprKind.Ident {
+                        let nm = self.unit.exprs[ex.a].text_val
                         let cur = env.get(nm).unwrap_or(0)
-                        if st.op == "++pre" || st.op == "++post" { env.set(nm, cur.wrapping_add(1)) }
-                        else if st.op == "--pre" || st.op == "--post" { env.set(nm, cur.wrapping_sub(1)) }
-                    } else if st.kind == front.ExprKind.Assign && st.a >= 0
-                        && cu.unit.exprs[st.a].kind == front.ExprKind.Ident {
-                        let nm = cu.unit.exprs[st.a].text_val
-                        let rhs = eval_const_int_depth(cu, st.b, env, heap, cur_scopes, depth).unwrap_or(0)
-                        let cur = env.get(nm).unwrap_or(0)
-                        env.set(nm, if st.op == "+=" { cur.wrapping_add(rhs) } else if st.op == "-=" { cur.wrapping_sub(rhs) } else { rhs })
+                        if ex.op == "++pre" || ex.op == "++post" { env.set(nm, cur.wrapping_add(1)) }
+                        else if ex.op == "--pre" || ex.op == "--post" { env.set(nm, cur.wrapping_sub(1)) }
                     }
                 }
+                (false, 0)
             }
-            (false, 0)
+            front.StmtKind.If | front.StmtKind.IfConstexpr => {
+                let cv = self.eval_const_int_depth(s.expr_a, env, heap, cur_scopes, depth).unwrap_or(0)
+                if heap.has_exc { return (false, 0) }
+                if cv != 0 {
+                    self.eval_constexpr_stmt(s.stmt_a, env, heap, cur_scopes, depth, fuel)
+                } else if s.stmt_b >= 0 {
+                    self.eval_constexpr_stmt(s.stmt_b, env, heap, cur_scopes, depth, fuel)
+                } else {
+                    (false, 0)
+                }
+            }
+            front.StmtKind.IfConsteval => {
+                // Inside compile-time constant evaluation: `if consteval` takes `stmt_a`, `if !consteval` takes `stmt_b`!
+                if !s.is_const_bind {
+                    if s.stmt_a >= 0 { self.eval_constexpr_stmt(s.stmt_a, env, heap, cur_scopes, depth, fuel) } else { (false, 0) }
+                } else {
+                    if s.stmt_b >= 0 { self.eval_constexpr_stmt(s.stmt_b, env, heap, cur_scopes, depth, fuel) } else { (false, 0) }
+                }
+            }
+            front.StmtKind.Assume | front.StmtKind.ContractAssert => (false, 0)
+            front.StmtKind.While => {
+                while fuel > 0 && !heap.has_exc {
+                    let cv = self.eval_const_int_depth(s.expr_a, env, heap, cur_scopes, depth).unwrap_or(0)
+                    if heap.has_exc || cv == 0 { break }
+                    let (hr, rv) = self.eval_constexpr_stmt(s.stmt_a, env, heap, cur_scopes, depth, fuel)
+                    if hr || heap.has_exc { return (hr, rv) }
+                }
+                (false, 0)
+            }
+            front.StmtKind.For => {
+                if s.stmt_a >= 0 { discard self.eval_constexpr_stmt(s.stmt_a, env, heap, cur_scopes, depth, fuel) }
+                while fuel > 0 && !heap.has_exc {
+                    if s.expr_b >= 0 {
+                        let cv = self.eval_const_int_depth(s.expr_b, env, heap, cur_scopes, depth).unwrap_or(0)
+                        if heap.has_exc || cv == 0 { break }
+                    }
+                    let (hr, rv) = self.eval_constexpr_stmt(s.stmt_b, env, heap, cur_scopes, depth, fuel)
+                    if hr || heap.has_exc { return (hr, rv) }
+                    if s.expr_c >= 0 {
+                        let st = self.unit.exprs[s.expr_c]
+                        if st.kind == front.ExprKind.Unary && st.a >= 0
+                            && self.unit.exprs[st.a].kind == front.ExprKind.Ident {
+                            let nm = self.unit.exprs[st.a].text_val
+                            let cur = env.get(nm).unwrap_or(0)
+                            if st.op == "++pre" || st.op == "++post" { env.set(nm, cur.wrapping_add(1)) }
+                            else if st.op == "--pre" || st.op == "--post" { env.set(nm, cur.wrapping_sub(1)) }
+                        } else if st.kind == front.ExprKind.Assign && st.a >= 0
+                            && self.unit.exprs[st.a].kind == front.ExprKind.Ident {
+                            let nm = self.unit.exprs[st.a].text_val
+                            let rhs = self.eval_const_int_depth(st.b, env, heap, cur_scopes, depth).unwrap_or(0)
+                            let cur = env.get(nm).unwrap_or(0)
+                            env.set(nm, if st.op == "+=" { cur.wrapping_add(rhs) } else if st.op == "-=" { cur.wrapping_sub(rhs) } else { rhs })
+                        }
+                    }
+                }
+                (false, 0)
+            }
+            _ => (false, 0)
         }
-        _ => (false, 0)
     }
 }
 

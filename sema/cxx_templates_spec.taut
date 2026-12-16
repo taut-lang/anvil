@@ -8,118 +8,202 @@ import std.collections
 import abi
 import front
 
-/// Returns true iff explicit specialization `cand` matches the primary template instantiation `(prim, sm, key_codes)`.
-/// Checks BOTH explicit `<...>` specialization arguments (`cand.spec_targs`) and substituted parameter types (P1-06).
-pub pure fn match_func_template_spec(
-    inout cu CheckedUnit,
-    cand front.DeclNode,
-    prim front.DeclNode,
-    sm SubstMap,
-    key_codes List[Text]
-) Bool {
-    if !cand.is_template_spec || len(cand.params) != len(prim.params) { return false }
-
-    if len(cand.spec_targs) > 0 {
-        if len(cand.spec_targs) > len(key_codes) { return false }
-        if len(cand.params) == 0 && len(cand.spec_targs) != len(key_codes) { return false }
-        let empty_c = collections.Map[Text, Int].new()
-        var dummy_sm = make_empty_subst()
-        var si = 0
-        while si < len(cand.spec_targs) {
-            let sta = cand.spec_targs[si]
-            let spec_code = if sta.is_type {
-                let sta_ty = resolve_ast_type(cu, sta.type_id)
-                cu.mangle_type(sta_ty)
-            } else if si < len(prim.template_params) {
-                let (kc, _, _) = bind_nontype_template_arg(cu, prim.template_params[si], sta.expr_id, empty_c, dummy_sm)
-                kc
-            } else {
-                abi.mangle_nontype_int_arg(eval_const_int(cu, sta.expr_id, empty_c).unwrap_or(0))
+impl CheckedUnit {
+    /// Reconstructs an `AstType` ID representing a resolved concrete `SemaType` ID.
+    pub pure fn sema_type_to_ast_type(inout self, sema_tid Int) Int {
+        let st = self.type_of(sema_tid)
+        var at = match st.kind {
+            SemaTypeKind.Void => front.AstType.simple(front.AstTypeKind.Void)
+            SemaTypeKind.Bool => front.AstType.simple(front.AstTypeKind.Bool)
+            SemaTypeKind.Char => front.AstType.simple(front.AstTypeKind.Char)
+            SemaTypeKind.Char8 => front.AstType.simple(front.AstTypeKind.Char8)
+            SemaTypeKind.BitInt => {
+                var we = front.ExprNode.empty(front.ExprKind.IntLit, "<tpl>", 0, 0)
+                we.int_val = st.bit_width
+                let wid = self.unit.add_expr(we)
+                var bt = front.AstType.simple(front.AstTypeKind.BitInt)
+                bt.expr_id = wid
+                bt.is_unsigned = !st.is_signed
+                bt
             }
-            if spec_code != key_codes[si] { return false }
-            si += 1
-        }
-    } else if len(cand.params) == 0 && len(prim.template_params) > 0 {
-        // 0-parameter function template cannot deduce specialization args without explicit `<...>`.
-        return false
-    }
-
-    var k = 0
-    while k < len(cand.params) {
-        let cp_raw = resolve_ast_type(cu, cand.params[k].type_id)
-        let cp_ty = cu.strip_ref(cp_raw)
-        let prim_sub_ast = subst_ast_type(cu, prim.params[k].type_id, sm)
-        let prim_raw = resolve_ast_type(cu, prim_sub_ast)
-        let prim_subst_ty = cu.strip_ref(prim_raw)
-        if !cu.types_equal_unqual(cp_ty, prim_subst_ty) { return false }
-        k += 1
-    }
-    true
-}
-
-/// Probes all non-specialization function templates in `decl_ids` under SFINAE without instantiating
-/// and returns the lowest pure argument conversion score (matching `resolve_overload_with_score`'s
-/// `rank_arg_conversion * 10` scale, excluding concept specificity bonus so non-templates win on ties; P1-07).
-/// Returns `999999` if no template candidate is viable.
-pub pure fn probe_best_func_template_conv_score(
-    inout cu CheckedUnit,
-    decl_ids List[Int],
-    explicit_targs List[front.TemplateArg],
-    arg_tys List[Int],
-    arg_lvals List[Bool],
-    arg_xvals List[Bool],
-    is_method Bool,
-    is_const_obj Bool
-) Int {
-    var best = 999999
-    var di = 0
-    while di < len(decl_ids) {
-        let did = decl_ids[di]
-        if did >= 0 && did < len(cu.unit.decls) {
-            let cand = cu.unit.decls[did]
-            if !cand.is_template_spec {
-                let (ok, _, cand_sm, _) = probe_func_template_sfinae(
-                    cu,
-                    cand,
-                    explicit_targs,
-                    arg_tys,
-                    arg_lvals,
-                    arg_xvals,
+            SemaTypeKind.SChar => front.AstType.simple(front.AstTypeKind.SChar)
+            SemaTypeKind.UChar => front.AstType.simple(front.AstTypeKind.UChar)
+            SemaTypeKind.Short => front.AstType.simple(front.AstTypeKind.Short)
+            SemaTypeKind.UShort => front.AstType.simple(front.AstTypeKind.UShort)
+            SemaTypeKind.Int => front.AstType.simple(front.AstTypeKind.Int)
+            SemaTypeKind.UInt => front.AstType.simple(front.AstTypeKind.UInt)
+            SemaTypeKind.Long => front.AstType.simple(front.AstTypeKind.Long)
+            SemaTypeKind.ULong => front.AstType.simple(front.AstTypeKind.ULong)
+            SemaTypeKind.LLong => front.AstType.simple(front.AstTypeKind.LLong)
+            SemaTypeKind.ULLong => front.AstType.simple(front.AstTypeKind.ULLong)
+            SemaTypeKind.Float => front.AstType.simple(front.AstTypeKind.Float)
+            SemaTypeKind.Double => front.AstType.simple(front.AstTypeKind.Double)
+            SemaTypeKind.LDouble => front.AstType.simple(front.AstTypeKind.LDouble)
+            SemaTypeKind.NullPtr => front.AstType.simple(front.AstTypeKind.NullPtrType)
+            SemaTypeKind.Ptr => {
+                var pt = front.AstType.simple(front.AstTypeKind.Ptr)
+                pt.inner = self.sema_type_to_ast_type(st.inner)
+                pt
+            }
+            SemaTypeKind.Ref => {
+                var rt = front.AstType.simple(front.AstTypeKind.Ref)
+                rt.inner = self.sema_type_to_ast_type(st.inner)
+                rt
+            }
+            SemaTypeKind.RValueRef => {
+                var rt = front.AstType.simple(front.AstTypeKind.RValueRef)
+                rt.inner = self.sema_type_to_ast_type(st.inner)
+                rt
+            }
+            SemaTypeKind.Array => {
+                var arr = front.AstType.simple(front.AstTypeKind.Array)
+                arr.inner = self.sema_type_to_ast_type(st.inner)
+                if st.array_len >= 0 {
+                    var le = front.ExprNode.empty(front.ExprKind.IntLit, self.unit.filename, 1, 1)
+                    le.int_val = st.array_len
+                    arr.expr_id = self.unit.add_expr(le)
+                }
+                arr
+            }
+            SemaTypeKind.Struct | SemaTypeKind.Union => {
+                var rt = front.AstType.simple(
+                    if st.kind == SemaTypeKind.Union { front.AstTypeKind.UnionRef } else { front.AstTypeKind.StructRef }
                 )
-                if ok {
-                    var conv_score = 0
-                    if is_method {
-                        if is_const_obj && !cand.is_const_meth {
-                            conv_score += 500
-                        } else if !is_const_obj && cand.is_const_meth {
-                            conv_score += 10
+                if st.rec_id >= 0 && st.rec_id < len(self.records) {
+                    rt.tag_name = self.records[st.rec_id].name
+                }
+                rt
+            }
+            SemaTypeKind.Enum => {
+                var et = front.AstType.simple(front.AstTypeKind.EnumRef)
+                if st.enum_id >= 0 && st.enum_id < len(self.enums) {
+                    et.tag_name = self.enums[st.enum_id].name
+                }
+                et
+            }
+            _ => front.AstType.simple(front.AstTypeKind.Int)
+        }
+        at.is_const = st.is_const
+        at.is_atomic = st.is_atomic
+        self.sync_expr_arrays()
+        self.unit.add_type(at)
+    }
+
+    /// Returns true iff explicit specialization `cand` matches the primary template instantiation `(prim, sm, key_codes)`.
+    /// Checks BOTH explicit `<...>` specialization arguments (`cand.spec_targs`) and substituted parameter types (P1-06).
+    pub pure fn match_func_template_spec(
+        inout self,
+        cand front.DeclNode,
+        prim front.DeclNode,
+        sm SubstMap,
+        key_codes List[Text]
+    ) Bool {
+        if !cand.is_template_spec || len(cand.params) != len(prim.params) { return false }
+
+        if len(cand.spec_targs) > 0 {
+            if len(cand.spec_targs) > len(key_codes) { return false }
+            if len(cand.params) == 0 && len(cand.spec_targs) != len(key_codes) { return false }
+            let empty_c = collections.Map[Text, Int].new()
+            var dummy_sm = SubstMap.empty()
+            var si = 0
+            while si < len(cand.spec_targs) {
+                let sta = cand.spec_targs[si]
+                let spec_code = if sta.is_type {
+                    let sta_ty = self.resolve_ast_type(sta.type_id)
+                    self.mangle_type(sta_ty)
+                } else if si < len(prim.template_params) {
+                    let (
+                        kc,
+                        _,
+                        _
+                    ) = self.bind_nontype_template_arg(prim.template_params[si], sta.expr_id, empty_c, dummy_sm)
+                    kc
+                } else {
+                    abi.mangle_nontype_int_arg(self.eval_const_int(sta.expr_id, empty_c).unwrap_or(0))
+                }
+                if spec_code != key_codes[si] { return false }
+                si += 1
+            }
+        } else if len(cand.params) == 0 && len(prim.template_params) > 0 {
+            // 0-parameter function template cannot deduce specialization args without explicit `<...>`.
+            return false
+        }
+
+        var k = 0
+        while k < len(cand.params) {
+            let cp_raw = self.resolve_ast_type(cand.params[k].type_id)
+            let cp_ty = self.strip_ref(cp_raw)
+            let prim_sub_ast = self.subst_ast_type(prim.params[k].type_id, sm)
+            let prim_raw = self.resolve_ast_type(prim_sub_ast)
+            let prim_subst_ty = self.strip_ref(prim_raw)
+            if !self.types_equal_unqual(cp_ty, prim_subst_ty) { return false }
+            k += 1
+        }
+        true
+    }
+
+    /// Probes all non-specialization function templates in `decl_ids` under SFINAE without instantiating
+    /// and returns the lowest pure argument conversion score (matching `resolve_overload_with_score`'s
+    /// `rank_arg_conversion * 10` scale, excluding concept specificity bonus so non-templates win on ties; P1-07).
+    /// Returns `999999` if no template candidate is viable.
+    pub pure fn probe_best_func_template_conv_score(
+        inout self,
+        decl_ids List[Int],
+        explicit_targs List[front.TemplateArg],
+        arg_tys List[Int],
+        arg_lvals List[Bool],
+        arg_xvals List[Bool],
+        is_method Bool,
+        is_const_obj Bool
+    ) Int {
+        var best = 999999
+        var di = 0
+        while di < len(decl_ids) {
+            let did = decl_ids[di]
+            if did >= 0 && did < len(self.unit.decls) {
+                let cand = self.unit.decls[did]
+                if !cand.is_template_spec {
+                    let (
+                        ok,
+                        _,
+                        cand_sm,
+                        _
+                    ) = self.probe_func_template_sfinae(cand, explicit_targs, arg_tys, arg_lvals, arg_xvals)
+                    if ok {
+                        var conv_score = 0
+                        if is_method {
+                            if is_const_obj && !cand.is_const_meth {
+                                conv_score += 500
+                            } else if !is_const_obj && cand.is_const_meth {
+                                conv_score += 10
+                            }
                         }
-                    }
-                    var viable = true
-                    var pi = 0
-                    while pi < len(cand.params) && pi < len(arg_tys) {
-                        if cand.params[pi].is_pack {
-                            break
+                        var viable = true
+                        var pi = 0
+                        while pi < len(cand.params) && pi < len(arg_tys) {
+                            if cand.params[pi].is_pack {
+                                break
+                            }
+                            let sub_pt = self.subst_ast_type(cand.params[pi].type_id, cand_sm)
+                            let conc_pt = self.resolve_ast_type(sub_pt)
+                            let lv = if pi < len(arg_lvals) { arg_lvals[pi] } else { false }
+                            let xv = if pi < len(arg_xvals) { arg_xvals[pi] } else { false }
+                            let r = self.rank_arg_conversion(conc_pt, arg_tys[pi], lv, xv)
+                            if r < 0 {
+                                viable = false
+                                break
+                            }
+                            conv_score += r * 10
+                            pi += 1
                         }
-                        let sub_pt = subst_ast_type(cu, cand.params[pi].type_id, cand_sm)
-                        let conc_pt = resolve_ast_type(cu, sub_pt)
-                        let lv = if pi < len(arg_lvals) { arg_lvals[pi] } else { false }
-                        let xv = if pi < len(arg_xvals) { arg_xvals[pi] } else { false }
-                        let r = rank_arg_conversion(cu, conc_pt, arg_tys[pi], lv, xv)
-                        if r < 0 {
-                            viable = false
-                            break
+                        if viable && conv_score < best {
+                            best = conv_score
                         }
-                        conv_score += r * 10
-                        pi += 1
-                    }
-                    if viable && conv_score < best {
-                        best = conv_score
                     }
                 }
             }
+            di += 1
         }
-        di += 1
+        best
     }
-    best
 }

@@ -77,746 +77,742 @@ pub pure fn stmt_contains_coro_op(u front.AstUnit, stmt_id Int) Bool {
     false
 }
 
-/// Resolves `Ret::promise_type` for coroutine return type `ret_ty`. Returns promise SemaType ID or `-1`.
-pub pure fn find_coro_promise_type(inout cu CheckedUnit, ret_ty Int) Int {
-    let rt = cu.type_of(cu.strip_ref(ret_ty))
-    if rt.rec_id < 0 || rt.rec_id >= len(cu.records) { return -1 }
-    let rec = cu.records[rt.rec_id]
-    // 1. Check member typedef `using promise_type = ...;` inside `Ret`
-    match cu.member_typedefs.get(f"{rt.rec_id}:promise_type") {
-        Some(pty) => { return pty }
-        None => {}
-    }
-    // 2. Check nested struct/class `Ret::promise_type` in `cu.rec_by_name`
-    var pscopes = rec.scopes
-    pscopes.push(rec.name)
-    let qn = join_scopes(pscopes, "promise_type")
-    match cu.rec_by_name.get(qn) {
-        Some(prid) => {
-            let pr = cu.records[prid]
-            var st = make_sema_type(
-                if pr.is_union { SemaTypeKind.Union } else { SemaTypeKind.Struct },
-                pr.size,
-                pr.align,
-                false,
-            )
-            st.rec_id = prid
-            return cu.add_type(st)
+impl CheckedUnit {
+    /// Resolves `Ret::promise_type` for coroutine return type `ret_ty`. Returns promise SemaType ID or `-1`.
+    pub pure fn find_coro_promise_type(inout self, ret_ty Int) Int {
+        let rt = self.type_of(self.strip_ref(ret_ty))
+        if rt.rec_id < 0 || rt.rec_id >= len(self.records) { return -1 }
+        let rec = self.records[rt.rec_id]
+        // 1. Check member typedef `using promise_type = ...;` inside `Ret`
+        match self.member_typedefs.get(f"{rt.rec_id}:promise_type") {
+            Some(pty) => { return pty }
+            None => {}
         }
-        None => {}
-    }
-    // 3. Unscoped fallback (`struct promise_type` defined inside class body recorded with just rec.name prefix)
-    let short_qn = f"{rec.name}::promise_type"
-    match cu.rec_by_name.get(short_qn) {
-        Some(prid) => {
-            let pr = cu.records[prid]
-            var st = make_sema_type(
-                if pr.is_union { SemaTypeKind.Union } else { SemaTypeKind.Struct },
-                pr.size,
-                pr.align,
-                false,
-            )
-            st.rec_id = prid
-            return cu.add_type(st)
+        // 2. Check nested struct/class `Ret::promise_type` in `cu.rec_by_name`
+        var pscopes = rec.scopes
+        pscopes.push(rec.name)
+        let qn = join_scopes(pscopes, "promise_type")
+        match self.rec_by_name.get(qn) {
+            Some(prid) => {
+                let pr = self.records[prid]
+                var st = SemaType.new(
+                    if pr.is_union { SemaTypeKind.Union } else { SemaTypeKind.Struct },
+                    pr.size,
+                    pr.align,
+                    false,
+                )
+                st.rec_id = prid
+                return self.add_type(st)
+            }
+            None => {}
         }
-        None => {}
+        // 3. Unscoped fallback (`struct promise_type` defined inside class body recorded with just rec.name prefix)
+        let short_qn = f"{rec.name}::promise_type"
+        match self.rec_by_name.get(short_qn) {
+            Some(prid) => {
+                let pr = self.records[prid]
+                var st = SemaType.new(
+                    if pr.is_union { SemaTypeKind.Union } else { SemaTypeKind.Struct },
+                    pr.size,
+                    pr.align,
+                    false,
+                )
+                st.rec_id = prid
+                return self.add_type(st)
+            }
+            None => {}
+        }
+        -1
     }
-    -1
-}
 
-/// Finds a method `mname` on record `rec_id` (optionally with a single arg type `arg_ty`, or 0 args if `arg_ty < 0`).
-pub pure fn find_coro_method(cu CheckedUnit, rec_id Int, mname Text, arg_ty Int) Int {
-    if rec_id < 0 || rec_id >= len(cu.records) { return -1 }
-    let cands = collect_method_candidates(cu, rec_id, mname)
-    if len(cands) == 0 { return -1 }
-    if arg_ty < 0 {
-        let (fid, _) = resolve_overload(cu, cands, [], [], [], false)
+    /// Finds a method `mname` on record `rec_id` (optionally with a single arg type `arg_ty`, or 0 args if `arg_ty < 0`).
+    pub pure fn find_coro_method(self, rec_id Int, mname Text, arg_ty Int) Int {
+        if rec_id < 0 || rec_id >= len(self.records) { return -1 }
+        let cands = self.collect_method_candidates(rec_id, mname)
+        if len(cands) == 0 { return -1 }
+        if arg_ty < 0 {
+            let (fid, _) = self.resolve_overload(cands, [], [], [], false)
+            if fid >= 0 { return fid }
+            return cands[0].0
+        }
+        let (fid, _) = self.resolve_overload(cands, [arg_ty], [true], [false], false)
         if fid >= 0 { return fid }
-        return cands[0].0
+        // Fallback for variadic or template-parameterized `await_suspend(...)` / `await_suspend(coroutine_handle<>)`
+        cands[0].0
     }
-    let (fid, _) = resolve_overload(cu, cands, [arg_ty], [true], [false], false)
-    if fid >= 0 { return fid }
-    // Fallback for variadic or template-parameterized `await_suspend(...)` / `await_suspend(coroutine_handle<>)`
-    cands[0].0
-}
 
-/// Resolves awaiter methods (`operator co_await`, `await_ready`, `await_suspend`, `await_resume`) on `awaitable_ty`.
-pure fn resolve_awaiter_info(
-    cu CheckedUnit,
-    awaitable_ty Int,
-    is_yield Bool,
-    yield_fid Int
-) CoAwaitSemaInfo {
-    var aw_ty = cu.strip_ref(awaitable_ty)
-    var op_co_await_id = -1
-    let at0 = cu.type_of(aw_ty)
-    if at0.rec_id >= 0 {
-        let oca = find_coro_method(cu, at0.rec_id, "operator co_await", -1)
-        if oca >= 0 {
-            op_co_await_id = oca
-            aw_ty = cu.strip_ref(cu.funcs[oca].ret_type)
+    /// Resolves awaiter methods (`operator co_await`, `await_ready`, `await_suspend`, `await_resume`) on `awaitable_ty`.
+    pure fn resolve_awaiter_info(self, awaitable_ty Int, is_yield Bool, yield_fid Int) CoAwaitSemaInfo {
+        var aw_ty = self.strip_ref(awaitable_ty)
+        var op_co_await_id = -1
+        let at0 = self.type_of(aw_ty)
+        if at0.rec_id >= 0 {
+            let oca = self.find_coro_method(at0.rec_id, "operator co_await", -1)
+            if oca >= 0 {
+                op_co_await_id = oca
+                aw_ty = self.strip_ref(self.funcs[oca].ret_type)
+            }
+        }
+        let aw_rec = self.type_of(aw_ty).rec_id
+        let ready_fid = self.find_coro_method(aw_rec, "await_ready", -1)
+        let suspend_fid = self.find_coro_method(aw_rec, "await_suspend", self.ty_void_ptr)
+        let resume_fid = self.find_coro_method(aw_rec, "await_resume", -1)
+        let resume_ret_ty = if resume_fid >= 0 { self.funcs[resume_fid].ret_type } else { self.ty_void }
+        CoAwaitSemaInfo {
+            is_yield,
+            yield_fid,
+            op_co_await_id,
+            awaiter_ty = aw_ty,
+            ready_fid,
+            suspend_fid,
+            resume_fid,
+            resume_ret_ty,
         }
     }
-    let aw_rec = cu.type_of(aw_ty).rec_id
-    let ready_fid = find_coro_method(cu, aw_rec, "await_ready", -1)
-    let suspend_fid = find_coro_method(cu, aw_rec, "await_suspend", cu.ty_void_ptr)
-    let resume_fid = find_coro_method(cu, aw_rec, "await_resume", -1)
-    let resume_ret_ty = if resume_fid >= 0 { cu.funcs[resume_fid].ret_type } else { cu.ty_void }
-    CoAwaitSemaInfo {
-        is_yield,
-        yield_fid,
-        op_co_await_id,
-        awaiter_ty = aw_ty,
-        ready_fid,
-        suspend_fid,
-        resume_fid,
-        resume_ret_ty,
-    }
-}
 
-/// Type-checks `co_await expr` or `co_yield expr` inside a coroutine body and records `CoAwaitSemaInfo`.
-pub pure fn check_co_await_or_yield(
-    inout cu CheckedUnit,
-    inout ctx CheckCtx,
-    expr_id Int,
-    is_yield Bool
-) Int {
-    let e = cu.unit.exprs[expr_id]
-    let sub_ty = check_expr(cu, ctx, e.a)
-    if !cu.opts.cxx_coroutines {
-        cu.diags.error(
-            "E_CXX20_COROUTINES",
-            e.file,
-            e.line,
-            e.col,
-            "coroutine expressions require `-std=c++20` with `-fcoroutines`",
-        )
-        return cu.ty_void
-    }
-    var awaitable_ty = sub_ty
-    var yield_fid = -1
-    if is_yield {
-        let p_ty = cu.coro_promise_by_fid.get(cu.cur_check_fid.raw()).unwrap_or(-1)
-        let p_rec = if p_ty >= 0 { cu.type_of(p_ty).rec_id } else { -1 }
-        yield_fid = find_coro_method(cu, p_rec, "yield_value", sub_ty)
-        if yield_fid >= 0 {
-            awaitable_ty = cu.funcs[yield_fid].ret_type
-        } else {
-            cu.diags.error(
-                "E_CXX20_CORO_PROMISE",
+    /// Type-checks `co_await expr` or `co_yield expr` inside a coroutine body and records `CoAwaitSemaInfo`.
+    pub pure fn check_co_await_or_yield(inout self, inout ctx CheckCtx, expr_id Int, is_yield Bool) Int {
+        let e = self.unit.exprs[expr_id]
+        let sub_ty = self.check_expr(ctx, e.a)
+        if !self.opts.cxx_coroutines {
+            self.diags.error(
+                "E_CXX20_COROUTINES",
                 e.file,
                 e.line,
                 e.col,
-                "coroutine `promise_type` has no matching `yield_value` method",
+                "coroutine expressions require `-std=c++20` with `-fcoroutines`",
             )
-            return cu.ty_void
+            return self.ty_void
         }
+        var awaitable_ty = sub_ty
+        var yield_fid = -1
+        if is_yield {
+            let p_ty = self.coro_promise_by_fid.get(self.cur_check_fid.raw()).unwrap_or(-1)
+            let p_rec = if p_ty >= 0 { self.type_of(p_ty).rec_id } else { -1 }
+            yield_fid = self.find_coro_method(p_rec, "yield_value", sub_ty)
+            if yield_fid >= 0 {
+                awaitable_ty = self.funcs[yield_fid].ret_type
+            } else {
+                self.diags.error(
+                    "E_CXX20_CORO_PROMISE",
+                    e.file,
+                    e.line,
+                    e.col,
+                    "coroutine `promise_type` has no matching `yield_value` method",
+                )
+                return self.ty_void
+            }
+        }
+        let info = self.resolve_awaiter_info(awaitable_ty, is_yield, yield_fid)
+        self.co_await_info.set(expr_id, info)
+        info.resume_ret_ty
     }
-    let info = resolve_awaiter_info(cu, awaitable_ty, is_yield, yield_fid)
-    cu.co_await_info.set(expr_id, info)
-    info.resume_ret_ty
-}
 
-/// Checks if a function is a coroutine and registers its `promise_type` before body type-checking.
-pub pure fn prepare_coroutine_func(inout cu CheckedUnit, fid Int, body_stmt Int) {
-    if !cu.opts.is_cxx || body_stmt < 0 { return }
-    if !stmt_contains_coro_op(cu.unit, body_stmt) { return }
-    let sf = cu.funcs[fid]
-    if !cu.opts.cxx_coroutines {
-        let s = cu.unit.stmts[body_stmt]
-        cu.diags.error(
-            "E_CXX20_COROUTINES",
-            s.file,
-            s.line,
-            s.col,
-            f"coroutine `{sf.name}` requires `-std=c++20` with `-fcoroutines`",
-        )
-        return
+    /// Checks if a function is a coroutine and registers its `promise_type` before body type-checking.
+    pub pure fn prepare_coroutine_func(inout self, fid Int, body_stmt Int) {
+        if !self.opts.is_cxx || body_stmt < 0 { return }
+        if !stmt_contains_coro_op(self.unit, body_stmt) { return }
+        let sf = self.funcs[fid]
+        if !self.opts.cxx_coroutines {
+            let s = self.unit.stmts[body_stmt]
+            self.diags.error(
+                "E_CXX20_COROUTINES",
+                s.file,
+                s.line,
+                s.col,
+                f"coroutine `{sf.name}` requires `-std=c++20` with `-fcoroutines`",
+            )
+            return
+        }
+        let p_ty = self.find_coro_promise_type(sf.ret_type)
+        if p_ty < 0 {
+            let s = self.unit.stmts[body_stmt]
+            self.diags.error(
+                "E_CXX20_CORO_PROMISE",
+                s.file,
+                s.line,
+                s.col,
+                f"coroutine `{sf.name}` return type lacks nested `promise_type`",
+            )
+            return
+        }
+        self.coro_promise_by_fid.set(fid, p_ty)
     }
-    let p_ty = find_coro_promise_type(cu, sf.ret_type)
-    if p_ty < 0 {
-        let s = cu.unit.stmts[body_stmt]
-        cu.diags.error(
-            "E_CXX20_CORO_PROMISE",
-            s.file,
-            s.line,
-            s.col,
-            f"coroutine `{sf.name}` return type lacks nested `promise_type`",
-        )
-        return
-    }
-    cu.coro_promise_by_fid.set(fid, p_ty)
 }
 
 // =========================================================================
 // 2. Clang/GCC/`libc++` Compiler Type-Trait Intrinsics (`__is_*`)
 // =========================================================================
 
-pure fn is_trivially_copyable_type(cu CheckedUnit, tid Int) Bool {
-    let t = cu.type_of(cu.strip_ref(tid))
-    if cu.is_integer(tid) || cu.is_float(tid) || t.kind == SemaTypeKind.Ptr
-        || t.kind == SemaTypeKind.NullPtr || t.kind == SemaTypeKind.MemberPtr
-    {
-        return true
-    }
-    if t.kind == SemaTypeKind.Array && t.inner >= 0 {
-        return is_trivially_copyable_type(cu, t.inner)
-    }
-    if (t.kind == SemaTypeKind.Struct || t.kind == SemaTypeKind.Union) && t.rec_id >= 0 && t.rec_id < len(cu.records) {
-        let r = cu.records[t.rec_id]
-        if r.is_polymorphic || r.dtor_fn_id >= 0 || r.copy_ctor_id >= 0 || r.move_ctor_id >= 0 {
-            return false
+impl CheckedUnit {
+    pure fn is_trivially_copyable_type(self, tid Int) Bool {
+        let t = self.type_of(self.strip_ref(tid))
+        if self.is_integer(tid) || self.is_float(tid) || t.kind == SemaTypeKind.Ptr
+            || t.kind == SemaTypeKind.NullPtr || t.kind == SemaTypeKind.MemberPtr
+        {
+            return true
         }
-        var fi = 0
-        while fi < len(r.fields) {
-            if !is_trivially_copyable_type(cu, r.fields[fi].type_id) { return false }
-            fi += 1
+        if t.kind == SemaTypeKind.Array && t.inner >= 0 {
+            return self.is_trivially_copyable_type(t.inner)
         }
-        return true
-    }
-    false
-}
-
-/// P2786R13: Checks whether type `tid` is trivially relocatable using the formally verified
-/// `spec.trivial_reloc_eligible(has_vbase, has_user_move, has_user_dtor, explicit_prop)` kernel!
-pure fn is_trivially_relocatable_type(cu CheckedUnit, tid Int) Bool {
-    let t = cu.type_of(cu.strip_ref(tid))
-    if cu.is_integer(tid) || cu.is_float(tid) || t.kind == SemaTypeKind.Ptr
-        || t.kind == SemaTypeKind.NullPtr || t.kind == SemaTypeKind.MemberPtr
-    {
-        return true
-    }
-    if t.kind == SemaTypeKind.Array && t.inner >= 0 {
-        return is_trivially_relocatable_type(cu, t.inner)
-    }
-    if (t.kind == SemaTypeKind.Struct || t.kind == SemaTypeKind.Union) && t.rec_id >= 0 && t.rec_id < len(cu.records) {
-        let r = cu.records[t.rec_id]
-        let has_vb = if len(r.vbases) > 0 { 1 } else { 0 }
-        let has_um = if r.move_ctor_id >= 0 || r.copy_ctor_id >= 0 { 1 } else { 0 }
-        let has_ud = if r.dtor_fn_id >= 0 { 1 } else { 0 }
-        let exp_p = if r.decl_id >= 0 && r.decl_id < len(cu.unit.decls) && cu.unit.decls[r.decl_id].is_trivially_reloc {
-            1
-        } else {
-            0
-        }
-        if spec.trivial_reloc_eligible(has_vb, has_um, has_ud, exp_p) == 0 {
-            return false
-        }
-        var fi = 0
-        while fi < len(r.fields) {
-            if r.fields[fi].name != "__vptr" && !is_trivially_relocatable_type(cu, r.fields[fi].type_id) {
+        if (t.kind == SemaTypeKind.Struct || t.kind == SemaTypeKind.Union) && t.rec_id >= 0
+            && t.rec_id < len(self.records) {
+            let r = self.records[t.rec_id]
+            if r.is_polymorphic || r.dtor_fn_id >= 0 || r.copy_ctor_id >= 0 || r.move_ctor_id >= 0 {
                 return false
             }
-            fi += 1
-        }
-        return true
-    }
-    false
-}
-
-/// P2786R13: Checks whether type `tid` is replaceable (`replaceable_if_eligible` / implicit eligibility).
-pure fn is_replaceable_type(cu CheckedUnit, tid Int) Bool {
-    let t = cu.type_of(cu.strip_ref(tid))
-    if t.is_const { return false }
-    if cu.is_integer(tid) || cu.is_float(tid) || t.kind == SemaTypeKind.Ptr
-        || t.kind == SemaTypeKind.NullPtr || t.kind == SemaTypeKind.MemberPtr
-    {
-        return true
-    }
-    if t.kind == SemaTypeKind.Array && t.inner >= 0 {
-        return is_replaceable_type(cu, t.inner)
-    }
-    if (t.kind == SemaTypeKind.Struct || t.kind == SemaTypeKind.Union) && t.rec_id >= 0 && t.rec_id < len(cu.records) {
-        let r = cu.records[t.rec_id]
-        let has_vb = if len(r.vbases) > 0 { 1 } else { 0 }
-        let has_um = if r.move_ctor_id >= 0 || r.copy_ctor_id >= 0 { 1 } else { 0 }
-        let has_ud = if r.dtor_fn_id >= 0 { 1 } else { 0 }
-        let exp_p = if r.decl_id >= 0 && r.decl_id < len(cu.unit.decls) && cu.unit.decls[r.decl_id].is_replaceable {
-            1
-        } else {
-            0
-        }
-        if spec.trivial_reloc_eligible(has_vb, has_um, has_ud, exp_p) == 0 {
-            return false
-        }
-        var fi = 0
-        while fi < len(r.fields) {
-            if r.fields[fi].name != "__vptr" && !is_replaceable_type(cu, r.fields[fi].type_id) {
-                return false
+            var fi = 0
+            while fi < len(r.fields) {
+                if !self.is_trivially_copyable_type(r.fields[fi].type_id) { return false }
+                fi += 1
             }
-            fi += 1
+            return true
         }
-        return true
+        false
     }
-    false
-}
 
-/// Resolves Clang/GCC/LLVM `libc++` type-transforming compiler builtins (`__remove_reference_t`, `__decay`, etc.).
-pub pure fn resolve_cxx_type_transform(inout cu CheckedUnit, op Text, inner_ty Int) Int {
-    let t = cu.type_of(inner_ty)
-    match op {
-        "__remove_reference_t" | "__remove_reference" => cu.strip_ref(inner_ty)
-        "__remove_const" | "__remove_const_t" => {
-            var cp = t
-            cp.is_const = false
-            cu.add_type(cp)
+    /// P2786R13: Checks whether type `tid` is trivially relocatable using the formally verified
+    /// `spec.trivial_reloc_eligible(has_vbase, has_user_move, has_user_dtor, explicit_prop)` kernel!
+    pure fn is_trivially_relocatable_type(self, tid Int) Bool {
+        let t = self.type_of(self.strip_ref(tid))
+        if self.is_integer(tid) || self.is_float(tid) || t.kind == SemaTypeKind.Ptr
+            || t.kind == SemaTypeKind.NullPtr || t.kind == SemaTypeKind.MemberPtr
+        {
+            return true
         }
-        "__remove_volatile" | "__remove_volatile_t" => {
-            var cp = t
-            cp.is_volatile = false
-            cu.add_type(cp)
+        if t.kind == SemaTypeKind.Array && t.inner >= 0 {
+            return self.is_trivially_relocatable_type(t.inner)
         }
-        "__remove_cv" | "__remove_cv_t" => {
-            var cp = t
-            cp.is_const = false
-            cp.is_volatile = false
-            cu.add_type(cp)
-        }
-        "__remove_cvref" | "__remove_cvref_t" => {
-            let sr = cu.strip_ref(inner_ty)
-            var cp = cu.type_of(sr)
-            cp.is_const = false
-            cp.is_volatile = false
-            cu.add_type(cp)
-        }
-        "__decay" | "__decay_t" => {
-            let sr = cu.strip_ref(inner_ty)
-            let st = cu.type_of(sr)
-            if st.kind == SemaTypeKind.Array && st.inner >= 0 {
-                cu.make_ptr(st.inner)
-            } else if st.kind == SemaTypeKind.Func {
-                cu.make_ptr(sr)
+        if (t.kind == SemaTypeKind.Struct || t.kind == SemaTypeKind.Union) && t.rec_id >= 0
+            && t.rec_id < len(self.records) {
+            let r = self.records[t.rec_id]
+            let has_vb = if len(r.vbases) > 0 { 1 } else { 0 }
+            let has_um = if r.move_ctor_id >= 0 || r.copy_ctor_id >= 0 { 1 } else { 0 }
+            let has_ud = if r.dtor_fn_id >= 0 { 1 } else { 0 }
+            let exp_p = if r.decl_id >= 0 && r.decl_id < len(self.unit.decls)
+                && self.unit.decls[r.decl_id].is_trivially_reloc {
+                1
             } else {
-                var cp = st
+                0
+            }
+            if spec.trivial_reloc_eligible(has_vb, has_um, has_ud, exp_p) == 0 {
+                return false
+            }
+            var fi = 0
+            while fi < len(r.fields) {
+                if r.fields[fi].name != "__vptr" && !self.is_trivially_relocatable_type(r.fields[fi].type_id) {
+                    return false
+                }
+                fi += 1
+            }
+            return true
+        }
+        false
+    }
+
+    /// P2786R13: Checks whether type `tid` is replaceable (`replaceable_if_eligible` / implicit eligibility).
+    pure fn is_replaceable_type(self, tid Int) Bool {
+        let t = self.type_of(self.strip_ref(tid))
+        if t.is_const { return false }
+        if self.is_integer(tid) || self.is_float(tid) || t.kind == SemaTypeKind.Ptr
+            || t.kind == SemaTypeKind.NullPtr || t.kind == SemaTypeKind.MemberPtr
+        {
+            return true
+        }
+        if t.kind == SemaTypeKind.Array && t.inner >= 0 {
+            return self.is_replaceable_type(t.inner)
+        }
+        if (t.kind == SemaTypeKind.Struct || t.kind == SemaTypeKind.Union) && t.rec_id >= 0
+            && t.rec_id < len(self.records) {
+            let r = self.records[t.rec_id]
+            let has_vb = if len(r.vbases) > 0 { 1 } else { 0 }
+            let has_um = if r.move_ctor_id >= 0 || r.copy_ctor_id >= 0 { 1 } else { 0 }
+            let has_ud = if r.dtor_fn_id >= 0 { 1 } else { 0 }
+            let exp_p = if r.decl_id >= 0 && r.decl_id < len(self.unit.decls)
+                && self.unit.decls[r.decl_id].is_replaceable {
+                1
+            } else {
+                0
+            }
+            if spec.trivial_reloc_eligible(has_vb, has_um, has_ud, exp_p) == 0 {
+                return false
+            }
+            var fi = 0
+            while fi < len(r.fields) {
+                if r.fields[fi].name != "__vptr" && !self.is_replaceable_type(r.fields[fi].type_id) {
+                    return false
+                }
+                fi += 1
+            }
+            return true
+        }
+        false
+    }
+
+    /// Resolves Clang/GCC/LLVM `libc++` type-transforming compiler builtins (`__remove_reference_t`, `__decay`, etc.).
+    pub pure fn resolve_cxx_type_transform(inout self, op Text, inner_ty Int) Int {
+        let t = self.type_of(inner_ty)
+        match op {
+            "__remove_reference_t" | "__remove_reference" => self.strip_ref(inner_ty)
+            "__remove_const" | "__remove_const_t" => {
+                var cp = t
                 cp.is_const = false
-                cu.add_type(cp)
+                self.add_type(cp)
             }
-        }
-        "__add_lvalue_reference" | "__add_lvalue_reference_t" => {
-            if t.kind == SemaTypeKind.Void { inner_ty } else { cu.make_ref(inner_ty, false) }
-        }
-        "__add_rvalue_reference" | "__add_rvalue_reference_t" => {
-            if t.kind == SemaTypeKind.Void { inner_ty } else { cu.make_ref(inner_ty, true) }
-        }
-        "__add_pointer" | "__add_pointer_t" => cu.make_ptr(cu.strip_ref(inner_ty))
-        "__remove_pointer" | "__remove_pointer_t" => {
-            if t.kind == SemaTypeKind.Ptr && t.inner >= 0 { t.inner } else { inner_ty }
-        }
-        "__remove_extent" | "__remove_extent_t" => {
-            if t.kind == SemaTypeKind.Array && t.inner >= 0 { t.inner } else { inner_ty }
-        }
-        "__remove_all_extents" | "__remove_all_extents_t" => {
-            var cur = inner_ty
-            var depth = 0
-            while depth < 16 && cu.type_of(cur).kind == SemaTypeKind.Array && cu.type_of(cur).inner >= 0 {
-                cur = cu.type_of(cur).inner
-                depth += 1
+            "__remove_volatile" | "__remove_volatile_t" => {
+                var cp = t
+                cp.is_volatile = false
+                self.add_type(cp)
             }
-            cur
-        }
-        "__underlying_type" => {
-            if t.kind == SemaTypeKind.Enum {
-                if t.size == 1 { if t.is_signed { cu.ty_schar } else { cu.ty_uchar } }
-                else if t.size == 2 { if t.is_signed { cu.ty_short } else { cu.ty_ushort } }
-                else if t.size == 8 { if t.is_signed { cu.ty_llong } else { cu.ty_ullong } }
-                else { if t.is_signed { cu.ty_int } else { cu.ty_uint } }
-            } else {
-                cu.ty_int
+            "__remove_cv" | "__remove_cv_t" => {
+                var cp = t
+                cp.is_const = false
+                cp.is_volatile = false
+                self.add_type(cp)
             }
+            "__remove_cvref" | "__remove_cvref_t" => {
+                let sr = self.strip_ref(inner_ty)
+                var cp = self.type_of(sr)
+                cp.is_const = false
+                cp.is_volatile = false
+                self.add_type(cp)
+            }
+            "__decay" | "__decay_t" => {
+                let sr = self.strip_ref(inner_ty)
+                let st = self.type_of(sr)
+                if st.kind == SemaTypeKind.Array && st.inner >= 0 {
+                    self.make_ptr(st.inner)
+                } else if st.kind == SemaTypeKind.Func {
+                    self.make_ptr(sr)
+                } else {
+                    var cp = st
+                    cp.is_const = false
+                    self.add_type(cp)
+                }
+            }
+            "__add_lvalue_reference" | "__add_lvalue_reference_t" => {
+                if t.kind == SemaTypeKind.Void { inner_ty } else { self.make_ref(inner_ty, false) }
+            }
+            "__add_rvalue_reference" | "__add_rvalue_reference_t" => {
+                if t.kind == SemaTypeKind.Void { inner_ty } else { self.make_ref(inner_ty, true) }
+            }
+            "__add_pointer" | "__add_pointer_t" => self.make_ptr(self.strip_ref(inner_ty))
+            "__remove_pointer" | "__remove_pointer_t" => {
+                if t.kind == SemaTypeKind.Ptr && t.inner >= 0 { t.inner } else { inner_ty }
+            }
+            "__remove_extent" | "__remove_extent_t" => {
+                if t.kind == SemaTypeKind.Array && t.inner >= 0 { t.inner } else { inner_ty }
+            }
+            "__remove_all_extents" | "__remove_all_extents_t" => {
+                var cur = inner_ty
+                var depth = 0
+                while depth < 16 && self.type_of(cur).kind == SemaTypeKind.Array && self.type_of(cur).inner >= 0 {
+                    cur = self.type_of(cur).inner
+                    depth += 1
+                }
+                cur
+            }
+            "__underlying_type" => {
+                if t.kind == SemaTypeKind.Enum {
+                    if t.size == 1 { if t.is_signed { self.ty_schar } else { self.ty_uchar } }
+                    else if t.size == 2 { if t.is_signed { self.ty_short } else { self.ty_ushort } }
+                    else if t.size == 8 { if t.is_signed { self.ty_llong } else { self.ty_ullong } }
+                    else { if t.is_signed { self.ty_int } else { self.ty_uint } }
+                } else {
+                    self.ty_int
+                }
+            }
+            "__make_signed" => {
+                if t.size == 1 { self.ty_schar }
+                else if t.size == 2 { self.ty_short }
+                else if t.size == 8 { self.ty_llong }
+                else { self.ty_int }
+            }
+            "__make_unsigned" => {
+                if t.size == 1 { self.ty_uchar }
+                else if t.size == 2 { self.ty_ushort }
+                else if t.size == 8 { self.ty_ullong }
+                else { self.ty_uint }
+            }
+            _ => inner_ty
         }
-        "__make_signed" => {
-            if t.size == 1 { cu.ty_schar }
-            else if t.size == 2 { cu.ty_short }
-            else if t.size == 8 { cu.ty_llong }
-            else { cu.ty_int }
-        }
-        "__make_unsigned" => {
-            if t.size == 1 { cu.ty_uchar }
-            else if t.size == 2 { cu.ty_ushort }
-            else if t.size == 8 { cu.ty_ullong }
-            else { cu.ty_uint }
-        }
-        _ => inner_ty
     }
-}
 
-/// Evaluates any compiler type-trait intrinsic (`__is_same`, `__is_base_of`, `__is_trivially_copyable`,
-/// `__is_convertible`, `__is_constructible`, etc.) to `0` or `1`.
-pub pure fn eval_cxx_type_trait(inout cu CheckedUnit, expr_id Int) Int {
-    if expr_id < 0 || expr_id >= len(cu.unit.exprs) { return 0 }
-    let e = cu.unit.exprs[expr_id]
-    if e.kind != front.ExprKind.TypeTrait { return 0 }
-    var r_tys List[Int] = []
-    var i = 0
-    while i < len(e.template_args) {
-        r_tys.push(resolve_ast_type(cu, e.template_args[i].type_id))
-        i += 1
-    }
-    let n = len(r_tys)
-    if n == 0 { return 0 }
-    let t0_id = r_tys[0]
-    let t0 = cu.type_of(t0_id)
-    let res = match e.op {
-        "__is_same" | "__is_same_as" => {
-            if n >= 2 { cu.types_equal_exact(t0_id, r_tys[1]) } else { false }
+    /// Evaluates any compiler type-trait intrinsic (`__is_same`, `__is_base_of`, `__is_trivially_copyable`,
+    /// `__is_convertible`, `__is_constructible`, etc.) to `0` or `1`.
+    pub pure fn eval_cxx_type_trait(inout self, expr_id Int) Int {
+        if expr_id < 0 || expr_id >= len(self.unit.exprs) { return 0 }
+        let e = self.unit.exprs[expr_id]
+        if e.kind != front.ExprKind.TypeTrait { return 0 }
+        var r_tys List[Int] = []
+        var i = 0
+        while i < len(e.template_args) {
+            r_tys.push(self.resolve_ast_type(e.template_args[i].type_id))
+            i += 1
         }
-        "__is_base_of" => {
-            if n >= 2 {
-                let tb = cu.type_of(cu.strip_ref(t0_id))
-                let td = cu.type_of(cu.strip_ref(r_tys[1]))
-                if tb.rec_id >= 0 && td.rec_id >= 0 {
-                    if tb.rec_id == td.rec_id {
+        let n = len(r_tys)
+        if n == 0 { return 0 }
+        let t0_id = r_tys[0]
+        let t0 = self.type_of(t0_id)
+        let res = match e.op {
+            "__is_same" | "__is_same_as" => {
+                if n >= 2 { self.types_equal_exact(t0_id, r_tys[1]) } else { false }
+            }
+            "__is_base_of" => {
+                if n >= 2 {
+                    let tb = self.type_of(self.strip_ref(t0_id))
+                    let td = self.type_of(self.strip_ref(r_tys[1]))
+                    if tb.rec_id >= 0 && td.rec_id >= 0 {
+                        if tb.rec_id == td.rec_id {
+                            true
+                        } else {
+                            let (ok, _) = self.is_derived_from(td.rec_id, tb.rec_id)
+                            ok
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            }
+            "__is_convertible" | "__is_convertible_to" => {
+                if n >= 2 {
+                    let from_id = t0_id
+                    let to_id = r_tys[1]
+                    let to_t = self.type_of(to_id)
+                    if self.types_equal_unqual(from_id, to_id) {
+                        true
+                    } else if to_t.kind == SemaTypeKind.Void {
                         true
                     } else {
-                        let (ok, _) = is_derived_from(cu, td.rec_id, tb.rec_id)
-                        ok
+                        self.rank_arg_conversion(to_id, from_id, false, false) >= 0
                     }
                 } else {
                     false
                 }
-            } else {
-                false
             }
-        }
-        "__is_convertible" | "__is_convertible_to" => {
-            if n >= 2 {
-                let from_id = t0_id
-                let to_id = r_tys[1]
-                let to_t = cu.type_of(to_id)
-                if cu.types_equal_unqual(from_id, to_id) {
-                    true
-                } else if to_t.kind == SemaTypeKind.Void {
-                    true
-                } else {
-                    rank_arg_conversion(cu, to_id, from_id, false, false) >= 0
-                }
-            } else {
-                false
-            }
-        }
-        "__is_constructible" | "__is_trivially_constructible" | "__is_nothrow_constructible" => {
-            let req_nothrow = e.op == "__is_nothrow_constructible"
-            let req_trivial = e.op == "__is_trivially_constructible"
-            if t0.kind == SemaTypeKind.Void {
-                false
-            } else if t0.rec_id >= 0 && t0.rec_id < len(cu.records) {
-                let rec = cu.records[t0.rec_id]
-                if rec.is_abstract {
+            "__is_constructible" | "__is_trivially_constructible" | "__is_nothrow_constructible" => {
+                let req_nothrow = e.op == "__is_nothrow_constructible"
+                let req_trivial = e.op == "__is_trivially_constructible"
+                if t0.kind == SemaTypeKind.Void {
                     false
-                } else if n == 1 {
-                    var def_memo = collections.Map[Int, Bool].new()
-                    check_record_default_ctor_trait(cu, t0.rec_id, req_nothrow, req_trivial, false, 0, def_memo)
-                } else if n == 2 && cu.types_equal_unqual(t0_id, cu.strip_ref(r_tys[1])) {
-                    let arg1_t = cu.type_of(r_tys[1])
-                    let is_rval = arg1_t.kind != SemaTypeKind.Ref
-                    let arg_is_const = if arg1_t.kind == SemaTypeKind.Ref || arg1_t.kind == SemaTypeKind.RValueRef {
-                        cu.type_of(arg1_t.inner).is_const
+                } else if t0.rec_id >= 0 && t0.rec_id < len(self.records) {
+                    let rec = self.records[t0.rec_id]
+                    if rec.is_abstract {
+                        false
+                    } else if n == 1 {
+                        var def_memo = collections.Map[Int, Bool].new()
+                        self.check_record_default_ctor_trait(t0.rec_id, req_nothrow, req_trivial, false, 0, def_memo)
+                    } else if n == 2 && self.types_equal_unqual(t0_id, self.strip_ref(r_tys[1])) {
+                        let arg1_t = self.type_of(r_tys[1])
+                        let is_rval = arg1_t.kind != SemaTypeKind.Ref
+                        let arg_is_const = if arg1_t.kind == SemaTypeKind.Ref || arg1_t.kind == SemaTypeKind.RValueRef {
+                            self.type_of(arg1_t.inner).is_const
+                        } else {
+                            arg1_t.is_const
+                        }
+                        var cp_memo = collections.Map[Int, Bool].new()
+                        var const_memo = collections.Map[Int, Bool].new()
+                        self.check_record_copy_move_trait(
+                            t0.rec_id,
+                            is_rval,
+                            arg_is_const,
+                            req_nothrow,
+                            req_trivial,
+                            false,
+                            0,
+                            cp_memo,
+                            const_memo
+                        )
+                    } else if len(rec.ctor_ids) == 0 {
+                        false
                     } else {
-                        arg1_t.is_const
+                        var ccands List[(Int, Int)] = []
+                        var k = 0
+                        while k < len(rec.ctor_ids) {
+                            ccands.push((rec.ctor_ids[k], 0))
+                            k += 1
+                        }
+                        var atys List[Int] = []
+                        var alvs List[Bool] = []
+                        var axvs List[Bool] = []
+                        k = 1
+                        while k < n {
+                            atys.push(r_tys[k])
+                            alvs.push(self.type_of(r_tys[k]).kind == SemaTypeKind.Ref)
+                            axvs.push(self.type_of(r_tys[k]).kind == SemaTypeKind.RValueRef)
+                            k += 1
+                        }
+                        let (cfid, _) = self.resolve_overload(ccands, atys, alvs, axvs, false)
+                        cfid >= 0 && !self.funcs[cfid].is_deleted && self.funcs[cfid].ctor_is_accessible(false)
+                            && !req_trivial && (!req_nothrow || self.callee_and_default_args_nothrow(cfid, n - 1, 0))
                     }
-                    var cp_memo = collections.Map[Int, Bool].new()
-                    var const_memo = collections.Map[Int, Bool].new()
-                    check_record_copy_move_trait(
-                        cu,
-                        t0.rec_id,
-                        is_rval,
-                        arg_is_const,
-                        req_nothrow,
-                        req_trivial,
-                        false,
-                        0,
-                        cp_memo,
-                        const_memo
-                    )
-                } else if len(rec.ctor_ids) == 0 {
-                    false
+                } else if n == 1 {
+                    true
+                } else if n == 2 {
+                    self.types_equal_unqual(t0_id, self.strip_ref(r_tys[1]))
+                        || self.rank_arg_conversion(t0_id, r_tys[1], false, false) >= 0
                 } else {
-                    var ccands List[(Int, Int)] = []
+                    false
+                }
+            }
+            "__is_assignable" | "__is_trivially_assignable" | "__is_nothrow_assignable" => {
+                n >= 2 && !t0.is_const && t0.kind != SemaTypeKind.Void
+                    && (self.types_equal_unqual(self.strip_ref(t0_id), self.strip_ref(r_tys[1]))
+                    || self.rank_arg_conversion(self.strip_ref(t0_id), r_tys[1], false, false) >= 0)
+            }
+            "__is_trivially_copyable" | "__is_trivial" | "__is_pod" => self.is_trivially_copyable_type(t0_id)
+            "__is_trivially_relocatable" => self.is_trivially_relocatable_type(t0_id)
+            "__is_replaceable" => self.is_replaceable_type(t0_id)
+            "__is_trivially_destructible" => {
+                if t0.rec_id >= 0 && t0.rec_id < len(self.records) {
+                    self.records[t0.rec_id].dtor_fn_id < 0
+                } else {
+                    t0.kind != SemaTypeKind.Void
+                }
+            }
+            "__is_destructible" | "__is_nothrow_destructible" => t0.kind != SemaTypeKind.Void
+                && t0.kind != SemaTypeKind.Func
+            "__is_enum" => t0.kind == SemaTypeKind.Enum
+            "__is_class" => t0.kind == SemaTypeKind.Struct
+            "__is_union" => t0.kind == SemaTypeKind.Union
+            "__is_abstract" => t0.rec_id >= 0 && t0.rec_id < len(self.records) && self.records[t0.rec_id].is_abstract
+            "__is_polymorphic" => t0.rec_id >= 0 && t0.rec_id < len(self.records)
+                && self.records[t0.rec_id].is_polymorphic
+            "__is_empty" => {
+                t0.kind == SemaTypeKind.Struct && t0.rec_id >= 0 && t0.rec_id < len(self.records)
+                    && len(self.records[t0.rec_id].fields) == 0 && !self.records[t0.rec_id].is_polymorphic
+            }
+            "__is_final" => t0.rec_id >= 0 && t0.rec_id < len(self.records) && self.records[t0.rec_id].is_final
+            "__is_standard_layout" => {
+                if t0.rec_id >= 0 && t0.rec_id < len(self.records) {
+                    !self.records[t0.rec_id].is_polymorphic && len(self.records[t0.rec_id].vbases) == 0
+                } else {
+                    true
+                }
+            }
+            "__has_virtual_destructor" => {
+                t0.rec_id >= 0 && t0.rec_id < len(self.records) && self.records[t0.rec_id].dtor_fn_id >= 0
+                    && self.funcs[self.records[t0.rec_id].dtor_fn_id].is_virtual
+            }
+            "__is_aggregate" => {
+                t0.kind == SemaTypeKind.Array
+                    || (t0.rec_id >= 0 && t0.rec_id < len(self.records)
+                    && len(self.records[t0.rec_id].ctor_ids) == 0 && !self.records[t0.rec_id].is_polymorphic)
+            }
+            "__is_void" => t0.kind == SemaTypeKind.Void
+            "__is_integral" => self.is_integer(t0_id) && t0.kind != SemaTypeKind.Enum
+            "__is_floating_point" => self.is_float(t0_id)
+            "__is_arithmetic" => (self.is_integer(t0_id) && t0.kind != SemaTypeKind.Enum) || self.is_float(t0_id)
+            "__is_pointer" => t0.kind == SemaTypeKind.Ptr
+            "__is_reference" => t0.kind == SemaTypeKind.Ref || t0.kind == SemaTypeKind.RValueRef
+            "__is_lvalue_reference" => t0.kind == SemaTypeKind.Ref
+            "__is_rvalue_reference" => t0.kind == SemaTypeKind.RValueRef
+            "__is_const" => t0.is_const
+            "__is_volatile" => t0.is_volatile
+            "__is_signed" => (self.is_integer(t0_id) && t0.kind != SemaTypeKind.Enum && t0.is_signed)
+                || self.is_float(t0_id)
+            "__is_unsigned" => self.is_integer(t0_id) && t0.kind != SemaTypeKind.Enum && !t0.is_signed
+            "__is_array" => t0.kind == SemaTypeKind.Array
+            "__is_bounded_array" => t0.kind == SemaTypeKind.Array && t0.array_len > 0
+            "__is_unbounded_array" => t0.kind == SemaTypeKind.Array && t0.array_len < 0
+            "__is_function" => t0.kind == SemaTypeKind.Func
+            "__is_scalar" => {
+                self.is_integer(t0_id) || self.is_float(t0_id) || t0.kind == SemaTypeKind.Ptr
+                    || t0.kind == SemaTypeKind.NullPtr || t0.kind == SemaTypeKind.MemberPtr
+            }
+            "__is_object" => t0.kind != SemaTypeKind.Void && t0.kind != SemaTypeKind.Func && !self.is_ref(t0_id)
+            "__is_compound" => {
+                !(t0.kind == SemaTypeKind.Void || t0.kind == SemaTypeKind.NullPtr
+                    || (self.is_integer(t0_id) && t0.kind != SemaTypeKind.Enum) || self.is_float(t0_id))
+            }
+            "__is_member_pointer" => t0.kind == SemaTypeKind.MemberPtr
+            "__is_member_function_pointer" => self.is_memptr_func(t0_id)
+            "__is_member_object_pointer" => t0.kind == SemaTypeKind.MemberPtr && !self.is_memptr_func(t0_id)
+            _ => false
+        }
+        let iv = if res { 1 } else { 0 }
+        self.trait_const_vals.set(expr_id, iv)
+        iv
+    }
+
+    /// Expands `base_scopes` (e.g. `["std"]` or `["std", "endian"]`) with any matching inline child
+    /// namespaces (`["std", "__1"]` -> `["std", "__1", "endian"]`) registered in `cu.using_namespaces`
+    /// (supporting `libc++` `inline namespace __1` transparent lookup at any nesting level!).
+    pub pure fn expand_inline_ns_candidates(self, base_scopes List[Text]) List[List[Text]] {
+        var out List[List[Text]] = [base_scopes]
+        if len(base_scopes) == 0 { return out }
+        var ui = 0
+        while ui < len(self.using_namespaces) {
+            let u = self.using_namespaces[ui]
+            if len(u) >= 2 && u[0] == base_scopes[0] {
+                // Find longest prefix of `u` matching `base_scopes` (at least 1 segment)
+                var plen = 1
+                while plen < len(u) && plen < len(base_scopes) && u[plen] == base_scopes[plen] {
+                    plen += 1
+                }
+                if plen < len(u) {
+                    var cand List[Text] = []
                     var k = 0
-                    while k < len(rec.ctor_ids) {
-                        ccands.push((rec.ctor_ids[k], 0))
+                    while k < len(u) {
+                        cand.push(u[k])
                         k += 1
                     }
-                    var atys List[Int] = []
-                    var alvs List[Bool] = []
-                    var axvs List[Bool] = []
-                    k = 1
-                    while k < n {
-                        atys.push(r_tys[k])
-                        alvs.push(cu.type_of(r_tys[k]).kind == SemaTypeKind.Ref)
-                        axvs.push(cu.type_of(r_tys[k]).kind == SemaTypeKind.RValueRef)
+                    k = plen
+                    while k < len(base_scopes) {
+                        cand.push(base_scopes[k])
                         k += 1
                     }
-                    let (cfid, _) = resolve_overload(cu, ccands, atys, alvs, axvs, false)
-                    cfid >= 0 && !cu.funcs[cfid].is_deleted && ctor_is_accessible(cu.funcs[cfid], false)
-                        && !req_trivial && (!req_nothrow || callee_and_default_args_nothrow(cu, cfid, n - 1, 0))
+                    out.push(cand)
                 }
-            } else if n == 1 {
-                true
-            } else if n == 2 {
-                cu.types_equal_unqual(t0_id, cu.strip_ref(r_tys[1]))
-                    || rank_arg_conversion(cu, t0_id, r_tys[1], false, false) >= 0
-            } else {
-                false
             }
+            ui += 1
         }
-        "__is_assignable" | "__is_trivially_assignable" | "__is_nothrow_assignable" => {
-            n >= 2 && !t0.is_const && t0.kind != SemaTypeKind.Void
-                && (cu.types_equal_unqual(cu.strip_ref(t0_id), cu.strip_ref(r_tys[1]))
-                || rank_arg_conversion(cu, cu.strip_ref(t0_id), r_tys[1], false, false) >= 0)
-        }
-        "__is_trivially_copyable" | "__is_trivial" | "__is_pod" => is_trivially_copyable_type(cu, t0_id)
-        "__is_trivially_relocatable" => is_trivially_relocatable_type(cu, t0_id)
-        "__is_replaceable" => is_replaceable_type(cu, t0_id)
-        "__is_trivially_destructible" => {
-            if t0.rec_id >= 0 && t0.rec_id < len(cu.records) {
-                cu.records[t0.rec_id].dtor_fn_id < 0
-            } else {
-                t0.kind != SemaTypeKind.Void
-            }
-        }
-        "__is_destructible" | "__is_nothrow_destructible" => t0.kind != SemaTypeKind.Void
-            && t0.kind != SemaTypeKind.Func
-        "__is_enum" => t0.kind == SemaTypeKind.Enum
-        "__is_class" => t0.kind == SemaTypeKind.Struct
-        "__is_union" => t0.kind == SemaTypeKind.Union
-        "__is_abstract" => t0.rec_id >= 0 && t0.rec_id < len(cu.records) && cu.records[t0.rec_id].is_abstract
-        "__is_polymorphic" => t0.rec_id >= 0 && t0.rec_id < len(cu.records) && cu.records[t0.rec_id].is_polymorphic
-        "__is_empty" => {
-            t0.kind == SemaTypeKind.Struct && t0.rec_id >= 0 && t0.rec_id < len(cu.records)
-                && len(cu.records[t0.rec_id].fields) == 0 && !cu.records[t0.rec_id].is_polymorphic
-        }
-        "__is_final" => t0.rec_id >= 0 && t0.rec_id < len(cu.records) && cu.records[t0.rec_id].is_final
-        "__is_standard_layout" => {
-            if t0.rec_id >= 0 && t0.rec_id < len(cu.records) {
-                !cu.records[t0.rec_id].is_polymorphic && len(cu.records[t0.rec_id].vbases) == 0
-            } else {
-                true
-            }
-        }
-        "__has_virtual_destructor" => {
-            t0.rec_id >= 0 && t0.rec_id < len(cu.records) && cu.records[t0.rec_id].dtor_fn_id >= 0
-                && cu.funcs[cu.records[t0.rec_id].dtor_fn_id].is_virtual
-        }
-        "__is_aggregate" => {
-            t0.kind == SemaTypeKind.Array
-                || (t0.rec_id >= 0 && t0.rec_id < len(cu.records)
-                && len(cu.records[t0.rec_id].ctor_ids) == 0 && !cu.records[t0.rec_id].is_polymorphic)
-        }
-        "__is_void" => t0.kind == SemaTypeKind.Void
-        "__is_integral" => cu.is_integer(t0_id) && t0.kind != SemaTypeKind.Enum
-        "__is_floating_point" => cu.is_float(t0_id)
-        "__is_arithmetic" => (cu.is_integer(t0_id) && t0.kind != SemaTypeKind.Enum) || cu.is_float(t0_id)
-        "__is_pointer" => t0.kind == SemaTypeKind.Ptr
-        "__is_reference" => t0.kind == SemaTypeKind.Ref || t0.kind == SemaTypeKind.RValueRef
-        "__is_lvalue_reference" => t0.kind == SemaTypeKind.Ref
-        "__is_rvalue_reference" => t0.kind == SemaTypeKind.RValueRef
-        "__is_const" => t0.is_const
-        "__is_volatile" => t0.is_volatile
-        "__is_signed" => (cu.is_integer(t0_id) && t0.kind != SemaTypeKind.Enum && t0.is_signed) || cu.is_float(t0_id)
-        "__is_unsigned" => cu.is_integer(t0_id) && t0.kind != SemaTypeKind.Enum && !t0.is_signed
-        "__is_array" => t0.kind == SemaTypeKind.Array
-        "__is_bounded_array" => t0.kind == SemaTypeKind.Array && t0.array_len > 0
-        "__is_unbounded_array" => t0.kind == SemaTypeKind.Array && t0.array_len < 0
-        "__is_function" => t0.kind == SemaTypeKind.Func
-        "__is_scalar" => {
-            cu.is_integer(t0_id) || cu.is_float(t0_id) || t0.kind == SemaTypeKind.Ptr
-                || t0.kind == SemaTypeKind.NullPtr || t0.kind == SemaTypeKind.MemberPtr
-        }
-        "__is_object" => t0.kind != SemaTypeKind.Void && t0.kind != SemaTypeKind.Func && !cu.is_ref(t0_id)
-        "__is_compound" => {
-            !(t0.kind == SemaTypeKind.Void || t0.kind == SemaTypeKind.NullPtr
-                || (cu.is_integer(t0_id) && t0.kind != SemaTypeKind.Enum) || cu.is_float(t0_id))
-        }
-        "__is_member_pointer" => t0.kind == SemaTypeKind.MemberPtr
-        "__is_member_function_pointer" => cu.is_memptr_func(t0_id)
-        "__is_member_object_pointer" => t0.kind == SemaTypeKind.MemberPtr && !cu.is_memptr_func(t0_id)
-        _ => false
+        out
     }
-    let iv = if res { 1 } else { 0 }
-    cu.trait_const_vals.set(expr_id, iv)
-    iv
-}
 
-/// Expands `base_scopes` (e.g. `["std"]` or `["std", "endian"]`) with any matching inline child
-/// namespaces (`["std", "__1"]` -> `["std", "__1", "endian"]`) registered in `cu.using_namespaces`
-/// (supporting `libc++` `inline namespace __1` transparent lookup at any nesting level!).
-pub pure fn expand_inline_ns_candidates(cu CheckedUnit, base_scopes List[Text]) List[List[Text]] {
-    var out List[List[Text]] = [base_scopes]
-    if len(base_scopes) == 0 { return out }
-    var ui = 0
-    while ui < len(cu.using_namespaces) {
-        let u = cu.using_namespaces[ui]
-        if len(u) >= 2 && u[0] == base_scopes[0] {
-            // Find longest prefix of `u` matching `base_scopes` (at least 1 segment)
-            var plen = 1
-            while plen < len(u) && plen < len(base_scopes) && u[plen] == base_scopes[plen] {
-                plen += 1
+    /// Applies a namespace-scope `using [::] [ns::]* sym;` declaration (e.g. `using ::printf;` in `<cstdio>`).
+    pub pure fn apply_using_symbol_decl(inout self, d front.DeclNode) {
+        let src_qn = join_scopes(d.using_ns, d.name)
+        let dst_qn = join_scopes(d.scopes, d.name)
+        if src_qn == dst_qn { return }
+        match self.fn_overloads.get(src_qn) {
+            Some(fids) => {
+                var i = 0
+                while i < len(fids) {
+                    self.register_fn_overload(dst_qn, fids[i])
+                    i += 1
+                }
             }
-            if plen < len(u) {
-                var cand List[Text] = []
-                var k = 0
-                while k < len(u) {
-                    cand.push(u[k])
-                    k += 1
+            None => {
+                match self.fn_by_name.get(src_qn) {
+                    Some(fid) => self.register_fn_overload(dst_qn, fid)
+                    None => {}
                 }
-                k = plen
-                while k < len(base_scopes) {
-                    cand.push(base_scopes[k])
-                    k += 1
-                }
-                out.push(cand)
             }
         }
-        ui += 1
+        match self.global_by_name.get(src_qn) {
+            Some(gid) => {
+                if !self.global_by_name.contains_key(dst_qn) {
+                    self.global_by_name.set(dst_qn, gid)
+                }
+            }
+            None => {}
+        }
+        match self.enumerator_vals.get(src_qn) {
+            Some(ev) => {
+                if !self.enumerator_vals.contains_key(dst_qn) {
+                    self.enumerator_vals.set(dst_qn, ev)
+                }
+            }
+            None => {}
+        }
     }
-    out
-}
 
-/// Applies a namespace-scope `using [::] [ns::]* sym;` declaration (e.g. `using ::printf;` in `<cstdio>`).
-pub pure fn apply_using_symbol_decl(inout cu CheckedUnit, d front.DeclNode) {
-    let src_qn = join_scopes(d.using_ns, d.name)
-    let dst_qn = join_scopes(d.scopes, d.name)
-    if src_qn == dst_qn { return }
-    match cu.fn_overloads.get(src_qn) {
-        Some(fids) => {
-            var i = 0
-            while i < len(fids) {
-                register_fn_overload(cu, dst_qn, fids[i])
-                i += 1
-            }
-        }
-        None => {
-            match cu.fn_by_name.get(src_qn) {
-                Some(fid) => register_fn_overload(cu, dst_qn, fid)
-                None => {}
-            }
-        }
-    }
-    match cu.global_by_name.get(src_qn) {
-        Some(gid) => {
-            if !cu.global_by_name.contains_key(dst_qn) {
-                cu.global_by_name.set(dst_qn, gid)
-            }
-        }
-        None => {}
-    }
-    match cu.enumerator_vals.get(src_qn) {
-        Some(ev) => {
-            if !cu.enumerator_vals.contains_key(dst_qn) {
-                cu.enumerator_vals.set(dst_qn, ev)
-            }
-        }
-        None => {}
-    }
-}
-
-/// Phase-3 semantic checking pass over all concrete function bodies (including late-instantiated templates).
-pub pure fn check_all_function_bodies(inout cu CheckedUnit) {
-    var fi = 0
-    while fi < len(cu.funcs) {
-        let f = cu.funcs[fi]
-        if f.has_body && !f.is_synthesized && f.name != "declval" && (f.body_stmt >= 0 || len(f.member_inits) > 0) {
-            var ctx = make_check_ctx(f.ret_type, f.owner_rec_id, f.scopes, cu.using_namespaces)
-            ctx_push(ctx)
-            var pi = 0
-            while pi < len(f.param_names) {
-                let pn = f.param_names[pi]
-                if !pn.is_empty() {
-                    ctx_define(
-                        ctx,
-                        pn,
-                        LocalVarInfo {
-                            type_id = f.param_types[pi],
-                            is_const = false,
-                            has_cval = false,
-                            cval = 0,
-                            used = true,
-                            name = pn,
-                            file = cu.unit.filename,
-                            line = 1,
-                            col = 1,
-                        },
-                    )
-                }
-                pi += 1
-            }
-            // Type-check constructor member initializer list expressions
-            var mi = 0
-            while mi < len(f.member_inits) {
-                var aj = 0
-                while aj < len(f.member_inits[mi].args) {
-                    discard check_expr(cu, ctx, f.member_inits[mi].args[aj])
-                    aj += 1
-                }
-                mi += 1
-            }
-            // Check in-class default member initializers when checking a constructor
-            if f.is_ctor && f.owner_rec_id >= 0 && f.owner_rec_id < len(cu.records) {
-                let rfs = cu.records[f.owner_rec_id].fields
-                var rfi = 0
-                while rfi < len(rfs) {
-                    if rfs[rfi].owner_rec_id == f.owner_rec_id && rfs[rfi].init_expr >= 0 {
-                        discard check_expr(cu, ctx, rfs[rfi].init_expr)
+    /// Phase-3 semantic checking pass over all concrete function bodies (including late-instantiated templates).
+    pub pure fn check_all_function_bodies(inout self) {
+        var fi = 0
+        while fi < len(self.funcs) {
+            let f = self.funcs[fi]
+            if f.has_body && !f.is_synthesized && f.name != "declval" && (f.body_stmt >= 0 || len(f.member_inits) > 0) {
+                var ctx = CheckCtx.new(f.ret_type, f.owner_rec_id, f.scopes, self.using_namespaces)
+                ctx.push()
+                var pi = 0
+                while pi < len(f.param_names) {
+                    let pn = f.param_names[pi]
+                    if !pn.is_empty() {
+                        ctx.define(pn, LocalVarInfo {
+                                type_id = f.param_types[pi],
+                                is_const = false,
+                                has_cval = false,
+                                cval = 0,
+                                used = true,
+                                name = pn,
+                                file = self.unit.filename,
+                                line = 1,
+                                col = 1,
+                        })
                     }
-                    rfi += 1
+                    pi += 1
                 }
-            }
-            if f.body_stmt >= 0 {
-                cu.cur_check_fid = FuncId.from(fi)
-                cu.cur_owner_rec_id = RecordId.from(f.owner_rec_id)
-                if len(f.contracts) > 0 {
-                    check_cxx26_fn_contracts(cu, ctx, f.contracts, f.ret_type)
+                // Type-check constructor member initializer list expressions
+                var mi = 0
+                while mi < len(f.member_inits) {
+                    var aj = 0
+                    while aj < len(f.member_inits[mi].args) {
+                        discard self.check_expr(ctx, f.member_inits[mi].args[aj])
+                        aj += 1
+                    }
+                    mi += 1
                 }
-                prepare_coroutine_func(cu, fi, f.body_stmt)
-                cu.in_consteval_fn = cu.consteval_fns.contains(FuncId.from(fi))
-                check_stmt(cu, ctx, f.body_stmt)
-                cu.in_consteval_fn = false
-                cu.cur_check_fid = NO_FUNC
-                cu.cur_owner_rec_id = NO_RECORD
+                // Check in-class default member initializers when checking a constructor
+                if f.is_ctor && f.owner_rec_id >= 0 && f.owner_rec_id < len(self.records) {
+                    let rfs = self.records[f.owner_rec_id].fields
+                    var rfi = 0
+                    while rfi < len(rfs) {
+                        if rfs[rfi].owner_rec_id == f.owner_rec_id && rfs[rfi].init_expr >= 0 {
+                            discard self.check_expr(ctx, rfs[rfi].init_expr)
+                        }
+                        rfi += 1
+                    }
+                }
+                if f.body_stmt >= 0 {
+                    self.cur_check_fid = FuncId.from(fi)
+                    self.cur_owner_rec_id = RecordId.from(f.owner_rec_id)
+                    if len(f.contracts) > 0 {
+                        self.check_cxx26_fn_contracts(ctx, f.contracts, f.ret_type)
+                    }
+                    self.prepare_coroutine_func(fi, f.body_stmt)
+                    self.in_consteval_fn = self.consteval_fns.contains(FuncId.from(fi))
+                    self.check_stmt(ctx, f.body_stmt)
+                    self.in_consteval_fn = false
+                    self.cur_check_fid = NO_FUNC
+                    self.cur_owner_rec_id = NO_RECORD
+                }
+                ctx.pop(self)
             }
-            ctx_pop(ctx, cu)
+            fi += 1
         }
-        fi += 1
     }
-}
 
-pure fn check_builtin_call_type(inout cu CheckedUnit, name Text, args List[Int]) Int {
-    match name {
-        "__carve_atomic_load" | "__carve_atomic_xchg"
-            | "__carve_atomic_fetch_add" | "__carve_atomic_fetch_sub"
-            | "__carve_atomic_fetch_and" | "__carve_atomic_fetch_or"
-            | "__carve_atomic_fetch_xor" => {
-            if len(args) > 0 {
-                let pt = cu.type_of(cu.expr_types[args[0]])
-                if pt.kind == SemaTypeKind.Ptr && pt.inner >= 0 {
-                    return pt.inner
+    pure fn check_builtin_call_type(inout self, name Text, args List[Int]) Int {
+        match name {
+            "__carve_atomic_load" | "__carve_atomic_xchg"
+                | "__carve_atomic_fetch_add" | "__carve_atomic_fetch_sub"
+                | "__carve_atomic_fetch_and" | "__carve_atomic_fetch_or"
+                | "__carve_atomic_fetch_xor" => {
+                if len(args) > 0 {
+                    let pt = self.type_of(self.expr_types[args[0]])
+                    if pt.kind == SemaTypeKind.Ptr && pt.inner >= 0 {
+                        return pt.inner
+                    }
                 }
+                self.ty_int
             }
-            cu.ty_int
+            "__carve_atomic_store" | "__carve_atomic_fence"
+                | "__carve_coro_resume" | "__carve_coro_destroy"
+                | "__builtin_unreachable" | "__builtin_trap" => self.ty_void
+            "__carve_atomic_cas" | "__carve_coro_done" | "__builtin_add_overflow"
+                | "__builtin_sub_overflow" | "__builtin_mul_overflow"
+                | "__builtin_is_constant_evaluated" => self.ty_bool
+            "__builtin_addressof" => if len(args) > 0 { self.make_ptr(self.strip_ref(self.expr_types[args[0]])) } else { self.ty_void_ptr }
+            "__builtin_expect" | "__builtin_launder" => {
+                if len(args) > 0 { self.expr_types[args[0]] } else { self.ty_long }
+            }
+            "__builtin_clz" | "__builtin_clzl" | "__builtin_clzll" | "__builtin_clzg"
+                | "__builtin_ctz" | "__builtin_ctzl" | "__builtin_ctzll" | "__builtin_ctzg"
+                | "__builtin_popcount" | "__builtin_popcountl" | "__builtin_popcountll" | "__builtin_popcountg"
+                | "__builtin_isnan" | "__builtin_isinf" | "__builtin_isfinite" | "__builtin_isnormal"
+                | "__builtin_signbit" | "__builtin_memcmp" => self.ty_int
+            "__builtin_fabs" | "__builtin_fabsl" => self.ty_double
+            "__builtin_fabsf" => self.ty_float
+            "__builtin_bswap16" => self.ty_ushort
+            "__builtin_bswap32" => self.ty_uint
+            "__builtin_bswap64" => self.ty_ullong
+            "__builtin_alloca" | "__builtin_memcpy" | "__builtin_memmove"
+                | "__builtin_memset" => self.ty_void_ptr
+            _ => -1
         }
-        "__carve_atomic_store" | "__carve_atomic_fence"
-            | "__carve_coro_resume" | "__carve_coro_destroy"
-            | "__builtin_unreachable" | "__builtin_trap" => cu.ty_void
-        "__carve_atomic_cas" | "__carve_coro_done" | "__builtin_add_overflow"
-            | "__builtin_sub_overflow" | "__builtin_mul_overflow"
-            | "__builtin_is_constant_evaluated" => cu.ty_bool
-        "__builtin_addressof" => if len(args) > 0 { cu.make_ptr(cu.strip_ref(cu.expr_types[args[0]])) } else { cu.ty_void_ptr }
-        "__builtin_expect" | "__builtin_launder" => {
-            if len(args) > 0 { cu.expr_types[args[0]] } else { cu.ty_long }
-        }
-        "__builtin_clz" | "__builtin_clzl" | "__builtin_clzll" | "__builtin_clzg"
-            | "__builtin_ctz" | "__builtin_ctzl" | "__builtin_ctzll" | "__builtin_ctzg"
-            | "__builtin_popcount" | "__builtin_popcountl" | "__builtin_popcountll" | "__builtin_popcountg"
-            | "__builtin_isnan" | "__builtin_isinf" | "__builtin_isfinite" | "__builtin_isnormal"
-            | "__builtin_signbit" | "__builtin_memcmp" => cu.ty_int
-        "__builtin_fabs" | "__builtin_fabsl" => cu.ty_double
-        "__builtin_fabsf" => cu.ty_float
-        "__builtin_bswap16" => cu.ty_ushort
-        "__builtin_bswap32" => cu.ty_uint
-        "__builtin_bswap64" => cu.ty_ullong
-        "__builtin_alloca" | "__builtin_memcpy" | "__builtin_memmove"
-            | "__builtin_memset" => cu.ty_void_ptr
-        _ => -1
     }
 }

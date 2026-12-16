@@ -16,895 +16,884 @@ import abi
 // =========================================================================
 // 1. Concept Registration & Built-In `<concepts>` Predicates
 // =========================================================================
-pub pure fn register_concept_decl(inout cu CheckedUnit, d front.DeclNode, decl_idx Int) {
-    cu.concepts.set(d.name, decl_idx)
-    if len(d.scopes) > 0 {
-        cu.concepts.set(join_scopes(d.scopes, d.name), decl_idx)
+impl CheckedUnit {
+    pub pure fn register_concept_decl(inout self, d front.DeclNode, decl_idx Int) {
+        self.concepts.set(d.name, decl_idx)
+        if len(d.scopes) > 0 {
+            self.concepts.set(join_scopes(d.scopes, d.name), decl_idx)
+        }
     }
-}
 
-pure fn types_same_exact(cu CheckedUnit, a Int, b Int) Bool {
-    if a == b { return true }
-    let ta = cu.type_of(a)
-    let tb = cu.type_of(b)
-    if ta.kind != tb.kind || ta.is_const != tb.is_const {
-        return false
+    pure fn types_same_exact(self, a Int, b Int) Bool {
+        if a == b { return true }
+        let ta = self.type_of(a)
+        let tb = self.type_of(b)
+        if ta.kind != tb.kind || ta.is_const != tb.is_const {
+            return false
+        }
+        if ta.kind == SemaTypeKind.Ptr || ta.kind == SemaTypeKind.Ref
+            || ta.kind == SemaTypeKind.RValueRef || ta.kind == SemaTypeKind.Array
+        {
+            if ta.kind == SemaTypeKind.Array && ta.array_len != tb.array_len { return false }
+            return self.types_same_exact(ta.inner, tb.inner)
+        }
+        if ta.kind == SemaTypeKind.Struct || ta.kind == SemaTypeKind.Union {
+            return ta.rec_id == tb.rec_id
+        }
+        if ta.kind == SemaTypeKind.Enum {
+            return ta.enum_id == tb.enum_id
+        }
+        true
     }
-    if ta.kind == SemaTypeKind.Ptr || ta.kind == SemaTypeKind.Ref
-        || ta.kind == SemaTypeKind.RValueRef || ta.kind == SemaTypeKind.Array
-    {
-        if ta.kind == SemaTypeKind.Array && ta.array_len != tb.array_len { return false }
-        return types_same_exact(cu, ta.inner, tb.inner)
-    }
-    if ta.kind == SemaTypeKind.Struct || ta.kind == SemaTypeKind.Union {
-        return ta.rec_id == tb.rec_id
-    }
-    if ta.kind == SemaTypeKind.Enum {
-        return ta.enum_id == tb.enum_id
-    }
-    true
-}
 
-pure fn is_derived_from_rec(cu CheckedUnit, d_rid Int, b_rid Int) Bool {
-    if d_rid < 0 || b_rid < 0 || d_rid >= len(cu.records) || b_rid >= len(cu.records) {
-        return false
+    pure fn is_derived_from_rec(self, d_rid Int, b_rid Int) Bool {
+        if d_rid < 0 || b_rid < 0 || d_rid >= len(self.records) || b_rid >= len(self.records) {
+            return false
+        }
+        if d_rid == b_rid { return true }
+        let rec = self.records[d_rid]
+        var bi = 0
+        while bi < len(rec.bases) {
+            let br = rec.bases[bi].base_rec_id
+            if br == b_rid || self.is_derived_from_rec(br, b_rid) {
+                return true
+            }
+            bi += 1
+        }
+        let (ok_v, _, _) = self.find_vbase_conversion(d_rid, b_rid)
+        ok_v
     }
-    if d_rid == b_rid { return true }
-    let rec = cu.records[d_rid]
-    var bi = 0
-    while bi < len(rec.bases) {
-        let br = rec.bases[bi].base_rec_id
-        if br == b_rid || is_derived_from_rec(cu, br, b_rid) {
+
+    pure fn is_implicitly_convertible(self, from_id Int, to_id Int) Bool {
+        if self.types_same_exact(from_id, to_id) { return true }
+        let f0 = self.strip_ref(from_id)
+        let t0 = self.strip_ref(to_id)
+        if self.types_equal_unqual(f0, t0) { return true }
+        let tf = self.type_of(f0)
+        let tt = self.type_of(t0)
+        if tt.kind == SemaTypeKind.Void { return true }
+        // Arithmetic conversions (int <-> float <-> bool <-> enum)
+        let f_arith = self.is_integer(f0) || self.is_float(f0) || tf.kind == SemaTypeKind.Bool
+            || tf.kind == SemaTypeKind.Enum
+        let t_arith = self.is_integer(t0) || self.is_float(t0) || tt.kind == SemaTypeKind.Bool
+        if f_arith && t_arith { return true }
+        // Nullptr -> pointer, array -> pointer, pointer -> void* / bool, Derived* -> Base*
+        if tf.kind == SemaTypeKind.NullPtr && tt.kind == SemaTypeKind.Ptr { return true }
+        if tf.kind == SemaTypeKind.Ptr && tt.kind == SemaTypeKind.Bool { return true }
+        if tf.kind == SemaTypeKind.Ptr && tt.kind == SemaTypeKind.Ptr {
+            if self.type_of(tt.inner).kind == SemaTypeKind.Void { return true }
+            let fr = self.type_of(tf.inner)
+            let tr = self.type_of(tt.inner)
+            if fr.rec_id >= 0 && tr.rec_id >= 0 && self.is_derived_from_rec(fr.rec_id, tr.rec_id) {
+                return true
+            }
+        }
+        if tf.kind == SemaTypeKind.Array && tt.kind == SemaTypeKind.Ptr {
+            return self.types_equal_unqual(tf.inner, tt.inner) || self.type_of(tt.inner).kind == SemaTypeKind.Void
+        }
+        // Derived -> Base object/ref
+        if tf.rec_id >= 0 && tt.rec_id >= 0 && self.is_derived_from_rec(tf.rec_id, tt.rec_id) {
             return true
         }
-        bi += 1
-    }
-    let (ok_v, _, _) = find_vbase_conversion(cu, d_rid, b_rid)
-    ok_v
-}
-
-pure fn is_implicitly_convertible(cu CheckedUnit, from_id Int, to_id Int) Bool {
-    if types_same_exact(cu, from_id, to_id) { return true }
-    let f0 = cu.strip_ref(from_id)
-    let t0 = cu.strip_ref(to_id)
-    if cu.types_equal_unqual(f0, t0) { return true }
-    let tf = cu.type_of(f0)
-    let tt = cu.type_of(t0)
-    if tt.kind == SemaTypeKind.Void { return true }
-    // Arithmetic conversions (int <-> float <-> bool <-> enum)
-    let f_arith = cu.is_integer(f0) || cu.is_float(f0) || tf.kind == SemaTypeKind.Bool || tf.kind == SemaTypeKind.Enum
-    let t_arith = cu.is_integer(t0) || cu.is_float(t0) || tt.kind == SemaTypeKind.Bool
-    if f_arith && t_arith { return true }
-    // Nullptr -> pointer, array -> pointer, pointer -> void* / bool, Derived* -> Base*
-    if tf.kind == SemaTypeKind.NullPtr && tt.kind == SemaTypeKind.Ptr { return true }
-    if tf.kind == SemaTypeKind.Ptr && tt.kind == SemaTypeKind.Bool { return true }
-    if tf.kind == SemaTypeKind.Ptr && tt.kind == SemaTypeKind.Ptr {
-        if cu.type_of(tt.inner).kind == SemaTypeKind.Void { return true }
-        let fr = cu.type_of(tf.inner)
-        let tr = cu.type_of(tt.inner)
-        if fr.rec_id >= 0 && tr.rec_id >= 0 && is_derived_from_rec(cu, fr.rec_id, tr.rec_id) {
-            return true
+        // Converting constructor on target class `To(From)`
+        if tt.rec_id >= 0 {
+            let ccands = self.collect_method_candidates(tt.rec_id, "<ctor>")
+            let (ctor_fid, _) = self.resolve_overload(ccands, [from_id], [true], [false], false)
+            if ctor_fid >= 0 { return true }
         }
-    }
-    if tf.kind == SemaTypeKind.Array && tt.kind == SemaTypeKind.Ptr {
-        return cu.types_equal_unqual(tf.inner, tt.inner) || cu.type_of(tt.inner).kind == SemaTypeKind.Void
-    }
-    // Derived -> Base object/ref
-    if tf.rec_id >= 0 && tt.rec_id >= 0 && is_derived_from_rec(cu, tf.rec_id, tt.rec_id) {
-        return true
-    }
-    // Converting constructor on target class `To(From)`
-    if tt.rec_id >= 0 {
-        let ccands = collect_method_candidates(cu, tt.rec_id, "<ctor>")
-        let (ctor_fid, _) = resolve_overload(cu, ccands, [from_id], [true], [false], false)
-        if ctor_fid >= 0 { return true }
-    }
-    // Conversion operator `operator bool()`, `operator int()`, `operator double()`, etc.
-    if tf.rec_id >= 0 && t_arith {
-        let cname = match tt.kind {
-            SemaTypeKind.Bool => "operator bool"
-            SemaTypeKind.Double | SemaTypeKind.LDouble => "operator double"
-            SemaTypeKind.Float => "operator float"
-            SemaTypeKind.Long => "operator long"
-            SemaTypeKind.Char | SemaTypeKind.SChar => "operator char"
-            _ => "operator int"
-        }
-        let mcands = collect_method_candidates(cu, tf.rec_id, cname)
-        let (conv_fid, _) = resolve_overload(cu, mcands, [], [], [], false)
-        if conv_fid >= 0 { return true }
-        if tt.kind != SemaTypeKind.Bool {
-            let icands = collect_method_candidates(cu, tf.rec_id, "operator int")
-            let (ifid, _) = resolve_overload(cu, icands, [], [], [], false)
-            if ifid >= 0 { return true }
-        }
-    }
-    false
-}
-
-/// Evaluates standard C++20 `<concepts>` intrinsics directly from resolved `SemaType`s.
-pure fn eval_builtin_concept(cu CheckedUnit, cname Text, arg_tys List[Int]) Option[Bool] {
-    if len(arg_tys) == 0 { return None }
-    let t0_raw = arg_tys[0]
-    let t0 = cu.type_of(cu.strip_ref(t0_raw))
-    match cname {
-        "same_as" | "__carve_same_as" => {
-            if len(arg_tys) >= 2 { Some(types_same_exact(cu, arg_tys[0], arg_tys[1])) } else { Some(false) }
-        }
-        "derived_from" | "__carve_derived_from" => {
-            if len(arg_tys) >= 2 {
-                let d0 = cu.type_of(cu.strip_ref(arg_tys[0]))
-                let b0 = cu.type_of(cu.strip_ref(arg_tys[1]))
-                Some(d0.rec_id >= 0 && b0.rec_id >= 0 && is_derived_from_rec(cu, d0.rec_id, b0.rec_id))
-            } else {
-                Some(false)
+        // Conversion operator `operator bool()`, `operator int()`, `operator double()`, etc.
+        if tf.rec_id >= 0 && t_arith {
+            let cname = match tt.kind {
+                SemaTypeKind.Bool => "operator bool"
+                SemaTypeKind.Double | SemaTypeKind.LDouble => "operator double"
+                SemaTypeKind.Float => "operator float"
+                SemaTypeKind.Long => "operator long"
+                SemaTypeKind.Char | SemaTypeKind.SChar => "operator char"
+                _ => "operator int"
+            }
+            let mcands = self.collect_method_candidates(tf.rec_id, cname)
+            let (conv_fid, _) = self.resolve_overload(mcands, [], [], [], false)
+            if conv_fid >= 0 { return true }
+            if tt.kind != SemaTypeKind.Bool {
+                let icands = self.collect_method_candidates(tf.rec_id, "operator int")
+                let (ifid, _) = self.resolve_overload(icands, [], [], [], false)
+                if ifid >= 0 { return true }
             }
         }
-        "convertible_to" | "__carve_convertible_to" => {
-            if len(arg_tys) >= 2 { Some(is_implicitly_convertible(cu, arg_tys[0], arg_tys[1])) } else { Some(false) }
-        }
-        "integral" | "__carve_integral" => {
-            Some(cu.is_integer(cu.strip_ref(t0_raw)) || t0.kind == SemaTypeKind.Bool)
-        }
-        "signed_integral" | "__carve_signed_integral" => {
-            Some(cu.is_integer(cu.strip_ref(t0_raw)) && t0.is_signed && t0.kind != SemaTypeKind.Bool)
-        }
-        "unsigned_integral" | "__carve_unsigned_integral" => {
-            Some((cu.is_integer(cu.strip_ref(t0_raw)) && !t0.is_signed) || t0.kind == SemaTypeKind.Bool)
-        }
-        "floating_point" | "__carve_floating_point" => {
-            Some(cu.is_float(cu.strip_ref(t0_raw)))
-        }
-        "arithmetic" | "__carve_arithmetic" => {
-            Some(cu.is_integer(cu.strip_ref(t0_raw)) || cu.is_float(cu.strip_ref(t0_raw)) || t0.kind == SemaTypeKind.Bool)
-        }
-        "pointer" | "__carve_pointer" => Some(t0.kind == SemaTypeKind.Ptr)
-        "class_type" | "__carve_class_type" => Some(t0.kind == SemaTypeKind.Struct || t0.kind == SemaTypeKind.Union)
-        "equality_comparable" | "__carve_equality_comparable" => {
-            if t0.rec_id >= 0 {
-                let eq_m = resolve_operator_overload(cu, "operator==", t0_raw, t0_raw, true, true, false, false).0
-                let sp_m = resolve_operator_overload(cu, "operator<=>", t0_raw, t0_raw, true, true, false, false).0
-                Some(eq_m >= 0 || sp_m >= 0)
-            } else {
-                Some(t0.kind != SemaTypeKind.Void)
+        false
+    }
+
+    /// Evaluates standard C++20 `<concepts>` intrinsics directly from resolved `SemaType`s.
+    pure fn eval_builtin_concept(self, cname Text, arg_tys List[Int]) Option[Bool] {
+        if len(arg_tys) == 0 { return None }
+        let t0_raw = arg_tys[0]
+        let t0 = self.type_of(self.strip_ref(t0_raw))
+        match cname {
+            "same_as" | "__carve_same_as" => {
+                if len(arg_tys) >= 2 { Some(self.types_same_exact(arg_tys[0], arg_tys[1])) } else { Some(false) }
             }
-        }
-        "totally_ordered" | "__carve_totally_ordered" => {
-            if t0.rec_id >= 0 {
-                let lt_m = resolve_operator_overload(cu, "operator<", t0_raw, t0_raw, true, true, false, false).0
-                let sp_m = resolve_operator_overload(cu, "operator<=>", t0_raw, t0_raw, true, true, false, false).0
-                Some(lt_m >= 0 || sp_m >= 0)
-            } else {
-                Some(cu.is_integer(cu.strip_ref(t0_raw)) || cu.is_float(cu.strip_ref(t0_raw))
-                    || t0.kind == SemaTypeKind.Bool || t0.kind == SemaTypeKind.Ptr || t0.kind == SemaTypeKind.Enum)
+            "derived_from" | "__carve_derived_from" => {
+                if len(arg_tys) >= 2 {
+                    let d0 = self.type_of(self.strip_ref(arg_tys[0]))
+                    let b0 = self.type_of(self.strip_ref(arg_tys[1]))
+                    Some(d0.rec_id >= 0 && b0.rec_id >= 0 && self.is_derived_from_rec(d0.rec_id, b0.rec_id))
+                } else {
+                    Some(false)
+                }
             }
+            "convertible_to" | "__carve_convertible_to" => {
+                if len(arg_tys) >= 2 { Some(self.is_implicitly_convertible(arg_tys[0], arg_tys[1])) } else { Some(false) }
+            }
+            "integral" | "__carve_integral" => {
+                Some(self.is_integer(self.strip_ref(t0_raw)) || t0.kind == SemaTypeKind.Bool)
+            }
+            "signed_integral" | "__carve_signed_integral" => {
+                Some(self.is_integer(self.strip_ref(t0_raw)) && t0.is_signed && t0.kind != SemaTypeKind.Bool)
+            }
+            "unsigned_integral" | "__carve_unsigned_integral" => {
+                Some((self.is_integer(self.strip_ref(t0_raw)) && !t0.is_signed) || t0.kind == SemaTypeKind.Bool)
+            }
+            "floating_point" | "__carve_floating_point" => {
+                Some(self.is_float(self.strip_ref(t0_raw)))
+            }
+            "arithmetic" | "__carve_arithmetic" => {
+                Some(self.is_integer(self.strip_ref(t0_raw)) || self.is_float(self.strip_ref(t0_raw)) || t0.kind == SemaTypeKind.Bool)
+            }
+            "pointer" | "__carve_pointer" => Some(t0.kind == SemaTypeKind.Ptr)
+            "class_type" | "__carve_class_type" => Some(t0.kind == SemaTypeKind.Struct || t0.kind == SemaTypeKind.Union)
+            "equality_comparable" | "__carve_equality_comparable" => {
+                if t0.rec_id >= 0 {
+                    let eq_m = self.resolve_operator_overload("operator==", t0_raw, t0_raw, true, true, false, false).0
+                    let sp_m = self.resolve_operator_overload("operator<=>", t0_raw, t0_raw, true, true, false, false).0
+                    Some(eq_m >= 0 || sp_m >= 0)
+                } else {
+                    Some(t0.kind != SemaTypeKind.Void)
+                }
+            }
+            "totally_ordered" | "__carve_totally_ordered" => {
+                if t0.rec_id >= 0 {
+                    let lt_m = self.resolve_operator_overload("operator<", t0_raw, t0_raw, true, true, false, false).0
+                    let sp_m = self.resolve_operator_overload("operator<=>", t0_raw, t0_raw, true, true, false, false).0
+                    Some(lt_m >= 0 || sp_m >= 0)
+                } else {
+                    Some(self.is_integer(self.strip_ref(t0_raw)) || self.is_float(self.strip_ref(t0_raw))
+                        || t0.kind == SemaTypeKind.Bool || t0.kind == SemaTypeKind.Ptr || t0.kind == SemaTypeKind.Enum)
+                }
+            }
+            _ => None
         }
-        _ => None
-    }
-}
-
-/// Evaluates a concept-id `cname<targs...>` (checking user-defined `cu.concepts` first, then built-ins).
-pub pure fn eval_concept_id(
-    inout cu CheckedUnit,
-    cname Text,
-    cscopes List[Text],
-    targs List[front.TemplateArg]
-) Bool {
-    let qname = if len(cscopes) > 0 { join_scopes(cscopes, cname) } else { cname }
-    let decl_opt = match cu.concepts.get(qname) {
-        Some(di) => Some(di)
-        None => cu.concepts.get(cname)
     }
 
-    // Resolve concrete argument types/values
-    var arg_sema_tys List[Int] = []
-    var ai = 0
-    while ai < len(targs) {
-        if targs[ai].is_type {
-            arg_sema_tys.push(resolve_ast_type(cu, targs[ai].type_id))
-        } else {
-            arg_sema_tys.push(cu.ty_int)
+    /// Evaluates a concept-id `cname<targs...>` (checking user-defined `cu.concepts` first, then built-ins).
+    pub pure fn eval_concept_id(inout self, cname Text, cscopes List[Text], targs List[front.TemplateArg]) Bool {
+        let qname = if len(cscopes) > 0 { join_scopes(cscopes, cname) } else { cname }
+        let decl_opt = match self.concepts.get(qname) {
+            Some(di) => Some(di)
+            None => self.concepts.get(cname)
         }
-        ai += 1
-    }
 
-    match decl_opt {
-        Some(di) => {
-            if cu.template_depth.raw() >= MAX_TEMPLATE_DEPTH { return false }
-            let cd = cu.unit.decls[di]
-            cu.template_depth = TemplateDepth.from(cu.template_depth.raw() + 1)
-            let (sm, _) = bind_explicit_template_args(cu, cd.template_params, targs)
-            let sub_e = subst_ast_expr(cu, cd.init_expr, sm)
-            let ok = eval_constraint_expr(cu, sub_e)
-            cu.template_depth = TemplateDepth.from(cu.template_depth.raw() - 1)
-            return ok
+        // Resolve concrete argument types/values
+        var arg_sema_tys List[Int] = []
+        var ai = 0
+        while ai < len(targs) {
+            if targs[ai].is_type {
+                arg_sema_tys.push(self.resolve_ast_type(targs[ai].type_id))
+            } else {
+                arg_sema_tys.push(self.ty_int)
+            }
+            ai += 1
         }
-        None => {}
-    }
 
-    match eval_builtin_concept(cu, cname, arg_sema_tys) {
-        Some(b) => b
-        None => false
+        match decl_opt {
+            Some(di) => {
+                if self.template_depth.raw() >= MAX_TEMPLATE_DEPTH { return false }
+                let cd = self.unit.decls[di]
+                self.template_depth = TemplateDepth.from(self.template_depth.raw() + 1)
+                let (sm, _) = self.bind_explicit_template_args(cd.template_params, targs)
+                let sub_e = self.subst_ast_expr(cd.init_expr, sm)
+                let ok = self.eval_constraint_expr(sub_e)
+                self.template_depth = TemplateDepth.from(self.template_depth.raw() - 1)
+                return ok
+            }
+            None => {}
+        }
+
+        match self.eval_builtin_concept(cname, arg_sema_tys) {
+            Some(b) => b
+            None => false
+        }
     }
 }
 
 // =========================================================================
 // 2. `requires`-Expression Substitution & Speculative Semantic Checking
 // =========================================================================
-pub pure fn subst_requires_expr(inout cu CheckedUnit, expr_id Int, sm SubstMap) Int {
-    let e = cu.unit.exprs[expr_id]
-    let rid = e.int_val
-    if rid < 0 || rid >= len(cu.unit.req_exprs) { return expr_id }
-    let rd = cu.unit.req_exprs[rid]
-    var nparams List[front.ParamItem] = []
-    var pi = 0
-    while pi < len(rd.params) {
-        let pr = rd.params[pi]
-        nparams.push(front.ParamItem {
-                name = pr.name,
-                type_id = subst_ast_type(cu, pr.type_id, sm),
-                default_expr = -1,
-                is_pack = false,
-                is_explicit_this = pr.is_explicit_this,
-        })
-        pi += 1
-    }
-    var nitems List[front.RequiresItem] = []
-    var ii = 0
-    while ii < len(rd.items) {
-        let it = rd.items[ii]
-        var ntargs List[front.TemplateArg] = []
-        var ti = 0
-        while ti < len(it.constraint_targs) {
-            let ta = it.constraint_targs[ti]
-            ntargs.push(front.TemplateArg {
-                    is_type = ta.is_type,
-                    type_id = if ta.is_type { subst_ast_type(cu, ta.type_id, sm) } else { -1 },
-                    expr_id = if !ta.is_type { subst_ast_expr(cu, ta.expr_id, sm) } else { -1 },
-            })
-            ti += 1
-        }
-        nitems.push(front.RequiresItem {
-                kind = it.kind,
-                expr_id = if it.expr_id >= 0 { subst_ast_expr(cu, it.expr_id, sm) } else { -1 },
-                type_id = if it.type_id >= 0 { subst_ast_type(cu, it.type_id, sm) } else { -1 },
-                constraint = it.constraint,
-                constraint_scopes = it.constraint_scopes,
-                constraint_targs = ntargs,
-                is_noexcept = it.is_noexcept,
-        })
-        ii += 1
-    }
-    let new_rid = cu.unit.add_req_expr(front.RequiresExprData { params = nparams, items = nitems })
-    var ne = e
-    ne.int_val = new_rid
-    let nid = cu.unit.add_expr(ne)
-    cu.sync_expr_arrays()
-    nid
-}
-
-/// Speculatively typechecks a C++20 `requires [(params)] { reqs... }` expression without leaking diagnostics!
-pub pure fn eval_requires_expr(inout cu CheckedUnit, expr_id Int) Bool {
-    if expr_id < 0 || expr_id >= len(cu.unit.exprs) { return false }
-    let rid = cu.unit.exprs[expr_id].int_val
-    if rid < 0 || rid >= len(cu.unit.req_exprs) { return false }
-    let rd = cu.unit.req_exprs[rid]
-
-    let saved_diags = cu.diags
-    let saved_probe = cu.in_sfinae_probe
-    let saved_fail = cu.sfinae_failed
-    cu.in_sfinae_probe = true
-    cu.sfinae_failed = false
-
-    var trial = make_check_ctx(cu.ty_int, -1, [], [])
-    ctx_push(trial)
-
-    var ok = true
-    var pi = 0
-    while pi < len(rd.params) {
-        let pr = rd.params[pi]
-        let pty = resolve_ast_type(cu, pr.type_id)
-        if cu.sfinae_failed || cu.diags.has_errors() {
-            ok = false
-            break
-        }
-        if !pr.name.is_empty() {
-            ctx_define(trial, pr.name, LocalVarInfo {
-                    type_id = pty,
-                    is_const = false,
-                    has_cval = false,
-                    cval = 0,
-                    used = true,
+impl CheckedUnit {
+    pub pure fn subst_requires_expr(inout self, expr_id Int, sm SubstMap) Int {
+        let e = self.unit.exprs[expr_id]
+        let rid = e.int_val
+        if rid < 0 || rid >= len(self.unit.req_exprs) { return expr_id }
+        let rd = self.unit.req_exprs[rid]
+        var nparams List[front.ParamItem] = []
+        var pi = 0
+        while pi < len(rd.params) {
+            let pr = rd.params[pi]
+            nparams.push(front.ParamItem {
                     name = pr.name,
-                    file = "",
-                    line = 0,
-                    col = 0,
+                    type_id = self.subst_ast_type(pr.type_id, sm),
+                    default_expr = -1,
+                    is_pack = false,
+                    is_explicit_this = pr.is_explicit_this,
             })
+            pi += 1
         }
-        pi += 1
+        var nitems List[front.RequiresItem] = []
+        var ii = 0
+        while ii < len(rd.items) {
+            let it = rd.items[ii]
+            var ntargs List[front.TemplateArg] = []
+            var ti = 0
+            while ti < len(it.constraint_targs) {
+                let ta = it.constraint_targs[ti]
+                ntargs.push(front.TemplateArg {
+                        is_type = ta.is_type,
+                        type_id = if ta.is_type { self.subst_ast_type(ta.type_id, sm) } else { -1 },
+                        expr_id = if !ta.is_type { self.subst_ast_expr(ta.expr_id, sm) } else { -1 },
+                })
+                ti += 1
+            }
+            nitems.push(front.RequiresItem {
+                    kind = it.kind,
+                    expr_id = if it.expr_id >= 0 { self.subst_ast_expr(it.expr_id, sm) } else { -1 },
+                    type_id = if it.type_id >= 0 { self.subst_ast_type(it.type_id, sm) } else { -1 },
+                    constraint = it.constraint,
+                    constraint_scopes = it.constraint_scopes,
+                    constraint_targs = ntargs,
+                    is_noexcept = it.is_noexcept,
+            })
+            ii += 1
+        }
+        let new_rid = self.unit.add_req_expr(front.RequiresExprData { params = nparams, items = nitems })
+        var ne = e
+        ne.int_val = new_rid
+        let nid = self.unit.add_expr(ne)
+        self.sync_expr_arrays()
+        nid
     }
 
-    var ii = 0
-    while ok && ii < len(rd.items) {
-        let it = rd.items[ii]
-        let err_before = len(cu.diags.items)
-        if it.kind == front.RequiresItemKind.Simple {
-            // Simple requirement: `expr;`
-            let ety = check_expr(cu, trial, it.expr_id)
-            if cu.sfinae_failed || len(cu.diags.items) > err_before || ety < 0 {
+    /// Speculatively typechecks a C++20 `requires [(params)] { reqs... }` expression without leaking diagnostics!
+    pub pure fn eval_requires_expr(inout self, expr_id Int) Bool {
+        if expr_id < 0 || expr_id >= len(self.unit.exprs) { return false }
+        let rid = self.unit.exprs[expr_id].int_val
+        if rid < 0 || rid >= len(self.unit.req_exprs) { return false }
+        let rd = self.unit.req_exprs[rid]
+
+        let saved_diags = self.diags
+        let saved_probe = self.in_sfinae_probe
+        let saved_fail = self.sfinae_failed
+        self.in_sfinae_probe = true
+        self.sfinae_failed = false
+
+        var trial = CheckCtx.new(self.ty_int, -1, [], [])
+        trial.push()
+
+        var ok = true
+        var pi = 0
+        while pi < len(rd.params) {
+            let pr = rd.params[pi]
+            let pty = self.resolve_ast_type(pr.type_id)
+            if self.sfinae_failed || self.diags.has_errors() {
                 ok = false
+                break
             }
-            // Also verify binary `+`/`-`/`*`/`/`/`==`/`<` on class types actually has an operator overload!
-            if ok && !verify_req_expr_valid_ops(cu, it.expr_id) {
-                ok = false
+            if !pr.name.is_empty() {
+                trial.define(pr.name, LocalVarInfo {
+                        type_id = pty,
+                        is_const = false,
+                        has_cval = false,
+                        cval = 0,
+                        used = true,
+                        name = pr.name,
+                        file = "",
+                        line = 0,
+                        col = 0,
+                })
             }
-        } else if it.kind == front.RequiresItemKind.TypeReq {
-            // Type requirement: `typename T::value_type;`
-            discard resolve_ast_type(cu, it.type_id)
-            if cu.sfinae_failed || len(cu.diags.items) > err_before {
-                ok = false
-            }
-        } else if it.kind == front.RequiresItemKind.Compound {
-            // Compound requirement: `{ expr } [noexcept] [-> Concept<Args...>];`
-            let ety = check_expr(cu, trial, it.expr_id)
-            if cu.sfinae_failed || len(cu.diags.items) > err_before || ety < 0 {
-                ok = false
-            } else if !verify_req_expr_valid_ops(cu, it.expr_id) {
-                ok = false
-            } else if !it.constraint.is_empty() {
-                var full_targs List[front.TemplateArg] = [
-                    front.TemplateArg { is_type = true, type_id = sema_type_to_ast_type(cu, ety), expr_id = -1 }
-                ]
-                var ti = 0
-                while ti < len(it.constraint_targs) {
-                    full_targs.push(it.constraint_targs[ti])
-                    ti += 1
+            pi += 1
+        }
+
+        var ii = 0
+        while ok && ii < len(rd.items) {
+            let it = rd.items[ii]
+            let err_before = len(self.diags.items)
+            if it.kind == front.RequiresItemKind.Simple {
+                // Simple requirement: `expr;`
+                let ety = self.check_expr(trial, it.expr_id)
+                if self.sfinae_failed || len(self.diags.items) > err_before || ety < 0 {
+                    ok = false
                 }
-                if !eval_concept_id(cu, it.constraint, it.constraint_scopes, full_targs) {
+                // Also verify binary `+`/`-`/`*`/`/`/`==`/`<` on class types actually has an operator overload!
+                if ok && !self.verify_req_expr_valid_ops(it.expr_id) {
+                    ok = false
+                }
+            } else if it.kind == front.RequiresItemKind.TypeReq {
+                // Type requirement: `typename T::value_type;`
+                discard self.resolve_ast_type(it.type_id)
+                if self.sfinae_failed || len(self.diags.items) > err_before {
+                    ok = false
+                }
+            } else if it.kind == front.RequiresItemKind.Compound {
+                // Compound requirement: `{ expr } [noexcept] [-> Concept<Args...>];`
+                let ety = self.check_expr(trial, it.expr_id)
+                if self.sfinae_failed || len(self.diags.items) > err_before || ety < 0 {
+                    ok = false
+                } else if !self.verify_req_expr_valid_ops(it.expr_id) {
+                    ok = false
+                } else if !it.constraint.is_empty() {
+                    var full_targs List[front.TemplateArg] = [
+                        front.TemplateArg { is_type = true, type_id = self.sema_type_to_ast_type(ety), expr_id = -1 }
+                    ]
+                    var ti = 0
+                    while ti < len(it.constraint_targs) {
+                        full_targs.push(it.constraint_targs[ti])
+                        ti += 1
+                    }
+                    if !self.eval_concept_id(it.constraint, it.constraint_scopes, full_targs) {
+                        ok = false
+                    }
+                }
+            } else if it.kind == front.RequiresItemKind.Nested {
+                // Nested requirement: `requires pred;`
+                if !self.eval_constraint_expr(it.expr_id) {
                     ok = false
                 }
             }
-        } else if it.kind == front.RequiresItemKind.Nested {
-            // Nested requirement: `requires pred;`
-            if !eval_constraint_expr(cu, it.expr_id) {
-                ok = false
-            }
+            ii += 1
         }
-        ii += 1
+
+        self.diags = saved_diags
+        self.in_sfinae_probe = saved_probe
+        self.sfinae_failed = saved_fail
+        ok
     }
 
-    cu.diags = saved_diags
-    cu.in_sfinae_probe = saved_probe
-    cu.sfinae_failed = saved_fail
-    ok
-}
-
-/// Checks that expressions inside a `requires`-expression don't silently fall back on missing class ops or fields.
-pure fn verify_req_expr_valid_ops(cu CheckedUnit, eid Int) Bool {
-    if eid < 0 || eid >= len(cu.unit.exprs) { return true }
-    let e = cu.unit.exprs[eid]
-    match e.kind {
-        front.ExprKind.Binary => {
-            if !verify_req_expr_valid_ops(cu, e.a) || !verify_req_expr_valid_ops(cu, e.b) {
-                return false
-            }
-            let lt = cu.type_of(cu.strip_ref(cu.expr_types[e.a]))
-            let rt = cu.type_of(cu.strip_ref(cu.expr_types[e.b]))
-            let either_rec = lt.rec_id >= 0 || rt.rec_id >= 0
-            if either_rec && e.op != "&&" && e.op != "||" {
-                let has_op = cu.call_target_fn.get(eid).unwrap_or(-1) >= 0
-                    || cu.expr_spaceship_rewrite.contains_key(eid)
-                if !has_op { return false }
-            }
-            // Pointer + pointer or float % float invalid in C++
-            if e.op == "%"
-                && (cu.is_float(cu.strip_ref(cu.expr_types[e.a])) || cu.is_float(cu.strip_ref(cu.expr_types[e.b]))) {
-                return false
-            }
-            if e.op == "+" && lt.kind == SemaTypeKind.Ptr && rt.kind == SemaTypeKind.Ptr {
-                return false
-            }
-            true
-        }
-        front.ExprKind.Unary => {
-            if !verify_req_expr_valid_ops(cu, e.a) { return false }
-            let st = cu.type_of(cu.strip_ref(cu.expr_types[e.a]))
-            if e.op == "*" && st.kind != SemaTypeKind.Ptr && st.kind != SemaTypeKind.Array
-                && cu.call_target_fn.get(eid).unwrap_or(-1) < 0 {
-                return false
-            }
-            if st.rec_id >= 0 && e.op != "&" && cu.call_target_fn.get(eid).unwrap_or(-1) < 0 {
-                return false
-            }
-            true
-        }
-        front.ExprKind.Index => {
-            if !verify_req_expr_valid_ops(cu, e.a) || !verify_req_expr_valid_ops(cu, e.b) {
-                return false
-            }
-            let bt = cu.type_of(cu.strip_ref(cu.expr_types[e.a]))
-            if bt.rec_id >= 0 && cu.call_target_fn.get(eid).unwrap_or(-1) < 0 {
-                return false
-            }
-            true
-        }
-        front.ExprKind.Call => {
-            if !verify_req_expr_valid_ops(cu, e.a) { return false }
-            // Method call `x.foo()` or free call `foo(x)` must have resolved to an actual callable!
-            let ce = cu.unit.exprs[e.a]
-            if ce.kind == front.ExprKind.Member && cu.call_target_fn.get(eid).unwrap_or(-1) < 0 {
-                return false
-            }
-            if ce.kind == front.ExprKind.Ident && cu.call_target_fn.get(eid).unwrap_or(-1) < 0 {
-                let cty = cu.type_of(cu.strip_ref(cu.expr_types[e.a]))
-                if cty.kind != SemaTypeKind.Ptr && cty.kind != SemaTypeKind.Func && cty.rec_id < 0 {
+    /// Checks that expressions inside a `requires`-expression don't silently fall back on missing class ops or fields.
+    pure fn verify_req_expr_valid_ops(self, eid Int) Bool {
+        if eid < 0 || eid >= len(self.unit.exprs) { return true }
+        let e = self.unit.exprs[eid]
+        match e.kind {
+            front.ExprKind.Binary => {
+                if !self.verify_req_expr_valid_ops(e.a) || !self.verify_req_expr_valid_ops(e.b) {
                     return false
                 }
+                let lt = self.type_of(self.strip_ref(self.expr_types[e.a]))
+                let rt = self.type_of(self.strip_ref(self.expr_types[e.b]))
+                let either_rec = lt.rec_id >= 0 || rt.rec_id >= 0
+                if either_rec && e.op != "&&" && e.op != "||" {
+                    let has_op = self.call_target_fn.get(eid).unwrap_or(-1) >= 0
+                        || self.expr_spaceship_rewrite.contains_key(eid)
+                    if !has_op { return false }
+                }
+                // Pointer + pointer or float % float invalid in C++
+                if e.op == "%"
+                    && (self.is_float(self.strip_ref(self.expr_types[e.a])) || self.is_float(self.strip_ref(self.expr_types[e.b]))) {
+                    return false
+                }
+                if e.op == "+" && lt.kind == SemaTypeKind.Ptr && rt.kind == SemaTypeKind.Ptr {
+                    return false
+                }
+                true
             }
-            true
+            front.ExprKind.Unary => {
+                if !self.verify_req_expr_valid_ops(e.a) { return false }
+                let st = self.type_of(self.strip_ref(self.expr_types[e.a]))
+                if e.op == "*" && st.kind != SemaTypeKind.Ptr && st.kind != SemaTypeKind.Array
+                    && self.call_target_fn.get(eid).unwrap_or(-1) < 0 {
+                    return false
+                }
+                if st.rec_id >= 0 && e.op != "&" && self.call_target_fn.get(eid).unwrap_or(-1) < 0 {
+                    return false
+                }
+                true
+            }
+            front.ExprKind.Index => {
+                if !self.verify_req_expr_valid_ops(e.a) || !self.verify_req_expr_valid_ops(e.b) {
+                    return false
+                }
+                let bt = self.type_of(self.strip_ref(self.expr_types[e.a]))
+                if bt.rec_id >= 0 && self.call_target_fn.get(eid).unwrap_or(-1) < 0 {
+                    return false
+                }
+                true
+            }
+            front.ExprKind.Call => {
+                if !self.verify_req_expr_valid_ops(e.a) { return false }
+                // Method call `x.foo()` or free call `foo(x)` must have resolved to an actual callable!
+                let ce = self.unit.exprs[e.a]
+                if ce.kind == front.ExprKind.Member && self.call_target_fn.get(eid).unwrap_or(-1) < 0 {
+                    return false
+                }
+                if ce.kind == front.ExprKind.Ident && self.call_target_fn.get(eid).unwrap_or(-1) < 0 {
+                    let cty = self.type_of(self.strip_ref(self.expr_types[e.a]))
+                    if cty.kind != SemaTypeKind.Ptr && cty.kind != SemaTypeKind.Func && cty.rec_id < 0 {
+                        return false
+                    }
+                }
+                true
+            }
+            _ => true
         }
-        _ => true
     }
-}
 
-/// Evaluates any C++20 constraint expression (logical ops, concept-ids, `requires`-exprs, const bool exprs).
-pub pure fn eval_constraint_expr(inout cu CheckedUnit, expr_id Int) Bool {
-    if expr_id < 0 || expr_id >= len(cu.unit.exprs) { return true }
-    let e = cu.unit.exprs[expr_id]
-    match e.kind {
-        front.ExprKind.BoolLit => e.int_val != 0
-        front.ExprKind.IntLit => e.int_val != 0
-        front.ExprKind.RequiresExpr => eval_requires_expr(cu, expr_id)
-        front.ExprKind.Unary if e.op == "!" => !eval_constraint_expr(cu, e.a)
-        front.ExprKind.Binary if e.op == "&&" => {
-            if !eval_constraint_expr(cu, e.a) { false } else { eval_constraint_expr(cu, e.b) }
-        }
-        front.ExprKind.Binary if e.op == "||" => {
-            if eval_constraint_expr(cu, e.a) { true } else { eval_constraint_expr(cu, e.b) }
-        }
-        front.ExprKind.Ident if len(e.template_args) > 0 => {
-            eval_concept_id(cu, e.text_val, [], e.template_args)
-        }
-        front.ExprKind.ScopedIdent if len(e.template_args) > 0 && is_concept_ref_name(cu, e.text_val, e.scopes) => {
-            eval_concept_id(cu, e.text_val, e.scopes, e.template_args)
-        }
-        _ => {
-            let empty_c = collections.Map[Text, Int].new()
-            match eval_const_int(cu, expr_id, empty_c) {
-                Some(v) => v != 0
-                None => false
+    /// Evaluates any C++20 constraint expression (logical ops, concept-ids, `requires`-exprs, const bool exprs).
+    pub pure fn eval_constraint_expr(inout self, expr_id Int) Bool {
+        if expr_id < 0 || expr_id >= len(self.unit.exprs) { return true }
+        let e = self.unit.exprs[expr_id]
+        match e.kind {
+            front.ExprKind.BoolLit => e.int_val != 0
+            front.ExprKind.IntLit => e.int_val != 0
+            front.ExprKind.RequiresExpr => self.eval_requires_expr(expr_id)
+            front.ExprKind.Unary if e.op == "!" => !self.eval_constraint_expr(e.a)
+            front.ExprKind.Binary if e.op == "&&" => {
+                if !self.eval_constraint_expr(e.a) { false } else { self.eval_constraint_expr(e.b) }
+            }
+            front.ExprKind.Binary if e.op == "||" => {
+                if self.eval_constraint_expr(e.a) { true } else { self.eval_constraint_expr(e.b) }
+            }
+            front.ExprKind.Ident if len(e.template_args) > 0 => {
+                self.eval_concept_id(e.text_val, [], e.template_args)
+            }
+            front.ExprKind.ScopedIdent if len(e.template_args) > 0
+                && self.is_concept_ref_name(e.text_val, e.scopes) => {
+                self.eval_concept_id(e.text_val, e.scopes, e.template_args)
+            }
+            _ => {
+                let empty_c = collections.Map[Text, Int].new()
+                match self.eval_const_int(expr_id, empty_c) {
+                    Some(v) => v != 0
+                    None => false
+                }
             }
         }
     }
-}
 
-pub pure fn is_concept_ref_name(cu CheckedUnit, name Text, scs List[Text]) Bool {
-    if cu.concepts.contains_key(name) { return true }
-    if len(scs) > 0 && cu.concepts.contains_key(join_scopes(scs, name)) { return true }
-    match name {
-        "same_as" | "derived_from" | "convertible_to" | "integral" | "signed_integral"
-            | "unsigned_integral" | "floating_point" | "arithmetic" | "pointer"
-            | "class_type" | "equality_comparable" | "totally_ordered" => true
-        _ => false
-    }
-}
-
-pure fn count_constraint_atoms(cu CheckedUnit, expr_id Int, depth Int) Int {
-    if expr_id < 0 || expr_id >= len(cu.unit.exprs) || depth > 8 { return 0 }
-    let e = cu.unit.exprs[expr_id]
-    if e.kind == front.ExprKind.Binary && e.op == "&&" {
-        return count_constraint_atoms(cu, e.a, depth + 1) + count_constraint_atoms(cu, e.b, depth + 1)
-    }
-    if e.kind == front.ExprKind.Binary && e.op == "||" {
-        // ISO C++20 [temp.constr.order]: a disjunction `A || B` is strictly LESS constrained than `A` or `B`!
-        let la = count_constraint_atoms(cu, e.a, depth + 1)
-        let lb = count_constraint_atoms(cu, e.b, depth + 1)
-        let mn = if la < lb { la } else { lb }
-        return if mn > 1 { mn - 1 } else { 1 }
-    }
-    if (e.kind == front.ExprKind.Ident || e.kind == front.ExprKind.ScopedIdent) && len(e.template_args) > 0 {
-        let qn = if len(e.scopes) > 0 { join_scopes(e.scopes, e.text_val) } else { e.text_val }
-        let opt_di = match cu.concepts.get(qn) {
-            Some(di) => Some(di)
-            None => cu.concepts.get(e.text_val)
-        }
-        match opt_di {
-            Some(di) => {
-                return count_constraint_atoms(cu, cu.unit.decls[di].init_expr, depth + 1)
-            }
-            None => { return 2 }
+    pub pure fn is_concept_ref_name(self, name Text, scs List[Text]) Bool {
+        if self.concepts.contains_key(name) { return true }
+        if len(scs) > 0 && self.concepts.contains_key(join_scopes(scs, name)) { return true }
+        match name {
+            "same_as" | "derived_from" | "convertible_to" | "integral" | "signed_integral"
+                | "unsigned_integral" | "floating_point" | "arithmetic" | "pointer"
+                | "class_type" | "equality_comparable" | "totally_ordered" => true
+            _ => false
         }
     }
-    if e.kind == front.ExprKind.RequiresExpr && e.int_val >= 0 && e.int_val < len(cu.unit.req_exprs) {
-        let cnt = len(cu.unit.req_exprs[e.int_val].items)
-        return if cnt > 0 { cnt * 2 } else { 2 }
-    }
-    2
-}
 
-/// Checks all template-parameter concept constraints AND `requires`-clause on `d` under `sm`.
-/// Returns `(satisfied, specificity_score)` where higher specificity wins C++20 constraint partial ordering!
-pub pure fn check_template_constraints(
-    inout cu CheckedUnit,
-    d front.DeclNode,
-    sm SubstMap
-) (Bool, Int) {
-    var spec = 0
-    // 1. Constrained template parameters: `template<Integral T, ConvertibleTo<int> U>`
-    var ti = 0
-    while ti < len(d.template_params) {
-        let tp = d.template_params[ti]
-        if !tp.concept_name.is_empty() && tp.is_type && !tp.name.is_empty() {
-            let bound_ast = sm.type_map.get(tp.name).unwrap_or(-1)
-            if bound_ast < 0 { return (false, 0) }
-            var full_args List[front.TemplateArg] = [
-                front.TemplateArg { is_type = true, type_id = bound_ast, expr_id = -1 }
-            ]
-            var ci = 0
-            while ci < len(tp.concept_args) {
-                let ca = tp.concept_args[ci]
-                full_args.push(front.TemplateArg {
-                        is_type = ca.is_type,
-                        type_id = if ca.is_type { subst_ast_type(cu, ca.type_id, sm) } else { -1 },
-                        expr_id = if !ca.is_type { subst_ast_expr(cu, ca.expr_id, sm) } else { -1 },
-                })
-                ci += 1
+    pure fn count_constraint_atoms(self, expr_id Int, depth Int) Int {
+        if expr_id < 0 || expr_id >= len(self.unit.exprs) || depth > 8 { return 0 }
+        let e = self.unit.exprs[expr_id]
+        if e.kind == front.ExprKind.Binary && e.op == "&&" {
+            return self.count_constraint_atoms(e.a, depth + 1) + self.count_constraint_atoms(e.b, depth + 1)
+        }
+        if e.kind == front.ExprKind.Binary && e.op == "||" {
+            // ISO C++20 [temp.constr.order]: a disjunction `A || B` is strictly LESS constrained than `A` or `B`!
+            let la = self.count_constraint_atoms(e.a, depth + 1)
+            let lb = self.count_constraint_atoms(e.b, depth + 1)
+            let mn = if la < lb { la } else { lb }
+            return if mn > 1 { mn - 1 } else { 1 }
+        }
+        if (e.kind == front.ExprKind.Ident || e.kind == front.ExprKind.ScopedIdent) && len(e.template_args) > 0 {
+            let qn = if len(e.scopes) > 0 { join_scopes(e.scopes, e.text_val) } else { e.text_val }
+            let opt_di = match self.concepts.get(qn) {
+                Some(di) => Some(di)
+                None => self.concepts.get(e.text_val)
             }
-            if !eval_concept_id(cu, tp.concept_name, tp.concept_scopes, full_args) {
+            match opt_di {
+                Some(di) => {
+                    return self.count_constraint_atoms(self.unit.decls[di].init_expr, depth + 1)
+                }
+                None => { return 2 }
+            }
+        }
+        if e.kind == front.ExprKind.RequiresExpr && e.int_val >= 0 && e.int_val < len(self.unit.req_exprs) {
+            let cnt = len(self.unit.req_exprs[e.int_val].items)
+            return if cnt > 0 { cnt * 2 } else { 2 }
+        }
+        2
+    }
+
+    /// Checks all template-parameter concept constraints AND `requires`-clause on `d` under `sm`.
+    /// Returns `(satisfied, specificity_score)` where higher specificity wins C++20 constraint partial ordering!
+    pub pure fn check_template_constraints(inout self, d front.DeclNode, sm SubstMap) (Bool, Int) {
+        var spec = 0
+        // 1. Constrained template parameters: `template<Integral T, ConvertibleTo<int> U>`
+        var ti = 0
+        while ti < len(d.template_params) {
+            let tp = d.template_params[ti]
+            if !tp.concept_name.is_empty() && tp.is_type && !tp.name.is_empty() {
+                let bound_ast = sm.type_map.get(tp.name).unwrap_or(-1)
+                if bound_ast < 0 { return (false, 0) }
+                var full_args List[front.TemplateArg] = [
+                    front.TemplateArg { is_type = true, type_id = bound_ast, expr_id = -1 }
+                ]
+                var ci = 0
+                while ci < len(tp.concept_args) {
+                    let ca = tp.concept_args[ci]
+                    full_args.push(front.TemplateArg {
+                            is_type = ca.is_type,
+                            type_id = if ca.is_type { self.subst_ast_type(ca.type_id, sm) } else { -1 },
+                            expr_id = if !ca.is_type { self.subst_ast_expr(ca.expr_id, sm) } else { -1 },
+                    })
+                    ci += 1
+                }
+                if !self.eval_concept_id(tp.concept_name, tp.concept_scopes, full_args) {
+                    return (false, 0)
+                }
+                match self.concepts.get(tp.concept_name) {
+                    Some(cdi) => { spec += 1 + self.count_constraint_atoms(self.unit.decls[cdi].init_expr, 0) }
+                    None => { spec += 1 }
+                }
+            }
+            ti += 1
+        }
+
+        // 2. Explicit `requires` clause on template or function
+        if d.requires_expr >= 0 {
+            let sub_req = self.subst_ast_expr(d.requires_expr, sm)
+            if !self.eval_constraint_expr(sub_req) {
                 return (false, 0)
             }
-            match cu.concepts.get(tp.concept_name) {
-                Some(cdi) => { spec += 1 + count_constraint_atoms(cu, cu.unit.decls[cdi].init_expr, 0) }
-                None => { spec += 1 }
-            }
+            spec += self.count_constraint_atoms(d.requires_expr, 0)
         }
-        ti += 1
+        (true, spec)
     }
-
-    // 2. Explicit `requires` clause on template or function
-    if d.requires_expr >= 0 {
-        let sub_req = subst_ast_expr(cu, d.requires_expr, sm)
-        if !eval_constraint_expr(cu, sub_req) {
-            return (false, 0)
-        }
-        spec += count_constraint_atoms(cu, d.requires_expr, 0)
-    }
-    (true, spec)
 }
 
 // =========================================================================
 // 3. C++20 Three-Way Comparison (`<=>`) & Defaulted Synthesis
 // =========================================================================
-pure fn find_strong_ordering_type(inout cu CheckedUnit) Int {
-    let rid_opt = match cu.rec_by_name.get("std::strong_ordering") {
-        Some(r) => Some(r)
-        None => cu.rec_by_name.get("strong_ordering")
-    }
-    match rid_opt {
-        Some(rid) => {
-            let rec = cu.records[rid]
-            var st = make_sema_type(SemaTypeKind.Struct, rec.size, rec.align, false)
-            st.rec_id = rid
-            cu.add_type(st)
+impl CheckedUnit {
+    pure fn find_strong_ordering_type(inout self) Int {
+        let rid_opt = match self.rec_by_name.get("std::strong_ordering") {
+            Some(r) => Some(r)
+            None => self.rec_by_name.get("strong_ordering")
         }
-        None => cu.ty_int
+        match rid_opt {
+            Some(rid) => {
+                let rec = self.records[rid]
+                var st = SemaType.new(SemaTypeKind.Struct, rec.size, rec.align, false)
+                st.rec_id = rid
+                self.add_type(st)
+            }
+            None => self.ty_int
+        }
     }
-}
 
-/// Called after registering methods of class `rid`:
-///   - Marks defaulted `operator<=>` (mode 1) and defaulted `operator==` (mode 2)
-///   - Deduces `auto` return type of defaulted `operator<=>` to `std::strong_ordering` (or `int`)
-///   - Synthesizes defaulted `bool operator==(const Self&) const` when `operator<=> = default` is declared!
-pub pure fn finalize_cxx20_defaulted_cmp(inout cu CheckedUnit, rid Int) {
-    if !cu.opts.cxx_spaceship || rid < 0 || rid >= len(cu.records) { return }
-    let rec = cu.records[rid]
-    var has_default_sp = false
-    var sp_fid = -1
-    var has_eq = false
+    /// Called after registering methods of class `rid`:
+    ///   - Marks defaulted `operator<=>` (mode 1) and defaulted `operator==` (mode 2)
+    ///   - Deduces `auto` return type of defaulted `operator<=>` to `std::strong_ordering` (or `int`)
+    ///   - Synthesizes defaulted `bool operator==(const Self&) const` when `operator<=> = default` is declared!
+    pub pure fn finalize_cxx20_defaulted_cmp(inout self, rid Int) {
+        if !self.opts.cxx_spaceship || rid < 0 || rid >= len(self.records) { return }
+        let rec = self.records[rid]
+        var has_default_sp = false
+        var sp_fid = -1
+        var has_eq = false
 
-    var fi = 0
-    while fi < len(cu.funcs) {
-        let f = cu.funcs[fi]
-        if f.owner_rec_id == rid {
-            if f.name == "operator<=>" && f.is_defaulted {
-                has_default_sp = true
-                sp_fid = fi
-                cu.default_cmp_methods.set(fi, 1)
-                if cu.type_of(f.ret_type).kind == SemaTypeKind.Int && f.decl_id >= 0
-                    && f.decl_id < len(cu.unit.decls)
-                {
-                    let d = cu.unit.decls[f.decl_id]
-                    if d.type_id >= 0 && d.type_id < len(cu.unit.types)
-                        && cu.unit.types[d.type_id].kind == front.AstTypeKind.Auto
+        var fi = 0
+        while fi < len(self.funcs) {
+            let f = self.funcs[fi]
+            if f.owner_rec_id == rid {
+                if f.name == "operator<=>" && f.is_defaulted {
+                    has_default_sp = true
+                    sp_fid = fi
+                    self.default_cmp_methods.set(fi, 1)
+                    if self.type_of(f.ret_type).kind == SemaTypeKind.Int && f.decl_id >= 0
+                        && f.decl_id < len(self.unit.decls)
                     {
-                        var fupd = cu.funcs[fi]
-                        fupd.ret_type = find_strong_ordering_type(cu)
+                        let d = self.unit.decls[f.decl_id]
+                        if d.type_id >= 0 && d.type_id < len(self.unit.types)
+                            && self.unit.types[d.type_id].kind == front.AstTypeKind.Auto
+                        {
+                            var fupd = self.funcs[fi]
+                            fupd.ret_type = self.find_strong_ordering_type()
+                            fupd.has_body = true
+                            self.funcs[fi] = fupd
+                        }
+                    } else {
+                        var fupd = self.funcs[fi]
                         fupd.has_body = true
-                        cu.funcs[fi] = fupd
+                        self.funcs[fi] = fupd
                     }
-                } else {
-                    var fupd = cu.funcs[fi]
-                    fupd.has_body = true
-                    cu.funcs[fi] = fupd
+                }
+                if f.name == "operator==" {
+                    has_eq = true
+                    if f.is_defaulted {
+                        self.default_cmp_methods.set(fi, 2)
+                        var fupd = self.funcs[fi]
+                        fupd.has_body = true
+                        self.funcs[fi] = fupd
+                    }
                 }
             }
-            if f.name == "operator==" {
-                has_eq = true
-                if f.is_defaulted {
-                    cu.default_cmp_methods.set(fi, 2)
-                    var fupd = cu.funcs[fi]
-                    fupd.has_body = true
-                    cu.funcs[fi] = fupd
+            fi += 1
+        }
+
+        // ISO C++20 [class.spaceship]: defaulted `operator<=>` implicitly declares defaulted `operator==`!
+        if has_default_sp && !has_eq && sp_fid >= 0 {
+            let spf = self.funcs[sp_fid]
+            let eq_id = len(self.funcs)
+            var eq_scopes List[Text] = []
+            var si = 0
+            while si < len(rec.scopes) {
+                eq_scopes.push(rec.scopes[si])
+                si += 1
+            }
+            eq_scopes.push(rec.name)
+            var p_mangles List[Text] = []
+            var pi = 0
+            while pi < len(spf.param_types) {
+                p_mangles.push(self.mangle_type(spf.param_types[pi]))
+                pi += 1
+            }
+            let mangled = abi.mangle_itanium_fn(eq_scopes, "operator==", p_mangles, true, false)
+            let eq_fn = SemaFunc {
+                decl_id = -1,
+                name = "operator==",
+                mangled_name = mangled,
+                scopes = eq_scopes,
+                owner_rec_id = rid,
+                is_method = true,
+                is_ctor = false,
+                is_dtor = false,
+                is_const_method = true,
+                ref_qual = front.RefQual.None,
+                is_virtual = false,
+                vtable_slot = -1,
+                is_override = false,
+                is_final = false,
+                is_pure_virtual = false,
+                is_defaulted = true,
+                is_deleted = false,
+                is_noexcept = true,
+                is_constexpr = spf.is_constexpr,
+                access = front.AccessSpec.Public,
+                is_static = false,
+                is_extern = false,
+                is_extern_c = false,
+                is_inline = true,
+                is_noreturn = false,
+                is_weak = true,
+                is_hidden = false,
+                is_stdcall = false,
+                section_name = "",
+                is_variadic = false,
+                has_body = true,
+                ret_type = self.ty_bool,
+                param_types = spf.param_types,
+                param_names = spf.param_names,
+                param_defaults = spf.param_defaults,
+                member_inits = [],
+                body_stmt = -1,
+                is_synthesized = true,
+                thunk_target_id = -1,
+                thunk_this_adj = abi.ZERO_THIS_ADJ,
+                has_explicit_this = false,
+                delete_reason = "",
+                contracts = [],
+            }
+            self.funcs.push(eq_fn)
+            self.default_cmp_methods.set(eq_id, 2)
+            let mk = f"{rid}:operator=="
+            self.method_map.set(mk, eq_id)
+            var ov = self.method_overloads.get(mk).unwrap_or([])
+            ov.push(eq_id)
+            self.method_overloads.set(mk, ov)
+        }
+    }
+
+    /// Resolves C++20 `<=>` and rewritten `!=`, `<`, `<=`, `>`, `>=` on records and scalars.
+    /// Returns resolved result `SemaType` ID, or `-1` if no C++20 rewrite applies.
+    pub pure fn try_resolve_cxx20_cmp_op(inout self, expr_id Int, e front.ExprNode, lt_raw Int, rt_raw Int) Int {
+        if !self.opts.cxx_spaceship { return -1 }
+        let lt = self.strip_ref(lt_raw)
+        let rt = self.strip_ref(rt_raw)
+        let lrec = self.type_of(lt).rec_id
+        let rrec = self.type_of(rt).rec_id
+
+        // 1. Built-in scalar three-way comparison `a <=> b`
+        if e.op == "<=>" && lrec < 0 && rrec < 0 {
+            self.expr_spaceship_rewrite.set(expr_id, 4)
+            let rty = self.find_strong_ordering_type()
+            self.expr_types[expr_id] = rty
+            return rty
+        }
+
+        // 2. Class-type operator rewriting (C++20 §12.2.2.2)
+        if lrec >= 0 || rrec >= 0 {
+            // Rewrite `a != b` -> `!(a == b)` using `operator==`
+            if e.op == "!=" {
+                let (eq_fid, is_mem) = self.resolve_operator_overload("operator==", lt_raw, rt_raw, self.is_lvalue_expr(e.a), self.is_lvalue_expr(e.b), self.is_xvalue_expr(e.b), false)
+                if eq_fid >= 0 {
+                    self.call_target_fn.set(expr_id, eq_fid)
+                    self.expr_is_member_op.set(expr_id, is_mem)
+                    self.expr_spaceship_rewrite.set(expr_id, 1)
+                    self.expr_types[expr_id] = self.ty_bool
+                    return self.ty_bool
+                }
+            }
+            // Rewrite `<`, `<=`, `>`, `>=` (and fallback `==`/`!=`) -> `(a <=> b) op 0`
+            if e.op == "<" || e.op == "<=" || e.op == ">" || e.op == ">=" || e.op == "==" || e.op == "!=" {
+                let (sp_fid, is_mem) = self.resolve_operator_overload("operator<=>", lt_raw, rt_raw, self.is_lvalue_expr(e.a), self.is_lvalue_expr(e.b), self.is_xvalue_expr(e.b), false)
+                if sp_fid >= 0 {
+                    self.call_target_fn.set(expr_id, sp_fid)
+                    self.expr_is_member_op.set(expr_id, is_mem)
+                    self.expr_spaceship_rewrite.set(expr_id, if e.op == "==" || e.op == "!=" { 3 } else { 2 })
+                    self.expr_types[expr_id] = self.ty_bool
+                    return self.ty_bool
                 }
             }
         }
-        fi += 1
+        -1
     }
-
-    // ISO C++20 [class.spaceship]: defaulted `operator<=>` implicitly declares defaulted `operator==`!
-    if has_default_sp && !has_eq && sp_fid >= 0 {
-        let spf = cu.funcs[sp_fid]
-        let eq_id = len(cu.funcs)
-        var eq_scopes List[Text] = []
-        var si = 0
-        while si < len(rec.scopes) {
-            eq_scopes.push(rec.scopes[si])
-            si += 1
-        }
-        eq_scopes.push(rec.name)
-        var p_mangles List[Text] = []
-        var pi = 0
-        while pi < len(spf.param_types) {
-            p_mangles.push(cu.mangle_type(spf.param_types[pi]))
-            pi += 1
-        }
-        let mangled = abi.mangle_itanium_fn(eq_scopes, "operator==", p_mangles, true, false)
-        let eq_fn = SemaFunc {
-            decl_id = -1,
-            name = "operator==",
-            mangled_name = mangled,
-            scopes = eq_scopes,
-            owner_rec_id = rid,
-            is_method = true,
-            is_ctor = false,
-            is_dtor = false,
-            is_const_method = true,
-            ref_qual = front.RefQual.None,
-            is_virtual = false,
-            vtable_slot = -1,
-            is_override = false,
-            is_final = false,
-            is_pure_virtual = false,
-            is_defaulted = true,
-            is_deleted = false,
-            is_noexcept = true,
-            is_constexpr = spf.is_constexpr,
-            access = front.AccessSpec.Public,
-            is_static = false,
-            is_extern = false,
-            is_extern_c = false,
-            is_inline = true,
-            is_noreturn = false,
-            is_weak = true,
-            is_hidden = false,
-            is_stdcall = false,
-            section_name = "",
-            is_variadic = false,
-            has_body = true,
-            ret_type = cu.ty_bool,
-            param_types = spf.param_types,
-            param_names = spf.param_names,
-            param_defaults = spf.param_defaults,
-            member_inits = [],
-            body_stmt = -1,
-            is_synthesized = true,
-            thunk_target_id = -1,
-            thunk_this_adj = abi.ZERO_THIS_ADJ,
-            has_explicit_this = false,
-            delete_reason = "",
-            contracts = [],
-        }
-        cu.funcs.push(eq_fn)
-        cu.default_cmp_methods.set(eq_id, 2)
-        let mk = f"{rid}:operator=="
-        cu.method_map.set(mk, eq_id)
-        var ov = cu.method_overloads.get(mk).unwrap_or([])
-        ov.push(eq_id)
-        cu.method_overloads.set(mk, ov)
-    }
-}
-
-/// Resolves C++20 `<=>` and rewritten `!=`, `<`, `<=`, `>`, `>=` on records and scalars.
-/// Returns resolved result `SemaType` ID, or `-1` if no C++20 rewrite applies.
-pub pure fn try_resolve_cxx20_cmp_op(
-    inout cu CheckedUnit,
-    expr_id Int,
-    e front.ExprNode,
-    lt_raw Int,
-    rt_raw Int
-) Int {
-    if !cu.opts.cxx_spaceship { return -1 }
-    let lt = cu.strip_ref(lt_raw)
-    let rt = cu.strip_ref(rt_raw)
-    let lrec = cu.type_of(lt).rec_id
-    let rrec = cu.type_of(rt).rec_id
-
-    // 1. Built-in scalar three-way comparison `a <=> b`
-    if e.op == "<=>" && lrec < 0 && rrec < 0 {
-        cu.expr_spaceship_rewrite.set(expr_id, 4)
-        let rty = find_strong_ordering_type(cu)
-        cu.expr_types[expr_id] = rty
-        return rty
-    }
-
-    // 2. Class-type operator rewriting (C++20 §12.2.2.2)
-    if lrec >= 0 || rrec >= 0 {
-        // Rewrite `a != b` -> `!(a == b)` using `operator==`
-        if e.op == "!=" {
-            let (eq_fid, is_mem) = resolve_operator_overload(
-                cu,
-                "operator==",
-                lt_raw,
-                rt_raw,
-                is_lvalue_expr(cu, e.a),
-                is_lvalue_expr(cu, e.b),
-                is_xvalue_expr(cu, e.b),
-                false,
-            )
-            if eq_fid >= 0 {
-                cu.call_target_fn.set(expr_id, eq_fid)
-                cu.expr_is_member_op.set(expr_id, is_mem)
-                cu.expr_spaceship_rewrite.set(expr_id, 1)
-                cu.expr_types[expr_id] = cu.ty_bool
-                return cu.ty_bool
-            }
-        }
-        // Rewrite `<`, `<=`, `>`, `>=` (and fallback `==`/`!=`) -> `(a <=> b) op 0`
-        if e.op == "<" || e.op == "<=" || e.op == ">" || e.op == ">=" || e.op == "==" || e.op == "!=" {
-            let (sp_fid, is_mem) = resolve_operator_overload(
-                cu,
-                "operator<=>",
-                lt_raw,
-                rt_raw,
-                is_lvalue_expr(cu, e.a),
-                is_lvalue_expr(cu, e.b),
-                is_xvalue_expr(cu, e.b),
-                false,
-            )
-            if sp_fid >= 0 {
-                cu.call_target_fn.set(expr_id, sp_fid)
-                cu.expr_is_member_op.set(expr_id, is_mem)
-                cu.expr_spaceship_rewrite.set(expr_id, if e.op == "==" || e.op == "!=" { 3 } else { 2 })
-                cu.expr_types[expr_id] = cu.ty_bool
-                return cu.ty_bool
-            }
-        }
-    }
-    -1
 }
 
 // =========================================================================
 // 4. C++20 `using enum`, `consteval` & `constinit`
 // =========================================================================
-pure fn find_enum_by_name(cu CheckedUnit, name Text, scs List[Text]) Int {
-    if len(scs) > 0 {
-        let qn = join_scopes(scs, name)
-        match cu.enum_by_name.get(qn) {
-            Some(eid) => { return eid }
-            None => {}
-        }
-    }
-    match cu.enum_by_name.get(name) {
-        Some(eid) => eid
-        None => {
-            var i = 0
-            while i < len(cu.enums) {
-                if cu.enums[i].name == name { return i }
-                i += 1
+impl CheckedUnit {
+    pure fn find_enum_by_name(self, name Text, scs List[Text]) Int {
+        if len(scs) > 0 {
+            let qn = join_scopes(scs, name)
+            match self.enum_by_name.get(qn) {
+                Some(eid) => { return eid }
+                None => {}
             }
-            -1
+        }
+        match self.enum_by_name.get(name) {
+            Some(eid) => eid
+            None => {
+                var i = 0
+                while i < len(self.enums) {
+                    if self.enums[i].name == name { return i }
+                    i += 1
+                }
+                -1
+            }
         }
     }
-}
 
-pub pure fn apply_using_enum_global(inout cu CheckedUnit, d front.DeclNode) {
-    let eid = find_enum_by_name(cu, d.name, d.using_ns)
-    if eid < 0 || eid >= len(cu.enums) {
-        cu.diags.error("E_CXX20_USING_ENUM", d.file, d.line, d.col, f"unknown enum `{d.name}` in `using enum`")
-        return
+    pub pure fn apply_using_enum_global(inout self, d front.DeclNode) {
+        let eid = self.find_enum_by_name(d.name, d.using_ns)
+        if eid < 0 || eid >= len(self.enums) {
+            self.diags.error("E_CXX20_USING_ENUM", d.file, d.line, d.col, f"unknown enum `{d.name}` in `using enum`")
+            return
+        }
+        let en = self.enums[eid]
+        var i = 0
+        while i < len(en.enumerator_names) {
+            self.enumerator_vals.set(en.enumerator_names[i], en.enumerator_vals[i])
+            i += 1
+        }
     }
-    let en = cu.enums[eid]
-    var i = 0
-    while i < len(en.enumerator_names) {
-        cu.enumerator_vals.set(en.enumerator_names[i], en.enumerator_vals[i])
-        i += 1
-    }
-}
 
-pub pure fn apply_using_enum_local(inout cu CheckedUnit, inout ctx CheckCtx, s front.StmtNode) {
-    let eid = find_enum_by_name(cu, s.label_name, s.bind_names)
-    if eid < 0 || eid >= len(cu.enums) {
-        cu.diags.error("E_CXX20_USING_ENUM", s.file, s.line, s.col, f"unknown enum `{s.label_name}` in `using enum`")
-        return
+    pub pure fn apply_using_enum_local(inout self, inout ctx CheckCtx, s front.StmtNode) {
+        let eid = self.find_enum_by_name(s.label_name, s.bind_names)
+        if eid < 0 || eid >= len(self.enums) {
+            self.diags.error(
+                "E_CXX20_USING_ENUM",
+                s.file,
+                s.line,
+                s.col,
+                f"unknown enum `{s.label_name}` in `using enum`"
+            )
+            return
+        }
+        let en = self.enums[eid]
+        var i = 0
+        while i < len(en.enumerator_names) {
+            let enm = en.enumerator_names[i]
+            let ev = en.enumerator_vals[i]
+            ctx.define(enm, LocalVarInfo {
+                    type_id = self.ty_int,
+                    is_const = true,
+                    has_cval = true,
+                    cval = ev,
+                    used = true,
+                    name = enm,
+                    file = s.file,
+                    line = s.line,
+                    col = s.col,
+            })
+            self.enumerator_vals.set(enm, ev)
+            i += 1
+        }
     }
-    let en = cu.enums[eid]
-    var i = 0
-    while i < len(en.enumerator_names) {
-        let enm = en.enumerator_names[i]
-        let ev = en.enumerator_vals[i]
-        ctx_define(ctx, enm, LocalVarInfo {
-                type_id = cu.ty_int,
-                is_const = true,
-                has_cval = true,
-                cval = ev,
-                used = true,
-                name = enm,
-                file = s.file,
-                line = s.line,
-                col = s.col,
-        })
-        cu.enumerator_vals.set(enm, ev)
-        i += 1
-    }
-}
 
-/// Verifies `constinit` initializer is a compile-time constant expression.
-pub pure fn check_constinit_init(
-    inout cu CheckedUnit,
-    ctx_consts collections.Map[Text, Int],
-    init_expr Int,
-    file Text,
-    line Int,
-    col Int
-) {
-    if init_expr < 0 {
-        cu.diags.error("E_CXX20_CONSTINIT", file, line, col, "`constinit` variable requires a constant initializer")
-        return
-    }
-    let e = cu.unit.exprs[init_expr]
-    if e.kind == front.ExprKind.StrLit || e.kind == front.ExprKind.FloatLit
-        || e.kind == front.ExprKind.NullPtr || e.kind == front.ExprKind.InitList
-    {
-        return
-    }
-    match eval_const_int(cu, init_expr, ctx_consts) {
-        Some(_) => {}
-        None => {
-            cu.diags.error(
+    /// Verifies `constinit` initializer is a compile-time constant expression.
+    pub pure fn check_constinit_init(
+        inout self,
+        ctx_consts collections.Map[Text, Int],
+        init_expr Int,
+        file Text,
+        line Int,
+        col Int
+    ) {
+        if init_expr < 0 {
+            self.diags.error(
                 "E_CXX20_CONSTINIT",
                 file,
                 line,
                 col,
-                "`constinit` variable does not have a constant initializer"
+                "`constinit` variable requires a constant initializer"
             )
+            return
+        }
+        let e = self.unit.exprs[init_expr]
+        if e.kind == front.ExprKind.StrLit || e.kind == front.ExprKind.FloatLit
+            || e.kind == front.ExprKind.NullPtr || e.kind == front.ExprKind.InitList
+        {
+            return
+        }
+        match self.eval_const_int(init_expr, ctx_consts) {
+            Some(_) => {}
+            None => {
+                self.diags.error(
+                    "E_CXX20_CONSTINIT",
+                    file,
+                    line,
+                    col,
+                    "`constinit` variable does not have a constant initializer"
+                )
+            }
         }
     }
-}
 
-/// Enforces C++20 `consteval` immediate function evaluation at every call site!
-pub pure fn check_consteval_call(
-    inout cu CheckedUnit,
-    ctx CheckCtx,
-    expr_id Int,
-    fid Int,
-    file Text,
-    line Int,
-    col Int
-) Bool {
-    if !cu.consteval_fns.contains(FuncId.from(fid)) || cu.in_consteval_fn { return false }
-    match eval_const_int(cu, expr_id, ctx_local_consts(ctx)) {
-        Some(cv) => {
-            cu.expr_const_bool.set(expr_id, cv)
-            true
-        }
-        None => {
-            cu.diags.error(
-                "E_CXX20_CONSTEVAL",
-                file,
-                line,
-                col,
-                f"call to `consteval` immediate function `{cu.funcs[fid].name}` is not a constant expression",
-            )
-            false
+    /// Enforces C++20 `consteval` immediate function evaluation at every call site!
+    pub pure fn check_consteval_call(
+        inout self,
+        ctx CheckCtx,
+        expr_id Int,
+        fid Int,
+        file Text,
+        line Int,
+        col Int
+    ) Bool {
+        if !self.consteval_fns.contains(FuncId.from(fid)) || self.in_consteval_fn { return false }
+        match self.eval_const_int(expr_id, ctx.local_consts()) {
+            Some(cv) => {
+                self.expr_const_bool.set(expr_id, cv)
+                true
+            }
+            None => {
+                self.diags.error(
+                    "E_CXX20_CONSTEVAL",
+                    file,
+                    line,
+                    col,
+                    f"call to `consteval` immediate function `{self.funcs[fid].name}` is not a constant expression",
+                )
+                false
+            }
         }
     }
 }
@@ -912,125 +901,122 @@ pub pure fn check_consteval_call(
 // =========================================================================
 // 5. C++17 CTAD (Class Template Argument Deduction)
 // =========================================================================
-/// Deduces template arguments for `Box b(42);` or `Pair p{1, 2.5};` from constructor params or aggregate fields.
-pub pure fn deduce_ctad_record_type(
-    inout cu CheckedUnit,
-    inout ctx CheckCtx,
-    ast_ty_id Int,
-    init_expr_id Int
-) Int {
-    if ast_ty_id < 0 || ast_ty_id >= len(cu.unit.types) { return cu.ty_int }
-    let at = cu.unit.types[ast_ty_id]
-    let decl_ids = cu.template_records.get(at.tag_name).unwrap_or([])
-    if len(decl_ids) == 0 {
-        cu.diags.error("E_CXX17_CTAD", "", 0, 0, f"cannot deduce template arguments for `{at.tag_name}`")
-        return cu.ty_int
-    }
-
-    // Find primary template declaration
-    var prim_did = -1
-    var i = 0
-    while i < len(decl_ids) {
-        if !cu.unit.decls[decl_ids[i]].is_template_spec {
-            prim_did = decl_ids[i]
-            break
+impl CheckedUnit {
+    /// Deduces template arguments for `Box b(42);` or `Pair p{1, 2.5};` from constructor params or aggregate fields.
+    pub pure fn deduce_ctad_record_type(inout self, inout ctx CheckCtx, ast_ty_id Int, init_expr_id Int) Int {
+        if ast_ty_id < 0 || ast_ty_id >= len(self.unit.types) { return self.ty_int }
+        let at = self.unit.types[ast_ty_id]
+        let decl_ids = self.template_records.get(at.tag_name).unwrap_or([])
+        if len(decl_ids) == 0 {
+            self.diags.error("E_CXX17_CTAD", "", 0, 0, f"cannot deduce template arguments for `{at.tag_name}`")
+            return self.ty_int
         }
-        i += 1
-    }
-    if prim_did < 0 { prim_did = decl_ids[0] }
-    let prim = cu.unit.decls[prim_did]
 
-    // Collect initializer argument types
-    var arg_tys List[Int] = []
-    if init_expr_id >= 0 && init_expr_id < len(cu.unit.exprs) {
-        let ie = cu.unit.exprs[init_expr_id]
-        if ie.kind == front.ExprKind.InitList {
-            var k = 0
-            while k < len(ie.init_elems) {
-                let ety_raw = check_expr(cu, ctx, ie.init_elems[k].value)
-                arg_tys.push(cu.strip_ref(ety_raw))
-                k += 1
-            }
-        } else {
-            let ity_raw = check_expr(cu, ctx, init_expr_id)
-            arg_tys.push(cu.strip_ref(ity_raw))
-        }
-    }
-
-    var tp_names = collections.Set[Text].new()
-    var tpi = 0
-    while tpi < len(prim.template_params) {
-        if prim.template_params[tpi].is_type && !prim.template_params[tpi].name.is_empty() {
-            tp_names.insert(prim.template_params[tpi].name)
-        }
-        tpi += 1
-    }
-
-    var deduced = collections.Map[Text, Int].new()
-    var matched_ctor = false
-
-    // 1. Try matching constructor parameter lists on primary class template
-    var mi = 0
-    while mi < len(prim.method_decls) {
-        let md = cu.unit.decls[prim.method_decls[mi]]
-        if md.is_ctor && len(md.params) >= len(arg_tys) {
-            var min_req = 0
-            var pk = 0
-            while pk < len(md.params) {
-                if md.params[pk].default_expr < 0 { min_req = pk + 1 }
-                pk += 1
-            }
-            if len(arg_tys) >= min_req {
-                var k = 0
-                while k < len(arg_tys) {
-                    deduce_type_param_from_arg(cu, md.params[k].type_id, arg_tys[k], tp_names, deduced)
-                    k += 1
-                }
-                matched_ctor = true
+        // Find primary template declaration
+        var prim_did = -1
+        var i = 0
+        while i < len(decl_ids) {
+            if !self.unit.decls[decl_ids[i]].is_template_spec {
+                prim_did = decl_ids[i]
                 break
             }
+            i += 1
         }
-        mi += 1
-    }
+        if prim_did < 0 { prim_did = decl_ids[0] }
+        let prim = self.unit.decls[prim_did]
 
-    // 2. Fallback: C++17/20 aggregate CTAD from non-static fields (e.g. `Pair p{1, 2.5};` or `std::array a{1, 2, 3};`)
-    if !matched_ctor {
-        var fi = 0
-        var ai = 0
-        while fi < len(prim.fields) && ai < len(arg_tys) {
-            let f = prim.fields[fi]
-            if !f.is_static {
-                deduce_type_param_from_arg(cu, f.type_id, arg_tys[ai], tp_names, deduced)
-                ai += 1
+        // Collect initializer argument types
+        var arg_tys List[Int] = []
+        if init_expr_id >= 0 && init_expr_id < len(self.unit.exprs) {
+            let ie = self.unit.exprs[init_expr_id]
+            if ie.kind == front.ExprKind.InitList {
+                var k = 0
+                while k < len(ie.init_elems) {
+                    let ety_raw = self.check_expr(ctx, ie.init_elems[k].value)
+                    arg_tys.push(self.strip_ref(ety_raw))
+                    k += 1
+                }
+            } else {
+                let ity_raw = self.check_expr(ctx, init_expr_id)
+                arg_tys.push(self.strip_ref(ity_raw))
             }
-            fi += 1
         }
-    }
 
-    // Build concrete TemplateArg list for `instantiate_template_spec_type`
-    var targs List[front.TemplateArg] = []
-    tpi = 0
-    while tpi < len(prim.template_params) {
-        let tp = prim.template_params[tpi]
-        if tp.is_type {
-            let st = match deduced.get(tp.name) {
-                Some(s) => s
-                None => if tp.default_ty >= 0 { resolve_ast_type(cu, tp.default_ty) } else { cu.ty_int }
+        var tp_names = collections.Set[Text].new()
+        var tpi = 0
+        while tpi < len(prim.template_params) {
+            if prim.template_params[tpi].is_type && !prim.template_params[tpi].name.is_empty() {
+                tp_names.insert(prim.template_params[tpi].name)
             }
-            targs.push(front.TemplateArg {
-                    is_type = true,
-                    type_id = sema_type_to_ast_type(cu, st),
-                    expr_id = -1,
-            })
-        } else {
-            // Non-type param (e.g. `std::array<T, N>` deduced from N initializer elements!)
-            var ne = front.make_empty_expr(front.ExprKind.IntLit, "", 0, 0)
-            ne.int_val = len(arg_tys)
-            let neid = cu.unit.add_expr(ne)
-            cu.sync_expr_arrays()
-            targs.push(front.TemplateArg { is_type = false, type_id = -1, expr_id = neid })
+            tpi += 1
         }
-        tpi += 1
+
+        var deduced = collections.Map[Text, Int].new()
+        var matched_ctor = false
+
+        // 1. Try matching constructor parameter lists on primary class template
+        var mi = 0
+        while mi < len(prim.method_decls) {
+            let md = self.unit.decls[prim.method_decls[mi]]
+            if md.is_ctor && len(md.params) >= len(arg_tys) {
+                var min_req = 0
+                var pk = 0
+                while pk < len(md.params) {
+                    if md.params[pk].default_expr < 0 { min_req = pk + 1 }
+                    pk += 1
+                }
+                if len(arg_tys) >= min_req {
+                    var k = 0
+                    while k < len(arg_tys) {
+                        self.deduce_type_param_from_arg(md.params[k].type_id, arg_tys[k], tp_names, deduced)
+                        k += 1
+                    }
+                    matched_ctor = true
+                    break
+                }
+            }
+            mi += 1
+        }
+
+        // 2. Fallback: C++17/20 aggregate CTAD from non-static fields (e.g. `Pair p{1, 2.5};` or `std::array a{1, 2, 3};`)
+        if !matched_ctor {
+            var fi = 0
+            var ai = 0
+            while fi < len(prim.fields) && ai < len(arg_tys) {
+                let f = prim.fields[fi]
+                if !f.is_static {
+                    self.deduce_type_param_from_arg(f.type_id, arg_tys[ai], tp_names, deduced)
+                    ai += 1
+                }
+                fi += 1
+            }
+        }
+
+        // Build concrete TemplateArg list for `instantiate_template_spec_type`
+        var targs List[front.TemplateArg] = []
+        tpi = 0
+        while tpi < len(prim.template_params) {
+            let tp = prim.template_params[tpi]
+            if tp.is_type {
+                let st = match deduced.get(tp.name) {
+                    Some(s) => s
+                    None => if tp.default_ty >= 0 { self.resolve_ast_type(tp.default_ty) } else { self.ty_int }
+                }
+                targs.push(front.TemplateArg {
+                        is_type = true,
+                        type_id = self.sema_type_to_ast_type(st),
+                        expr_id = -1,
+                })
+            } else {
+                // Non-type param (e.g. `std::array<T, N>` deduced from N initializer elements!)
+                var ne = front.ExprNode.empty(front.ExprKind.IntLit, "", 0, 0)
+                ne.int_val = len(arg_tys)
+                let neid = self.unit.add_expr(ne)
+                self.sync_expr_arrays()
+                targs.push(front.TemplateArg { is_type = false, type_id = -1, expr_id = neid })
+            }
+            tpi += 1
+        }
+        self.instantiate_template_spec_type(at.tag_name, targs, "", 0, 0)
     }
-    instantiate_template_spec_type(cu, at.tag_name, targs, "", 0, 0)
 }
