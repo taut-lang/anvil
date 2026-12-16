@@ -6,6 +6,7 @@
 //   - Modules: `opts.cxx_modules` (`-std=c++20` / `-fmodules`, rejected under `-std=c++17` & `-fno-modules`)
 //   - Type-trait intrinsics (`__is_same`, `__is_base_of`, `__is_trivially_copyable`, etc.): always available in C++ mode for STL/libc++
 
+import std.collections
 import options
 
 /// Skips tokens until the matching closing `)` (assuming the opening `(` was just consumed).
@@ -341,48 +342,356 @@ pub pure fn parse_cxx20_module_or_export(inout p Parser) {
     }
 }
 
+pure fn join_parser_scope_path(scopes List[Text], leaf Text) Text {
+    var out = ""
+    var i = 0
+    while i < len(scopes) {
+        if i > 0 { out = f"{out}::" }
+        out = f"{out}{scopes[i]}"
+        i += 1
+    }
+    if len(scopes) > 0 { out = f"{out}::" }
+    f"{out}{leaf}"
+}
+
+pure fn scope_set_matches_qual(
+    qual_set collections.Set[Text],
+    p Parser,
+    scopes List[Text],
+    name Text
+) Bool {
+    if len(scopes) == 0 { return false }
+    if qual_set.contains(join_parser_scope_path(scopes, name)) {
+        return true
+    }
+    var k = len(p.scopes)
+    while k > 0 {
+        var combined List[Text] = []
+        var j = 0
+        while j < k {
+            combined.push(p.scopes[j])
+            j += 1
+        }
+        j = 0
+        while j < len(scopes) {
+            combined.push(scopes[j])
+            j += 1
+        }
+        if qual_set.contains(join_parser_scope_path(combined, name)) {
+            return true
+        }
+        k -= 1
+    }
+    let od = len(p.member_owner_scopes)
+    if od > 0 {
+        let own = p.member_owner_scopes[od - 1]
+        var ok = len(own)
+        while ok > 0 {
+            var combined List[Text] = []
+            var j = 0
+            while j < ok {
+                combined.push(own[j])
+                j += 1
+            }
+            j = 0
+            while j < len(scopes) {
+                combined.push(scopes[j])
+                j += 1
+            }
+            if qual_set.contains(join_parser_scope_path(combined, name)) {
+                return true
+            }
+            ok -= 1
+        }
+    }
+    false
+}
+
+pure fn p_push_member_tpl_scope(inout p Parser, tag Text) {
+    p.member_tpl_cls_scopes.push(collections.Set[Text].new())
+    p.member_tpl_fn_scopes.push(collections.Set[Text].new())
+    p.member_cxx_tag_scopes.push(collections.Set[Text].new())
+    p.member_owner_scopes.push(append_scope(p.scopes, tag))
+    if p.opts.is_cxx {
+        p.typedef_undo_marks.push(len(p.typedef_undo_names))
+    }
+}
+
+pure fn p_pop_member_tpl_scope(inout p Parser) {
+    if len(p.member_tpl_cls_scopes) > 0 { discard p.member_tpl_cls_scopes.pop() }
+    if len(p.member_tpl_fn_scopes) > 0 { discard p.member_tpl_fn_scopes.pop() }
+    if len(p.member_cxx_tag_scopes) > 0 { discard p.member_cxx_tag_scopes.pop() }
+    if len(p.member_owner_scopes) > 0 { discard p.member_owner_scopes.pop() }
+    if p.opts.is_cxx && len(p.typedef_undo_marks) > 0 {
+        let mark = p.typedef_undo_marks.pop().unwrap_or(0)
+        while len(p.typedef_undo_names) > mark {
+            let nm = p.typedef_undo_names.pop().unwrap_or("")
+            discard p.typedef_set.remove(nm)
+        }
+    }
+}
+
+pure fn join_scope_list(scopes List[Text]) Text {
+    var out = ""
+    var i = 0
+    while i < len(scopes) {
+        if i > 0 { out = f"{out}::" }
+        out = f"{out}{scopes[i]}"
+        i += 1
+    }
+    out
+}
+
+pure fn map_push_unique(inout m collections.Map[Text, List[Text]], key Text, val Text) {
+    if key.is_empty() || val.is_empty() { return }
+    var lst = m.get(key).unwrap_or([])
+    var i = 0
+    while i < len(lst) {
+        if lst[i] == val { return }
+        i += 1
+    }
+    lst.push(val)
+    m.set(key, lst)
+}
+
+/// Activates persisted class-scoped member templates/types for an out-of-line member definition
+/// (`template<class T> int A::f() { K<int> x; return f<double>(); }`), popped immediately after its body.
+/// Resolves ONLY the innermost enclosing owner scope (`N::A` shadows global `A`; never merges both!).
+pure fn p_push_out_of_line_owner_scope(inout p Parser, owner_record Text) {
+    p_push_member_tpl_scope(p, owner_record)
+    if owner_record.is_empty() { return }
+    var resolved_key = ""
+    var depth = len(p.scopes)
+    while depth >= 0 {
+        var pref List[Text] = []
+        var pi = 0
+        while pi < depth {
+            pref.push(p.scopes[pi])
+            pi += 1
+        }
+        let cand = if depth > 0 { join_parser_scope_path(pref, owner_record) } else { owner_record }
+        if p.known_record_owners.contains(cand)
+            || p.owner_member_tpl_cls.contains_key(cand)
+            || p.owner_member_tpl_fns.contains_key(cand)
+            || p.owner_member_cxx_tags.contains_key(cand)
+        {
+            resolved_key = cand
+            break
+        }
+        depth -= 1
+    }
+    if resolved_key.is_empty() { return }
+    let d_cls = len(p.member_tpl_cls_scopes) - 1
+    let d_fn = len(p.member_tpl_fn_scopes) - 1
+    let d_tag = len(p.member_cxx_tag_scopes) - 1
+    match p.owner_member_tpl_cls.get(resolved_key) {
+        Some(lst) => {
+            var s = p.member_tpl_cls_scopes[d_cls]
+            var i = 0
+            while i < len(lst) {
+                s.insert(lst[i])
+                p_add_typedef(p, lst[i])
+                i += 1
+            }
+            p.member_tpl_cls_scopes[d_cls] = s
+        }
+        None => {}
+    }
+    match p.owner_member_tpl_fns.get(resolved_key) {
+        Some(lst) => {
+            var s = p.member_tpl_fn_scopes[d_fn]
+            var i = 0
+            while i < len(lst) {
+                s.insert(lst[i])
+                i += 1
+            }
+            p.member_tpl_fn_scopes[d_fn] = s
+        }
+        None => {}
+    }
+    match p.owner_member_cxx_tags.get(resolved_key) {
+        Some(lst) => {
+            var s = p.member_cxx_tag_scopes[d_tag]
+            var i = 0
+            while i < len(lst) {
+                s.insert(lst[i])
+                p_add_typedef(p, lst[i])
+                i += 1
+            }
+            p.member_cxx_tag_scopes[d_tag] = s
+        }
+        None => {}
+    }
+}
+
+pure fn p_add_member_tpl_fn(inout p Parser, name Text) {
+    let d = len(p.member_tpl_fn_scopes)
+    if d > 0 {
+        var s = p.member_tpl_fn_scopes[d - 1]
+        s.insert(name)
+        p.member_tpl_fn_scopes[d - 1] = s
+    }
+    let od = len(p.member_owner_scopes)
+    if od > 0 {
+        map_push_unique(p.owner_member_tpl_fns, join_scope_list(p.member_owner_scopes[od - 1]), name)
+    }
+}
+
+pure fn p_add_member_cxx_tag(inout p Parser, name Text) {
+    if name.is_empty() { return }
+    let d = len(p.member_cxx_tag_scopes)
+    if d > 0 {
+        var s = p.member_cxx_tag_scopes[d - 1]
+        s.insert(name)
+        p.member_cxx_tag_scopes[d - 1] = s
+    }
+    let od = len(p.member_owner_scopes)
+    if od > 0 {
+        let own = p.member_owner_scopes[od - 1]
+        p.qualified_member_cxx_tags.insert(join_parser_scope_path(own, name))
+        map_push_unique(p.owner_member_cxx_tags, join_scope_list(own), name)
+    }
+}
+
+pure fn p_add_member_tpl_cls(inout p Parser, name Text) {
+    if name.is_empty() { return }
+    let d = len(p.member_tpl_cls_scopes)
+    if d > 0 {
+        var s = p.member_tpl_cls_scopes[d - 1]
+        s.insert(name)
+        p.member_tpl_cls_scopes[d - 1] = s
+    }
+    let od = len(p.member_owner_scopes)
+    if od > 0 {
+        let own = p.member_owner_scopes[od - 1]
+        p.qualified_member_tpl_cls.insert(join_parser_scope_path(own, name))
+        map_push_unique(p.owner_member_tpl_cls, join_scope_list(own), name)
+    }
+}
+
+pure fn p_is_member_tpl_fn(p Parser, name Text) Bool {
+    var i = len(p.member_tpl_fn_scopes) - 1
+    while i >= 0 {
+        if p.member_tpl_fn_scopes[i].contains(name) { return true }
+        i -= 1
+    }
+    false
+}
+
+pure fn p_is_member_cxx_tag(p Parser, name Text) Bool {
+    var i = len(p.member_cxx_tag_scopes) - 1
+    while i >= 0 {
+        if p.member_cxx_tag_scopes[i].contains(name) { return true }
+        i -= 1
+    }
+    false
+}
+
+pure fn p_is_member_tpl_cls(p Parser, name Text) Bool {
+    var i = len(p.member_tpl_cls_scopes) - 1
+    while i >= 0 {
+        if p.member_tpl_cls_scopes[i].contains(name) { return true }
+        i -= 1
+    }
+    false
+}
+
+pure fn p_is_tpl_cls(p Parser, name Text) Bool {
+    p.template_classes.contains(name) || p_is_member_tpl_cls(p, name)
+}
+
+pure fn p_is_qual_tpl_cls(p Parser, scopes List[Text], name Text) Bool {
+    if len(scopes) == 0 {
+        return p_is_tpl_cls(p, name)
+    }
+    if p.template_classes.contains(name) {
+        return true
+    }
+    scope_set_matches_qual(p.qualified_member_tpl_cls, p, scopes, name)
+}
+
+pure fn p_is_qual_cxx_tag(p Parser, scopes List[Text], name Text) Bool {
+    if len(scopes) == 0 {
+        return p.cxx_tags.contains(name) || p_is_member_cxx_tag(p, name)
+    }
+    if p.cxx_tags.contains(name) {
+        return true
+    }
+    scope_set_matches_qual(p.qualified_member_cxx_tags, p, scopes, name)
+}
+
+pure fn p_is_qual_type_name(p Parser, scopes List[Text], name Text) Bool {
+    if p_is_typedef_name(p, name) { return true }
+    if len(scopes) > 0 {
+        if p_is_qual_tpl_cls(p, scopes, name) { return true }
+        if scope_set_matches_qual(p.qualified_member_cxx_tags, p, scopes, name) { return true }
+    }
+    false
+}
+
 /// Parses a C++ nested named `struct`/`class`/`union` definition inside an enclosing class body
-/// (`struct IntGen { struct promise_type { ... }; };`), scoping it under `enclosing_tag` and
-/// registering it as a member typedef without turning it into an anonymous data field.
+/// (`struct IntGen { struct promise_type { ... }; };`), scoping it under `enclosing_tag`,
+/// preserving outer + member template parameters, and keeping member template names class-scoped.
 pure fn try_parse_cxx_nested_record(
     inout p Parser,
     enclosing_tag Text,
-    inout rdecl DeclNode
+    inout rdecl DeclNode,
+    outer_tpl List[TemplateParam],
+    member_tpl List[TemplateParam]
 ) Bool {
     if !p.opts.is_cxx || enclosing_tag.is_empty() { return false }
     if !(p_check(p, TokKind.KwStruct) || p_check(p, TokKind.KwClass) || p_check(p, TokKind.KwUnion)) {
         return false
     }
-    let id_t = p_peek_at(p, 1)
-    let nx_t = p_peek_at(p, 2)
+    var off = skip_attr_lookahead(p, 1)
+    let id_t = p_peek_at(p, off)
     if id_t.kind != TokKind.Ident { return false }
+    off = skip_attr_lookahead(p, off + 1)
+    while is_cxx_class_prop_tok_at(p, off) {
+        off = skip_attr_lookahead(p, off + 1)
+    }
+    let nx_t = p_peek_at(p, off)
     if nx_t.kind != TokKind.LBrace && nx_t.kind != TokKind.Colon && nx_t.kind != TokKind.Semi {
         return false
     }
+    if len(member_tpl) > 0 {
+        p_add_member_tpl_cls(p, id_t.text)
+    }
     let start_d = len(p.unit.decls)
+    let start_t = len(p.unit.types)
+    let nested_tpl = merge_tpl_params(outer_tpl, member_tpl)
     p.scopes.push(enclosing_tag)
-    let nested_ty = parse_record_spec(p)
+    let nested_ty = parse_record_spec_with_tpl(p, nested_tpl)
     discard p.scopes.pop()
-    let unique_tag = f"{enclosing_tag}__{id_t.text}"
+    let nested_pref = f"{id_t.text}__"
     var di = start_d
     while di < len(p.unit.decls) {
         var nd = p.unit.decls[di]
-        if nd.kind == DeclKind.Record && nd.name == id_t.text {
-            nd.name = unique_tag
+        if nd.kind == DeclKind.Record && (nd.name == id_t.text || nd.name.starts_with(nested_pref)) {
+            nd.name = f"{enclosing_tag}__{nd.name}"
             p.unit.decls[di] = nd
-        } else if nd.kind == DeclKind.Func && nd.owner_record == id_t.text {
-            nd.owner_record = unique_tag
+        } else if nd.kind == DeclKind.Func
+            && (nd.owner_record == id_t.text || nd.owner_record.starts_with(nested_pref))
+        {
+            nd.owner_record = f"{enclosing_tag}__{nd.owner_record}"
             p.unit.decls[di] = nd
         }
         di += 1
     }
-    if nested_ty >= 0 && nested_ty < len(p.unit.types) {
-        var nt = p.unit.types[nested_ty]
-        nt.tag_name = unique_tag
-        p.unit.types[nested_ty] = nt
+    var ti = start_t
+    while ti < len(p.unit.types) {
+        var nt = p.unit.types[ti]
+        if (nt.kind == AstTypeKind.StructRef || nt.kind == AstTypeKind.UnionRef)
+            && (nt.tag_name == id_t.text || nt.tag_name.starts_with(nested_pref))
+        {
+            nt.tag_name = f"{enclosing_tag}__{nt.tag_name}"
+            p.unit.types[ti] = nt
+        }
+        ti += 1
     }
     if p_match(p, TokKind.Semi) {
         p_add_typedef(p, id_t.text)
+        p_add_member_cxx_tag(p, id_t.text)
         rdecl.member_typedefs.push(MemberTypedefItem { name = id_t.text, type_id = nested_ty })
         return true
     }
@@ -402,12 +711,17 @@ pure fn try_parse_cxx_nested_record(
     true
 }
 
-/// Returns true if the current token is a C++11/C++26 class property specifier (`final`,
+/// Returns true if the token at `off` is a C++11/C++26 class property specifier (`final`,
 /// `trivially_relocatable_if_eligible`, `replaceable_if_eligible`).
+pub pure fn is_cxx_class_prop_tok_at(p Parser, off Int) Bool {
+    let tk = p_peek_at(p, off)
+    if tk.kind != TokKind.Ident { return false }
+    tk.text == "final" || tk.text == "trivially_relocatable_if_eligible" || tk.text == "replaceable_if_eligible"
+}
+
+/// Returns true if the current token is a C++11/C++26 class property specifier.
 pub pure fn is_cxx_class_prop_tok(p Parser) Bool {
-    if !p_check(p, TokKind.Ident) { return false }
-    let txt = p_peek(p).text
-    txt == "final" || txt == "trivially_relocatable_if_eligible" || txt == "replaceable_if_eligible"
+    is_cxx_class_prop_tok_at(p, 0)
 }
 
 /// Parses C++11 `final` and C++26 P2786R13 `trivially_relocatable_if_eligible` / `replaceable_if_eligible`
@@ -458,7 +772,8 @@ pure fn skip_attr_lookahead(p Parser, off_in Int) Int {
     var off = off_in
     while true {
         let tk = p_peek_at(p, off)
-        if tk.kind == TokKind.Ident && (tk.text == "__attribute__" || tk.text == "__attribute") {
+        if tk.kind == TokKind.Ident
+            && (tk.text == "__attribute__" || tk.text == "__attribute" || tk.text == "__declspec") {
             off += 1
             if p_peek_at(p, off).kind == TokKind.LParen {
                 var dep = 1
@@ -573,7 +888,8 @@ pure fn parse_cxx_member_using(inout p Parser, tag Text, inout rdecl DeclNode, i
             let target_ty = parse_type_name(p)
             discard p_expect(p, TokKind.Semi, "`;`")
             p_add_typedef(p, alias)
-            if is_tpl_member { p.template_classes.insert(alias) }
+            p_add_member_cxx_tag(p, alias)
+            if is_tpl_member { p_add_member_tpl_cls(p, alias) }
             rdecl.member_typedefs.push(MemberTypedefItem { name = alias, type_id = target_ty })
             if len(p.template_param_scopes) == 0 {
                 var td = make_empty_decl(DeclKind.Typedef, ut.file, ut.line, ut.col)
@@ -589,17 +905,22 @@ pure fn parse_cxx_member_using(inout p Parser, tag Text, inout rdecl DeclNode, i
     discard p_match(p, TokKind.Semi)
 }
 
-/// Consumes attributes and `alignas(...)` right after `struct`/`union`/`class` keyword.
+/// Consumes attributes and `alignas(...)` right after `struct`/`union`/`class` keyword,
+/// preserving `alignas(...)` operand expressions in `rec_attrs.align_expr`!
 pure fn parse_record_prefix_attrs(inout p Parser, inout rec_attrs AttrInfo) {
     while true {
         let before = p.pos
         parse_attributes(p, rec_attrs)
-        if p_match(p, TokKind.KwAlignas) {
+        if p_check(p, TokKind.KwAlignas) {
+            let at = p_advance(p)
             if p_match(p, TokKind.LParen) {
                 if is_type_starter(p) {
-                    discard parse_type_name(p)
+                    let ty_id = parse_type_name(p)
+                    var ae = make_empty_expr(ExprKind.AlignofType, at.file, at.line, at.col)
+                    ae.type_id = ty_id
+                    rec_attrs.align_expr = p.unit.add_expr(ae)
                 } else {
-                    discard parse_assign_expr(p)
+                    rec_attrs.align_expr = parse_assign_expr(p)
                 }
                 discard p_expect(p, TokKind.RParen, "`)` after alignas")
             }
@@ -647,11 +968,13 @@ pure fn parse_typename_dependent_type(inout p Parser) Int {
     var scs List[Text] = []
     var bname = ""
     var btargs List[TemplateArg] = []
+    var has_btargs = false
     while p_check(p, TokKind.Ident) {
         let id = p_advance(p).text
         if p.opts.is_cxx && p_check(p, TokKind.Lt) {
             bname = id
             btargs = parse_template_arg_list(p)
+            has_btargs = true
             break
         }
         if p_match(p, TokKind.ColonColon) {
@@ -663,7 +986,7 @@ pure fn parse_typename_dependent_type(inout p Parser) Int {
         }
     }
     var cur_ty = -1
-    if len(btargs) > 0 {
+    if has_btargs {
         var ts = make_simple_type(AstTypeKind.TemplateSpec)
         ts.tag_name = bname
         ts.scopes = scs
@@ -769,7 +1092,10 @@ pure fn parse_cxx_lambda(inout p Parser) Int {
             if p_check(p, TokKind.KwClass) || p_check(p, TokKind.KwTypename) {
                 discard p_advance(p)
                 discard p_match(p, TokKind.Ellipsis)
-                if p_check(p, TokKind.Ident) { p_add_tpl_param(p, p_advance(p).text) }
+                if p_check(p, TokKind.Ident) {
+                    let tp_nm = p_advance(p).text
+                    p_add_tpl_param(p, tp_nm)
+                }
                 if p_match(p, TokKind.Assign) { discard parse_type_name(p) }
             } else {
                 let ds = parse_decl_spec(p)
@@ -1007,4 +1333,85 @@ pure fn parse_cxx_delete_expr(inout p Parser) Int {
     de.a = ptr_e
     de.is_array_op = is_arr
     p.unit.add_expr(de)
+}
+
+pure fn looks_like_tpl_value_expr(p Parser) Bool {
+    // Detect `Tpl<...>::value` or arbitrarily nested `Outer<...>::Inner<...>::value`
+    // (non-type value expr inside template args; returns false for nested type chains like
+    // `Outer<int>::Inner<int>::Leaf` or `Wrap<Outer<int>::Inner<double>>::sz`!).
+    var scs List[Text] = []
+    var off = 0
+    while p_peek_at(p, off).kind == TokKind.Ident && p_peek_at(p, off + 1).kind == TokKind.ColonColon {
+        scs.push(p_peek_at(p, off).text)
+        off += 2
+    }
+    let id_t = p_peek_at(p, off)
+    if id_t.kind != TokKind.Ident || !p_is_qual_tpl_cls(p, scs, id_t.text) {
+        return false
+    }
+    if p_peek_at(p, off + 1).kind != TokKind.Lt { return false }
+    var k = off + 2
+    var ang = 1
+    while ang > 0 && k < off + 96 {
+        let tk = p_peek_at(p, k).kind
+        if tk == TokKind.Eof || tk == TokKind.Semi { return false }
+        if tk == TokKind.Lt { ang += 1 }
+        else if tk == TokKind.Gt { ang -= 1 }
+        else if tk == TokKind.Shr { ang -= 2 }
+        k += 1
+    }
+    if ang != 0 { return false }
+    var owner_scs = scs
+    owner_scs.push(id_t.text)
+    var chain_steps = 0
+    while chain_steps < 64 && p_peek_at(p, k).kind == TokKind.ColonColon {
+        var mk = k + 1
+        if p_peek_at(p, mk).kind == TokKind.KwTemplate { mk += 1 }
+        if p_peek_at(p, mk).kind != TokKind.Ident { return false }
+        let mem = p_peek_at(p, mk).text
+        if p_is_qual_tpl_cls(p, owner_scs, mem) && p_peek_at(p, mk + 1).kind == TokKind.Lt {
+            var nk = mk + 2
+            var nang = 1
+            while nang > 0 && nk < mk + 96 {
+                let ntk = p_peek_at(p, nk).kind
+                if ntk == TokKind.Eof || ntk == TokKind.Semi { return false }
+                if ntk == TokKind.Lt { nang += 1 }
+                else if ntk == TokKind.Gt { nang -= 1 }
+                else if ntk == TokKind.Shr { nang -= 2 }
+                nk += 1
+            }
+            if nang != 0 { return false }
+            owner_scs.push(mem)
+            k = nk
+            chain_steps += 1
+            continue
+        }
+        if p_peek_at(p, mk + 1).kind == TokKind.ColonColon {
+            owner_scs.push(mem)
+            k = mk + 1
+            chain_steps += 1
+            continue
+        }
+        return mem != "type" && mem != "value_type" && !p_is_qual_type_name(p, owner_scs, mem)
+    }
+    false
+}
+
+pure fn looks_like_nttp_brace_init(p Parser) Bool {
+    var off = 0
+    while p_peek_at(p, off).kind == TokKind.Ident && p_peek_at(p, off + 1).kind == TokKind.ColonColon {
+        off += 2
+    }
+    p_peek_at(p, off).kind == TokKind.Ident && p_peek_at(p, off + 1).kind == TokKind.LBrace
+}
+
+pure fn looks_like_concept_id_arg(p Parser) Bool {
+    if !p.opts.cxx_concepts { return false }
+    var off = 0
+    while p_peek_at(p, off).kind == TokKind.Ident && p_peek_at(p, off + 1).kind == TokKind.ColonColon {
+        off += 2
+    }
+    p_peek_at(p, off).kind == TokKind.Ident
+        && p_is_concept_name(p, p_peek_at(p, off).text)
+        && p_peek_at(p, off + 1).kind == TokKind.Lt
 }

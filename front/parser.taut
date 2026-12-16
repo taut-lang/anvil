@@ -26,6 +26,7 @@ record DeclStep {
 record AttrInfo {
     pack                 PackAlign
     align                Int
+    align_expr           Int
     is_unused            Bool
     is_noreturn          Bool
     is_indeterminate     Bool
@@ -42,6 +43,7 @@ pure fn make_attr_info() AttrInfo {
     AttrInfo {
         pack = PACK_DEFAULT,
         align = 0,
+        align_expr = -1,
         is_unused = false,
         is_noreturn = false,
         is_indeterminate = false,
@@ -93,9 +95,19 @@ record Parser {
     tag_undo_marks        List[Int]
     cxx_tags              collections.Set[Text]
     template_param_scopes List[collections.Set[Text]]
-    template_classes      collections.Set[Text]
-    template_fns          collections.Set[Text]
-    concept_names         collections.Set[Text]
+    template_classes            collections.Set[Text]
+    template_fns                collections.Set[Text]
+    member_tpl_cls_scopes       List[collections.Set[Text]]
+    member_tpl_fn_scopes        List[collections.Set[Text]]
+    member_cxx_tag_scopes       List[collections.Set[Text]]
+    member_owner_scopes         List[List[Text]]
+    qualified_member_tpl_cls    collections.Set[Text]
+    qualified_member_cxx_tags   collections.Set[Text]
+    owner_member_tpl_cls        collections.Map[Text, List[Text]]
+    owner_member_tpl_fns        collections.Map[Text, List[Text]]
+    owner_member_cxx_tags       collections.Map[Text, List[Text]]
+    known_record_owners         collections.Set[Text]
+    concept_names               collections.Set[Text]
     ns_aliases            collections.Map[Text, List[Text]]
     in_template_args      Bool
     pack_stack            List[PackAlign]
@@ -103,6 +115,8 @@ record Parser {
     scopes                List[Text]
     in_extern_c           Bool
     anon_counter          AnonCounter
+    last_decl_spec_targs  List[TemplateArg]
+    shr_split_undo        List[Int]
 }
 
 pure fn p_peek(p Parser) Token {
@@ -221,72 +235,11 @@ pure fn p_is_typedef_name(p Parser, name Text) Bool {
         return true
     }
     if p.opts.is_cxx
-        && (p.cxx_tags.contains(name) || p_is_tpl_type_param(p, name) || p.template_classes.contains(name)) {
+        && (p.cxx_tags.contains(name) || p_is_member_cxx_tag(p, name) || p_is_tpl_type_param(p, name)
+        || p_is_tpl_cls(p, name)) {
         return true
     }
     false
-}
-
-/// Applies `#pragma pack(...)` marker token to the parser's pack stack.
-pure fn handle_pragma_pack(inout p Parser, raw Text) {
-    // raw is e.g. `(push, 1)`, `(pop)`, `(2)`, `()`
-    var inner = raw.trim()
-    if inner.starts_with("(") && inner.ends_with(")") && inner.len() >= 2 {
-        inner = inner[1..inner.len() - 1].trim()
-    }
-    if inner.is_empty() {
-        p.cur_pack = PACK_DEFAULT
-        return
-    }
-    if inner == "pop" {
-        if len(p.pack_stack) > 0 {
-            match p.pack_stack.pop() {
-                Some(v) => { p.cur_pack = v }
-                None => { p.cur_pack = PACK_DEFAULT }
-            }
-        } else {
-            p.cur_pack = PACK_DEFAULT
-        }
-        return
-    }
-    if inner.starts_with("push") {
-        p.pack_stack.push(p.cur_pack)
-        let parts = inner.split(",")
-        if len(parts) >= 2 {
-            let n_str = parts[len(parts) - 1].trim()
-            let nv = parse_small_pos_int(n_str)
-            if nv > 0 { p.cur_pack = PackAlign.from(nv) }
-        }
-        return
-    }
-    let nv = parse_small_pos_int(inner)
-    if nv > 0 {
-        p.cur_pack = PackAlign.from(nv)
-    }
-}
-
-pure fn parse_small_pos_int(s Text) Int {
-    let n = s.len()
-    if n == 0 { return 0 }
-    var acc = 0
-    var i = 0
-    while i < n {
-        let c = s.byte_at(i)
-        if c >= 48 && c <= 57 {
-            acc = acc * 10 + (c - 48)
-        } else {
-            return 0
-        }
-        i += 1
-    }
-    acc
-}
-
-pure fn consume_pragma_packs(inout p Parser) {
-    while p_check(p, TokKind.PragmaPack) {
-        let t = p_advance(p)
-        handle_pragma_pack(p, t.text)
-    }
 }
 
 pure fn is_type_starter(p Parser) Bool {
@@ -321,12 +274,14 @@ pure fn is_type_starter(p Parser) Bool {
             }
             // Check scoped type `ns1::ns2::Type` or typedef name
             if p.opts.is_cxx && p_peek_at(p, 1).kind == TokKind.ColonColon {
+                var scs List[Text] = []
                 var off = 0
                 while p_peek_at(p, off).kind == TokKind.Ident && p_peek_at(p, off + 1).kind == TokKind.ColonColon {
+                    scs.push(p_peek_at(p, off).text)
                     off += 2
                 }
                 if p_peek_at(p, off).kind == TokKind.Ident {
-                    return p_is_typedef_name(p, p_peek_at(p, off).text)
+                    return p_is_qual_type_name(p, scs, p_peek_at(p, off).text)
                 }
                 return false
             }
@@ -600,11 +555,15 @@ pure fn parse_decl_spec(inout p Parser) DeclSpec {
                     continue
                 }
                 if !already_has_base && p.opts.is_cxx && p_peek_at(p, 1).kind == TokKind.ColonColon {
+                    var sc_la List[Text] = []
                     var off = 0
                     while p_peek_at(p, off).kind == TokKind.Ident && p_peek_at(p, off + 1).kind == TokKind.ColonColon {
+                        sc_la.push(p_peek_at(p, off).text)
                         off += 2
                     }
-                    if p_peek_at(p, off).kind == TokKind.Ident && p_is_typedef_name(p, p_peek_at(p, off).text) {
+                    if p_peek_at(p, off).kind == TokKind.Ident
+                        && p_is_qual_type_name(p, sc_la, p_peek_at(p, off).text)
+                    {
                         var scs List[Text] = []
                         var sc_k = 0
                         while sc_k < off {
@@ -613,28 +572,27 @@ pure fn parse_decl_spec(inout p Parser) DeclSpec {
                             sc_k += 2
                         }
                         let ty_tok = p_advance(p)
-                        if p.template_classes.contains(ty_tok.text) && p_check(p, TokKind.Lt) {
+                        if p_is_qual_tpl_cls(p, scs, ty_tok.text) && p_check(p, TokKind.Lt) {
                             let targs = parse_template_arg_list(p)
                             var ts = make_simple_type(AstTypeKind.TemplateSpec)
                             ts.tag_name = ty_tok.text
                             ts.scopes = scs
                             ts.template_args = targs
-                            let ts_id = p.unit.add_type(ts)
-                            if p_match(p, TokKind.ColonColon) {
+                            var cur_ty = p.unit.add_type(ts)
+                            while p_match(p, TokKind.ColonColon) {
                                 discard p_match(p, TokKind.KwTemplate)
                                 if p_check(p, TokKind.Ident) {
                                     var dm = make_simple_type(AstTypeKind.DependentMemberType)
-                                    dm.inner = ts_id
+                                    dm.inner = cur_ty
                                     dm.tag_name = p_advance(p).text
                                     if p_check(p, TokKind.Lt) { dm.template_args = parse_template_arg_list(p) }
-                                    custom_ty = p.unit.add_type(dm)
+                                    cur_ty = p.unit.add_type(dm)
                                 } else {
-                                    custom_ty = ts_id
+                                    break
                                 }
-                            } else {
-                                custom_ty = ts_id
                             }
-                        } else if p.template_classes.contains(ty_tok.text) {
+                            custom_ty = cur_ty
+                        } else if p_is_qual_tpl_cls(p, scs, ty_tok.text) {
                             custom_ty = make_cxx17_ctad_type(p, ty_tok, scs)
                         } else {
                             var td = make_simple_type(AstTypeKind.TypedefRef)
@@ -648,27 +606,26 @@ pure fn parse_decl_spec(inout p Parser) DeclSpec {
                     }
                 } else if !already_has_base && p_is_typedef_name(p, t.text) {
                     discard p_advance(p)
-                    if p.opts.is_cxx && p.template_classes.contains(t.text) && p_check(p, TokKind.Lt) {
+                    if p.opts.is_cxx && p_is_tpl_cls(p, t.text) && p_check(p, TokKind.Lt) {
                         let targs = parse_template_arg_list(p)
                         var ts = make_simple_type(AstTypeKind.TemplateSpec)
                         ts.tag_name = t.text
                         ts.template_args = targs
-                        let ts_id = p.unit.add_type(ts)
-                        if p_match(p, TokKind.ColonColon) {
+                        var cur_ty = p.unit.add_type(ts)
+                        while p_match(p, TokKind.ColonColon) {
                             discard p_match(p, TokKind.KwTemplate)
                             if p_check(p, TokKind.Ident) {
                                 var dm = make_simple_type(AstTypeKind.DependentMemberType)
-                                dm.inner = ts_id
+                                dm.inner = cur_ty
                                 dm.tag_name = p_advance(p).text
                                 if p_check(p, TokKind.Lt) { dm.template_args = parse_template_arg_list(p) }
-                                custom_ty = p.unit.add_type(dm)
+                                cur_ty = p.unit.add_type(dm)
                             } else {
-                                custom_ty = ts_id
+                                break
                             }
-                        } else {
-                            custom_ty = ts_id
                         }
-                    } else if p.opts.is_cxx && p.template_classes.contains(t.text) && !p_check(p, TokKind.Lt) {
+                        custom_ty = cur_ty
+                    } else if p.opts.is_cxx && p_is_tpl_cls(p, t.text) && !p_check(p, TokKind.Lt) {
                         custom_ty = make_cxx17_ctad_type(p, t, [])
                     } else if p.opts.is_cxx && p_is_tpl_type_param(p, t.text) {
                         let pki = try_parse_cxx26_type_pack_index(p, t.text, t)
@@ -773,6 +730,11 @@ pure fn parse_decl_spec(inout p Parser) DeclSpec {
 
 /// Parses `struct`/`union`/`class [Name] [final] [: bases] [{ fields & C++ methods }]`.
 pure fn parse_record_spec(inout p Parser) Int {
+    parse_record_spec_with_tpl(p, [])
+}
+
+/// Parses a record specifier carrying optional template parameters (for nested class templates).
+pure fn parse_record_spec_with_tpl(inout p Parser, tpl_params List[TemplateParam]) Int {
     let kw = p_advance(p)
     let is_union = kw.kind == TokKind.KwUnion
     let is_class = kw.kind == TokKind.KwClass
@@ -783,8 +745,20 @@ pure fn parse_record_spec(inout p Parser) Int {
     if p_check(p, TokKind.Ident) {
         tag = p_advance(p).text
     }
-    let has_body = p_check(p, TokKind.LBrace)
-        || (p.opts.is_cxx && (p_check(p, TokKind.Colon) || is_cxx_class_prop_tok(p)))
+    // Check whether a body follows (accounting for optional attrs & class properties) WITHOUT consuming
+    // declaration attributes on bodyless references like `struct S __attribute__((aligned(32))) obj;`!
+    let la_after_attr = skip_attr_lookahead(p, 0)
+    var la_prop = la_after_attr
+    if p.opts.is_cxx {
+        while is_cxx_class_prop_tok_at(p, la_prop) {
+            la_prop = skip_attr_lookahead(p, la_prop + 1)
+        }
+    }
+    let nx_k = p_peek_at(p, la_prop).kind
+    let has_body = nx_k == TokKind.LBrace || (p.opts.is_cxx && (nx_k == TokKind.Colon || la_prop > la_after_attr))
+    if has_body && la_after_attr > 0 {
+        parse_record_prefix_attrs(p, rec_attrs)
+    }
     if tag.is_empty() {
         let ac = p.anon_counter.raw()
         tag = f"__anon_rec_{ac}"
@@ -812,12 +786,16 @@ pure fn parse_record_spec(inout p Parser) Int {
         }
     }
     if p.opts.is_cxx {
-        p.cxx_tags.insert(tag)
+        if len(p.member_cxx_tag_scopes) > 0 {
+            p_add_member_cxx_tag(p, tag)
+        } else {
+            p.cxx_tags.insert(tag)
+        }
     }
 
     var decl_id = -1
     if has_body {
-        decl_id = parse_record_body_impl(p, kw, tag, is_union, is_class, rec_attrs, [], false, [])
+        decl_id = parse_record_body_impl(p, kw, tag, is_union, is_class, rec_attrs, tpl_params, false, [])
     }
 
     var rt = make_simple_type(if is_union { AstTypeKind.UnionRef } else { AstTypeKind.StructRef })
@@ -853,7 +831,11 @@ pure fn parse_enum_spec(inout p Parser) Int {
         p.anon_counter = AnonCounter.from(ac + 1)
     }
     if p.opts.is_cxx {
-        p.cxx_tags.insert(tag)
+        if len(p.member_cxx_tag_scopes) > 0 {
+            p_add_member_cxx_tag(p, tag)
+        } else {
+            p.cxx_tags.insert(tag)
+        }
     }
 
     // C23 / C++11 fixed underlying type: `enum E : uint8_t { ... }`
@@ -1076,7 +1058,7 @@ pure fn parse_decl_steps(
     } else if p_check(p, TokKind.Ident) {
         var nm = p_advance(p).text
         if p.opts.is_cxx && p_check(p, TokKind.Lt) && looks_like_template_call_args(p) {
-            discard parse_template_arg_list(p)
+            p.last_decl_spec_targs = parse_template_arg_list(p)
         }
         while p.opts.is_cxx && p_match(p, TokKind.ColonColon) {
             if p_check(p, TokKind.KwOperator) {
@@ -1086,12 +1068,17 @@ pure fn parse_decl_steps(
                 nm = f"{nm}::~{dn}"
             } else if p_check(p, TokKind.Ident) {
                 nm = f"{nm}::{p_advance(p).text}"
+                if p_check(p, TokKind.Lt) && looks_like_template_call_args(p) {
+                    p.last_decl_spec_targs = parse_template_arg_list(p)
+                }
             } else {
                 break
             }
         }
         out_name = nm
     }
+    // Preserve explicit function-template specialization args `<...>` across recursive parameter parsing (P1-06 / F5)!
+    let saved_decl_spec_targs = p.last_decl_spec_targs
 
     // 3. Postfix suffixes (`[N]`, `(params...)`)
     var post_steps List[DeclStep] = []
@@ -1177,6 +1164,7 @@ pure fn parse_decl_steps(
         steps.push(ptr_steps[j])
         j += 1
     }
+    p.last_decl_spec_targs = saved_decl_spec_targs
     var k = len(post_steps) - 1
     while k >= 0 {
         steps.push(post_steps[k])
@@ -1219,8 +1207,9 @@ pure fn looks_like_cxx_temp_ctor_after_type(p Parser, after_off Int) Bool {
                     break
                 }
             } else if parens == 0 && tk == TokKind.Shr {
+                if depth < 2 { return false }
                 depth -= 2
-                if depth <= 0 {
+                if depth == 0 {
                     off += 1
                     break
                 }
@@ -1307,6 +1296,7 @@ pure fn looks_like_param_list_start(p Parser) Bool {
 /// Parses a full declarator (named or abstract) around `base_type`.
 /// Returns `(name, resolved_type_id, fn_params, is_variadic, is_direct_func)`.
 pure fn parse_declarator(inout p Parser, base_type Int) (Text, Int, List[ParamItem], Bool, Bool) {
+    p.last_decl_spec_targs = []
     var steps List[DeclStep] = []
     var name = ""
     var fn_params List[ParamItem] = []

@@ -85,7 +85,8 @@ pure fn lower_dynamic_alloc(inout lc LowerCtx, raw_bytes Int, scope_level Bool) 
     discard lc_emit(lc, st_sz)
     let fix_bb = lc.cur_f.add_block()
     let ok_bb = lc.cur_f.add_block()
-    lc_br(lc, lc_emit(lc, lt16), fix_bb, ok_bb)
+    let lt16_v = lc_emit(lc, lt16)
+    lc_br(lc, lt16_v, fix_bb, ok_bb)
     lc.cur_bb = fix_bb
     var st16 = make_ir_inst(0, IrOp.Store, IrTy.Void)
     st16.a0 = sz_slot; st16.a1 = c16; st16.aux = 8
@@ -282,7 +283,8 @@ pure fn try_lower_builtin_call(
         let c_got = trunc_extend_i64(lc, got, w * 8, is_sgn)
         var eq = make_ir_inst(0, IrOp.CmpEq, IrTy.I64)
         eq.a0 = c_got; eq.a1 = c_cur
-        lc_br(lc, lc_emit(lc, eq), done_bb, loop_bb)
+        let eq_v = lc_emit(lc, eq)
+        lc_br(lc, eq_v, done_bb, loop_bb)
         lc.cur_bb = done_bb
         var fin = make_ir_inst(0, IrOp.Load, IrTy.I64)
         fin.a0 = old_slot; fin.aux = 8
@@ -561,7 +563,8 @@ pure fn lower_overflow_builtin(
         var b_nz = make_ir_inst(0, IrOp.CmpNe, IrTy.I64); b_nz.a0 = bv; b_nz.a1 = zero
         let chk_bb = lc.cur_f.add_block()
         let end_bb = lc.cur_f.add_block()
-        lc_br(lc, lc_emit(lc, b_nz), chk_bb, end_bb)
+        let b_nz_v = lc_emit(lc, b_nz)
+        lc_br(lc, b_nz_v, chk_bb, end_bb)
         lc.cur_bb = chk_bb
         let m1 = lc_const_i64(lc, -1)
         let imin = lc_const_i64(lc, -9223372036854775807 - 1)
@@ -570,7 +573,8 @@ pure fn lower_overflow_builtin(
         var special = make_ir_inst(0, IrOp.BitAnd, IrTy.I64); special.a0 = lc_emit(lc, is_m1); special.a1 = lc_emit(lc, is_min)
         let sp_bb = lc.cur_f.add_block()
         let div_bb = lc.cur_f.add_block()
-        lc_br(lc, lc_emit(lc, special), sp_bb, div_bb)
+        let sp_v = lc_emit(lc, special)
+        lc_br(lc, sp_v, sp_bb, div_bb)
         lc.cur_bb = sp_bb
         var st1 = make_ir_inst(0, IrOp.Store, IrTy.Void); st1.a0 = ovf_slot; st1.a1 = lc_const_i64(lc, 1); st1.aux = 8
         discard lc_emit(lc, st1)
@@ -601,7 +605,8 @@ pure fn lower_overflow_builtin(
     var ub_nz = make_ir_inst(0, IrOp.CmpNe, IrTy.I64); ub_nz.a0 = bv; ub_nz.a1 = zero
     let uchk = lc.cur_f.add_block()
     let uend = lc.cur_f.add_block()
-    lc_br(lc, lc_emit(lc, ub_nz), uchk, uend)
+    let ub_nz_v = lc_emit(lc, ub_nz)
+    lc_br(lc, ub_nz_v, uchk, uend)
     lc.cur_bb = uchk
     var uq = make_ir_inst(0, IrOp.UDiv, IrTy.I64); uq.a0 = raw_r; uq.a1 = bv
     var uneq = make_ir_inst(0, IrOp.CmpNe, IrTy.I64); uneq.a0 = lc_emit(lc, uq); uneq.a1 = av
@@ -752,7 +757,8 @@ pure fn emit_switch_dispatch(inout lc LowerCtx, sval Int, sw SwitchCtx) {
         var cmp = make_ir_inst(0, IrOp.CmpEq, IrTy.I64)
         cmp.a0 = sval
         cmp.a1 = lc_const_i64(lc, sw.case_vals[i])
-        lc_br(lc, lc_emit(lc, cmp), sw.case_targs[i], next_bb)
+        let cmp_v = lc_emit(lc, cmp)
+        lc_br(lc, cmp_v, sw.case_targs[i], next_bb)
         lc.cur_bb = next_bb
         i += 1
     }
@@ -789,36 +795,277 @@ pure fn indirect_vararg_uses_vabuf(cu sema.CheckedUnit, param_tys List[Int], ret
     has_def && !has_ext
 }
 
+/// Checks whether indirect variadic callee expression `fp_expr_id` has a provably TU-internal origin
+/// (`0` = native C variadic ABI, `1` = proven TU-local `va_buf` ABI, `-1` = ambiguous/unsafe -> fail-closed!).
+pure fn classify_indirect_vararg_abi(
+    inout lc LowerCtx,
+    fp_expr_id Int,
+    param_tys List[Int],
+    ret_ty Int
+) Int {
+    let n_fixed = len(param_tys)
+    var has_def = false
+    var has_nonstatic_def = false
+    var has_ext = false
+    var i = 0
+    while i < len(lc.cu.funcs) {
+        let sf = lc.cu.funcs[i]
+        if sf.is_variadic && len(sf.param_types) == n_fixed && lc.cu.types_equal_unqual(sf.ret_type, ret_ty) {
+            var params_match = true
+            var k = 0
+            while k < n_fixed {
+                if !lc.cu.types_equal_unqual(sf.param_types[k], param_tys[k]) {
+                    params_match = false
+                    break
+                }
+                k += 1
+            }
+            if params_match {
+                if sf.has_body {
+                    has_def = true
+                    if !sf.is_static { has_nonstatic_def = true }
+                } else {
+                    has_ext = true
+                }
+            }
+        }
+        i += 1
+    }
+    if !has_def { return 0 }
+    // Verify origin: must be a closed single-TU build, no matching extern/non-static variadics,
+    // and callee ptr must not originate directly from an extern global or extern function call.
+    var origin_ok = is_closed_single_tu_build(lc.cu) && !has_ext && !has_nonstatic_def
+    if origin_ok && fp_expr_id >= 0 && fp_expr_id < len(lc.cu.unit.exprs) {
+        let fe = lc.cu.unit.exprs[fp_expr_id]
+        if fe.kind == front.ExprKind.Call {
+            let cfid = lc.cu.call_target_fn.get(fp_expr_id).unwrap_or(-1)
+            if cfid < 0 || !lc.cu.funcs[cfid].has_body { origin_ok = false }
+        } else if fe.kind == front.ExprKind.Ident && lc_lookup_local(lc, fe.text_val).is_none() {
+            match lc.cu.global_by_name.get(fe.text_val) {
+                Some(gid) if gid >= 0 && gid < len(lc.cu.globals) => {
+                    if lc.cu.globals[gid].is_extern && lc.cu.globals[gid].init_expr < 0 {
+                        origin_ok = false
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if origin_ok { return 1 }
+    lc.mod.lower_errors.push(
+        f"error[E_ABI_VARIADIC_INDIRECT]: function @{lc.cur_f.name}: indirect variadic call has ambiguous or cross-TU calling convention (Kova 1.3.4 lacks native `va_start`)"
+    )
+    -1
+}
+
+/// Returns true iff `ty_id` (recursing through pointers, refs, arrays, and function pointers)
+/// references a user-defined record/class type or nested function-pointer callback signature.
+pure fn is_user_record_interop_type(cu sema.CheckedUnit, ty_id Int, depth Int) Bool {
+    if depth > 8 || ty_id < 0 { return true }
+    let cur = cu.strip_ref(ty_id)
+    let bt = cu.type_of(cur)
+    if bt.kind == sema.SemaTypeKind.Ptr || bt.kind == sema.SemaTypeKind.Array {
+        return is_user_record_interop_type(cu, bt.inner, depth + 1)
+    }
+    if bt.kind == sema.SemaTypeKind.Func {
+        if is_user_record_interop_type(cu, bt.inner, depth + 1) || cu.is_aggregate(bt.inner) {
+            return true
+        }
+        var pi = 0
+        while pi < len(bt.param_tys) {
+            if is_user_record_interop_type(cu, bt.param_tys[pi], depth + 1)
+                || cu.is_aggregate(bt.param_tys[pi])
+            {
+                return true
+            }
+            pi += 1
+        }
+        return false
+    }
+    if (bt.kind == sema.SemaTypeKind.Struct || bt.kind == sema.SemaTypeKind.Union)
+        && bt.rec_id >= 0 && bt.rec_id < len(cu.records)
+    {
+        let r = cu.records[bt.rec_id]
+        if r.is_polymorphic { return true }
+        return match r.name {
+            "_CarveFile" | "__sFILE" | "_IO_FILE" | "FILE" | "div_t" | "ldiv_t" | "lldiv_t"
+                | "timespec" | "timeval" | "tm" | "stat" => false
+            _ => true
+        }
+    }
+    false
+}
+
+pure fn type_contains_fn_ptr(cu sema.CheckedUnit, ty_id Int, depth Int) Bool {
+    if depth > 8 || ty_id < 0 { return true }
+    let bt = cu.type_of(cu.strip_ref(ty_id))
+    if bt.kind == sema.SemaTypeKind.Func { return true }
+    if bt.kind == sema.SemaTypeKind.Ptr || bt.kind == sema.SemaTypeKind.Array {
+        return type_contains_fn_ptr(cu, bt.inner, depth + 1)
+    }
+    false
+}
+
+/// Returns true iff `sf` is an exact, verified standard C/libc/Itanium-runtime declaration
+/// whose link symbol AND signature cannot introduce an external user virtual object or callback.
+pure fn is_verified_stdlib_extern_fn(cu sema.CheckedUnit, sf sema.SemaFunc) Bool {
+    let m = sf.mangled_name
+    // Exact C++ global allocator / Itanium EH runtime symbols (NEVER allow arbitrary user `__carve_*` / `__builtin_*`!)
+    match m {
+        "_Znwm" | "_Znam" | "_ZdlPv" | "_ZdaPv" | "_ZdlPvm" | "_ZdaPvm"
+            | "__gxx_personality_v0" | "_Unwind_Resume"
+            | "__cxa_allocate_exception" | "__cxa_throw" | "__cxa_rethrow"
+            | "__cxa_begin_catch" | "__cxa_end_catch" | "__cxa_pure_virtual"
+            | "__cxa_guard_acquire" | "__cxa_guard_release" | "__cxa_guard_abort"
+            | "__cxa_demangle" | "__cxa_atexit" | "__cxa_throw_bad_array_new_length" => {
+            return !is_user_record_interop_type(cu, sf.ret_type, 0) && !type_contains_fn_ptr(cu, sf.ret_type, 0)
+        }
+        _ => {}
+    }
+    // For C libc/POSIX symbols: MUST have unmangled `extern "C"` linkage (`m == sf.name`),
+    // NEVER return a function pointer, and NEVER return/accept a user-defined record/class type!
+    if m != sf.name { return false }
+    if is_user_record_interop_type(cu, sf.ret_type, 0) || type_contains_fn_ptr(cu, sf.ret_type, 0) {
+        return false
+    }
+    var pi = 0
+    while pi < len(sf.param_types) {
+        if is_user_record_interop_type(cu, sf.param_types[pi], 0) { return false }
+        pi += 1
+    }
+    match m {
+        "printf" | "fprintf" | "sprintf" | "snprintf" | "vprintf" | "vfprintf" | "vsprintf" | "vsnprintf"
+            | "puts" | "putchar" | "fputs" | "fputc" | "putc" | "fgetc" | "getc" | "ungetc" | "getchar"
+            | "fwrite" | "fread" | "fopen" | "freopen" | "fclose" | "fflush" | "fseek" | "ftell"
+            | "rewind" | "feof" | "ferror" | "clearerr" | "perror" | "remove" | "rename" | "tmpfile"
+            | "fgets" | "scanf" | "fscanf" | "sscanf" | "setvbuf" | "setbuf" | "fileno"
+            | "malloc" | "calloc" | "realloc" | "free" | "aligned_alloc" | "posix_memalign"
+            | "memcpy" | "memmove" | "memset" | "memcmp" | "memchr"
+            | "strlen" | "strnlen" | "strcmp" | "strncmp" | "strcpy" | "strncpy" | "strcat" | "strncat"
+            | "strchr" | "strrchr" | "strstr" | "strerror" | "strtok" | "strpbrk" | "strspn" | "strcspn"
+            | "strdup" | "strndup" | "strtol" | "strtoul" | "strtoll" | "strtoull" | "strtod" | "strtof"
+            | "strtold" | "atoi" | "atol" | "atoll" | "atof" | "abs" | "labs" | "llabs"
+            | "div" | "ldiv" | "lldiv" | "exit" | "_Exit" | "abort" | "atexit" | "system" | "rand" | "srand"
+            | "getenv" | "clock" | "time" | "localtime" | "gmtime" | "mktime" | "difftime"
+            | "sqrt" | "sqrtf" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "atan2"
+            | "exp" | "log" | "log10" | "pow" | "fabs" | "fabsf" | "floor" | "ceil" | "round" | "fmod"
+            | "qsort" | "bsearch" | "mmap" | "munmap" | "mprotect" | "getpagesize" | "usleep" | "sleep"
+            | "open" | "close" | "read" | "write" | "lseek" | "clock_gettime" | "gettimeofday"
+            | "__assert_rtn" | "__assert_fail" | "__acrt_iob_func" | "__error" | "__errno_location" => true
+        _ => false
+    }
+}
+
+pure fn is_verified_stdlib_extern_global(cu sema.CheckedUnit, d front.DeclNode) Bool {
+    if len(d.scopes) > 0 && !d.is_extern_c { return false }
+    var qn = ""
+    var si = 0
+    while si < len(d.scopes) {
+        qn = f"{qn}{d.scopes[si]}::"
+        si += 1
+    }
+    qn = f"{qn}{d.name}"
+    let gid = match cu.global_by_name.get(qn) {
+        Some(id) => id
+        None => cu.global_by_name.get(d.name).unwrap_or(-1)
+    }
+    if gid < 0 || gid >= len(cu.globals) { return false }
+    let gv = cu.globals[gid]
+    let gty = gv.type_id
+    if gty < 0 || is_user_record_interop_type(cu, gty, 0) || type_contains_fn_ptr(cu, gty, 0) {
+        return false
+    }
+    let sym = if gv.mangled_name.is_empty() { d.name } else { gv.mangled_name }
+    if sym != d.name { return false }
+    match sym {
+        "stdin" | "stdout" | "stderr" | "__stdinp" | "__stdoutp" | "__stderrp" => {
+            cu.type_of(gty).kind == sema.SemaTypeKind.Ptr
+        }
+        "errno" => cu.is_integer(gty)
+        _ => false
+    }
+}
+
+/// Checks whether the TU declares any external native interop surface (non-stdlib extern function
+/// returning/taking pointers, refs, or aggregates, or non-stdlib extern globals) that could supply
+/// an external virtual object or function pointer into a single-TU executable!
+pub pure fn tu_has_external_interop(cu sema.CheckedUnit) Bool {
+    var di = 0
+    while di < len(cu.unit.decls) {
+        let d = cu.unit.decls[di]
+        if d.kind == front.DeclKind.GlobalVar && d.is_extern
+            && !d.file.starts_with("<builtin>/") && !is_verified_stdlib_extern_global(cu, d)
+        {
+            return true
+        }
+        di += 1
+    }
+    var fi = 0
+    while fi < len(cu.funcs) {
+        let sf = cu.funcs[fi]
+        let is_builtin_hdr = sf.decl_id >= 0 && sf.decl_id < len(cu.unit.decls)
+            && cu.unit.decls[sf.decl_id].file.starts_with("<builtin>/")
+        if !sf.has_body && !sf.is_deleted && !sf.is_pure_virtual && !is_builtin_hdr
+            && !is_verified_stdlib_extern_fn(cu, sf)
+        {
+            let rt = cu.type_of(sf.ret_type)
+            if rt.kind == sema.SemaTypeKind.Ptr || rt.kind == sema.SemaTypeKind.Ref
+                || rt.kind == sema.SemaTypeKind.RValueRef || cu.is_aggregate(sf.ret_type)
+            {
+                return true
+            }
+            var pi = 0
+            while pi < len(sf.param_types) {
+                let pt = cu.type_of(sf.param_types[pi])
+                if pt.kind == sema.SemaTypeKind.Ptr || pt.kind == sema.SemaTypeKind.Ref
+                    || pt.kind == sema.SemaTypeKind.RValueRef || cu.is_aggregate(sf.param_types[pi])
+                {
+                    return true
+                }
+                pi += 1
+            }
+        }
+        fi += 1
+    }
+    false
+}
+
 /// Completes an indirect function-pointer call with full C-ABI aggregate return classification
-/// (`SRet`, `DirectInt`, `DirectPairInt`, `DirectHfa`, `DirectFp`, or scalar).
-pure fn lower_indirect_call_with_abi(
+/// (`SRet`, `DirectInt`, `DirectPairInt`, `DirectHfa`, `DirectFp`, or scalar) and optional guaranteed-elision target.
+pub pure fn lower_indirect_call_with_abi_to(
     inout lc LowerCtx,
     fp_val Int,
     ty_id Int,
     args_in List[Int],
-    arg_tys_in List[IrTy]
+    arg_tys_in List[IrTy],
+    has_byval_arg Bool,
+    elided_dst Int
 ) (Int, Int) {
-    let r_abi = lc.cu.classify_return_abi(ty_id)
+    let r_tr = classify_abi_transfer(lc.cu, ty_id, true)
+    let has_sret = r_tr.kind == AbiPassKind.SRet
+    let sret_returns_ptr = has_sret
+        && (is_sysv_x64_target(lc.cu.opts.target.id) || lc.cu.opts.target.id == layout.TargetId.WindowsAmd64)
     var kir_args List[Int] = []
     var kir_arg_tys List[IrTy] = []
     var ret_tys List[IrTy] = []
     var sret_slot = -1
-    if r_abi.class == layout.AbiClass.SRet {
+    if has_sret {
         let rt = lc.cu.type_of(ty_id)
-        sret_slot = lc_alloca(lc, if rt.size > 0 { rt.size } else { 8 }, if rt.align > 0 { rt.align } else { 8 })
+        sret_slot = if elided_dst >= 0 {
+            elided_dst
+        } else {
+            lc_alloca(lc, if rt.size > 0 { rt.size } else { 8 }, if rt.align > 0 { rt.align } else { 8 })
+        }
         kir_args.push(sret_slot)
         kir_arg_tys.push(IrTy.Ptr)
-    } else if r_abi.class == layout.AbiClass.DirectInt {
-        ret_tys.push(if lc.cu.is_aggregate(ty_id) { IrTy.I64 } else { scalar_ir_ty(lc.cu, ty_id) })
-    } else if r_abi.class == layout.AbiClass.DirectPairInt {
-        ret_tys.push(IrTy.I64); ret_tys.push(IrTy.I64)
-    } else if r_abi.class == layout.AbiClass.DirectFp {
-        ret_tys.push(if r_abi.lane_bytes == 4 { IrTy.F32 } else { IrTy.F64 })
-    } else if r_abi.class == layout.AbiClass.DirectHfa {
-        var k = 0
-        while k < r_abi.reg_slots {
-            ret_tys.push(hfa_slot_ir_ty(r_abi.lane_bytes, r_abi.byte_size, k))
-            k += 1
+        if sret_returns_ptr {
+            ret_tys.push(IrTy.Ptr)
+        }
+    } else if r_tr.kind == AbiPassKind.DirectRegs {
+        var rk = 0
+        while rk < len(r_tr.parts) {
+            ret_tys.push(r_tr.parts[rk].ir_ty)
+            rk += 1
         }
     }
     var i = 0
@@ -827,92 +1074,107 @@ pure fn lower_indirect_call_with_abi(
         kir_arg_tys.push(arg_tys_in[i])
         i += 1
     }
-    let res_ty = if len(ret_tys) == 0 {
-        IrTy.Void
-    } else if ret_tys[0] == IrTy.F32 || ret_tys[0] == IrTy.F64 {
-        ret_tys[0]
-    } else {
-        IrTy.I64
+
+    let closed_tu = is_closed_single_tu_build(lc.cu)
+    let has_ext_match = has_matching_extern_fn_sig(lc, kir_arg_tys, ret_tys)
+    if has_sret && is_aapcs64_target(lc.cu.opts.target.id) && (!closed_tu || has_ext_match) {
+        lc.mod.lower_errors.push(
+            f"error[E_ABI_AAPCS64_SRET_INDIRECT]: function @{lc.cur_f.name}: indirect call returning >16B/non-trivial aggregate requires AAPCS64 `x8` sret across TUs, which Kova 1.3.4 does not yet support"
+        )
     }
-    var ci = make_ir_inst(0, IrOp.CallIndirect, res_ty)
-    ci.a0 = fp_val
-    ci.aux = if lc.cu.type_of(ty_id).is_signed { 1 } else { 0 }
-    ci.args = kir_args
-    ci.arg_tys = kir_arg_tys
-    ci.ret_tys = ret_tys
-    let r0 = lc_emit(lc, ci)
-    if sret_slot >= 0 {
-        return (sret_slot, ty_id)
-    }
-    if r_abi.class == layout.AbiClass.DirectInt && lc.cu.is_aggregate(ty_id) {
-        let rt = lc.cu.type_of(ty_id)
-        let slot = lc_alloca(lc, if rt.size > 0 { rt.size } else { 8 }, if rt.align > 0 { rt.align } else { 8 })
-        let sw = if rt.size == 1 || rt.size == 2 || rt.size == 4 || rt.size == 8 { rt.size } else { 8 }
-        var st = make_ir_inst(0, IrOp.Store, IrTy.Void)
-        st.a0 = slot; st.a1 = r0; st.aux = sw
-        discard lc_emit(lc, st)
-        return (slot, ty_id)
-    }
-    if r_abi.class == layout.AbiClass.DirectPairInt {
-        let rt = lc.cu.type_of(ty_id)
-        let slot = lc_alloca(lc, if rt.size > 16 { rt.size } else { 16 }, if rt.align > 0 { rt.align } else { 8 })
-        var st0 = make_ir_inst(0, IrOp.Store, IrTy.Void)
-        st0.a0 = slot; st0.a1 = r0; st0.aux = 8
-        discard lc_emit(lc, st0)
-        var rv1 = make_ir_inst(0, IrOp.RetVal, IrTy.I64)
-        rv1.a0 = r0; rv1.int_val = 1
-        var st1 = make_ir_inst(0, IrOp.Store, IrTy.Void)
-        st1.a0 = lc_ptr_add_imm(lc, slot, 8); st1.a1 = lc_emit(lc, rv1); st1.aux = 8
-        discard lc_emit(lc, st1)
-        return (slot, ty_id)
-    }
-    if r_abi.class == layout.AbiClass.DirectHfa {
-        let rt = lc.cu.type_of(ty_id)
-        let lb = r_abi.lane_bytes
-        let slot = lc_alloca(lc, if rt.size > 0 { rt.size } else { 16 }, if rt.align > 0 { rt.align } else { 8 })
-        var k = 0
-        while k < r_abi.reg_slots {
-            let sw = hfa_slot_width(lb, r_abi.byte_size, k)
-            let vk = if k == 0 {
-                r0
+
+    let is_signed_narrow = lc.cu.type_of(ty_id).is_signed
+    let rvals = if len(ret_tys) > 1 || has_byval_arg {
+        if !closed_tu || has_ext_match {
+            let code = if has_byval_arg && len(ret_tys) <= 1 {
+                "E_ABI_KOVA_INDIRECT_BYVAL"
             } else {
-                var rvk = make_ir_inst(0, IrOp.RetVal, if sw == 4 { IrTy.F32 } else { IrTy.F64 })
-                rvk.a0 = r0; rvk.int_val = k
-                lc_emit(lc, rvk)
+                "E_ABI_KOVA_INDIRECT_MULTIRET"
             }
-            var stk = make_ir_inst(0, IrOp.Store, IrTy.Void)
-            stk.a0 = lc_ptr_add_imm(lc, slot, k * lb); stk.a1 = vk; stk.aux = sw
-            discard lc_emit(lc, stk)
-            k += 1
+            lc.mod.lower_errors.push(
+                f"error[{code}]: function @{lc.cur_f.name}: cross-TU indirect call with {len(ret_tys)} return reg(s) / byval arg cannot dispatch soundly (Kova 1.3.4 lacks `ret_val`/`byval` on `call_indirect`)"
+            )
+            var zeros List[Int] = []
+            var zi = 0
+            while zi < len(ret_tys) {
+                zeros.push(
+                    if ret_tys[zi] == IrTy.F64 { lc_const_f64(lc, 0) }
+                    else if ret_tys[zi] == IrTy.F32 { lc_const_f32(lc, 0) }
+                    else { lc_const_i64(lc, 0) }
+                )
+                zi += 1
+            }
+            zeros
+        } else {
+            let cands = collect_sig_matching_fn_syms(lc, kir_arg_tys, ret_tys)
+            lc_emit_multiret_dispatch(
+                lc,
+                fp_val,
+                cands,
+                kir_args,
+                kir_arg_tys,
+                ret_tys,
+                is_signed_narrow,
+                false,
+                f"function @{lc.cur_f.name}"
+            )
         }
-        return (slot, ty_id)
+    } else {
+        let r0 = emit_indirect_call_or_invoke(
+            lc,
+            fp_val,
+            kir_args,
+            kir_arg_tys,
+            ret_tys,
+            is_signed_narrow,
+            false,
+        )
+        if len(ret_tys) == 0 { [] } else { [r0] }
     }
-    if len(ret_tys) > 0 && ret_tys[0] == IrTy.F32 {
-        var ext = make_ir_inst(0, IrOp.Fext, IrTy.F64)
-        ext.a0 = r0
-        return (lc_emit(lc, ext), ty_id)
-    }
-    (r0, ty_id)
+    lc_unpack_abi_return_vals_to(lc, ty_id, r_tr, sret_slot, rvals, elided_dst)
 }
 
-/// Computes the exact runtime byte size of `ty_id`, recursively supporting 1D/2D/N-D C99 VLAs (`int m[r][c]`).
-pub pure fn lower_runtime_type_size(inout lc LowerCtx, ty_id Int) Int {
+pure fn lower_indirect_call_with_abi(
+    inout lc LowerCtx,
+    fp_val Int,
+    ty_id Int,
+    args_in List[Int],
+    arg_tys_in List[IrTy],
+    has_byval_arg Bool
+) (Int, Int) {
+    lower_indirect_call_with_abi_to(lc, fp_val, ty_id, args_in, arg_tys_in, has_byval_arg, -1)
+}
+
+/// Computes the exact runtime byte size of `ty_id`, recursively supporting arbitrary fixed outer dims
+/// wrapping inner VLAs (`int a[2][3][n]`, `P1-05`) and reusing cached decl-time bounds!
+pub pure fn lower_runtime_type_size_cache(inout lc LowerCtx, ty_id Int, save_cache Bool) Int {
     let t = lc.cu.type_of(ty_id)
     if t.kind == sema.SemaTypeKind.Array && t.vla_len_expr >= 0 {
-        let (n_raw, n_ty) = lower_expr(lc, t.vla_len_expr)
-        let n_val = lower_coerce(lc, n_raw, n_ty, lc.cu.ty_llong)
-        let inner_sz = if t.inner >= 0 { lower_runtime_type_size(lc, t.inner) } else { lc_const_i64(lc, 1) }
+        let n_val = match lc.vla_dim_vals.get(t.vla_len_expr) {
+            Some(cached) if !save_cache => cached
+            _ => {
+                let (n_raw, n_ty) = lower_expr(lc, t.vla_len_expr)
+                let nv = lower_coerce(lc, n_raw, n_ty, lc.cu.ty_llong)
+                if save_cache {
+                    lc.vla_dim_vals.set(t.vla_len_expr, nv)
+                }
+                nv
+            }
+        }
+        let inner_sz = if t.inner >= 0 { lower_runtime_type_size_cache(lc, t.inner, save_cache) } else { lc_const_i64(lc, 1) }
         var mul = make_ir_inst(0, IrOp.Mul, IrTy.I64)
         mul.a0 = n_val; mul.a1 = inner_sz
         return lc_emit(lc, mul)
     }
-    if t.kind == sema.SemaTypeKind.Array && t.array_len > 0 && t.inner >= 0
-        && lc.cu.type_of(t.inner).vla_len_expr >= 0
-    {
-        let inner_sz = lower_runtime_type_size(lc, t.inner)
+    if t.kind == sema.SemaTypeKind.Array && t.array_len > 0 && t.inner >= 0 && lc.cu.is_vla_type(t.inner) {
+        let inner_sz = lower_runtime_type_size_cache(lc, t.inner, save_cache)
         var mul = make_ir_inst(0, IrOp.Mul, IrTy.I64)
         mul.a0 = lc_const_i64(lc, t.array_len); mul.a1 = inner_sz
         return lc_emit(lc, mul)
     }
     lc_const_i64(lc, if t.size > 0 { t.size } else { 1 })
+}
+
+pub pure fn lower_runtime_type_size(inout lc LowerCtx, ty_id Int) Int {
+    lower_runtime_type_size_cache(lc, ty_id, false)
 }

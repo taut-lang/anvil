@@ -181,6 +181,22 @@ pure fn ctx_local_consts(ctx CheckCtx) collections.Map[Text, Int] {
     ctx.const_vals
 }
 
+/// Resolves a possibly-nested class/alias template name against explicit scopes or enclosing record.
+pure fn resolve_nested_tpl_name(cu CheckedUnit, scopes List[Text], name Text) Text {
+    if len(scopes) > 0 {
+        let cand = f"{scopes[len(scopes) - 1]}__{name}"
+        if cu.template_records.contains_key(cand) || cu.template_aliases.contains_key(cand) {
+            return cand
+        }
+    } else if cu.cur_owner_rec_id.raw() >= 0 && cu.cur_owner_rec_id.raw() < len(cu.records) {
+        let cand = f"{cu.records[cu.cur_owner_rec_id.raw()].name}__{name}"
+        if cu.template_records.contains_key(cand) || cu.template_aliases.contains_key(cand) {
+            return cand
+        }
+    }
+    name
+}
+
 /// Resolves an `AstType` ID into a canonical `SemaType` ID in `CheckedUnit`.
 pub pure fn resolve_ast_type(inout cu CheckedUnit, ast_ty_id Int) Int {
     if ast_ty_id < 0 || ast_ty_id >= len(cu.unit.types) {
@@ -237,7 +253,8 @@ pub pure fn resolve_ast_type(inout cu CheckedUnit, ast_ty_id Int) Int {
         }
         front.AstTypeKind.TemplateSpec => {
             let fname = cu.unit.filename
-            instantiate_template_spec_type(cu, at.tag_name, at.template_args, fname, 1, 1)
+            let tname = resolve_nested_tpl_name(cu, at.scopes, at.tag_name)
+            instantiate_template_spec_type(cu, tname, at.template_args, fname, 1, 1)
         }
         front.AstTypeKind.DecltypeExpr => {
             infer_expr_type_quick(cu, at.expr_id)
@@ -245,23 +262,71 @@ pub pure fn resolve_ast_type(inout cu CheckedUnit, ast_ty_id Int) Int {
         front.AstTypeKind.TemplateParamRef | front.AstTypeKind.PackExpansion | front.AstTypeKind.PackIndex => cu.ty_int
         front.AstTypeKind.SpliceType => resolve_cxx26_splice_type(cu, at.expr_id)
         front.AstTypeKind.MetaInfo => cu.ty_ullong
-        front.AstTypeKind.TypeTransform => resolve_cxx_type_transform(cu, at.tag_name, resolve_ast_type(cu, at.inner))
+        front.AstTypeKind.TypeTransform => {
+            let tt_in = resolve_ast_type(cu, at.inner)
+            resolve_cxx_type_transform(cu, at.tag_name, tt_in)
+        }
         front.AstTypeKind.MemberPtr => {
             let inner = resolve_ast_type(cu, at.inner)
             let rid = cu.rec_by_name.get(at.tag_name).unwrap_or(-1)
             cu.make_member_ptr(rid, inner)
         }
         front.AstTypeKind.DependentMemberType => {
+            // Flatten arbitrarily deep nested template-record chains (`Outer<>::Inner<double>::Leaf`)
+            // into canonical `Outer__Inner__Leaf`, padding omitted arguments at each enclosing template
+            // level with that level's own declared defaults!
+            var chain_names List[Text] = [at.tag_name]
+            var chain_targs List[List[front.TemplateArg]] = [at.template_args]
+            var walk_id = at.inner
+            var walk_d = 0
+            while walk_d < 64 && walk_id >= 0 && walk_id < len(cu.unit.types) {
+                let wt = cu.unit.types[walk_id]
+                if wt.kind == front.AstTypeKind.DependentMemberType {
+                    chain_names.push(wt.tag_name)
+                    chain_targs.push(wt.template_args)
+                    walk_id = wt.inner
+                    walk_d += 1
+                } else if wt.kind == front.AstTypeKind.TemplateSpec {
+                    var nested_rec = wt.tag_name
+                    var ci = len(chain_names) - 1
+                    while ci >= 0 {
+                        nested_rec = f"{nested_rec}__{chain_names[ci]}"
+                        ci -= 1
+                    }
+                    if cu.template_records.contains_key(nested_rec) {
+                        var seg_names List[Text] = [wt.tag_name]
+                        var seg_args List[List[front.TemplateArg]] = [wt.template_args]
+                        var ri = len(chain_names) - 1
+                        while ri >= 0 {
+                            seg_names.push(chain_names[ri])
+                            seg_args.push(chain_targs[ri])
+                            ri -= 1
+                        }
+                        let combined = build_padded_nested_tpl_args(cu, seg_names, seg_args)
+                        let fname = cu.unit.filename
+                        return instantiate_template_spec_type(cu, nested_rec, combined, fname, 1, 1)
+                    }
+                    break
+                } else {
+                    break
+                }
+            }
             let base_ty = resolve_ast_type(cu, at.inner)
             let bt = cu.type_of(cu.strip_ref(base_ty))
             if bt.rec_id >= 0 {
                 match cu.member_typedefs.get(f"{bt.rec_id}:{at.tag_name}") {
                     Some(tid) => tid
                     None => {
-                        if cu.in_sfinae_probe {
-                            cu.sfinae_failed = true
+                        let nested_rec_nm = f"{cu.records[bt.rec_id].name}__{at.tag_name}"
+                        match cu.rec_by_name.get(nested_rec_nm) {
+                            Some(nrid) => make_record_sema_type(cu, nrid)
+                            None => {
+                                if cu.in_sfinae_probe {
+                                    cu.sfinae_failed = true
+                                }
+                                cu.ty_int
+                            }
                         }
-                        cu.ty_int
                     }
                 }
             } else {
@@ -353,8 +418,25 @@ pub pure fn resolve_ast_type(inout cu CheckedUnit, ast_ty_id Int) Int {
         }
         front.AstTypeKind.TypedefRef => {
             var resolved_td = -1
+            if len(at.scopes) > 0 {
+                let last_sc = at.scopes[len(at.scopes) - 1]
+                match cu.rec_by_name.get(f"{last_sc}__{at.tag_name}") {
+                    Some(nrid) => { resolved_td = make_record_sema_type(cu, nrid) }
+                    None => {
+                        match cu.rec_by_name.get(last_sc) {
+                            Some(orid) => {
+                                match cu.member_typedefs.get(f"{orid}:{at.tag_name}") {
+                                    Some(mtid) => { resolved_td = mtid }
+                                    None => {}
+                                }
+                            }
+                            None => {}
+                        }
+                    }
+                }
+            }
             let owner_rid = cu.cur_owner_rec_id.raw()
-            if owner_rid >= 0 {
+            if resolved_td < 0 && owner_rid >= 0 {
                 match cu.member_typedefs.get(f"{owner_rid}:{at.tag_name}") {
                     Some(mtid) => { resolved_td = mtid }
                     None => {
@@ -422,11 +504,13 @@ pub pure fn resolve_ast_type(inout cu CheckedUnit, ast_ty_id Int) Int {
     if (at.is_const && !cu.type_of(res_id).is_const)
         || (at.is_volatile && !cu.type_of(res_id).is_volatile)
         || (at.is_atomic && !cu.type_of(res_id).is_atomic)
+        || (at.align_override > cu.type_of(res_id).align)
     {
         var cp = cu.type_of(res_id)
         if at.is_const { cp.is_const = true }
         if at.is_volatile { cp.is_volatile = true }
         if at.is_atomic { cp.is_atomic = true }
+        if at.align_override > cp.align { cp.align = at.align_override }
         return cu.add_type(cp)
     }
     res_id
@@ -444,35 +528,390 @@ pure fn ensure_record_slot(inout cu CheckedUnit, name Text, is_union Bool) Int {
     }
 }
 
-/// Detects Homogeneous Floating-point Aggregates (1..=4 identical `float` or `double` fields).
-pure fn detect_hfa(cu CheckedUnit, fields List[SemaField], is_union Bool) (Bool, Int, Int) {
-    if is_union || len(fields) == 0 || len(fields) > 4 {
+/// Recursively collects Homogeneous Floating-point Aggregate (AAPCS64 §5.9.5) lanes across
+/// nested structs, unions, fixed arrays (`float v[4]`), and `_Complex` fields.
+pure fn collect_hfa_type(cu CheckedUnit, ty_id Int, expected_lb Int, depth Int) (Bool, Int, Int) {
+    if depth > 16 { return (false, 0, 0) }
+    let t = cu.type_of(ty_id)
+    match t.kind {
+        SemaTypeKind.Float => {
+            if expected_lb != 0 && expected_lb != 4 { return (false, 0, 0) }
+            (true, 1, 4)
+        }
+        SemaTypeKind.Double => {
+            if expected_lb != 0 && expected_lb != 8 { return (false, 0, 0) }
+            (true, 1, 8)
+        }
+        SemaTypeKind.ComplexFloat => {
+            if expected_lb != 0 && expected_lb != 4 { return (false, 0, 0) }
+            (true, 2, 4)
+        }
+        SemaTypeKind.ComplexDouble => {
+            if expected_lb != 0 && expected_lb != 8 { return (false, 0, 0) }
+            (true, 2, 8)
+        }
+        SemaTypeKind.Array => {
+            if t.vla_len_expr >= 0 || t.array_len <= 0 || t.array_len > 4 {
+                return (false, 0, 0)
+            }
+            let (ok, sub_lanes, lb) = collect_hfa_type(cu, t.inner, expected_lb, depth + 1)
+            if !ok || sub_lanes <= 0 || sub_lanes * t.array_len > 4 {
+                return (false, 0, 0)
+            }
+            (true, sub_lanes * t.array_len, lb)
+        }
+        SemaTypeKind.Struct | SemaTypeKind.Union => {
+            if t.rec_id < 0 || t.rec_id >= len(cu.records) { return (false, 0, 0) }
+            let r = cu.records[t.rec_id]
+            if r.is_polymorphic || len(r.vbases) > 0 || !r.is_complete { return (false, 0, 0) }
+            let (ok, lanes, lb) = detect_hfa_rec(cu, r.fields, r.is_union, r.size, expected_lb, depth + 1)
+            (ok, lanes, lb)
+        }
+        _ => (false, 0, 0)
+    }
+}
+
+pure fn detect_hfa_rec(
+    cu CheckedUnit,
+    fields List[SemaField],
+    is_union Bool,
+    rec_size Int,
+    expected_lb Int,
+    depth Int
+) (Bool, Int, Int) {
+    if len(fields) == 0 || depth > 16 {
         return (false, 0, 0)
     }
-    var lane_sz = 0
+    var lane_sz = expected_lb
+    var total_lanes = 0
+    var expect_off = 0
     var i = 0
     while i < len(fields) {
         let f = fields[i]
-        if f.is_bitfield { return (false, 0, 0) }
-        let ft = cu.type_of(f.type_id)
-        let fsz = if ft.kind == SemaTypeKind.Float {
-            4
-        } else if ft.kind == SemaTypeKind.Double {
-            8
-        } else {
+        if f.is_bitfield {
+            if f.bit_width == 0 {
+                i += 1
+                continue
+            }
             return (false, 0, 0)
         }
-        if lane_sz == 0 {
-            lane_sz = fsz
-        } else if lane_sz != fsz {
-            return (false, 0, 0)
+        let (ok, flanes, flb) = collect_hfa_type(cu, f.type_id, lane_sz, depth + 1)
+        if !ok || flanes <= 0 { return (false, 0, 0) }
+        lane_sz = flb
+        if is_union {
+            if f.byte_offset != 0 { return (false, 0, 0) }
+            if flanes > total_lanes { total_lanes = flanes }
+        } else {
+            if f.byte_offset != expect_off { return (false, 0, 0) }
+            expect_off += flanes * flb
+            total_lanes += flanes
+            if total_lanes > 4 { return (false, 0, 0) }
         }
         i += 1
     }
-    (true, len(fields), lane_sz)
+    if total_lanes <= 0 || total_lanes > 4 || (lane_sz != 4 && lane_sz != 8) {
+        return (false, 0, 0)
+    }
+    if rec_size <= 0 || rec_size != total_lanes * lane_sz {
+        return (false, 0, 0)
+    }
+    (true, total_lanes, lane_sz)
+}
+
+/// Detects Homogeneous Floating-point Aggregates (1..=4 identical `float` or `double` lanes,
+/// recursively across nested structs, unions, fixed arrays, and `_Complex`).
+pure fn detect_hfa(cu CheckedUnit, fields List[SemaField], is_union Bool, rec_size Int) (Bool, Int, Int) {
+    detect_hfa_rec(cu, fields, is_union, rec_size, 0, 0)
 }
 
 /// Quick expression type lookup used during `sizeof(expr)` / `typeof(expr)` / `_Generic` before full body check.
+
+pure fn primary_tpl_rec_params(cu CheckedUnit, rec_name Text) List[front.TemplateParam] {
+    match cu.template_records.get(rec_name) {
+        Some(dids) => {
+            var i = 0
+            while i < len(dids) {
+                let d = cu.unit.decls[dids[i]]
+                if !d.is_template_spec { return d.template_params }
+                i += 1
+            }
+            if len(dids) > 0 { cu.unit.decls[dids[0]].template_params } else { [] }
+        }
+        None => []
+    }
+}
+
+/// Concatenates per-level template argument lists for a flattened nested class template
+/// (`Outer<>::Inner<double>::Leaf`), padding omitted arguments at each enclosing template
+/// level with that level's own declared default template arguments (substituting earlier args!).
+pure fn build_padded_nested_tpl_args(
+    inout cu CheckedUnit,
+    seg_names List[Text],
+    seg_args List[List[front.TemplateArg]]
+) List[front.TemplateArg] {
+    var combined List[front.TemplateArg] = []
+    var sm = make_empty_subst()
+    var prev_tp_cnt = 0
+    var prefix = ""
+    let nseg = len(seg_names)
+    var si = 0
+    while si < nseg {
+        prefix = if si == 0 { seg_names[si] } else { f"{prefix}__{seg_names[si]}" }
+        let level_tps = primary_tpl_rec_params(cu, prefix)
+        let cur_tp_cnt = if len(level_tps) >= prev_tp_cnt { len(level_tps) } else { prev_tp_cnt }
+        let own_cnt = cur_tp_cnt - prev_tp_cnt
+        let args = seg_args[si]
+        var has_later_args = false
+        var li = si + 1
+        while li < nseg {
+            if len(seg_args[li]) > 0 {
+                has_later_args = true
+                break
+            }
+            li += 1
+        }
+        var ai = 0
+        while ai < len(args) {
+            let a = args[ai]
+            combined.push(a)
+            let tp_idx = prev_tp_cnt + ai
+            if tp_idx < len(level_tps) && !level_tps[tp_idx].is_pack {
+                let tp = level_tps[tp_idx]
+                if tp.is_type && a.is_type {
+                    sm.type_map.set(tp.name, a.type_id)
+                } else if !tp.is_type && !a.is_type {
+                    match eval_const_int(cu, a.expr_id, collections.Map[Text, Int].new()) {
+                        Some(v) => { sm.val_map.set(tp.name, v) }
+                        None => {}
+                    }
+                }
+            }
+            ai += 1
+        }
+        if has_later_args && len(args) < own_cnt {
+            var pad = len(args)
+            while pad < own_cnt {
+                let tp_idx = prev_tp_cnt + pad
+                if tp_idx < len(level_tps) {
+                    let tp = level_tps[tp_idx]
+                    if tp.is_pack { break }
+                    if tp.is_type && tp.default_ty >= 0 {
+                        let dty = subst_ast_type(cu, tp.default_ty, sm)
+                        combined.push(front.TemplateArg { is_type = true, type_id = dty, expr_id = -1 })
+                        sm.type_map.set(tp.name, dty)
+                    } else if !tp.is_type && tp.default_expr >= 0 {
+                        let dex = subst_ast_expr(cu, tp.default_expr, sm)
+                        combined.push(front.TemplateArg { is_type = false, type_id = -1, expr_id = dex })
+                        match eval_const_int(cu, dex, collections.Map[Text, Int].new()) {
+                            Some(v) => { sm.val_map.set(tp.name, v) }
+                            None => {}
+                        }
+                    }
+                }
+                pad += 1
+            }
+        }
+        prev_tp_cnt = cur_tp_cnt
+        si += 1
+    }
+    combined
+}
+
+pure fn tpl_param_index(tparams List[front.TemplateParam], name Text) Int {
+    var i = 0
+    while i < len(tparams) {
+        if tparams[i].name == name { return i }
+        i += 1
+    }
+    -1
+}
+
+pure fn ast_exprs_sig_equal(
+    inout cu CheckedUnit,
+    ea_id Int,
+    tp_a List[front.TemplateParam],
+    eb_id Int,
+    tp_b List[front.TemplateParam],
+    depth Int
+) Bool {
+    if depth > 16 { return false }
+    let u = cu.unit
+    if ea_id < 0 || ea_id >= len(u.exprs) || eb_id < 0 || eb_id >= len(u.exprs) {
+        return ea_id == eb_id
+    }
+    let ea = u.exprs[ea_id]
+    let eb = u.exprs[eb_id]
+    let ai = if ea.kind == front.ExprKind.Ident && len(ea.scopes) == 0 {
+        tpl_param_index(tp_a, ea.text_val)
+    } else {
+        -1
+    }
+    let bi = if eb.kind == front.ExprKind.Ident && len(eb.scopes) == 0 {
+        tpl_param_index(tp_b, eb.text_val)
+    } else {
+        -1
+    }
+    if ai >= 0 || bi >= 0 {
+        return ai == bi
+    }
+    let empty_c = collections.Map[Text, Int].new()
+    match eval_const_int(cu, ea_id, empty_c) {
+        Some(va) => {
+            match eval_const_int(cu, eb_id, empty_c) {
+                Some(vb) => { return va == vb }
+                None => {}
+            }
+        }
+        None => {}
+    }
+    if ea.kind != eb.kind || ea.op != eb.op || ea.int_val != eb.int_val || ea.text_val != eb.text_val
+        || len(ea.args) != len(eb.args) || len(ea.scopes) != len(eb.scopes)
+        || len(ea.template_args) != len(eb.template_args)
+    {
+        return false
+    }
+    var sci = 0
+    while sci < len(ea.scopes) {
+        let sa = ea.scopes[sci]
+        let sb = eb.scopes[sci]
+        let sai = if sci == 0 { tpl_param_index(tp_a, sa) } else { -1 }
+        let sbi = if sci == 0 { tpl_param_index(tp_b, sb) } else { -1 }
+        if sai >= 0 || sbi >= 0 {
+            if sai != sbi { return false }
+        } else if sa != sb {
+            return false
+        }
+        sci += 1
+    }
+    var tai = 0
+    while tai < len(ea.template_args) {
+        let ta = ea.template_args[tai]
+        let tb = eb.template_args[tai]
+        if ta.is_type != tb.is_type { return false }
+        if ta.is_type {
+            if !ast_types_sig_equal(cu, ta.type_id, tp_a, tb.type_id, tp_b, depth + 1) { return false }
+        } else {
+            if !ast_exprs_sig_equal(cu, ta.expr_id, tp_a, tb.expr_id, tp_b, depth + 1) { return false }
+        }
+        tai += 1
+    }
+    var ai_e = 0
+    while ai_e < len(ea.args) {
+        if !ast_exprs_sig_equal(cu, ea.args[ai_e], tp_a, eb.args[ai_e], tp_b, depth + 1) { return false }
+        ai_e += 1
+    }
+    if (ea.a >= 0 || eb.a >= 0) && !ast_exprs_sig_equal(cu, ea.a, tp_a, eb.a, tp_b, depth + 1) { return false }
+    if (ea.b >= 0 || eb.b >= 0) && !ast_exprs_sig_equal(cu, ea.b, tp_a, eb.b, tp_b, depth + 1) { return false }
+    if (ea.c >= 0 || eb.c >= 0) && !ast_exprs_sig_equal(cu, ea.c, tp_a, eb.c, tp_b, depth + 1) { return false }
+    if (ea.type_id >= 0 || eb.type_id >= 0)
+        && !ast_types_sig_equal(cu, ea.type_id, tp_a, eb.type_id, tp_b, depth + 1)
+    {
+        return false
+    }
+    true
+}
+
+/// Structural AST type equality modulo template-parameter alpha-renaming, used to match an
+/// out-of-line member function template definition against its exact in-class declaration!
+pure fn ast_types_sig_equal(
+    inout cu CheckedUnit,
+    a_id Int,
+    tp_a List[front.TemplateParam],
+    b_id Int,
+    tp_b List[front.TemplateParam],
+    depth Int
+) Bool {
+    if depth > 16 { return false }
+    let u = cu.unit
+    if a_id < 0 || a_id >= len(u.types) || b_id < 0 || b_id >= len(u.types) {
+        return a_id == b_id
+    }
+    let a = u.types[a_id]
+    let b = u.types[b_id]
+    let ai = if (a.kind == front.AstTypeKind.TemplateParamRef || a.kind == front.AstTypeKind.TypedefRef)
+        && len(a.scopes) == 0
+    {
+        tpl_param_index(tp_a, a.tag_name)
+    } else {
+        -1
+    }
+    let bi = if (b.kind == front.AstTypeKind.TemplateParamRef || b.kind == front.AstTypeKind.TypedefRef)
+        && len(b.scopes) == 0
+    {
+        tpl_param_index(tp_b, b.tag_name)
+    } else {
+        -1
+    }
+    if ai >= 0 || bi >= 0 {
+        return ai == bi && a.is_const == b.is_const && a.is_volatile == b.is_volatile
+    }
+    if a.kind != b.kind || a.is_const != b.is_const || a.is_volatile != b.is_volatile
+        || a.is_unsigned != b.is_unsigned || a.tag_name != b.tag_name
+        || a.is_variadic != b.is_variadic || len(a.params) != len(b.params)
+        || len(a.template_args) != len(b.template_args) || len(a.scopes) != len(b.scopes)
+    {
+        return false
+    }
+    var tsci = 0
+    while tsci < len(a.scopes) {
+        let sa = a.scopes[tsci]
+        let sb = b.scopes[tsci]
+        let sai = if tsci == 0 { tpl_param_index(tp_a, sa) } else { -1 }
+        let sbi = if tsci == 0 { tpl_param_index(tp_b, sb) } else { -1 }
+        if sai >= 0 || sbi >= 0 {
+            if sai != sbi { return false }
+        } else if sa != sb {
+            return false
+        }
+        tsci += 1
+    }
+    if (a.inner >= 0 || b.inner >= 0) && !ast_types_sig_equal(cu, a.inner, tp_a, b.inner, tp_b, depth + 1) {
+        return false
+    }
+    var pi = 0
+    while pi < len(a.params) {
+        if !ast_types_sig_equal(cu, a.params[pi], tp_a, b.params[pi], tp_b, depth + 1) { return false }
+        pi += 1
+    }
+    var ti = 0
+    while ti < len(a.template_args) {
+        let ta = a.template_args[ti]
+        let tb = b.template_args[ti]
+        if ta.is_type != tb.is_type { return false }
+        if ta.is_type {
+            if !ast_types_sig_equal(cu, ta.type_id, tp_a, tb.type_id, tp_b, depth + 1) {
+                return false
+            }
+        } else {
+            if !ast_exprs_sig_equal(cu, ta.expr_id, tp_a, tb.expr_id, tp_b, depth + 1) {
+                return false
+            }
+        }
+        ti += 1
+    }
+    if (a.expr_id >= 0 || b.expr_id >= 0)
+        && !ast_exprs_sig_equal(cu, a.expr_id, tp_a, b.expr_id, tp_b, depth + 1)
+    {
+        return false
+    }
+    true
+}
+
+pure fn template_fn_sig_matches(inout cu CheckedUnit, prev_d front.DeclNode, d front.DeclNode) Bool {
+    if len(prev_d.template_params) != len(d.template_params) || len(prev_d.params) != len(d.params)
+        || prev_d.is_variadic != d.is_variadic
+    {
+        return false
+    }
+    var pi = 0
+    while pi < len(d.params) {
+        if !ast_types_sig_equal(cu, prev_d.params[pi].type_id, prev_d.template_params, d.params[pi].type_id, d.template_params, 0) {
+            return false
+        }
+        pi += 1
+    }
+    true
+}
 
 /// Registers a concrete `DeclKind.Func` (or stores a template function/method in template tables).
 pub pure fn register_func_decl(inout cu CheckedUnit, d front.DeclNode, di Int) {
@@ -486,8 +925,36 @@ pub pure fn register_func_decl(inout cu CheckedUnit, d front.DeclNode, di Int) {
             let orid = ensure_record_slot(cu, d.owner_record, false)
             let mkey = f"{orid}:{d.name}"
             var lst = cu.template_methods.get(mkey).unwrap_or([])
+            var is_static_mem = d.is_static
+            if !is_static_mem {
+                var matched_static = false
+                var matched_nonstatic = false
+                var li = 0
+                while li < len(lst) {
+                    let prev_d = cu.unit.decls[lst[li]]
+                    if template_fn_sig_matches(cu, prev_d, d) {
+                        if prev_d.is_static { matched_static = true } else { matched_nonstatic = true }
+                    }
+                    li += 1
+                }
+                if matched_static && !matched_nonstatic {
+                    is_static_mem = true
+                }
+            }
+            if is_static_mem && !d.is_static {
+                var ud = cu.unit.decls[di]
+                ud.is_static = true
+                ud.is_method = false
+                cu.unit.decls[di] = ud
+            }
             lst.push(di)
             cu.template_methods.set(mkey, lst)
+            if is_static_mem {
+                let qn = join_scopes(d.scopes, d.name)
+                var flst = cu.template_funcs.get(qn).unwrap_or([])
+                flst.push(di)
+                cu.template_funcs.set(qn, flst)
+            }
         } else {
             let qn = join_scopes(d.scopes, d.name)
             var lst = cu.template_funcs.get(qn).unwrap_or([])
@@ -517,7 +984,8 @@ pub pure fn register_func_decl(inout cu CheckedUnit, d front.DeclNode, di Int) {
     var mangle_pcodes List[Text] = []
 
     if d.is_method && owner_rid >= 0 && !d.has_explicit_this {
-        let this_ty = cu.make_ptr(make_record_sema_type(cu, owner_rid))
+        let rec_ty = make_record_sema_type(cu, owner_rid)
+        let this_ty = cu.make_ptr(rec_ty)
         ptys.push(this_ty)
         pnames.push("this")
     }
@@ -556,32 +1024,54 @@ pub pure fn register_func_decl(inout cu CheckedUnit, d front.DeclNode, di Int) {
         ex_i += 1
     }
 
-    if existing >= 0 && !cu.funcs[existing].has_body && (d.has_body || d.is_defaulted || d.is_deleted) {
+    if existing >= 0 {
         var ef = cu.funcs[existing]
-        ef.decl_id = di
-        ef.has_body = d.has_body || d.is_defaulted
-        ef.body_stmt = d.body_stmt
-        ef.param_names = pnames
-        ef.param_defaults = pdefs
-        ef.member_inits = d.member_inits
-        ef.is_defaulted = d.is_defaulted
-        ef.is_deleted = d.is_deleted
-        ef.has_explicit_this = d.has_explicit_this
-        if !d.delete_reason.is_empty() { ef.delete_reason = d.delete_reason }
-        if len(d.contracts) > 0 { ef.contracts = d.contracts }
-        if d.is_inline { ef.is_inline = true }
-        if d.is_noreturn { ef.is_noreturn = true }
-        if d.is_weak { ef.is_weak = true }
-        if d.is_hidden { ef.is_hidden = true }
-        if d.is_stdcall { ef.is_stdcall = true }
-        if d.is_virtual { ef.is_virtual = true }
-        if d.is_override { ef.is_override = true }
-        if d.is_final_fn { ef.is_final = true }
-        if d.is_pure_virtual { ef.is_pure_virtual = true }
+        // Merge parameter default arguments across redeclarations/definitions (never wipe an earlier default with -1!)
+        var merged_defs List[Int] = []
+        let ndefs = if len(pdefs) > len(ef.param_defaults) { len(pdefs) } else { len(ef.param_defaults) }
+        var di_p = 0
+        while di_p < ndefs {
+            let new_d = if di_p < len(pdefs) { pdefs[di_p] } else { -1 }
+            let old_d = if di_p < len(ef.param_defaults) { ef.param_defaults[di_p] } else { -1 }
+            merged_defs.push(if new_d >= 0 { new_d } else { old_d })
+            di_p += 1
+        }
+        ef.param_defaults = merged_defs
         if d.is_noexcept { ef.is_noexcept = true }
-        if d.is_constexpr { ef.is_constexpr = true }
-        if !d.section_name.is_empty() { ef.section_name = d.section_name }
-        if d.is_extern { ef.is_extern = true }
+        if !ef.has_body && (d.has_body || d.is_defaulted || d.is_deleted) {
+            ef.decl_id = di
+            ef.has_body = d.has_body || d.is_defaulted
+            ef.body_stmt = d.body_stmt
+            if ef.is_static && len(pnames) == len(ef.param_types) + 1 && pnames[0] == "this" {
+                var spnames List[Text] = []
+                var si = 1
+                while si < len(pnames) {
+                    spnames.push(pnames[si])
+                    si += 1
+                }
+                ef.param_names = spnames
+            } else {
+                ef.param_names = pnames
+            }
+            ef.member_inits = d.member_inits
+            ef.is_defaulted = d.is_defaulted
+            ef.is_deleted = d.is_deleted
+            ef.has_explicit_this = d.has_explicit_this
+            if !d.delete_reason.is_empty() { ef.delete_reason = d.delete_reason }
+            if len(d.contracts) > 0 { ef.contracts = d.contracts }
+            if d.is_inline { ef.is_inline = true }
+            if d.is_noreturn { ef.is_noreturn = true }
+            if d.is_weak { ef.is_weak = true }
+            if d.is_hidden { ef.is_hidden = true }
+            if d.is_stdcall { ef.is_stdcall = true }
+            if d.is_virtual { ef.is_virtual = true }
+            if d.is_override { ef.is_override = true }
+            if d.is_final_fn { ef.is_final = true }
+            if d.is_pure_virtual { ef.is_pure_virtual = true }
+            if d.is_constexpr { ef.is_constexpr = true }
+            if !d.section_name.is_empty() { ef.section_name = d.section_name }
+            if d.is_extern { ef.is_extern = true }
+        }
         cu.funcs[existing] = ef
     }
     if existing >= 0 && !d.is_method {
@@ -747,11 +1237,12 @@ pub pure fn check_unit(
                 }
                 var has_cv = false
                 var cv = 0
-                if d.init_expr >= 0 {
-                    match eval_const_int(cu, d.init_expr, empty_c) {
-                        Some(v) => {
+                if d.init_expr >= 0 && cu.is_integer(gty) {
+                    match eval_const_val(cu, d.init_expr, empty_c) {
+                        Some(v_raw) => {
+                            let norm = cast_const_val(v_raw, cu.type_of(gty))
                             has_cv = true
-                            cv = v
+                            cv = norm.int_val
                         }
                         None => {}
                     }
@@ -833,6 +1324,39 @@ pub pure fn check_unit(
         while rid < len(cu.records) {
             build_class_vtable_and_specials(cu, rid)
             rid += 1
+        }
+        // Pass 2.6: Refresh global integer `const`/`constexpr` initializers AFTER vtable/abstract-ness
+        // and implicit special members are finalized (so e.g. `const bool can = __is_constructible(D, D&&)`
+        // never observes stale pre-vtable `rec.is_abstract == false`!).
+        var rgi = 0
+        while rgi < len(cu.globals) {
+            var rg = cu.globals[rgi]
+            if rg.decl_id >= 0 && rg.decl_id < len(cu.unit.decls) {
+                let rdt = cu.unit.decls[rg.decl_id].type_id
+                if rdt >= 0 && rdt < len(cu.unit.types) && cu.unit.types[rdt].kind == front.AstTypeKind.Array
+                    && cu.unit.types[rdt].expr_id >= 0
+                {
+                    rg.type_id = resolve_ast_type(cu, rdt)
+                    cu.globals[rgi] = rg
+                }
+            }
+            if rg.init_expr >= 0 && cu.is_integer(rg.type_id) {
+                match eval_const_val(cu, rg.init_expr, empty_c) {
+                    Some(v_raw) => {
+                        let norm = cast_const_val(v_raw, cu.type_of(rg.type_id))
+                        rg.has_const_val = true
+                        rg.const_val = norm.int_val
+                        cu.globals[rgi] = rg
+                        if rg.is_constexpr {
+                            let rqn = join_scopes(rg.scopes, rg.name)
+                            cu.enumerator_vals.set(rqn, norm.int_val)
+                            if len(rg.scopes) == 0 { cu.enumerator_vals.set(rg.name, norm.int_val) }
+                        }
+                    }
+                    None => {}
+                }
+            }
+            rgi += 1
         }
     }
 

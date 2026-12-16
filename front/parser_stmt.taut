@@ -655,7 +655,18 @@ pure fn parse_top_level_item(inout p Parser) {
             }
             discard p_expect(p, TokKind.RBrace, "`}` closing extern \"C\"")
         } else {
+            let before_n = len(p.unit.decls)
             parse_top_level_item(p)
+            // ISO C++ [dcl.link]/7: single-declaration `extern "C" int x;` implies `extern` unless initialized!
+            var k = before_n
+            while k < len(p.unit.decls) {
+                var dd = p.unit.decls[k]
+                if dd.kind == DeclKind.GlobalVar && dd.init_expr < 0 {
+                    dd.is_extern = true
+                    p.unit.decls[k] = dd
+                }
+                k += 1
+            }
         }
         p.in_extern_c = prev
         return
@@ -784,7 +795,7 @@ pure fn parse_top_level_item(inout p Parser) {
             fd.section_name = d_attrs.section_name
             if p.opts.is_cxx {
                 try_desugar_abbreviated_fn_tpl(p, fd)
-                if len(fd.template_params) > 0 && !fd.name.is_empty() {
+                if len(fd.template_params) > 0 && !fd.name.is_empty() && fd.owner_record.is_empty() {
                     p.template_fns.insert(fd.name)
                 }
                 parse_cxx_method_qualifiers(p, fd)
@@ -796,7 +807,10 @@ pure fn parse_top_level_item(inout p Parser) {
             }
             if p_check(p, TokKind.LBrace) {
                 fd.has_body = true
+                let has_ool_owner = p.opts.is_cxx && !fd.owner_record.is_empty()
+                if has_ool_owner { p_push_out_of_line_owner_scope(p, fd.owner_record) }
                 fd.body_stmt = parse_compound_stmt(p)
+                if has_ool_owner { p_pop_member_tpl_scope(p) }
                 discard p.unit.add_decl(fd)
                 break
             }
@@ -902,6 +916,16 @@ pub pure fn parse_translation_unit(
         template_param_scopes = [],
         template_classes = collections.Set[Text].new(),
         template_fns = collections.Set[Text].new(),
+        member_tpl_cls_scopes = [],
+        member_tpl_fn_scopes = [],
+        member_cxx_tag_scopes = [],
+        member_owner_scopes = [],
+        qualified_member_tpl_cls = collections.Set[Text].new(),
+        qualified_member_cxx_tags = collections.Set[Text].new(),
+        owner_member_tpl_cls = collections.Map[Text, List[Text]].new(),
+        owner_member_tpl_fns = collections.Map[Text, List[Text]].new(),
+        owner_member_cxx_tags = collections.Map[Text, List[Text]].new(),
+        known_record_owners = collections.Set[Text].new(),
         concept_names = collections.Set[Text].new(),
         ns_aliases = collections.Map[Text, List[Text]].new(),
         in_template_args = false,
@@ -910,6 +934,8 @@ pub pure fn parse_translation_unit(
         scopes = [],
         in_extern_c = !opts.is_cxx,
         anon_counter = AnonCounter.from(0),
+        last_decl_spec_targs = [],
+        shr_split_undo = [],
     }
     p_add_typedef(p, "__builtin_va_list")
     if opts.is_cxx {
@@ -980,6 +1006,16 @@ pub pure fn parse_standalone_expr(
         template_param_scopes = [],
         template_classes = collections.Set[Text].new(),
         template_fns = collections.Set[Text].new(),
+        member_tpl_cls_scopes = [],
+        member_tpl_fn_scopes = [],
+        member_cxx_tag_scopes = [],
+        member_owner_scopes = [],
+        qualified_member_tpl_cls = collections.Set[Text].new(),
+        qualified_member_cxx_tags = collections.Set[Text].new(),
+        owner_member_tpl_cls = collections.Map[Text, List[Text]].new(),
+        owner_member_tpl_fns = collections.Map[Text, List[Text]].new(),
+        owner_member_cxx_tags = collections.Map[Text, List[Text]].new(),
+        known_record_owners = collections.Set[Text].new(),
         concept_names = collections.Set[Text].new(),
         ns_aliases = collections.Map[Text, List[Text]].new(),
         in_template_args = false,
@@ -988,7 +1024,70 @@ pub pure fn parse_standalone_expr(
         scopes = [],
         in_extern_c = !opts.is_cxx,
         anon_counter = AnonCounter.from(0),
+        last_decl_spec_targs = [],
+        shr_split_undo = [],
     }
     let eid = parse_expr(p)
     (p.unit, eid, p.diags)
+}
+
+/// Applies `#pragma pack(...)` marker token to the parser's pack stack.
+pure fn handle_pragma_pack(inout p Parser, raw Text) {
+    var inner = raw.trim()
+    if inner.starts_with("(") && inner.ends_with(")") && inner.len() >= 2 {
+        inner = inner[1..inner.len() - 1].trim()
+    }
+    if inner.is_empty() {
+        p.cur_pack = PACK_DEFAULT
+        return
+    }
+    if inner == "pop" {
+        if len(p.pack_stack) > 0 {
+            match p.pack_stack.pop() {
+                Some(v) => { p.cur_pack = v }
+                None => { p.cur_pack = PACK_DEFAULT }
+            }
+        } else {
+            p.cur_pack = PACK_DEFAULT
+        }
+        return
+    }
+    if inner.starts_with("push") {
+        p.pack_stack.push(p.cur_pack)
+        let parts = inner.split(",")
+        if len(parts) >= 2 {
+            let n_str = parts[len(parts) - 1].trim()
+            let nv = parse_small_pos_int(n_str)
+            if nv > 0 { p.cur_pack = PackAlign.from(nv) }
+        }
+        return
+    }
+    let nv = parse_small_pos_int(inner)
+    if nv > 0 {
+        p.cur_pack = PackAlign.from(nv)
+    }
+}
+
+pure fn parse_small_pos_int(s Text) Int {
+    let n = s.len()
+    if n == 0 { return 0 }
+    var acc = 0
+    var i = 0
+    while i < n {
+        let c = s.byte_at(i)
+        if c >= 48 && c <= 57 {
+            acc = acc * 10 + (c - 48)
+        } else {
+            return 0
+        }
+        i += 1
+    }
+    acc
+}
+
+pure fn consume_pragma_packs(inout p Parser) {
+    while p_check(p, TokKind.PragmaPack) {
+        let t = p_advance(p)
+        handle_pragma_pack(p, t.text)
+    }
 }

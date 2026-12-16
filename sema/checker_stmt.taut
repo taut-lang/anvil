@@ -12,9 +12,12 @@ pure fn count_utf8_codepoints(s Text) Int {
     while i < n {
         let b = s.byte_at(i)
         if b < 128 { i += 1 }
-        else if (b & 224) == 192 { i += 2 }
-        else if (b & 240) == 224 { i += 3 }
-        else if (b & 248) == 240 { i += 4 }
+        else if (b & 224) == 192 && i + 1 < n { i += 2 }
+        else if (b & 240) == 224 && i + 2 < n { i += 3 }
+        else if (b & 248) == 240 && i + 3 < n { i += 4 }
+        else if (b & 252) == 248 && i + 4 < n { i += 5 }
+        else if (b & 254) == 252 && i + 5 < n { i += 6 }
+        else if b == 254 && i + 6 < n { i += 7 }
         else { i += 1 }
         cnt += 1
     }
@@ -110,10 +113,32 @@ pure fn deduce_array_or_auto_type(
         let ie = cu.unit.exprs[init_expr]
         if ie.kind == front.ExprKind.StrLit {
             let esz = cu.type_of(rt.inner).size
-            let slen = if esz >= 2 { count_utf8_codepoints(ie.text_val) + 1 } else { ie.text_val.len() + 1 }
+            let slen = if esz == 2 {
+                count_utf16_code_units(ie.text_val) + 1
+            } else if esz == 4 {
+                count_utf8_codepoints(ie.text_val) + 1
+            } else {
+                ie.text_val.len() + 1
+            }
             return cu.make_array(rt.inner, slen)
         }
         if ie.kind == front.ExprKind.InitList {
+            // Brace-enclosed single string literal: `char16_t s[] = { u"😀" };`
+            if len(ie.init_elems) == 1 && len(ie.init_elems[0].desigs) == 0 && cu.is_integer(rt.inner) {
+                let sv = ie.init_elems[0].value
+                if sv >= 0 && sv < len(cu.unit.exprs) && cu.unit.exprs[sv].kind == front.ExprKind.StrLit {
+                    let esz = cu.type_of(rt.inner).size
+                    let sv_txt = cu.unit.exprs[sv].text_val
+                    let slen = if esz == 2 {
+                        count_utf16_code_units(sv_txt) + 1
+                    } else if esz == 4 {
+                        count_utf8_codepoints(sv_txt) + 1
+                    } else {
+                        sv_txt.len() + 1
+                    }
+                    return cu.make_array(rt.inner, slen)
+                }
+            }
             // Compute highest designated or sequential index (respecting ISO C 6.7.9 brace elision!)
             var max_idx = 0
             var cur_idx = 0
@@ -199,7 +224,7 @@ pure fn check_stmt(inout cu CheckedUnit, inout ctx CheckCtx, stmt_id Int) {
                     check_constinit_init(cu, ctx_local_consts(ctx), d.init_expr, s.file, s.line, s.col)
                 }
                 let vt_check = cu.type_of(vty)
-                if vt_check.vla_len_expr >= 0 {
+                if cu.is_vla_type(vty) {
                     if !cu.opts.vla {
                         cu.diags.pedantic_ext(
                             cu.opts,
@@ -210,7 +235,17 @@ pure fn check_stmt(inout cu CheckedUnit, inout ctx CheckCtx, stmt_id Int) {
                             "variable-length arrays (VLA) require C99",
                         )
                     }
-                    discard check_expr(cu, ctx, vt_check.vla_len_expr)
+                    var cur_v = vty
+                    var vdepth = 0
+                    while vdepth < 16 {
+                        let vcur_t = cu.type_of(cur_v)
+                        if vcur_t.kind != SemaTypeKind.Array { break }
+                        if vcur_t.vla_len_expr >= 0 {
+                            discard check_expr(cu, ctx, vcur_t.vla_len_expr)
+                        }
+                        cur_v = vcur_t.inner
+                        vdepth += 1
+                    }
                 }
                 // ISO C 6.2.1p7 / C++ [basic.scope.pdecl]: a non-`auto` local variable enters scope
                 // immediately after its declarator (before its initializer, e.g. `T *p = malloc(sizeof(*p));`).
@@ -383,6 +418,9 @@ pure fn check_stmt(inout cu CheckedUnit, inout ctx CheckCtx, stmt_id Int) {
             }
         }
         front.StmtKind.IfConstexpr => {
+            if s.expr_a >= 0 {
+                discard check_expr(cu, ctx, s.expr_a)
+            }
             let taken = match eval_const_int(cu, s.expr_a, ctx_local_consts(ctx)) {
                 Some(v) => if v != 0 { 1 } else { 0 }
                 None => 0
@@ -399,7 +437,8 @@ pure fn check_stmt(inout cu CheckedUnit, inout ctx CheckCtx, stmt_id Int) {
             if s.init_stmt >= 0 {
                 check_stmt(cu, ctx, s.init_stmt)
             }
-            let range_ty = cu.strip_ref(check_expr(cu, ctx, s.expr_a))
+            let range_raw = check_expr(cu, ctx, s.expr_a)
+            let range_ty = cu.strip_ref(range_raw)
             let rt = cu.type_of(range_ty)
             var elem_ty = cu.ty_int
             var begin_fid = -1
@@ -471,7 +510,8 @@ pure fn check_stmt(inout cu CheckedUnit, inout ctx CheckCtx, stmt_id Int) {
             ctx_pop(ctx, cu)
         }
         front.StmtKind.StructBind => {
-            let init_ty = cu.strip_ref(check_expr(cu, ctx, s.expr_a))
+            let init_raw = check_expr(cu, ctx, s.expr_a)
+            let init_ty = cu.strip_ref(init_raw)
             let it = cu.type_of(init_ty)
             var all_tys List[Int] = []
             var all_offs List[Int] = []
@@ -662,6 +702,8 @@ pure fn check_stmt(inout cu CheckedUnit, inout ctx CheckCtx, stmt_id Int) {
         }
         front.StmtKind.StaticAssert => {
             if s.msg_expr >= 0 { discard check_expr(cu, ctx, s.msg_expr) }
+            // Check condition in active local `ctx` BEFORE constant evaluation so `_Generic(local_x, ...)` preserves local bindings!
+            if s.expr_a >= 0 { discard check_expr(cu, ctx, s.expr_a) }
             match eval_const_int(cu, s.expr_a, ctx_local_consts(ctx)) {
                 Some(v) => {
                     if v == 0 {

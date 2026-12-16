@@ -6,6 +6,63 @@ import options
 import abi
 import front
 
+/// Counts UTF-16 code units (including surrogate pairs for Unicode scalar codepoints 0x10000..0x10FFFF) in UTF-8 `s`.
+pure fn count_utf16_code_units(s Text) Int {
+    let n = s.len()
+    var i = 0
+    var cnt = 0
+    while i < n {
+        let b = s.byte_at(i)
+        if b < 128 {
+            i += 1
+            cnt += 1
+        } else if (b & 224) == 192 && i + 1 < n {
+            i += 2
+            cnt += 1
+        } else if (b & 240) == 224 && i + 2 < n {
+            i += 3
+            cnt += 1
+        } else if (b & 248) == 240 && i + 3 < n {
+            let cp = ((b & 7) << 18) | ((s.byte_at(i + 1) & 63) << 12) | ((s.byte_at(i + 2) & 63) << 6) | (s.byte_at(i + 3) & 63)
+            i += 4
+            cnt += if cp >= 65536 && cp <= 1114111 { 2 } else { 1 }
+        } else if (b & 252) == 248 && i + 4 < n {
+            i += 5
+            cnt += 1
+        } else if (b & 254) == 252 && i + 5 < n {
+            i += 6
+            cnt += 1
+        } else if b == 254 && i + 6 < n {
+            i += 7
+            cnt += 1
+        } else {
+            i += 1
+            cnt += 1
+        }
+    }
+    cnt
+}
+
+/// Computes the exact ISO C/C++ array semantic type for string literal `text_val` with encoding prefix `suf` (P1-12).
+pub pure fn str_lit_sema_type(inout cu CheckedUnit, text_val Text, suf front.IntSuffix) Int {
+    match suf {
+        front.IntSuffix.StrWide => {
+            if cu.opts.target.wchar_size == 2 {
+                cu.make_array(cu.ty_ushort, count_utf16_code_units(text_val) + 1)
+            } else {
+                cu.make_array(cu.ty_int, count_utf8_codepoints(text_val) + 1)
+            }
+        }
+        front.IntSuffix.StrUtf16 => cu.make_array(cu.ty_ushort, count_utf16_code_units(text_val) + 1)
+        front.IntSuffix.StrUtf32 => cu.make_array(cu.ty_uint, count_utf8_codepoints(text_val) + 1)
+        front.IntSuffix.CharU8 => {
+            let elem_t = if cu.opts.cxx_char8_t { cu.ty_char8 } else { cu.ty_char }
+            cu.make_array(elem_t, text_val.len() + 1)
+        }
+        _ => cu.make_array(cu.ty_char, text_val.len() + 1)
+    }
+}
+
 pub pure fn infer_expr_type_quick(inout cu CheckedUnit, expr_id Int) Int {
     if expr_id < 0 || expr_id >= len(cu.unit.exprs) { return cu.ty_int }
     let e = cu.unit.exprs[expr_id]
@@ -22,15 +79,14 @@ pub pure fn infer_expr_type_quick(inout cu CheckedUnit, expr_id Int) Int {
                 cu.ty_double
             }
         }
-        front.ExprKind.StrLit => {
-            let elem_t = if e.int_suf == front.IntSuffix.CharU8
-                && cu.opts.cxx_char8_t { cu.ty_char8 } else { cu.ty_char }
-            cu.make_array(elem_t, e.text_val.len() + 1)
-        }
+        front.ExprKind.StrLit => str_lit_sema_type(cu, e.text_val, e.int_suf)
         front.ExprKind.BoolLit => if cu.opts.bool_keyword { cu.ty_bool } else { cu.ty_int }
         front.ExprKind.NullPtr => cu.ty_nullptr
         front.ExprKind.Cast | front.ExprKind.DynamicCast => resolve_ast_type(cu, e.type_id)
-        front.ExprKind.NewExpr => cu.make_ptr(resolve_ast_type(cu, e.type_id))
+        front.ExprKind.NewExpr => {
+            let nty = resolve_ast_type(cu, e.type_id)
+            cu.make_ptr(nty)
+        }
         front.ExprKind.NoexceptExpr => cu.ty_bool
         front.ExprKind.SizeofPack => size_t_sema_type(cu)
         front.ExprKind.CompoundLit => {
@@ -55,7 +111,8 @@ pub pure fn infer_expr_type_quick(inout cu CheckedUnit, expr_id Int) Int {
         front.ExprKind.Member => {
             let cur_t = cu.expr_types[expr_id]
             if cur_t >= 0 && cur_t != cu.ty_int { return cur_t }
-            let base = cu.strip_ref(infer_expr_type_quick(cu, e.a))
+            let base_raw = infer_expr_type_quick(cu, e.a)
+            let base = cu.strip_ref(base_raw)
             let bt = cu.type_of(base)
             let rec_t = if e.op == "->" && (bt.kind == SemaTypeKind.Ptr || bt.kind == SemaTypeKind.Array) {
                 cu.type_of(bt.inner)
@@ -72,7 +129,8 @@ pub pure fn infer_expr_type_quick(inout cu CheckedUnit, expr_id Int) Int {
             }
         }
         front.ExprKind.Index => {
-            let bt = cu.type_of(cu.strip_ref(infer_expr_type_quick(cu, e.a)))
+            let idx_raw = infer_expr_type_quick(cu, e.a)
+            let bt = cu.type_of(cu.strip_ref(idx_raw))
             if (bt.kind == SemaTypeKind.Array || bt.kind == SemaTypeKind.Ptr) && bt.inner >= 0 {
                 bt.inner
             } else {
@@ -103,10 +161,14 @@ pub pure fn infer_expr_type_quick(inout cu CheckedUnit, expr_id Int) Int {
                         return mptr_ty
                     }
                 }
-                cu.make_ptr(infer_expr_type_quick(cu, e.a))
+                let sub_addr = infer_expr_type_quick(cu, e.a)
+                cu.make_ptr(sub_addr)
             } else if e.op == "*" {
-                let it = cu.type_of(infer_expr_type_quick(cu, e.a))
+                let sub_deref = infer_expr_type_quick(cu, e.a)
+                let it = cu.type_of(sub_deref)
                 if it.inner >= 0 { it.inner } else { cu.ty_int }
+            } else if e.op == "!" {
+                if cu.opts.is_cxx { cu.ty_bool } else { cu.ty_int }
             } else if e.op == "__real__" || e.op == "__imag__" {
                 let sub = infer_expr_type_quick(cu, e.a)
                 let sk = cu.type_of(sub).kind
@@ -120,6 +182,17 @@ pub pure fn infer_expr_type_quick(inout cu CheckedUnit, expr_id Int) Int {
             } else {
                 let sub = infer_expr_type_quick(cu, e.a)
                 if cu.is_float(sub) || cu.is_complex(sub) { sub } else { cu.promote_integer(sub) }
+            }
+        }
+        front.ExprKind.Cond => {
+            let tt = if e.b >= 0 { infer_expr_type_quick(cu, e.b) } else { infer_expr_type_quick(cu, e.a) }
+            let ft = infer_expr_type_quick(cu, e.c)
+            if cu.is_pointer_like(tt) {
+                cu.decay_type(tt)
+            } else if cu.is_pointer_like(ft) {
+                cu.decay_type(ft)
+            } else {
+                cu.usual_arith_conv(tt, ft)
             }
         }
         _ => cu.expr_types[expr_id]
@@ -171,15 +244,23 @@ pure fn int_lit_type(cu CheckedUnit, e front.ExprNode) Int {
     }
 }
 
-/// Resolves C11 `_Generic(ctrl, T1: e1, default: e2)` to the selected branch `Expr` ID.
+/// Resolves C11 `_Generic(ctrl, T1: e1, default: e2)` to the selected branch `Expr` ID (`P2-06`).
 pub pure fn resolve_generic_selection(inout cu CheckedUnit, expr_id Int) Int {
     if expr_id < 0 || expr_id >= len(cu.unit.exprs) { return -1 }
-    if cu.generic_selected[expr_id] >= 0 {
-        return cu.generic_selected[expr_id]
+    match cu.generic_selected.get(expr_id) {
+        Some(cached) => { return cached }
+        None => {}
     }
     let e = cu.unit.exprs[expr_id]
-    // Controlling expression undergoes lvalue/array/function decay per ISO C11 6.5.1.1p2
-    let ctrl_raw = cu.expr_types[e.a]
+    // Controlling expression undergoes lvalue/array/function decay per ISO C11 6.5.1.1p2.
+    // Always ensure the controlling expression has undergone full semantic type-checking before caching (P2-06 / F4)!
+    let ctrl_raw = if e.a >= 0 && e.a < len(cu.expr_types) && cu.expr_types[e.a] >= 0 {
+        cu.expr_types[e.a]
+    } else {
+        var tmp_ctx = make_check_ctx(cu.ty_int, -1, [], [])
+        ctx_push(tmp_ctx)
+        check_expr(cu, tmp_ctx, e.a)
+    }
     let ctrl_ty = cu.decay_type(ctrl_raw)
     var default_expr = -1
     var matched_expr = -1
@@ -201,7 +282,7 @@ pub pure fn resolve_generic_selection(inout cu CheckedUnit, expr_id Int) Int {
     if chosen < 0 {
         cu.diags.error("E_SEMA_GENERIC", e.file, e.line, e.col, "no matching type association in `_Generic` selection")
     }
-    cu.generic_selected[expr_id] = chosen
+    cu.generic_selected.set(expr_id, chosen)
     chosen
 }
 
@@ -300,8 +381,15 @@ pure fn collect_visible_fn_cands(cu CheckedUnit, ctx CheckCtx, name Text) List[(
 
 pure fn collect_visible_tpl_fns(cu CheckedUnit, ctx CheckCtx, name Text) List[Int] {
     var out List[Int] = []
-    if len(ctx.fn_scopes) > 0 {
-        let ql = join_scopes(ctx.fn_scopes, name)
+    var d = len(ctx.fn_scopes)
+    while d > 0 {
+        var pref List[Text] = []
+        var pi = 0
+        while pi < d {
+            pref.push(ctx.fn_scopes[pi])
+            pi += 1
+        }
+        let ql = join_scopes(pref, name)
         match cu.template_funcs.get(ql) {
             Some(lst) => {
                 var i = 0
@@ -312,6 +400,7 @@ pure fn collect_visible_tpl_fns(cu CheckedUnit, ctx CheckCtx, name Text) List[In
             }
             None => {}
         }
+        d -= 1
     }
     match cu.template_funcs.get(name) {
         Some(lst) => {

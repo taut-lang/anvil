@@ -5,8 +5,10 @@
 
 import std.collections
 import std.os.args
+import std.os.env
 import std.os.fs
 import std.os.io
+import std.os.path
 import std.text
 import layout
 import options
@@ -57,14 +59,20 @@ fn print_help() {
     io.println("  -I -isystem -iquote -D -U -include -nostdinc -nostdinc++ -M -MM -MD -MMD -MF -MT")
 }
 
+pure fn host_is_windows() Bool {
+    let ht = layout.host_target_id()
+    ht == layout.TargetId.WindowsAmd64 || ht == layout.TargetId.WindowsArm64
+}
+
 pure fn strip_ext(path Text) Text {
+    let is_win = host_is_windows()
     let n = path.len()
     var last_dot = -1
     var last_sep = -1
     var i = 0
     while i < n {
         let c = path.byte_at(i)
-        if c == 47 || c == 92 { last_sep = i }
+        if c == 47 || (is_win && c == 92) { last_sep = i }
         if c == 46 { last_dot = i }
         i += 1
     }
@@ -85,23 +93,39 @@ pure fn default_output_name(in_path Text, opts options.LangOptions) Text {
     }
 }
 
-fn emit_depfile_if_requested(in_path Text, out_path Text, deps List[Text], opts options.LangOptions) {
-    if opts.dep_mode == options.DepMode.None { return }
-    let target = if !opts.dep_target.is_empty() {
-        opts.dep_target
-    } else if !out_path.is_empty() {
+fn emit_depfile_if_requested(
+    in_path Text,
+    out_path Text,
+    deps List[Text],
+    opts options.LangOptions
+) Result[Unit, Text] {
+    if opts.dep_mode == options.DepMode.None { return Ok(()) }
+    let obj_path = if !out_path.is_empty() {
         out_path
     } else {
         f"{strip_ext(in_path)}.o"
     }
+    let target = if !opts.dep_target.is_empty() {
+        opts.dep_target
+    } else {
+        obj_path
+    }
     let content = preproc.format_depfile(target, in_path, deps)
     if !opts.dep_file.is_empty() {
-        discard fs.write(opts.dep_file, content)
+        match fs.write(opts.dep_file, content) {
+            Ok(_) => Ok(())
+            Err(e) => Err(f"carve: error writing dependency file `{opts.dep_file}`: {e.message()}\n")
+        }
     } else if opts.dep_mode == options.DepMode.M || opts.dep_mode == options.DepMode.MM {
         io.print(content)
+        Ok(())
     } else {
-        let df = f"{strip_ext(target)}.d"
-        discard fs.write(df, content)
+        // F8: derive default `.d` path from object output path, NEVER from `-MT` Make target override!
+        let df = f"{strip_ext(obj_path)}.d"
+        match fs.write(df, content) {
+            Ok(_) => Ok(())
+            Err(e) => Err(f"carve: error writing dependency file `{df}`: {e.message()}\n")
+        }
     }
 }
 
@@ -124,6 +148,7 @@ pure fn make_empty_ir_mod(in_path Text, opts options.LangOptions) ir.IrModule {
         uses_cxx_eh = false,
         uses_rtti_abi = false,
         ext_data_syms = [],
+        lower_errors = [],
         globals = [],
         funcs = [],
         externs = [],
@@ -192,16 +217,103 @@ fn stage_check_and_lower(
         return Ok((make_empty_ir_mod(in_path, opts), deps))
     }
     let ir_mod = ir.lower_unit(checked, emit_data_reloc)
+    if len(ir_mod.lower_errors) > 0 {
+        var emsg = ""
+        var ei = 0
+        while ei < len(ir_mod.lower_errors) {
+            emsg = f"{emsg}{ir_mod.lower_errors[ei]}\n"
+            ei += 1
+        }
+        return Err(emsg)
+    }
     Ok((ir_mod, deps))
+}
+
+/// Splits `p` into `(parent_dir, file_name)` at its last `/` WITHOUT collapsing `..` first,
+/// so the OS kernel resolves symlinks prior to `..` (e.g. `link/../x.o` where `link -> real/sub`).
+pure fn split_raw_parent_base(p Text) (Text, Text) {
+    var trimmed = p
+    while trimmed.len() > 1 && trimmed.ends_with("/") {
+        trimmed = trimmed[0..trimmed.len() - 1]
+    }
+    var last_slash = -1
+    var i = 0
+    while i < trimmed.len() {
+        if trimmed.byte_at(i) == 47 { last_slash = i }
+        i += 1
+    }
+    if last_slash < 0 {
+        (".", trimmed)
+    } else if last_slash == 0 {
+        ("/", trimmed[1..trimmed.len()])
+    } else {
+        (trimmed[0..last_slash], trimmed[last_slash + 1..trimmed.len()])
+    }
+}
+
+/// Computes a normalized filesystem destination key for collision detection across relative aliases
+/// (`foo.c` vs `./foo.cpp`), symlinks followed by `..` (`link/../x.c` vs `real/x.cpp`), hardlinked
+/// `.o`/`.d` outputs, and mount aliases (`/tmp` vs `/private/tmp`).
+fn canonical_dest_key(raw_path Text, cwd Text) Text {
+    // Only normalize `\` -> `/` on Windows hosts; on POSIX, `\` is a literal filename character
+    // (e.g. hardlinked `a\b.d` and `c.d` MUST resolve to the same inode!).
+    let os_path = if host_is_windows() { raw_path.replace_all("\\", "/") } else { raw_path }
+    // 1. Resolve filesystem identity BEFORE any lexical `..` simplification!
+    match fs.stat_posix(os_path) {
+        Ok(st) => {
+            if st.ino != 0 {
+                return f"ino:{st.dev}:{st.ino}"
+            }
+        }
+        Err(_) => {}
+    }
+    let (raw_dir, raw_base) = split_raw_parent_base(os_path)
+    if !raw_base.is_empty() && raw_base != "." && raw_base != ".." {
+        match fs.stat_posix(raw_dir) {
+            Ok(dst) => {
+                if dst.ino != 0 && dst.is_dir {
+                    return f"dir:{dst.dev}:{dst.ino}/{raw_base}"
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    // 2. Fallback to lexical normalization when parent directory does not exist yet
+    if path.Path.is_absolute(os_path) || cwd.is_empty() {
+        path.Path.normalize(os_path)
+    } else {
+        path.Path.normalize(f"{cwd}/{os_path}")
+    }
+}
+
+/// Resolves effective per-input language options and appends auto-discovered C++ system headers
+/// strictly for C++ translation units when neither `-nostdinc` nor `-nostdinc++` is set.
+pure fn effective_unit_opts(
+    raw_opts options.LangOptions,
+    in_path Text,
+    auto_cxx_isystems List[Text]
+) options.LangOptions {
+    var opts = raw_opts.for_input_file(in_path)
+    if opts.is_cxx && !opts.nostdinc && !opts.nostdincxx && len(auto_cxx_isystems) > 0 {
+        var ai = 0
+        while ai < len(auto_cxx_isystems) {
+            opts.isystem_dirs.push(auto_cxx_isystems[ai])
+            ai += 1
+        }
+    }
+    opts
 }
 
 fn compile_single_unit(
     in_path Text,
-    opts options.LangOptions,
+    raw_opts options.LangOptions,
+    auto_cxx_isystems List[Text],
     emit_data_reloc Bool,
     keep_ir_mod Bool,
     inout pcm_map collections.Map[Text, Text]
 ) Result[CompiledUnit, Text] {
+    // P2-08: resolve per-source-file effective language & default standard when `-x`/`-std=` not forced!
+    let opts = effective_unit_opts(raw_opts, in_path, auto_cxx_isystems)
     let empty_mod = make_empty_ir_mod(in_path, opts)
     if opts.stop_stage == options.PipelineStop.Preprocess {
         let src = match fs.read(in_path) {
@@ -236,8 +348,32 @@ fn compile_single_unit(
         })
     }
 
+    match ir.verify_ir_module(ir_mod) {
+        Ok(_) => {}
+        Err(verrs) => {
+            var emsg = f"carve: internal MIR verification failed (pre-opt, {len(verrs)} error(s)):\n"
+            var vi = 0
+            while vi < len(verrs) && vi < 25 {
+                emsg = f"{emsg}  - {verrs[vi]}\n"
+                vi += 1
+            }
+            return Err(emsg)
+        }
+    }
     let single_tu_exe = !emit_data_reloc && opts.stop_stage == options.PipelineStop.LinkExe && !opts.shared_lib
     ir.optimize_ir_module(ir_mod, single_tu_exe)
+    match ir.verify_ir_module(ir_mod) {
+        Ok(_) => {}
+        Err(verrs) => {
+            var emsg = f"carve: internal MIR verification failed (post-opt, {len(verrs)} error(s)):\n"
+            var vi = 0
+            while vi < len(verrs) && vi < 25 {
+                emsg = f"{emsg}  - {verrs[vi]}\n"
+                vi += 1
+            }
+            return Err(emsg)
+        }
+    }
     let has_externs = len(ir_mod.externs) > 0
     let needs_obj_link = ir_mod.has_tls || ir_mod.has_weak || ir_mod.has_custom_section
         || ir_mod.uses_cxx_eh || ir_mod.uses_rtti_abi || len(ir_mod.ext_data_syms) > 0
@@ -370,7 +506,16 @@ pub fn main() Int {
             return 1
         }
     }
-    if opts.is_cxx && opts.cxx_stdlib == "libc++" && !opts.nostdinc {
+    // F7: detect whether ANY input translation unit requires C++ includes & C++ runtime linking,
+    // keeping auto-discovered libc++ include directories strictly isolated to C++ TUs (never polluting C TUs!).
+    var any_cxx_input = opts.is_cxx
+    for _, inp in opts.input_files {
+        if opts.for_input_file(inp).is_cxx {
+            any_cxx_input = true
+        }
+    }
+    var auto_cxx_isystems List[Text] = []
+    if any_cxx_input && opts.cxx_stdlib == "libc++" && !opts.nostdinc && !opts.nostdincxx {
         var has_v1 = false
         for _, d in opts.isystem_dirs {
             if d.contains("c++/v1") { has_v1 = true }
@@ -385,7 +530,7 @@ pub fn main() Int {
             ]
             for _, vc in v1_cands {
                 if fs.exists(f"{vc}/__config") {
-                    opts.isystem_dirs.push(vc)
+                    auto_cxx_isystems.push(vc)
                     has_v1 = true
                     break
                 }
@@ -398,7 +543,7 @@ pub fn main() Int {
             ]
             for _, ma in multiarch_cands {
                 if fs.exists(f"{ma}/bits/libc-header-start.h") {
-                    opts.isystem_dirs.push(ma)
+                    auto_cxx_isystems.push(ma)
                 }
             }
             let sdk_cands List[Text] = [
@@ -408,7 +553,7 @@ pub fn main() Int {
             ]
             for _, sc in sdk_cands {
                 if fs.exists(f"{sc}/stdio.h") {
-                    opts.isystem_dirs.push(sc)
+                    auto_cxx_isystems.push(sc)
                     break
                 }
             }
@@ -484,7 +629,8 @@ pub fn main() Int {
 
     // Handle C++20 `--precompile` (emit deterministic `.pcm` BMI after full syntax+sema check!)
     if opts.precompile_pcm {
-        if !opts.is_cxx || !opts.cxx_modules {
+        let p_opts = effective_unit_opts(opts, primary, auto_cxx_isystems)
+        if !p_opts.is_cxx || !p_opts.cxx_modules {
             io.eprintln("carve: error: `--precompile` requires `-std=c++20` with `-fmodules`")
             return 1
         }
@@ -495,12 +641,12 @@ pub fn main() Int {
                 return 1
             }
         }
-        let pp = preproc.preprocess_source(primary, src, opts)
+        let pp = preproc.preprocess_source(primary, src, p_opts)
         if pp.diags.has_errors() {
             io.eprint(pp.diags.format_all())
             return 1
         }
-        let (eff_src, pmu, full_bmi) = match prepare_cxx20_module_source(pp.output, opts, pcm_map) {
+        let (eff_src, pmu, full_bmi) = match prepare_cxx20_module_source(pp.output, p_opts, pcm_map) {
             Ok(v) => v
             Err(msg) => {
                 io.eprintln(f"carve: module error: {msg}")
@@ -512,22 +658,22 @@ pub fn main() Int {
             return 1
         }
         var diags = pp.diags
-        let toks = front.lex_c_tokens(eff_src, primary, opts, diags)
+        let toks = front.lex_c_tokens(eff_src, primary, p_opts, diags)
         if diags.has_errors() {
             io.eprint(diags.format_all())
             return 1
         }
-        let (ast_u, p_diags) = front.parse_translation_unit(primary, toks, opts, diags)
+        let (ast_u, p_diags) = front.parse_translation_unit(primary, toks, p_opts, diags)
         if p_diags.has_errors() {
             io.eprint(p_diags.format_all())
             return 1
         }
-        let checked = sema.check_unit(ast_u, opts, p_diags)
+        let checked = sema.check_unit(ast_u, p_opts, p_diags)
         if checked.diags.has_errors() {
             io.eprint(checked.diags.format_all())
             return 1
         }
-        let payload = front.serialize_pcm(pmu.module_name, opts.std_year, opts.target.triple, full_bmi)
+        let payload = front.serialize_pcm(pmu.module_name, p_opts.std_year, p_opts.target.triple, full_bmi)
         match fs.write(out_path, payload) {
             Ok(_) => { return 0 }
             Err(e) => {
@@ -541,6 +687,7 @@ pub fn main() Int {
 
     // Handle `--verify-c` (pre-optimization pure-C UB & contract verification directly on typed AST/Sema!)
     if opts.verify_c_mode {
+        let v_opts = effective_unit_opts(opts, primary, auto_cxx_isystems)
         let src = match fs.read(primary) {
             Ok(s) => s
             Err(e) => {
@@ -548,40 +695,46 @@ pub fn main() Int {
                 return 1
             }
         }
-        let pp = preproc.preprocess_source(primary, src, opts)
+        let pp = preproc.preprocess_source(primary, src, v_opts)
         if pp.diags.has_errors() {
             io.eprint(pp.diags.format_all())
             return 1
         }
         var diags = pp.diags
-        let toks = front.lex_c_tokens(pp.output, primary, opts, diags)
+        let toks = front.lex_c_tokens(pp.output, primary, v_opts, diags)
         if diags.has_errors() {
             io.eprint(diags.format_all())
             return 1
         }
-        let (ast_u, p_diags) = front.parse_translation_unit(primary, toks, opts, diags)
+        let (ast_u, p_diags) = front.parse_translation_unit(primary, toks, v_opts, diags)
         if p_diags.has_errors() {
             io.eprint(p_diags.format_all())
             return 1
         }
-        let checked = sema.check_unit(ast_u, opts, p_diags)
+        let checked = sema.check_unit(ast_u, v_opts, p_diags)
         if checked.diags.has_errors() {
             io.eprint(checked.diags.format_all())
             return 1
         }
-        return verify_c.run_verify_c(checked, primary, opts)
+        return verify_c.run_verify_c(checked, primary, v_opts)
     }
 
     // Handle `-E` / `-M` / `-MM`
     if opts.stop_stage == options.PipelineStop.Preprocess {
-        let cu0 = match compile_single_unit(primary, opts, false, false, pcm_map) {
+        let cu0 = match compile_single_unit(primary, opts, auto_cxx_isystems, false, false, pcm_map) {
             Ok(v) => v
             Err(msg) => {
                 io.eprint(msg)
                 return 1
             }
         }
-        emit_depfile_if_requested(primary, out_path, cu0.deps, opts)
+        match emit_depfile_if_requested(primary, out_path, cu0.deps, opts) {
+            Ok(_) => {}
+            Err(msg) => {
+                io.eprint(msg)
+                return 1
+            }
+        }
         if opts.dep_mode == options.DepMode.M || opts.dep_mode == options.DepMode.MM {
             return 0
         }
@@ -601,11 +754,51 @@ pub fn main() Int {
 
     // Handle `-fsyntax-only`
     if opts.stop_stage == options.PipelineStop.SyntaxOnly {
+        if len(src_files) > 1 && opts.dep_mode != options.DepMode.None {
+            if !opts.dep_file.is_empty() {
+                io.eprintln(
+                    "carve: error: cannot specify `-MF` when checking multiple source files with `-fsyntax-only`"
+                )
+                return 1
+            }
+            if opts.dep_mode == options.DepMode.MD || opts.dep_mode == options.DepMode.MMD {
+                let cwd = env.Env.cwd()
+                var seen_deps = collections.Map[Text, Text].new()
+                var di = 0
+                while di < len(src_files) {
+                    let sf = src_files[di]
+                    let dep_out = if opts.output_path.is_empty() { f"{strip_ext(sf)}.o" } else { out_path }
+                    let df = f"{strip_ext(dep_out)}.d"
+                    let dk = canonical_dest_key(df, cwd)
+                    match seen_deps.get(dk) {
+                        Some(prev) => {
+                            io.eprintln(
+                                f"carve: error: duplicate dependency output path `{df}` for `{prev}` and `{sf}`"
+                            )
+                            return 1
+                        }
+                        None => { seen_deps.set(dk, sf) }
+                    }
+                    di += 1
+                }
+            }
+        }
         var si = 0
         while si < len(src_files) {
-            match compile_single_unit(src_files[si], opts, false, false, pcm_map) {
+            match compile_single_unit(src_files[si], opts, auto_cxx_isystems, false, false, pcm_map) {
                 Ok(cu_s) => {
-                    emit_depfile_if_requested(src_files[si], out_path, cu_s.deps, opts)
+                    let dep_out = if len(src_files) > 1 && opts.output_path.is_empty() {
+                        f"{strip_ext(src_files[si])}.o"
+                    } else {
+                        out_path
+                    }
+                    match emit_depfile_if_requested(src_files[si], dep_out, cu_s.deps, opts) {
+                        Ok(_) => {}
+                        Err(msg) => {
+                            io.eprint(msg)
+                            return 1
+                        }
+                    }
                 }
                 Err(msg) => {
                     io.eprint(msg)
@@ -630,10 +823,46 @@ pub fn main() Int {
 
     // Handle multi-file `-c` (`carve -c a.c b.c`) cleanly
     if is_obj && len(src_files) > 1 {
+        if !opts.dep_file.is_empty() && opts.dep_mode != options.DepMode.None {
+            io.eprintln("carve: error: cannot specify `-MF` when compiling multiple source files with `-c`")
+            return 1
+        }
+        let cwd = env.Env.cwd()
+        // Unified destination registry covering BOTH object (`.o`/`.obj`) and dependency (`.d`) outputs!
+        var seen_dests = collections.Map[Text, Text].new()
+        var ci = 0
+        while ci < len(src_files) {
+            let sf = src_files[ci]
+            let o_p = default_output_name(sf, opts)
+            let ok = canonical_dest_key(o_p, cwd)
+            match seen_dests.get(ok) {
+                Some(prev) => {
+                    io.eprintln(
+                        f"carve: error: duplicate output destination `{o_p}` for `{prev}` and `{sf}`"
+                    )
+                    return 1
+                }
+                None => { seen_dests.set(ok, f"{sf} ({o_p})") }
+            }
+            if opts.dep_mode == options.DepMode.MD || opts.dep_mode == options.DepMode.MMD {
+                let df = f"{strip_ext(o_p)}.d"
+                let dk = canonical_dest_key(df, cwd)
+                match seen_dests.get(dk) {
+                    Some(prev) => {
+                        io.eprintln(
+                            f"carve: error: duplicate output destination `{df}` for `{prev}` and `{sf}`"
+                        )
+                        return 1
+                    }
+                    None => { seen_dests.set(dk, f"{sf} ({df})") }
+                }
+            }
+            ci += 1
+        }
         var si = 0
         while si < len(src_files) {
             let sf = src_files[si]
-            let cu_i = match compile_single_unit(sf, opts, true, false, pcm_map) {
+            let cu_i = match compile_single_unit(sf, opts, auto_cxx_isystems, true, false, pcm_map) {
                 Ok(v) => v
                 Err(msg) => {
                     io.eprint(msg)
@@ -641,8 +870,22 @@ pub fn main() Int {
                 }
             }
             let o_p = default_output_name(sf, opts)
+            // P2-09 / F8: emit per-TU dependency file in multi-file `-c` mode & propagate ALL write errors!
+            match emit_depfile_if_requested(sf, o_p, cu_i.deps, opts) {
+                Ok(_) => {}
+                Err(msg) => {
+                    io.eprint(msg)
+                    return 1
+                }
+            }
             let k_p = f"{o_p}.carve.kir"
-            discard fs.write(k_p, cu_i.kir_text)
+            match fs.write(k_p, cu_i.kir_text) {
+                Ok(_) => {}
+                Err(e) => {
+                    io.eprintln(f"carve: error writing `{k_p}`: {e.message()}")
+                    return 1
+                }
+            }
             let c_res = drv.compile_object(cu_i.kir_text, k_p, o_p, opts)
             discard fs.remove_file(k_p)
             match c_res {
@@ -662,7 +905,14 @@ pub fn main() Int {
     var compiled List[CompiledUnit] = []
     var si = 0
     while si < len(src_files) {
-        let cu_i = match compile_single_unit(src_files[si], opts, is_obj || is_multi_tu, need_win_weak, pcm_map) {
+        let cu_i = match compile_single_unit(
+            src_files[si],
+            opts,
+            auto_cxx_isystems,
+            is_obj || is_multi_tu,
+            need_win_weak,
+            pcm_map
+        ) {
             Ok(v) => v
             Err(msg) => {
                 io.eprint(msg)
@@ -696,10 +946,22 @@ pub fn main() Int {
     let kir_text = primary_cu.kir_text
     let has_externs = primary_cu.has_externs
     let needs_obj_link = primary_cu.needs_obj_link
-    emit_depfile_if_requested(primary, out_path, primary_cu.deps, opts)
+    match emit_depfile_if_requested(primary, out_path, primary_cu.deps, opts) {
+        Ok(_) => {}
+        Err(msg) => {
+            io.eprint(msg)
+            return 1
+        }
+    }
 
     if !opts.emit_kir_path.is_empty() {
-        discard fs.write(opts.emit_kir_path, kir_text)
+        match fs.write(opts.emit_kir_path, kir_text) {
+            Ok(_) => {}
+            Err(e) => {
+                io.eprintln(f"carve: error writing `{opts.emit_kir_path}`: {e.message()}")
+                return 1
+            }
+        }
     }
 
     // Handle `-S` (emit verified `.kir`)
@@ -759,7 +1021,15 @@ pub fn main() Int {
         let ekir_p = f"{out_path}.tu{extra_si}.kir"
         let eobj_ext = if opts.target.is_windows { "obj" } else { "o" }
         let eobj_p = f"{out_path}.tu{extra_si}.{eobj_ext}"
-        discard fs.write(ekir_p, ekir)
+        match fs.write(ekir_p, ekir) {
+            Ok(_) => {}
+            Err(e) => {
+                if opts.emit_kir_path.is_empty() { discard fs.remove_file(tmp_kir) }
+                for _, tobj in temp_objs { discard fs.remove_file(tobj) }
+                io.eprintln(f"carve: error writing `{ekir_p}`: {e.message()}")
+                return 1
+            }
+        }
         match drv.compile_object(ekir, ekir_p, eobj_p, opts) {
             Ok(_) => {
                 obj_files.push(eobj_p)
@@ -768,6 +1038,7 @@ pub fn main() Int {
             Err(msg) => {
                 discard fs.remove_file(ekir_p)
                 if opts.emit_kir_path.is_empty() { discard fs.remove_file(tmp_kir) }
+                for _, tobj in temp_objs { discard fs.remove_file(tobj) }
                 io.eprintln(f"carve: multi-TU compile failed:\n{msg}")
                 return 1
             }
@@ -776,7 +1047,12 @@ pub fn main() Int {
         extra_si += 1
     }
 
-    // Link final native executable!
+    // Link final native executable (using C++ linker driver whenever ANY input unit is C++; F7)!
+    let link_opts = if any_cxx_input && !opts.is_cxx {
+        opts.with_cxx_linking()
+    } else {
+        opts
+    }
     let link_rc = match drv.build_executable(
         kir_text,
         tmp_kir,
@@ -784,7 +1060,7 @@ pub fn main() Int {
         has_externs,
         needs_obj_link,
         obj_files,
-        opts
+        link_opts
     ) {
         Ok(_) => 0
         Err(msg) => {

@@ -11,11 +11,20 @@ import front
 import sema
 
 record RaiiEntry {
-    addr_val      IrInstId
-    rec_id        Int
-    dtor_fid      Int
-    is_virtual    Bool
-    coro_flag_off CoroFrameOff
+    addr_val       IrInstId
+    rec_id         Int
+    dtor_fid       Int
+    is_virtual     Bool
+    coro_flag_off  CoroFrameOff
+    guard_slot     Int  // >= 0: conditional 1B stack flag (0=unconstructed, 1=live) for `&&`/`||`/`?:` temps!
+    is_ctor_subobj Bool // true ONLY for ctor base/member subobjects (unwound on throw, preserved on normal ctor return!)
+    is_base_subobj Bool // true for base subobjects during partial unwind (uses `__D2` when record has vbases!)
+}
+
+record RaiiArrayMeta {
+    total_count Int // static total element count across all array dims
+    elem_size   Int // byte stride of innermost element type
+    count_slot  Int // >= 0: stack slot holding runtime count of constructed elems (for partial unwind!)
 }
 
 record EhTryFrame {
@@ -107,6 +116,216 @@ pure fn is_user_defined_rtti_sym(cu sema.CheckedUnit, sym Text) Bool {
     false
 }
 
+/// Disarms a conditional temporary's guard slot (or removes an unguarded entry from the top temp scope)
+/// when ownership was moved by value into an aggregate `?:` result slot.
+pub pure fn lc_disarm_raii_temp(inout lc LowerCtx, addr_val Int) {
+    if addr_val < 0 || len(lc.raii_scopes) == 0 { return }
+    let top = len(lc.raii_scopes) - 1
+    let entries = lc.raii_scopes[top]
+    var ei = len(entries) - 1
+    while ei >= 0 {
+        let ent = entries[ei]
+        if ent.addr_val.raw() == addr_val {
+            if ent.guard_slot >= 0 {
+                var z = make_ir_inst(0, IrOp.Store, IrTy.Void)
+                z.a0 = ent.guard_slot; z.a1 = lc_const_i64(lc, 0); z.aux = 1
+                discard lc_emit(lc, z)
+            } else {
+                var kept List[RaiiEntry] = []
+                var k = 0
+                while k < len(entries) {
+                    if k != ei { kept.push(entries[k]) }
+                    k += 1
+                }
+                lc.raii_scopes[top] = kept
+            }
+            return
+        }
+        ei -= 1
+    }
+}
+
+/// Emits the destructor for a single `RaiiEntry`, honoring conditional `guard_slot` and array loops.
+pure fn emit_single_raii_entry_dtor(inout lc LowerCtx, ent RaiiEntry) {
+    if ent.dtor_fid < 0 || ent.dtor_fid >= len(lc.cu.funcs) { return }
+    let df = lc.cu.funcs[ent.dtor_fid]
+    var skip_bb = -1
+    if ent.guard_slot >= 0 {
+        var lg = make_ir_inst(0, IrOp.Load, IrTy.I64)
+        lg.a0 = ent.guard_slot; lg.aux = 1; lg.int_val = 0
+        let flag_v = lc_emit(lc, lg)
+        let run_bb = lc.cur_f.add_block()
+        skip_bb = lc.cur_f.add_block()
+        lc_br(lc, flag_v, run_bb, skip_bb)
+        lc.cur_bb = run_bb
+    }
+    match lc.raii_array_meta.get(ent.addr_val.raw()) {
+        Some(am) => {
+            let cnt_v = if am.count_slot >= 0 {
+                var ldc = make_ir_inst(0, IrOp.Load, IrTy.I64)
+                ldc.a0 = am.count_slot; ldc.aux = 8
+                lc_emit(lc, ldc)
+            } else {
+                lc_const_i64(lc, am.total_count)
+            }
+            emit_cxx_array_dtor_loop(lc, ent.addr_val.raw(), df.mangled_name, am.elem_size, cnt_v)
+        }
+        None => {
+            let use_d2 = ent.is_base_subobj && ent.rec_id >= 0 && ent.rec_id < len(lc.cu.records)
+                && len(lc.cu.records[ent.rec_id].vbases) > 0
+            var dc = make_ir_inst(0, IrOp.Call, IrTy.Void)
+            dc.sym_name = if use_d2 { f"{df.mangled_name}__D2" } else { df.mangled_name }
+            dc.args = [ent.addr_val.raw()]
+            dc.arg_tys = [IrTy.Ptr]
+            dc.ret_tys = []
+            discard lc_emit(lc, dc)
+        }
+    }
+    if skip_bb >= 0 {
+        lc_jmp(lc, skip_bb)
+        lc.cur_bb = skip_bb
+    }
+}
+
+/// Emits LIFO RAII destructors for entries `min_idx ..< len(entries)` within `lc.raii_scopes[scope_idx]` (P1-09).
+pub pure fn emit_raii_dtors_in_scope_above(inout lc LowerCtx, scope_idx Int, min_idx Int) {
+    if scope_idx < 0 || scope_idx >= len(lc.raii_scopes) { return }
+    let entries = lc.raii_scopes[scope_idx]
+    var ei = len(entries) - 1
+    while ei >= min_idx && ei >= 0 {
+        emit_single_raii_entry_dtor(lc, entries[ei])
+        ei -= 1
+    }
+}
+
+/// Evaluates a C++ full-expression inside a dedicated temporary cleanup scope (P1-08).
+/// All temporaries created anywhere in `expr_id` survive until the full expression completes!
+pub pure fn lower_full_expr(inout lc LowerCtx, expr_id Int) (Int, Int) {
+    if !lc.cu.opts.is_cxx || lc.coro.active || lc.in_call_temp_scope {
+        return lower_expr(lc, expr_id)
+    }
+    let prev_depth = len(lc.raii_scopes)
+    lc.raii_scopes.push([])
+    lc.in_call_temp_scope = true
+    let (v, t) = lower_expr(lc, expr_id)
+    lc.in_call_temp_scope = false
+    emit_raii_dtors_down_to(lc, prev_depth)
+    if len(lc.raii_scopes) > prev_depth {
+        discard lc.raii_scopes.pop()
+    }
+    (v, t)
+}
+
+/// Finishes a full-expression temporary scope, optionally skipping or promoting `keep_addr`
+/// to the enclosing lexical scope (for reference lifetime extension or guaranteed copy elision, P1-08).
+pub pure fn pop_full_expr_temps_promote(
+    inout lc LowerCtx,
+    prev_depth Int,
+    keep_addr Int,
+    promote_to_enclosing Bool
+) {
+    if len(lc.raii_scopes) <= prev_depth { return }
+    let entries = lc.raii_scopes[len(lc.raii_scopes) - 1]
+    discard lc.raii_scopes.pop()
+    var ei = len(entries) - 1
+    while ei >= 0 {
+        let ent = entries[ei]
+        if keep_addr >= 0 && ent.addr_val.raw() == keep_addr {
+            if promote_to_enclosing && len(lc.raii_scopes) > 0 {
+                let top = len(lc.raii_scopes) - 1
+                var outer = lc.raii_scopes[top]
+                outer.push(ent)
+                lc.raii_scopes[top] = outer
+            }
+        } else {
+            emit_single_raii_entry_dtor(lc, ent)
+        }
+        ei -= 1
+    }
+}
+
+/// Interns a C/C++ string literal in `.rodata` respecting target code-unit encoding (`L""`, `u""`, `U""`, `u8""`; P1-12).
+pub pure fn lc_intern_str_encoded(inout lc LowerCtx, text_val Text, suf front.IntSuffix) Text {
+    let unit_bytes = match suf {
+        front.IntSuffix.StrWide => if lc.cu.opts.target.wchar_size == 2 { 2 } else { 4 }
+        front.IntSuffix.StrUtf16 => 2
+        front.IntSuffix.StrUtf32 => 4
+        _ => 1
+    }
+    // Unconditional width prefix prevents any key collision between narrow `"\x01u2:A"` and wide `u"A"` (P1-12 / F3)!
+    let key = f"u{unit_bytes}:{text_val}"
+    match lc.str_map.get(key) {
+        Some(sym) => sym
+        None => {
+            let sid = lc.str_counter.raw()
+            let sym = f".str.{sid}"
+            lc.str_counter = StrSymId.from(sid + 1)
+            var raw = Bytes.new(0)
+            if unit_bytes == 1 {
+                raw = text_val.to_bytes()
+                raw.push(0u8)
+            } else if unit_bytes == 2 {
+                let cps = decode_utf8_codepoints(text_val)
+                raw = Bytes.with_capacity((len(cps) + 1) * 2)
+                var ci = 0
+                while ci < len(cps) {
+                    let cp = cps[ci]
+                    if cp >= 65536 && cp <= 1114111 {
+                        let u = cp - 65536
+                        let hi = 55296 + ((u >> 10) & 1023)
+                        let lo = 56320 + (u & 1023)
+                        raw.push((hi & 255) as UInt8)
+                        raw.push(((hi >> 8) & 255) as UInt8)
+                        raw.push((lo & 255) as UInt8)
+                        raw.push(((lo >> 8) & 255) as UInt8)
+                    } else {
+                        raw.push((cp & 255) as UInt8)
+                        raw.push(((cp >> 8) & 255) as UInt8)
+                    }
+                    ci += 1
+                }
+                raw.push(0u8)
+                raw.push(0u8)
+            } else {
+                let cps = decode_utf8_codepoints(text_val)
+                raw = Bytes.with_capacity((len(cps) + 1) * 4)
+                var ci = 0
+                while ci < len(cps) {
+                    let cp = cps[ci]
+                    raw.push((cp & 255) as UInt8)
+                    raw.push(((cp >> 8) & 255) as UInt8)
+                    raw.push(((cp >> 16) & 255) as UInt8)
+                    raw.push(((cp >> 24) & 255) as UInt8)
+                    ci += 1
+                }
+                raw.push(0u8)
+                raw.push(0u8)
+                raw.push(0u8)
+                raw.push(0u8)
+            }
+            lc.mod.globals.push(IrGlobal {
+                    name = sym,
+                    kind = IrGlobalKind.Rodata,
+                    size = raw.len(),
+                    align = unit_bytes,
+                    data = raw,
+                    is_local = true,
+                    is_weak = false,
+                    is_hidden = false,
+                    is_common = false,
+                    section_name = "",
+                    relocs = [],
+            })
+            lc.str_map.set(key, sym)
+            sym
+        }
+    }
+}
+
+pub pure fn lc_intern_str(inout lc LowerCtx, text_val Text) Text {
+    lc_intern_str_encoded(lc, text_val, front.IntSuffix.None)
+}
+
 /// Emits LIFO RAII destructors for scopes from top down to `target_depth` (exclusive of `target_depth`).
 /// All destructor calls during cleanup are non-throwing (`noexcept`).
 pub pure fn emit_raii_dtors_down_to(inout lc LowerCtx, target_depth Int) {
@@ -129,6 +348,55 @@ pub pure fn is_live_raii_slot(lc LowerCtx, addr_val Int) Bool {
     false
 }
 
+/// Emits reverse LIFO destructor loop for a C++ array of objects (`X a[2]`, `X m[2][3]`, P0-12).
+pub pure fn emit_cxx_array_dtor_loop(
+    inout lc LowerCtx,
+    base_addr Int,
+    dtor_sym Text,
+    elem_size Int,
+    count_val Int
+) {
+    let idx_slot = lc_alloca(lc, 8, 8)
+    var st0 = make_ir_inst(0, IrOp.Store, IrTy.Void)
+    st0.a0 = idx_slot; st0.a1 = count_val; st0.aux = 8
+    discard lc_emit(lc, st0)
+
+    let cond_bb = lc.cur_f.add_block()
+    let body_bb = lc.cur_f.add_block()
+    let done_bb = lc.cur_f.add_block()
+    lc_jmp(lc, cond_bb)
+
+    lc.cur_bb = cond_bb
+    var ld = make_ir_inst(0, IrOp.Load, IrTy.I64)
+    ld.a0 = idx_slot; ld.aux = 8
+    let cur_n = lc_emit(lc, ld)
+    var gt0 = make_ir_inst(0, IrOp.CmpSgt, IrTy.I64)
+    gt0.a0 = cur_n; gt0.a1 = lc_const_i64(lc, 0)
+    let gt0_v = lc_emit(lc, gt0)
+    lc_br(lc, gt0_v, body_bb, done_bb)
+
+    lc.cur_bb = body_bb
+    var sub1 = make_ir_inst(0, IrOp.Sub, IrTy.I64)
+    sub1.a0 = cur_n; sub1.a1 = lc_const_i64(lc, 1)
+    let next_n = lc_emit(lc, sub1)
+    var st1 = make_ir_inst(0, IrOp.Store, IrTy.Void)
+    st1.a0 = idx_slot; st1.a1 = next_n; st1.aux = 8
+    discard lc_emit(lc, st1)
+    var mul = make_ir_inst(0, IrOp.Mul, IrTy.I64)
+    mul.a0 = next_n; mul.a1 = lc_const_i64(lc, elem_size)
+    var eaddr = make_ir_inst(0, IrOp.PtrAdd, IrTy.I64)
+    eaddr.a0 = base_addr; eaddr.a1 = lc_emit(lc, mul)
+    var dc = make_ir_inst(0, IrOp.Call, IrTy.Void)
+    dc.sym_name = dtor_sym
+    dc.args = [lc_emit(lc, eaddr)]
+    dc.arg_tys = [IrTy.Ptr]
+    dc.ret_tys = []
+    discard lc_emit(lc, dc)
+    lc_jmp(lc, cond_bb)
+
+    lc.cur_bb = done_bb
+}
+
 /// Emits LIFO RAII destructors down to `target_depth`, optionally skipping `skip_addr` (NRVO returned local).
 pub pure fn emit_raii_dtors_down_to_except(inout lc LowerCtx, target_depth Int, skip_addr Int) {
     var si = len(lc.raii_scopes) - 1
@@ -148,15 +416,37 @@ pub pure fn emit_raii_dtors_down_to_except(inout lc LowerCtx, target_depth Int, 
                 clr.aux = 1
                 discard lc_emit(lc, clr)
             }
-            if ent.dtor_fid >= 0 && ent.dtor_fid < len(lc.cu.funcs) {
-                let df = lc.cu.funcs[ent.dtor_fid]
-                var dc = make_ir_inst(0, IrOp.Call, IrTy.Void)
-                dc.sym_name = df.mangled_name
-                dc.args = [ent.addr_val.raw()]
-                dc.arg_tys = [IrTy.Ptr]
-                dc.ret_tys = []
-                discard lc_emit(lc, dc)
+            emit_single_raii_entry_dtor(lc, ent)
+            ei -= 1
+        }
+        si -= 1
+    }
+}
+
+/// Emits LIFO RAII destructors for a normal function/constructor return across ALL scopes (`top .. 0`),
+/// preserving construction-only subobject entries (`is_ctor_subobj == true`) when `skip_ctor_subobjs`
+/// is true while still destroying callee-owned Win64 by-value parameters!
+pub pure fn emit_raii_dtors_for_normal_return(inout lc LowerCtx, skip_ctor_subobjs Bool, skip_addr Int) {
+    var si = len(lc.raii_scopes) - 1
+    while si >= 0 {
+        let entries = lc.raii_scopes[si]
+        var ei = len(entries) - 1
+        while ei >= 0 {
+            let ent = entries[ei]
+            if (skip_ctor_subobjs && ent.is_ctor_subobj)
+                || (skip_addr >= 0 && ent.addr_val.raw() == skip_addr)
+            {
+                ei -= 1
+                continue
             }
+            if ent.coro_flag_off.raw() >= 0 && lc.coro.active {
+                var clr = make_ir_inst(0, IrOp.Store, IrTy.Void)
+                clr.a0 = lc_ptr_add_imm(lc, lc.coro.frame_ptr, ent.coro_flag_off.raw())
+                clr.a1 = lc_const_i64(lc, 0)
+                clr.aux = 1
+                discard lc_emit(lc, clr)
+            }
+            emit_single_raii_entry_dtor(lc, ent)
             ei -= 1
         }
         si -= 1
@@ -165,7 +455,9 @@ pub pure fn emit_raii_dtors_down_to_except(inout lc LowerCtx, target_depth Int, 
 
 /// Emits either a direct `Call` or a Kova Wave 10 `Invoke` + cleanup/catch `LandingPad` when inside
 /// an active `try` block, `catch` block, or scope with live RAII destructors.
-pub pure fn emit_call_or_invoke(
+/// Emits a direct call or EH `invoke` and extracts ALL `len(ret_tys)` return values
+/// (emitting `RetVal` immediately at entry of `Invoke`'s normal block for Kova `verify.taut` parity!).
+pub pure fn emit_call_or_invoke_vals(
     inout lc LowerCtx,
     sym_name Text,
     args List[Int],
@@ -173,7 +465,7 @@ pub pure fn emit_call_or_invoke(
     ret_tys List[IrTy],
     is_signed_narrow Bool,
     is_noexcept Bool
-) Int {
+) List[Int] {
     let res_ty = if len(ret_tys) == 0 {
         IrTy.Void
     } else if ret_tys[0] == IrTy.F64 {
@@ -184,107 +476,138 @@ pub pure fn emit_call_or_invoke(
         IrTy.I64
     }
 
-    if !lc_needs_eh_invoke(lc, sym_name, is_noexcept) || len(ret_tys) > 1 {
+    var call_id = -1
+    if !lc_needs_eh_invoke(lc, sym_name, is_noexcept) {
         var ci = make_ir_inst(0, IrOp.Call, res_ty)
         ci.sym_name = sym_name
         ci.args = args
         ci.arg_tys = arg_tys
         ci.ret_tys = ret_tys
         ci.aux = if is_signed_narrow { 1 } else { 0 }
-        return lc_emit(lc, ci)
-    }
-
-    // Mark function & module as using Itanium C++ EH personality!
-    lc.cur_f.personality_sym = "__gxx_personality_v0"
-    lc.mod.uses_cxx_eh = true
-    ensure_eh_extern(lc, "__gxx_personality_v0", [], [])
-
-    let norm_bb = lc.cur_f.add_block()
-    let lpad_bb = lc.cur_f.add_block()
-
-    var inv = make_ir_inst(0, IrOp.Invoke, res_ty)
-    inv.sym_name = sym_name
-    inv.args = args
-    inv.arg_tys = arg_tys
-    inv.ret_tys = ret_tys
-    inv.a0 = norm_bb
-    inv.a1 = lpad_bb
-    inv.aux = if is_signed_narrow { 1 } else { 0 }
-    let inv_id = lc_emit(lc, inv)
-
-    // Collect combined catch clauses from innermost -> outermost active `try` frames!
-    var all_catches List[Text] = []
-    var fi = len(lc.eh_frames) - 1
-    while fi >= 0 {
-        let fr = lc.eh_frames[fi]
-        var ci = 0
-        while ci < len(fr.catch_syms) {
-            let cs = fr.catch_syms[ci]
-            if cs != "null" && !is_user_defined_rtti_sym(lc.cu, cs) {
-                ensure_eh_extern(lc, cs, [], [])
-            }
-            all_catches.push(cs)
-            ci += 1
-        }
-        fi -= 1
-    }
-
-    let has_try = len(lc.eh_frames) > 0
-    let stop_depth = if has_try { lc.eh_frames[len(lc.eh_frames) - 1].raii_depth } else { 0 }
-    var has_inner_raii = false
-    var si = len(lc.raii_scopes) - 1
-    while si >= stop_depth && si >= 0 {
-        if len(lc.raii_scopes[si]) > 0 {
-            has_inner_raii = true
-            break
-        }
-        si -= 1
-    }
-    let need_cleanup = has_inner_raii || len(all_catches) == 0 || (!has_try && lc.in_catch_depth > 0)
-
-    // Emit landingpad block
-    lc.cur_bb = lpad_bb
-    var lp = make_ir_inst(0, IrOp.LandingPad, IrTy.I64)
-    lp.aux = if need_cleanup { 1 } else { 0 }
-    lp.catch_syms = all_catches
-    let exc_v = lc_emit(lc, lp)
-
-    var sel_v = -1
-    if len(all_catches) > 0 {
-        let lps = make_ir_inst(0, IrOp.LandingPadSel, IrTy.I64)
-        sel_v = lc_emit(lc, lps)
-    }
-
-    // Run LIFO RAII destructors for objects created inside the current try/function scope!
-    if has_inner_raii {
-        emit_raii_dtors_down_to(lc, stop_depth)
-    }
-
-    if has_try {
-        let top = lc.eh_frames[len(lc.eh_frames) - 1]
-        var st_e = make_ir_inst(0, IrOp.Store, IrTy.Void)
-        st_e.a0 = top.exc_slot.raw(); st_e.a1 = exc_v; st_e.aux = 8
-        discard lc_emit(lc, st_e)
-        var st_s = make_ir_inst(0, IrOp.Store, IrTy.Void)
-        st_s.a0 = top.sel_slot.raw()
-        st_s.a1 = if sel_v >= 0 { sel_v } else { lc_const_i64(lc, 0) }
-        st_s.aux = 8
-        discard lc_emit(lc, st_s)
-        lc_jmp(lc, top.dispatch_bb.raw())
+        call_id = lc_emit(lc, ci)
     } else {
-        if lc.in_catch_depth > 0 {
-            ensure_eh_extern(lc, "__cxa_end_catch", [], [])
-            var ec = make_ir_inst(0, IrOp.Call, IrTy.Void)
-            ec.sym_name = "__cxa_end_catch"
-            discard lc_emit(lc, ec)
+        // Mark function & module as using Itanium C++ EH personality!
+        lc.cur_f.personality_sym = "__gxx_personality_v0"
+        lc.mod.uses_cxx_eh = true
+        ensure_eh_extern(lc, "__gxx_personality_v0", [], [])
+
+        let norm_bb = lc.cur_f.add_block()
+        let lpad_bb = lc.cur_f.add_block()
+
+        var inv = make_ir_inst(0, IrOp.Invoke, res_ty)
+        inv.sym_name = sym_name
+        inv.args = args
+        inv.arg_tys = arg_tys
+        inv.ret_tys = ret_tys
+        inv.a0 = norm_bb
+        inv.a1 = lpad_bb
+        inv.aux = if is_signed_narrow { 1 } else { 0 }
+        call_id = lc_emit(lc, inv)
+
+        // Collect combined catch clauses from innermost -> outermost active `try` frames!
+        var all_catches List[Text] = []
+        var fi = len(lc.eh_frames) - 1
+        while fi >= 0 {
+            let fr = lc.eh_frames[fi]
+            var ci = 0
+            while ci < len(fr.catch_syms) {
+                let cs = fr.catch_syms[ci]
+                if cs != "null" && !is_user_defined_rtti_sym(lc.cu, cs) {
+                    ensure_eh_extern(lc, cs, [], [])
+                }
+                all_catches.push(cs)
+                ci += 1
+            }
+            fi -= 1
         }
-        var res = make_ir_inst(0, IrOp.Resume, IrTy.Void)
-        res.a0 = exc_v
-        discard lc_emit(lc, res)
+
+        let has_try = len(lc.eh_frames) > 0
+        let stop_depth = if has_try { lc.eh_frames[len(lc.eh_frames) - 1].raii_depth } else { 0 }
+        var has_inner_raii = false
+        var si = len(lc.raii_scopes) - 1
+        while si >= stop_depth && si >= 0 {
+            if len(lc.raii_scopes[si]) > 0 {
+                has_inner_raii = true
+                break
+            }
+            si -= 1
+        }
+        // Any live RAII object in the function (including outer scopes before `try`!) or enclosing catch
+        // requires the `.cleanup` flag so `__gxx_personality_v0` enters the landing pad on unmatched throws!
+        let need_cleanup = lc_total_raii_count(lc) > 0 || len(all_catches) == 0 || lc.in_catch_depth > 0
+
+        // Emit landingpad block
+        lc.cur_bb = lpad_bb
+        var lp = make_ir_inst(0, IrOp.LandingPad, IrTy.I64)
+        lp.aux = if need_cleanup { 1 } else { 0 }
+        lp.catch_syms = all_catches
+        let exc_v = lc_emit(lc, lp)
+
+        var sel_v = -1
+        if len(all_catches) > 0 {
+            let lps = make_ir_inst(0, IrOp.LandingPadSel, IrTy.I64)
+            sel_v = lc_emit(lc, lps)
+        }
+
+        // Run LIFO RAII destructors for objects created inside the current try/function scope!
+        if has_inner_raii {
+            emit_raii_dtors_down_to(lc, stop_depth)
+        }
+
+        if has_try {
+            let top = lc.eh_frames[len(lc.eh_frames) - 1]
+            var st_e = make_ir_inst(0, IrOp.Store, IrTy.Void)
+            st_e.a0 = top.exc_slot.raw(); st_e.a1 = exc_v; st_e.aux = 8
+            discard lc_emit(lc, st_e)
+            var st_s = make_ir_inst(0, IrOp.Store, IrTy.Void)
+            st_s.a0 = top.sel_slot.raw()
+            st_s.a1 = if sel_v >= 0 { sel_v } else { lc_const_i64(lc, 0) }
+            st_s.aux = 8
+            discard lc_emit(lc, st_s)
+            lc_jmp(lc, top.dispatch_bb.raw())
+        } else {
+            if lc.in_catch_depth > 0 {
+                ensure_eh_extern(lc, "__cxa_end_catch", [], [])
+                var ec = make_ir_inst(0, IrOp.Call, IrTy.Void)
+                ec.sym_name = "__cxa_end_catch"
+                discard lc_emit(lc, ec)
+            }
+            var res = make_ir_inst(0, IrOp.Resume, IrTy.Void)
+            res.a0 = exc_v
+            discard lc_emit(lc, res)
+        }
+
+        lc.cur_bb = norm_bb
     }
 
-    lc.cur_bb = norm_bb
-    inv_id
+    if len(ret_tys) == 0 {
+        return []
+    }
+    var out List[Int] = [call_id]
+    var rk = 1
+    while rk < len(ret_tys) {
+        let rt = ret_tys[rk]
+        let rv_ty = if rt == IrTy.F64 { IrTy.F64 } else if rt == IrTy.F32 { IrTy.F32 } else { IrTy.I64 }
+        var rv = make_ir_inst(0, IrOp.RetVal, rv_ty)
+        rv.a0 = call_id
+        rv.int_val = rk
+        out.push(lc_emit(lc, rv))
+        rk += 1
+    }
+    out
+}
+
+pub pure fn emit_call_or_invoke(
+    inout lc LowerCtx,
+    sym_name Text,
+    args List[Int],
+    arg_tys List[IrTy],
+    ret_tys List[IrTy],
+    is_signed_narrow Bool,
+    is_noexcept Bool
+) Int {
+    let vals = emit_call_or_invoke_vals(lc, sym_name, args, arg_tys, ret_tys, is_signed_narrow, is_noexcept)
+    if len(vals) > 0 { vals[0] } else { lc_const_i64(lc, 0) }
 }
 
 /// Emits an indirect call (e.g. virtual method call or fn-ptr call); inside an active EH/RAII scope,
@@ -375,6 +698,419 @@ pub pure fn emit_indirect_call_or_invoke(
         i += 1
     }
     emit_call_or_invoke(lc, tname, all_args, t_ptys, ret_tys, is_signed_narrow, false)
+}
+
+/// Unwraps a fixed-size C++ object array type (1D or multidimensional, e.g. `X[2][3]`) into
+/// `(total_elements, innermost_elem_ty, elem_byte_size)` when the element class has a ctor or dtor.
+pub pure fn unwrap_cxx_object_array(cu sema.CheckedUnit, ty_id Int) (Int, Int, Int) {
+    if !cu.opts.is_cxx { return (0, -1, 0) }
+    var cur = ty_id
+    var total = 1
+    var saw_arr = false
+    var depth = 0
+    while depth < 16 {
+        let t = cu.type_of(cur)
+        if t.kind != sema.SemaTypeKind.Array || t.vla_len_expr >= 0 || t.array_len <= 0 {
+            break
+        }
+        saw_arr = true
+        total = total * t.array_len
+        cur = t.inner
+        depth += 1
+    }
+    if !saw_arr || total <= 0 { return (0, -1, 0) }
+    let et = cu.type_of(cur)
+    if (et.kind != sema.SemaTypeKind.Struct && et.kind != sema.SemaTypeKind.Union)
+        || et.rec_id < 0 || et.rec_id >= len(cu.records)
+    {
+        return (0, -1, 0)
+    }
+    let rec = cu.records[et.rec_id]
+    if len(rec.ctor_ids) == 0 && rec.dtor_fn_id < 0 {
+        return (0, -1, 0)
+    }
+    (total, cur, if et.size > 0 { et.size } else { 1 })
+}
+
+pure fn count_array_leaf_elems(cu sema.CheckedUnit, ty_id Int) Int {
+    var cur = ty_id
+    var total = 1
+    var d = 0
+    while d < 16 {
+        let t = cu.type_of(cur)
+        if t.kind != sema.SemaTypeKind.Array || t.vla_len_expr >= 0 || t.array_len <= 0 { break }
+        total = total * t.array_len
+        cur = t.inner
+        d += 1
+    }
+    total
+}
+
+pure fn find_default_ctor_fid(cu sema.CheckedUnit, rec_id Int) Int {
+    if rec_id < 0 || rec_id >= len(cu.records) { return -1 }
+    let rec = cu.records[rec_id]
+    if len(rec.ctor_ids) == 0 { return -1 }
+    var cands List[(Int, Int)] = []
+    var k = 0
+    while k < len(rec.ctor_ids) {
+        cands.push((rec.ctor_ids[k], 0))
+        k += 1
+    }
+    let (fid, _) = sema.resolve_overload(cu, cands, [], [], [], false)
+    fid
+}
+
+pure fn emit_cxx_array_default_run(
+    inout lc LowerCtx,
+    start_addr Int,
+    elem_sz Int,
+    def_ctor Int,
+    run_count Int,
+    count_slot Int,
+    base_constructed Int
+) {
+    if run_count <= 0 { return }
+    if def_ctor < 0 {
+        if count_slot >= 0 {
+            var stc = make_ir_inst(0, IrOp.Store, IrTy.Void)
+            stc.a0 = count_slot; stc.a1 = lc_const_i64(lc, base_constructed + run_count); stc.aux = 8
+            discard lc_emit(lc, stc)
+        }
+        return
+    }
+    let loop_idx = lc_alloca(lc, 8, 8)
+    var sti0 = make_ir_inst(0, IrOp.Store, IrTy.Void)
+    sti0.a0 = loop_idx; sti0.a1 = lc_const_i64(lc, 0); sti0.aux = 8
+    discard lc_emit(lc, sti0)
+
+    let cond_bb = lc.cur_f.add_block()
+    let body_bb = lc.cur_f.add_block()
+    let done_bb = lc.cur_f.add_block()
+    lc_jmp(lc, cond_bb)
+
+    lc.cur_bb = cond_bb
+    var ldi = make_ir_inst(0, IrOp.Load, IrTy.I64)
+    ldi.a0 = loop_idx; ldi.aux = 8
+    let cur_i = lc_emit(lc, ldi)
+    var cmp = make_ir_inst(0, IrOp.CmpSlt, IrTy.I64)
+    cmp.a0 = cur_i; cmp.a1 = lc_const_i64(lc, run_count)
+    let cmp_v = lc_emit(lc, cmp)
+    lc_br(lc, cmp_v, body_bb, done_bb)
+
+    lc.cur_bb = body_bb
+    var mul = make_ir_inst(0, IrOp.Mul, IrTy.I64)
+    mul.a0 = cur_i; mul.a1 = lc_const_i64(lc, elem_sz)
+    var eaddr = make_ir_inst(0, IrOp.PtrAdd, IrTy.I64)
+    eaddr.a0 = start_addr; eaddr.a1 = lc_emit(lc, mul)
+    let eaddr_v = lc_emit(lc, eaddr)
+    lower_call_ctor(lc, eaddr_v, def_ctor, [])
+    var next_i = make_ir_inst(0, IrOp.Add, IrTy.I64)
+    next_i.a0 = cur_i; next_i.a1 = lc_const_i64(lc, 1)
+    let ni_v = lc_emit(lc, next_i)
+    var stni = make_ir_inst(0, IrOp.Store, IrTy.Void)
+    stni.a0 = loop_idx; stni.a1 = ni_v; stni.aux = 8
+    discard lc_emit(lc, stni)
+    if count_slot >= 0 {
+        var tot = make_ir_inst(0, IrOp.Add, IrTy.I64)
+        tot.a0 = ni_v; tot.a1 = lc_const_i64(lc, base_constructed)
+        var stc = make_ir_inst(0, IrOp.Store, IrTy.Void)
+        stc.a0 = count_slot; stc.a1 = lc_emit(lc, tot); stc.aux = 8
+        discard lc_emit(lc, stc)
+    }
+    lc_jmp(lc, cond_bb)
+    lc.cur_bb = done_bb
+}
+
+pure fn construct_one_cxx_array_elem(
+    inout lc LowerCtx,
+    eaddr Int,
+    elem_ty Int,
+    def_ctor Int,
+    ie_id Int,
+    count_slot Int,
+    inout constructed Int
+) {
+    let et = lc.cu.type_of(elem_ty)
+    let rec = lc.cu.records[et.rec_id]
+    if ie_id < 0 {
+        if def_ctor >= 0 {
+            lower_call_ctor(lc, eaddr, def_ctor, [])
+        }
+    } else {
+        let conv_c = find_cxx_converting_ctor(lc.cu, elem_ty, ie_id)
+        if conv_c >= 0 {
+            emit_cxx_converting_ctor(lc, eaddr, elem_ty, conv_c, ie_id)
+        } else {
+            let ie_node = lc.cu.unit.exprs[ie_id]
+            if ie_node.kind == front.ExprKind.InitList {
+                if len(ie_node.init_elems) == 0 && def_ctor >= 0 {
+                    lower_call_ctor(lc, eaddr, def_ctor, [])
+                } else {
+                    lower_local_init(lc, eaddr, elem_ty, ie_id)
+                }
+            } else {
+                let (ev, evt) = lower_expr(lc, ie_id)
+                if lc.cu.type_of(lc.cu.strip_ref(evt)).rec_id == et.rec_id
+                    && sema.is_lvalue_expr(lc.cu, ie_id) && rec.copy_ctor_id >= 0
+                    && !lc.cu.funcs[rec.copy_ctor_id].is_deleted
+                {
+                    let cf = lc.cu.funcs[rec.copy_ctor_id]
+                    discard emit_call_or_invoke(
+                        lc,
+                        cf.mangled_name,
+                        [eaddr, ev],
+                        [IrTy.Ptr, IrTy.Ptr],
+                        [],
+                        false,
+                        cf.is_noexcept
+                    )
+                } else {
+                    lc_store_ty(lc, eaddr, ev, evt, elem_ty)
+                }
+            }
+        }
+    }
+    constructed += 1
+    if count_slot >= 0 {
+        var stc = make_ir_inst(0, IrOp.Store, IrTy.Void)
+        stc.a0 = count_slot; stc.a1 = lc_const_i64(lc, constructed); stc.aux = 8
+        discard lc_emit(lc, stc)
+    }
+}
+
+/// Dimension-preserving recursive initializer for C++ object arrays (`X a[2][2] = {{1}, {2}}` & brace elision!).
+/// Dimension-aware recursive C++ object-array initializer consuming from a flat expression list with
+/// shared `cursor`, supporting arbitrary N-D brace elision (`a{1, 2, 3, 4}`) AND nested braces (`a{{1}, 2}`).
+pure fn lower_cxx_array_init_from_list(
+    inout lc LowerCtx,
+    base_addr Int,
+    cur_ty Int,
+    elem_ty Int,
+    elem_sz Int,
+    def_ctor Int,
+    args List[Int],
+    inout cursor Int,
+    count_slot Int,
+    inout constructed Int,
+    depth Int
+) {
+    let t = lc.cu.type_of(cur_ty)
+    if t.kind != sema.SemaTypeKind.Array || depth > 16 {
+        let ev = if cursor < len(args) { args[cursor] } else { -1 }
+        if cursor < len(args) { cursor += 1 }
+        construct_one_cxx_array_elem(lc, base_addr, elem_ty, def_ctor, ev, count_slot, constructed)
+        return
+    }
+    let n = t.array_len
+    let inner_ty = t.inner
+    let inner_is_arr = lc.cu.type_of(inner_ty).kind == sema.SemaTypeKind.Array
+    let inner_leaves = count_array_leaf_elems(lc.cu, inner_ty)
+    let inner_bytes = inner_leaves * elem_sz
+
+    var row = 0
+    while row < n && cursor < len(args) {
+        let row_addr = lc_ptr_add_imm(lc, base_addr, row * inner_bytes)
+        let v = args[cursor]
+        if inner_is_arr && v >= 0 && v < len(lc.cu.unit.exprs)
+            && lc.cu.unit.exprs[v].kind == front.ExprKind.InitList
+        {
+            cursor += 1
+            lower_cxx_array_init_rec(
+                lc,
+                row_addr,
+                inner_ty,
+                elem_ty,
+                elem_sz,
+                def_ctor,
+                v,
+                count_slot,
+                constructed,
+                depth + 1
+            )
+        } else if inner_is_arr {
+            lower_cxx_array_init_from_list(
+                lc,
+                row_addr,
+                inner_ty,
+                elem_ty,
+                elem_sz,
+                def_ctor,
+                args,
+                cursor,
+                count_slot,
+                constructed,
+                depth + 1
+            )
+        } else {
+            cursor += 1
+            construct_one_cxx_array_elem(lc, row_addr, elem_ty, def_ctor, v, count_slot, constructed)
+        }
+        row += 1
+    }
+    if row < n {
+        let rem_addr = lc_ptr_add_imm(lc, base_addr, row * inner_bytes)
+        let rem_leaves = (n - row) * inner_leaves
+        emit_cxx_array_default_run(lc, rem_addr, elem_sz, def_ctor, rem_leaves, count_slot, constructed)
+        constructed += rem_leaves
+    }
+}
+
+pure fn lower_cxx_array_init_rec(
+    inout lc LowerCtx,
+    base_addr Int,
+    cur_ty Int,
+    elem_ty Int,
+    elem_sz Int,
+    def_ctor Int,
+    init_expr Int,
+    count_slot Int,
+    inout constructed Int,
+    depth Int
+) {
+    let t = lc.cu.type_of(cur_ty)
+    if t.kind != sema.SemaTypeKind.Array || depth > 16 {
+        construct_one_cxx_array_elem(lc, base_addr, elem_ty, def_ctor, init_expr, count_slot, constructed)
+        return
+    }
+    let n = t.array_len
+    let inner_leaves = count_array_leaf_elems(lc.cu, t.inner)
+    if init_expr < 0 || init_expr >= len(lc.cu.unit.exprs)
+        || lc.cu.unit.exprs[init_expr].kind != front.ExprKind.InitList
+    {
+        emit_cxx_array_default_run(lc, base_addr, elem_sz, def_ctor, n * inner_leaves, count_slot, constructed)
+        constructed += n * inner_leaves
+        return
+    }
+    let elems = lc.cu.unit.exprs[init_expr].init_elems
+    var flat List[Int] = []
+    var i = 0
+    while i < len(elems) {
+        flat.push(elems[i].value)
+        i += 1
+    }
+    var cursor = 0
+    lower_cxx_array_init_from_list(
+        lc,
+        base_addr,
+        cur_ty,
+        elem_ty,
+        elem_sz,
+        def_ctor,
+        flat,
+        cursor,
+        count_slot,
+        constructed,
+        depth
+    )
+}
+
+/// Constructs an automatic or class-member C++ object array (`X a[2];`, `X m[2][2] = {{1}, {2}};`)
+/// in forward order with partial-construction exception-unwind tracking (`P0-12`).
+/// `raii_mode`: `0` = no RAII registration, `1` = local lexical scope, `2` = ctor scope-0 partial unwind!
+pub pure fn lower_cxx_array_construct_in_mode(
+    inout lc LowerCtx,
+    base_addr Int,
+    arr_ty Int,
+    init_expr Int,
+    raii_mode Int
+) Bool {
+    let (total, elem_ty, elem_sz) = unwrap_cxx_object_array(lc.cu, arr_ty)
+    if total <= 0 { return false }
+    let et = lc.cu.type_of(elem_ty)
+    let rec = lc.cu.records[et.rec_id]
+    let def_ctor = find_default_ctor_fid(lc.cu, et.rec_id)
+    let has_dtor = rec.dtor_fn_id >= 0
+
+    var count_slot = -1
+    if raii_mode > 0 && has_dtor {
+        count_slot = lc_alloca(lc, 8, 8)
+        var st0 = make_ir_inst(0, IrOp.Store, IrTy.Void)
+        st0.a0 = count_slot; st0.a1 = lc_const_i64(lc, 0); st0.aux = 8
+        discard lc_emit(lc, st0)
+        lc.raii_array_meta.set(
+            base_addr,
+            RaiiArrayMeta { total_count = total, elem_size = elem_sz, count_slot }
+        )
+        if raii_mode == 2 {
+            register_ctor_subobj_raii(lc, base_addr, et.rec_id, rec.dtor_fn_id)
+        } else {
+            register_local_raii(lc, base_addr, elem_ty)
+        }
+    }
+
+    var constructed = 0
+    lower_cxx_array_init_rec(lc, base_addr, arr_ty, elem_ty, elem_sz, def_ctor, init_expr, count_slot, constructed, 0)
+    true
+}
+
+/// Constructs a C++ object array from explicit constructor member-initializer arguments
+/// (`Owner() : a{} {}`, `Owner() : a{1, 2, 3, 4} {}`, `Owner() : a{{1}, {2}} {}`) with full
+/// multidimensional brace elision and partial-unwind tracking (`raii_mode = 2`).
+pub pure fn lower_cxx_array_construct_from_args(
+    inout lc LowerCtx,
+    base_addr Int,
+    arr_ty Int,
+    arg_exprs List[Int],
+    raii_mode Int
+) Bool {
+    if len(arg_exprs) == 0 {
+        return lower_cxx_array_construct_in_mode(lc, base_addr, arr_ty, -1, raii_mode)
+    }
+    if len(arg_exprs) == 1 && arg_exprs[0] >= 0 && arg_exprs[0] < len(lc.cu.unit.exprs)
+        && lc.cu.unit.exprs[arg_exprs[0]].kind == front.ExprKind.InitList
+    {
+        return lower_cxx_array_construct_in_mode(lc, base_addr, arr_ty, arg_exprs[0], raii_mode)
+    }
+    let (total, elem_ty, elem_sz) = unwrap_cxx_object_array(lc.cu, arr_ty)
+    if total <= 0 { return false }
+    let et = lc.cu.type_of(elem_ty)
+    let rec = lc.cu.records[et.rec_id]
+    let def_ctor = find_default_ctor_fid(lc.cu, et.rec_id)
+    let has_dtor = rec.dtor_fn_id >= 0
+
+    var count_slot = -1
+    if raii_mode > 0 && has_dtor {
+        count_slot = lc_alloca(lc, 8, 8)
+        var st0 = make_ir_inst(0, IrOp.Store, IrTy.Void)
+        st0.a0 = count_slot; st0.a1 = lc_const_i64(lc, 0); st0.aux = 8
+        discard lc_emit(lc, st0)
+        lc.raii_array_meta.set(
+            base_addr,
+            RaiiArrayMeta { total_count = total, elem_size = elem_sz, count_slot }
+        )
+        if raii_mode == 2 {
+            register_ctor_subobj_raii(lc, base_addr, et.rec_id, rec.dtor_fn_id)
+        } else {
+            register_local_raii(lc, base_addr, elem_ty)
+        }
+    }
+
+    var constructed = 0
+    var cursor = 0
+    lower_cxx_array_init_from_list(
+        lc,
+        base_addr,
+        arr_ty,
+        elem_ty,
+        elem_sz,
+        def_ctor,
+        arg_exprs,
+        cursor,
+        count_slot,
+        constructed,
+        0
+    )
+    true
+}
+
+pub pure fn lower_cxx_array_construct_and_register(
+    inout lc LowerCtx,
+    base_addr Int,
+    arr_ty Int,
+    init_expr Int,
+    register_raii Bool
+) Bool {
+    lower_cxx_array_construct_in_mode(lc, base_addr, arr_ty, init_expr, if register_raii { 1 } else { 0 })
 }
 
 /// Lowers C++ `throw expr;` and `throw;` (rethrow).

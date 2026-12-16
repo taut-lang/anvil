@@ -238,13 +238,54 @@ pure fn finalize_record_decl(inout cu CheckedUnit, d front.DeclNode, decl_id Int
             }
         }
         var bw = 0
+        var bf_fsz = fsz
+        var bf_fal = fal
         if fl.is_bitfield {
+            // Actual value-bit width: `_Bool` has 1 bit (ISO C 6.7.2.1p4), `_BitInt(N)` has N bits (P2-05).
+            let val_bits = if ft.kind == SemaTypeKind.Bool {
+                1
+            } else if ft.kind == SemaTypeKind.BitInt && ft.bit_width > 0 {
+                ft.bit_width
+            } else {
+                let usz = if fsz == 1 || fsz == 2 || fsz == 4 || fsz == 8 { fsz } else { 4 }
+                usz * 8
+            }
             match eval_const_int(cu, fl.bit_width_expr, empty_c) {
                 Some(v) => {
-                    if v < 0 || v > 64 {
+                    if v < 0 || v > 64 || (v == 0 && !fl.name.is_empty()) {
                         cu.diags.error("E_SEMA_BITFIELD", d.file, d.line, d.col, f"invalid bitfield width `{v}`")
+                    } else if !cu.opts.is_cxx && v > val_bits {
+                        cu.diags.error(
+                            "E_SEMA_BITFIELD",
+                            d.file,
+                            d.line,
+                            d.col,
+                            f"bitfield width `{v}` exceeds width of type ({val_bits} bits)",
+                        )
                     } else {
                         bw = v
+                        if cu.opts.is_cxx && v > val_bits {
+                            // Legal C++ [class.bit] oversized bitfield: warn & apply Itanium ABI storage-unit sizing
+                            cu.diags.warning(
+                                cu.opts,
+                                "W_BITFIELD_WIDTH",
+                                "bitfield-width",
+                                d.file,
+                                d.line,
+                                d.col,
+                                f"width of bit-field ({v} bits) exceeds width of its type ({val_bits} bits)",
+                            )
+                            if bw > fsz * 8 {
+                                bf_fsz = if bw <= 16 { 2 } else if bw <= 32 { 4 } else { 8 }
+                                if bw >= 64 && bf_fal < 8 {
+                                    bf_fal = layout.normalize_pow2_align(8)
+                                } else if bw >= 32 && bf_fal < 4 {
+                                    bf_fal = layout.normalize_pow2_align(4)
+                                } else if bw >= 16 && bf_fal < 2 {
+                                    bf_fal = layout.normalize_pow2_align(2)
+                                }
+                            }
+                        }
                     }
                 }
                 None => {
@@ -259,8 +300,8 @@ pure fn finalize_record_decl(inout cu CheckedUnit, d front.DeclNode, decl_id Int
             }
         }
         inputs.push(layout.StructFieldInput {
-                size = fsz,
-                align = fal,
+                size = bf_fsz,
+                align = bf_fal,
                 explicit_align = ex_al,
                 is_bitfield = fl.is_bitfield,
                 bit_width = bw,
@@ -504,12 +545,12 @@ pure fn finalize_record_decl(inout cu CheckedUnit, d front.DeclNode, decl_id Int
                 }
                 k += 1
             }
+            let final_sz = if cu.opts.is_cxx && rlay.size == 0 { 1 } else { rlay.size }
             let (is_hfa, hfa_lanes, hfa_lb) = if is_poly || len(sub_bases) > 0 || len(sub_vbases) > 0 {
                 (false, 0, 0)
             } else {
-                detect_hfa(cu, sfields, d.is_union)
+                detect_hfa(cu, sfields, d.is_union, final_sz)
             }
-            let final_sz = if cu.opts.is_cxx && rlay.size == 0 { 1 } else { rlay.size }
             var rec = cu.records[rid]
             rec.name = d.name
             rec.scopes = d.scopes
@@ -645,7 +686,8 @@ pure fn finalize_enum_decl(inout cu CheckedUnit, d front.DeclNode) {
     var raw_fixed_sz = 4
     var fixed_signed = true
     if d.type_id >= 0 {
-        let ft = cu.type_of(resolve_ast_type(cu, d.type_id))
+        let ft_id = resolve_ast_type(cu, d.type_id)
+        let ft = cu.type_of(ft_id)
         raw_fixed_sz = ft.size
         fixed_signed = ft.is_signed
     }

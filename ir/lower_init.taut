@@ -18,38 +18,6 @@ pure fn write_le_bytes(inout buf Bytes, off Int, val Int, width Int) {
     }
 }
 
-pure fn decode_utf8_codepoints(s Text) List[Int] {
-    var out List[Int] = []
-    let n = s.len()
-    var i = 0
-    while i < n {
-        let b0 = s.byte_at(i)
-        if b0 < 128 {
-            out.push(b0)
-            i += 1
-        } else if (b0 & 224) == 192 && i + 1 < n {
-            let b1 = s.byte_at(i + 1)
-            out.push(((b0 & 31) << 6) | (b1 & 63))
-            i += 2
-        } else if (b0 & 240) == 224 && i + 2 < n {
-            let b1 = s.byte_at(i + 1)
-            let b2 = s.byte_at(i + 2)
-            out.push(((b0 & 15) << 12) | ((b1 & 63) << 6) | (b2 & 63))
-            i += 3
-        } else if (b0 & 248) == 240 && i + 3 < n {
-            let b1 = s.byte_at(i + 1)
-            let b2 = s.byte_at(i + 2)
-            let b3 = s.byte_at(i + 3)
-            out.push(((b0 & 7) << 18) | ((b1 & 63) << 12) | ((b2 & 63) << 6) | (b3 & 63))
-            i += 4
-        } else {
-            out.push(b0)
-            i += 1
-        }
-    }
-    out
-}
-
 pure fn is_str_for_char_array(cu sema.CheckedUnit, expr_id Int, ty_id Int) Bool {
     if expr_id < 0 || expr_id >= len(cu.unit.exprs) { return false }
     if cu.unit.exprs[expr_id].kind != front.ExprKind.StrLit { return false }
@@ -59,6 +27,39 @@ pure fn is_str_for_char_array(cu sema.CheckedUnit, expr_id Int, ty_id Int) Bool 
     et.kind == sema.SemaTypeKind.Char || et.kind == sema.SemaTypeKind.SChar
         || et.kind == sema.SemaTypeKind.UChar || et.kind == sema.SemaTypeKind.Int
         || et.kind == sema.SemaTypeKind.UShort
+}
+
+/// Packs a single constant static bitfield initializer (with `_Bool` normalization) into `buf`.
+pure fn serialize_static_bitfield(
+    inout lc LowerCtx,
+    f sema.SemaField,
+    base_off Int,
+    val_expr Int,
+    inout buf Bytes
+) {
+    match sema.eval_const_val(lc.cu, val_expr, collections.Map[Text, Int].new()) {
+        Some(cv) => {
+            let mask = if f.bit_width >= 64 { -1 } else { (1 << f.bit_width).wrapping_sub(1) }
+            var cur_u = 0
+            var bk = 0
+            while bk < f.storage_size && base_off + f.byte_offset + bk < buf.len() {
+                cur_u = cur_u | ((buf[base_off + f.byte_offset + bk] as Int) << (bk * 8))
+                bk += 1
+            }
+            let eff_cv = sema.cast_const_val(cv, lc.cu.type_of(f.type_id)).int_val
+            let cleared = cur_u & ((mask << f.bit_offset) ^ -1)
+            let upd = cleared | ((eff_cv & mask) << f.bit_offset)
+            write_le_bytes(buf, base_off + f.byte_offset, upd, f.storage_size)
+        }
+        None => {
+            if !lc.cu.opts.is_cxx && val_expr >= 0 && val_expr < len(lc.cu.unit.exprs) {
+                let ve = lc.cu.unit.exprs[val_expr]
+                lc.mod.lower_errors.push(
+                    f"{ve.file}:{ve.line}:{ve.col}: error[E_STATIC_INIT_NOT_CONST]: bitfield initializer element is not a compile-time constant"
+                )
+            }
+        }
+    }
 }
 
 /// Recursive ISO C 6.7.9 brace-elision cursor serializer for flat aggregate initializers
@@ -103,22 +104,12 @@ pure fn serialize_init_cursor(
         while fi < len(rec.fields) && idx < len(elems) {
             if fi > 0 && len(elems[idx].desigs) > 0 { break }
             let f = rec.fields[fi]
+            if f.is_bitfield && (f.bit_width == 0 || f.name.is_empty()) {
+                fi += 1
+                continue
+            }
             if f.is_bitfield && f.bit_width > 0 {
-                match sema.eval_const_int(lc.cu, elems[idx].value, collections.Map[Text, Int].new()) {
-                    Some(cv) => {
-                        let mask = if f.bit_width >= 64 { -1 } else { (1 << f.bit_width) - 1 }
-                        var cur_u = 0
-                        var bk = 0
-                        while bk < f.storage_size && base_off + f.byte_offset + bk < buf.len() {
-                            cur_u = cur_u | ((buf[base_off + f.byte_offset + bk] as Int) << (bk * 8))
-                            bk += 1
-                        }
-                        let cleared = cur_u & ((mask << f.bit_offset) ^ -1)
-                        let upd = cleared | ((cv & mask) << f.bit_offset)
-                        write_le_bytes(buf, base_off + f.byte_offset, upd, f.storage_size)
-                    }
-                    None => {}
-                }
+                serialize_static_bitfield(lc, f, base_off, elems[idx].value, buf)
                 idx += 1
             } else {
                 serialize_init_cursor(lc, elems, idx, f.type_id, base_off + f.byte_offset, buf, relocs, depth + 1)
@@ -155,15 +146,40 @@ pure fn serialize_init_into(
     if e.kind == front.ExprKind.StrLit {
         if t.kind == sema.SemaTypeKind.Array {
             let esz = lc.cu.type_of(t.inner).size
-            if esz == 4 || esz == 2 {
+            if esz == 4 {
                 let cps = decode_utf8_codepoints(e.text_val)
                 var k = 0
-                while k < len(cps) && base_off + k * esz < buf.len() {
-                    write_le_bytes(buf, base_off + k * esz, cps[k], esz)
+                while k < len(cps) && base_off + k * 4 < buf.len() {
+                    write_le_bytes(buf, base_off + k * 4, cps[k], 4)
                     k += 1
                 }
-                if base_off + len(cps) * esz < buf.len() {
-                    write_le_bytes(buf, base_off + len(cps) * esz, 0, esz)
+                if base_off + len(cps) * 4 < buf.len() {
+                    write_le_bytes(buf, base_off + len(cps) * 4, 0, 4)
+                }
+                return
+            }
+            if esz == 2 {
+                let cps = decode_utf8_codepoints(e.text_val)
+                var u = 0
+                var ci = 0
+                while ci < len(cps) && base_off + u * 2 < buf.len() {
+                    let cp = cps[ci]
+                    if cp >= 65536 && cp <= 1114111 {
+                        let v = cp - 65536
+                        write_le_bytes(buf, base_off + u * 2, 55296 + ((v >> 10) & 1023), 2)
+                        u += 1
+                        if base_off + u * 2 < buf.len() {
+                            write_le_bytes(buf, base_off + u * 2, 56320 + (v & 1023), 2)
+                            u += 1
+                        }
+                    } else {
+                        write_le_bytes(buf, base_off + u * 2, cp, 2)
+                        u += 1
+                    }
+                    ci += 1
+                }
+                if base_off + u * 2 < buf.len() {
+                    write_le_bytes(buf, base_off + u * 2, 0, 2)
                 }
                 return
             }
@@ -178,13 +194,13 @@ pure fn serialize_init_into(
             }
             return
         }
-        let sym = lc_intern_str(lc, e.text_val)
+        let sym = lc_intern_str_encoded(lc, e.text_val, e.int_suf)
         relocs.push(IrGlobalReloc { byte_off = IrRelocOffset.from(base_off), sym_name = sym, addend = 0 })
         return
     }
 
-    // Float literal
-    if e.kind == front.ExprKind.FloatLit {
+    // Float literal into floating-point target (integer targets like `int i = 1.5;` fall through to `eval_const_val` + `cast_const_val`; P0-09!)
+    if e.kind == front.ExprKind.FloatLit && lc.cu.is_float(ty_id) {
         if t.kind == sema.SemaTypeKind.Float {
             let bits = if e.is_f32 {
                 e.float_bits
@@ -310,6 +326,12 @@ pure fn serialize_init_into(
                         }
                         fk += 1
                     }
+                } else {
+                    while cur_fi < len(rec.fields) && rec.fields[cur_fi].is_bitfield
+                        && (rec.fields[cur_fi].bit_width == 0 || rec.fields[cur_fi].name.is_empty())
+                    {
+                        cur_fi += 1
+                    }
                 }
                 if cur_fi >= 0 && cur_fi < len(rec.fields) {
                     let f = rec.fields[cur_fi]
@@ -326,21 +348,7 @@ pure fn serialize_init_into(
                         )
                         i += 1
                     } else if f.is_bitfield && f.bit_width > 0 {
-                        match sema.eval_const_int(lc.cu, ie.value, collections.Map[Text, Int].new()) {
-                            Some(cv) => {
-                                let mask = if f.bit_width >= 64 { -1 } else { (1 << f.bit_width) - 1 }
-                                var cur_u = 0
-                                var bk = 0
-                                while bk < f.storage_size && base_off + f.byte_offset + bk < buf.len() {
-                                    cur_u = cur_u | ((buf[base_off + f.byte_offset + bk] as Int) << (bk * 8))
-                                    bk += 1
-                                }
-                                let cleared = cur_u & ((mask << f.bit_offset) ^ -1)
-                                let upd = cleared | ((cv & mask) << f.bit_offset)
-                                write_le_bytes(buf, base_off + f.byte_offset, upd, f.storage_size)
-                            }
-                            None => {}
-                        }
+                        serialize_static_bitfield(lc, f, base_off, ie.value, buf)
                         i += 1
                     } else if !lc.cu.is_aggregate(f.type_id)
                         && lc.cu.type_of(f.type_id).kind != sema.SemaTypeKind.Array
@@ -410,25 +418,32 @@ pure fn serialize_init_into(
         return
     }
 
-    // Scalar integer constant fallback
-    match sema.eval_const_int(lc.cu, expr_id, collections.Map[Text, Int].new()) {
-        Some(cv) => {
+    // Scalar constant evaluation via typed `ConstVal` (P0-09 + P1-02: handles `-1.5`, `int i = 1.5`, signed/unsigned!)
+    match sema.eval_const_val(lc.cu, expr_id, collections.Map[Text, Int].new()) {
+        Some(cv_raw) => {
+            let cv = sema.cast_const_val(cv_raw, t)
             if t.kind == sema.SemaTypeKind.Float {
-                let fbits = ((cv as Float) as Float32).to_bits() as Int
+                let fbits = (cv.flt_val as Float32).to_bits() as Int
                 write_le_bytes(buf, base_off, fbits, 4)
             } else if t.kind == sema.SemaTypeKind.Double || t.kind == sema.SemaTypeKind.LDouble {
-                let dbits = (cv as Float).to_bits()
+                let dbits = cv.flt_val.to_bits()
                 write_le_bytes(buf, base_off, dbits, 8)
             } else if t.kind == sema.SemaTypeKind.BitInt && t.bit_width > 64 {
-                write_le_bytes(buf, base_off, cv, 8)
-                let hi = if t.is_signed && cv < 0 { -1 } else { 0 }
+                write_le_bytes(buf, base_off, cv.int_val, 8)
+                let hi = if t.is_signed && cv.int_val < 0 { -1 } else { 0 }
                 write_le_bytes(buf, base_off + 8, hi, 8)
             } else {
                 let w = if t.size > 0 && t.size <= 8 { t.size } else { 4 }
-                write_le_bytes(buf, base_off, cv, w)
+                write_le_bytes(buf, base_off, cv.int_val, w)
             }
         }
-        None => {}
+        None => {
+            if !lc.cu.opts.is_cxx && !lc.cu.is_aggregate(ty_id) && t.kind != sema.SemaTypeKind.Array {
+                lc.mod.lower_errors.push(
+                    f"{e.file}:{e.line}:{e.col}: error[E_STATIC_INIT_NOT_CONST]: initializer element is not a compile-time constant"
+                )
+            }
+        }
     }
 }
 
@@ -436,13 +451,22 @@ pure fn serialize_init_into(
 /// including cast-wrapped function pointers (`(PyCFunction)my_fn`), string casts, `&arr[k]`, `&s.field`,
 /// `arr + k`, `&(T){...}`, and C++ qualified identifiers (`ns::fn`).
 pure fn try_extract_static_reloc(inout lc LowerCtx, expr_id Int, depth Int) Option[(Text, Int)] {
+    try_extract_static_reloc_inner(lc, expr_id, depth, false)
+}
+
+pure fn try_extract_static_reloc_inner(
+    inout lc LowerCtx,
+    expr_id Int,
+    depth Int,
+    under_addr_of Bool
+) Option[(Text, Int)] {
     if depth > 16 || expr_id < 0 || expr_id >= len(lc.cu.unit.exprs) { return None }
     let e = lc.cu.unit.exprs[expr_id]
     if e.kind == front.ExprKind.Cast {
-        return try_extract_static_reloc(lc, e.a, depth + 1)
+        return try_extract_static_reloc_inner(lc, e.a, depth + 1, under_addr_of)
     }
     if e.kind == front.ExprKind.StrLit {
-        let sym = lc_intern_str(lc, e.text_val)
+        let sym = lc_intern_str_encoded(lc, e.text_val, e.int_suf)
         return Some((sym, 0))
     }
     if e.kind == front.ExprKind.AddrOfLabel {
@@ -453,19 +477,25 @@ pure fn try_extract_static_reloc(inout lc LowerCtx, expr_id Int, depth Int) Opti
     }
     if e.kind == front.ExprKind.CompoundLit {
         let cl_ty = lc.cu.expr_types[expr_id]
-        let sym = intern_static_compound_lit(lc, cl_ty, e.a)
-        return Some((sym, 0))
+        if under_addr_of || lc.cu.type_of(cl_ty).kind == sema.SemaTypeKind.Array {
+            let sym = intern_static_compound_lit(lc, cl_ty, e.a)
+            return Some((sym, 0))
+        }
+        return None
     }
     if e.kind == front.ExprKind.Unary && e.op == "&" {
         if e.a < 0 || e.a >= len(lc.cu.unit.exprs) { return None }
         let sub = lc.cu.unit.exprs[e.a]
         if sub.kind == front.ExprKind.Unary && sub.op == "*" {
-            return try_extract_static_reloc(lc, sub.a, depth + 1)
+            return try_extract_static_reloc_inner(lc, sub.a, depth + 1, false)
         }
         if sub.kind == front.ExprKind.Index {
-            match try_extract_static_reloc(lc, sub.a, depth + 1) {
+            match try_extract_static_reloc_inner(lc, sub.a, depth + 1, false) {
                 Some((sym, base_add)) => {
-                    let idx_v = sema.eval_const_int(lc.cu, sub.b, collections.Map[Text, Int].new()).unwrap_or(0)
+                    let idx_v = match sema.eval_const_int(lc.cu, sub.b, collections.Map[Text, Int].new()) {
+                        Some(iv) => iv
+                        None => { return None }
+                    }
                     let bt = lc.cu.type_of(lc.cu.expr_types[sub.a])
                     let elem_sz = if (bt.kind == sema.SemaTypeKind.Array || bt.kind == sema.SemaTypeKind.Ptr)
                         && bt.inner >= 0 {
@@ -480,7 +510,7 @@ pure fn try_extract_static_reloc(inout lc LowerCtx, expr_id Int, depth Int) Opti
             }
         }
         if sub.kind == front.ExprKind.Member && sub.op == "." {
-            match try_extract_static_reloc(lc, sub.a, depth + 1) {
+            match try_extract_static_reloc_inner(lc, sub.a, depth + 1, true) {
                 Some((sym, base_add)) => {
                     let bt = lc.cu.type_of(lc.cu.expr_types[sub.a])
                     let foff = if bt.rec_id >= 0 {
@@ -496,15 +526,33 @@ pure fn try_extract_static_reloc(inout lc LowerCtx, expr_id Int, depth Int) Opti
                 None => { return None }
             }
         }
-        return try_extract_static_reloc(lc, e.a, depth + 1)
+        return try_extract_static_reloc_inner(lc, e.a, depth + 1, true)
+    }
+    if e.kind == front.ExprKind.Member && e.op == "." && under_addr_of {
+        match try_extract_static_reloc_inner(lc, e.a, depth + 1, true) {
+            Some((sym, base_add)) => {
+                let bt = lc.cu.type_of(lc.cu.expr_types[e.a])
+                let foff = if bt.rec_id >= 0 {
+                    match lc.cu.find_field(bt.rec_id, e.text_val) {
+                        Some(f) => f.byte_offset
+                        None => 0
+                    }
+                } else {
+                    0
+                }
+                return Some((sym, base_add + foff))
+            }
+            None => { return None }
+        }
     }
     if e.kind == front.ExprKind.Binary && (e.op == "+" || e.op == "-") {
         let sign = if e.op == "-" { -1 } else { 1 }
-        match try_extract_static_reloc(lc, e.a, depth + 1) {
+        match try_extract_static_reloc_inner(lc, e.a, depth + 1, false) {
             Some((sym, base_add)) => {
                 match sema.eval_const_int(lc.cu, e.b, collections.Map[Text, Int].new()) {
                     Some(off_n) => {
-                        let at = lc.cu.type_of(lc.cu.decay_type(lc.cu.expr_types[e.a]))
+                        let dec_a = lc.cu.decay_type(lc.cu.expr_types[e.a])
+                        let at = lc.cu.type_of(dec_a)
                         let scale = if at.kind == sema.SemaTypeKind.Ptr && at.inner >= 0 {
                             let s = lc.cu.type_of(at.inner).size
                             if s > 0 { s } else { 1 }
@@ -519,11 +567,12 @@ pure fn try_extract_static_reloc(inout lc LowerCtx, expr_id Int, depth Int) Opti
             None => {}
         }
         if e.op == "+" {
-            match try_extract_static_reloc(lc, e.b, depth + 1) {
+            match try_extract_static_reloc_inner(lc, e.b, depth + 1, false) {
                 Some((sym, base_add)) => {
                     match sema.eval_const_int(lc.cu, e.a, collections.Map[Text, Int].new()) {
                         Some(off_n) => {
-                            let bt = lc.cu.type_of(lc.cu.decay_type(lc.cu.expr_types[e.b]))
+                            let dec_b = lc.cu.decay_type(lc.cu.expr_types[e.b])
+                            let bt = lc.cu.type_of(dec_b)
                             let scale = if bt.kind == sema.SemaTypeKind.Ptr && bt.inner >= 0 {
                                 let s = lc.cu.type_of(bt.inner).size
                                 if s > 0 { s } else { 1 }
@@ -542,22 +591,66 @@ pure fn try_extract_static_reloc(inout lc LowerCtx, expr_id Int, depth Int) Opti
     }
     if e.kind == front.ExprKind.Ident {
         match lc.cu.fn_by_name.get(e.text_val) {
-            Some(fid) => { return Some((lc.cu.funcs[fid].mangled_name, 0)) }
+            Some(fid) => {
+                let sf = lc.cu.funcs[fid]
+                if sf.is_variadic && sf.has_body {
+                    if can_take_internal_va_addr(lc, fid) {
+                        let sym = if fid < len(lc.fn_abis) && !lc.fn_abis[fid].internal_va_sym.is_empty() {
+                            lc.fn_abis[fid].internal_va_sym
+                        } else {
+                            sf.mangled_name
+                        }
+                        return Some((sym, 0))
+                    }
+                    lc.mod.lower_errors.push(
+                        f"error[E_ABI_VARIADIC_FN_PTR]: taking address of variadic function definition `{sf.name}` is unsupported across TUs or alongside extern variadics (Kova 1.3.4 lacks native `va_start`)"
+                    )
+                    return None
+                }
+                return Some((sf.mangled_name, 0))
+            }
             None => {}
         }
         match lc.cu.global_by_name.get(e.text_val) {
-            Some(gid) => { return Some((lc.cu.globals[gid].mangled_name, 0)) }
+            Some(gid) => {
+                let g = lc.cu.globals[gid]
+                if under_addr_of || lc.cu.type_of(g.type_id).kind == sema.SemaTypeKind.Array {
+                    return Some((g.mangled_name, 0))
+                }
+            }
             None => {}
         }
     }
     if e.kind == front.ExprKind.ScopedIdent {
         let qn = join_scopes_ir(e.scopes, e.text_val)
         match lc.cu.fn_by_name.get(qn) {
-            Some(fid) => { return Some((lc.cu.funcs[fid].mangled_name, 0)) }
+            Some(fid) => {
+                let sf = lc.cu.funcs[fid]
+                if sf.is_variadic && sf.has_body {
+                    if can_take_internal_va_addr(lc, fid) {
+                        let sym = if fid < len(lc.fn_abis) && !lc.fn_abis[fid].internal_va_sym.is_empty() {
+                            lc.fn_abis[fid].internal_va_sym
+                        } else {
+                            sf.mangled_name
+                        }
+                        return Some((sym, 0))
+                    }
+                    lc.mod.lower_errors.push(
+                        f"error[E_ABI_VARIADIC_FN_PTR]: taking address of variadic function definition `{sf.name}` is unsupported across TUs or alongside extern variadics (Kova 1.3.4 lacks native `va_start`)"
+                    )
+                    return None
+                }
+                return Some((sf.mangled_name, 0))
+            }
             None => {}
         }
         match lc.cu.global_by_name.get(qn) {
-            Some(gid) => { return Some((lc.cu.globals[gid].mangled_name, 0)) }
+            Some(gid) => {
+                let g = lc.cu.globals[gid]
+                if under_addr_of || lc.cu.type_of(g.type_id).kind == sema.SemaTypeKind.Array {
+                    return Some((g.mangled_name, 0))
+                }
+            }
             None => {}
         }
     }
@@ -579,7 +672,12 @@ pure fn intern_static_compound_lit(inout lc LowerCtx, ty_id Int, init_expr Int) 
     }
     var relocs List[IrGlobalReloc] = []
     serialize_init_into(lc, init_expr, ty_id, 0, buf, relocs)
-    let gk = if len(relocs) == 0 && is_all_zero(buf) { IrGlobalKind.Bss } else { IrGlobalKind.Data }
+    let gk = if len(relocs) == 0 && is_all_zero(buf) {
+        buf = Bytes.new(0)
+        IrGlobalKind.Bss
+    } else {
+        IrGlobalKind.Data
+    }
     lc.mod.globals.push(IrGlobal {
             name = sym,
             kind = gk,
@@ -614,7 +712,22 @@ pure fn serialize_desig_tail_into(
     let t = lc.cu.type_of(ty_id)
     if dg.is_field && (t.kind == sema.SemaTypeKind.Struct || t.kind == sema.SemaTypeKind.Union) && t.rec_id >= 0 {
         match lc.cu.find_field(t.rec_id, dg.field) {
-            Some(f) => serialize_desig_tail_into(lc, f.type_id, base_off + f.byte_offset, desigs, d_idx + 1, val_expr, buf, relocs)
+            Some(f) => {
+                if d_idx + 1 >= len(desigs) && f.is_bitfield && f.bit_width > 0 {
+                    serialize_static_bitfield(lc, f, base_off, val_expr, buf)
+                } else {
+                    serialize_desig_tail_into(
+                        lc,
+                        f.type_id,
+                        base_off + f.byte_offset,
+                        desigs,
+                        d_idx + 1,
+                        val_expr,
+                        buf,
+                        relocs
+                    )
+                }
+            }
             None => {}
         }
         return
@@ -802,6 +915,10 @@ pure fn lower_local_init_cursor(
         while fi < len(rec.fields) && idx < len(elems) {
             if fi > 0 && len(elems[idx].desigs) > 0 { break }
             let f = rec.fields[fi]
+            if f.is_bitfield && (f.bit_width == 0 || f.name.is_empty()) {
+                fi += 1
+                continue
+            }
             if f.is_bitfield && f.bit_width > 0 {
                 let (vv, vt) = lower_expr(lc, elems[idx].value)
                 let cv = lower_coerce(lc, vv, vt, f.type_id)
@@ -847,27 +964,80 @@ pure fn lower_local_init(inout lc LowerCtx, slot Int, ty_id Int, init_expr Int) 
         }
     }
 
+    if e.kind == front.ExprKind.CompoundLit && lc.cu.is_aggregate(ty_id)
+        && lc.cu.types_equal_unqual(lc.cu.strip_ref(lc.cu.expr_types[init_expr]), ty_id)
+    {
+        // C++17 in-place construction for prvalue `X x = X{...};` (zero temporary / zero extra dtor; P1-08)
+        let cfid = lc.cu.expr_ctor_target.get(init_expr).unwrap_or(-1)
+        if e.op == "ctor" && cfid >= 0 && e.a >= 0 {
+            let il = lc.cu.unit.exprs[e.a]
+            var cargs List[Int] = []
+            var k = 0
+            while k < len(il.init_elems) {
+                cargs.push(il.init_elems[k].value)
+                k += 1
+            }
+            lower_call_ctor(lc, slot, cfid, cargs)
+        } else {
+            lower_local_init(lc, slot, ty_id, e.a)
+        }
+        return
+    }
+
     if e.kind == front.ExprKind.StrLit && t.kind == sema.SemaTypeKind.Array {
         let zero = lc_const_i64(lc, 0)
         var ms = make_ir_inst(0, IrOp.Memset, IrTy.Void)
         ms.a0 = slot; ms.a1 = zero; ms.int_val = t.size
         discard lc_emit(lc, ms)
         let esz = lc.cu.type_of(t.inner).size
-        if esz == 4 || esz == 2 {
-            // Wide string literal `L"..."` -> UTF-32 (Unix) or UTF-16 (Win) codepoints!
+        if esz == 4 {
             let cps = decode_utf8_codepoints(e.text_val)
             var k = 0
-            while k < len(cps) && k * esz < t.size {
-                let dst = lc_ptr_add_imm(lc, slot, k * esz)
+            while k < len(cps) && k * 4 < t.size {
+                let dst = lc_ptr_add_imm(lc, slot, k * 4)
                 let cv = lc_const_i64(lc, cps[k])
                 var st = make_ir_inst(0, IrOp.Store, IrTy.Void)
-                st.a0 = dst; st.a1 = cv; st.aux = esz
+                st.a0 = dst; st.a1 = cv; st.aux = 4
                 discard lc_emit(lc, st)
                 k += 1
             }
             return
         }
-        let sym = lc_intern_str(lc, e.text_val)
+        if esz == 2 {
+            let cps = decode_utf8_codepoints(e.text_val)
+            var u = 0
+            var ci = 0
+            while ci < len(cps) && u * 2 < t.size {
+                let cp = cps[ci]
+                if cp >= 65536 && cp <= 1114111 {
+                    let v = cp - 65536
+                    var st1 = make_ir_inst(0, IrOp.Store, IrTy.Void)
+                    st1.a0 = lc_ptr_add_imm(lc, slot, u * 2)
+                    st1.a1 = lc_const_i64(lc, 55296 + ((v >> 10) & 1023))
+                    st1.aux = 2
+                    discard lc_emit(lc, st1)
+                    u += 1
+                    if u * 2 < t.size {
+                        var st2 = make_ir_inst(0, IrOp.Store, IrTy.Void)
+                        st2.a0 = lc_ptr_add_imm(lc, slot, u * 2)
+                        st2.a1 = lc_const_i64(lc, 56320 + (v & 1023))
+                        st2.aux = 2
+                        discard lc_emit(lc, st2)
+                        u += 1
+                    }
+                } else {
+                    var st = make_ir_inst(0, IrOp.Store, IrTy.Void)
+                    st.a0 = lc_ptr_add_imm(lc, slot, u * 2)
+                    st.a1 = lc_const_i64(lc, cp)
+                    st.aux = 2
+                    discard lc_emit(lc, st)
+                    u += 1
+                }
+                ci += 1
+            }
+            return
+        }
+        let sym = lc_intern_str_encoded(lc, e.text_val, e.int_suf)
         let src_p = lc_sym_addr(lc, sym)
         let copy_len = if e.text_val.len() + 1 <= t.size { e.text_val.len() + 1 } else { t.size }
         var mc = make_ir_inst(0, IrOp.Memcpy, IrTy.Void)
@@ -940,6 +1110,12 @@ pure fn lower_local_init(inout lc LowerCtx, slot Int, ty_id Int, init_expr Int) 
                             break
                         }
                         fk += 1
+                    }
+                } else {
+                    while cur_fi < len(rec.fields) && rec.fields[cur_fi].is_bitfield
+                        && (rec.fields[cur_fi].bit_width == 0 || rec.fields[cur_fi].name.is_empty())
+                    {
+                        cur_fi += 1
                     }
                 }
                 if cur_fi >= 0 && cur_fi < len(rec.fields) {
@@ -1025,46 +1201,127 @@ pure fn lower_local_init(inout lc LowerCtx, slot Int, ty_id Int, init_expr Int) 
     lc_store_ty(lc, slot, v, raw_vt, ty_id)
 }
 
-/// Checks if an expression targets a struct bitfield; returns `(base_addr, SemaField)` if so.
-pure fn try_lower_bitfield_lval(inout lc LowerCtx, expr_id Int) Option[(Int, sema.SemaField)] {
+/// Pure metadata lookup: checks if an expression targets a bitfield WITHOUT emitting any IR (fixes P0-01!).
+pure fn lookup_bitfield_meta(lc LowerCtx, expr_id Int) Option[(Bool, Int, sema.SemaField)] {
     if expr_id < 0 || expr_id >= len(lc.cu.unit.exprs) { return None }
     let e = lc.cu.unit.exprs[expr_id]
+    if e.kind == front.ExprKind.Ident && lc.cur_rec_id >= 0 {
+        // Implicit `this->bf` inside a C++ member method (only if not shadowed by a local!)
+        match lc_lookup_local(lc, e.text_val) {
+            Some(_) => { return None }
+            None => {}
+        }
+        match lc.cu.find_field(lc.cur_rec_id, e.text_val) {
+            Some(f) if f.is_bitfield && f.bit_width > 0 => { return Some((true, lc.cur_rec_id, f)) }
+            _ => { return None }
+        }
+    }
     if e.kind != front.ExprKind.Member { return None }
-    let bt_id = lc.cu.expr_types[e.a]
+    let op_fid = lc.cu.call_target_fn.get(expr_id).unwrap_or(-1)
+    let bt_id = lc.cu.strip_ref(lc.cu.expr_types[e.a])
     let bt = lc.cu.type_of(bt_id)
-    let (base_addr, rec_id) = if e.op == "->" && bt.kind == sema.SemaTypeKind.Ptr {
-        let (pv, _) = lower_expr(lc, e.a)
-        (pv, lc.cu.type_of(bt.inner).rec_id)
+    let rec_id = if op_fid >= 0 && e.op == "->" {
+        let rt = lc.cu.type_of(lc.cu.strip_ref(lc.cu.funcs[op_fid].ret_type))
+        if rt.inner >= 0 { lc.cu.type_of(rt.inner).rec_id } else { -1 }
+    } else if e.op == "->" && (bt.kind == sema.SemaTypeKind.Ptr || bt.kind == sema.SemaTypeKind.Array) {
+        lc.cu.type_of(bt.inner).rec_id
     } else {
-        (lower_lval_addr(lc, e.a), bt.rec_id)
+        bt.rec_id
     }
     if rec_id < 0 { return None }
     match lc.cu.find_field(rec_id, e.text_val) {
-        Some(f) if f.is_bitfield && f.bit_width > 0 => Some((base_addr, f))
+        Some(f) if f.is_bitfield && f.bit_width > 0 => Some((false, rec_id, f))
         _ => None
     }
 }
 
-pure fn read_bitfield(inout lc LowerCtx, base_addr Int, f sema.SemaField) Int {
-    let unit_addr = lc_ptr_add_imm(lc, base_addr, f.byte_offset)
-    var ld = make_ir_inst(0, IrOp.Load, IrTy.I64)
-    ld.a0 = unit_addr
-    ld.aux = if f.storage_size == 1 || f.storage_size == 2 || f.storage_size == 4 || f.storage_size == 8 {
-        f.storage_size
-    } else {
-        4
+/// Checks if an expression targets a struct bitfield; lowers base ONCE and ONLY if it IS a bitfield!
+pure fn try_lower_bitfield_lval(inout lc LowerCtx, expr_id Int) Option[(Int, sema.SemaField)] {
+    let (is_implicit_this, _, f) = match lookup_bitfield_meta(lc, expr_id) {
+        Some(m) => m
+        None => { return None }
     }
-    ld.int_val = 0
-    let raw = lc_emit(lc, ld)
+    if is_implicit_this {
+        match lc_lookup_local(lc, "this") {
+            Some(ts) => {
+                let this_ptr = lc_load_ty(lc, ts.addr_val, ts.type_id)
+                return Some((this_ptr, f))
+            }
+            None => { return None }
+        }
+    }
+    let e = lc.cu.unit.exprs[expr_id]
+    let op_fid = lc.cu.call_target_fn.get(expr_id).unwrap_or(-1)
+    let bt_id = lc.cu.strip_ref(lc.cu.expr_types[e.a])
+    let bt = lc.cu.type_of(bt_id)
+    let base_addr = if op_fid >= 0 && e.op == "->" {
+        let (pv, _) = lower_cxx_operator_expr(lc, expr_id, op_fid, e.a, -1)
+        pv
+    } else if e.op == "->" && (bt.kind == sema.SemaTypeKind.Ptr || bt.kind == sema.SemaTypeKind.Array) {
+        let (pv, _) = lower_expr(lc, e.a)
+        pv
+    } else {
+        lower_lval_addr(lc, e.a)
+    }
+    Some((base_addr, f))
+}
+
+pure fn read_bitfield(inout lc LowerCtx, base_addr Int, f sema.SemaField) Int {
+    // Clamp C++ oversized bitfields (`int x : 100`) to the underlying type's value-bit width (`<= 64`)
+    let fty = lc.cu.type_of(f.type_id)
+    let max_val_bits = if fty.kind == sema.SemaTypeKind.Bool {
+        1
+    } else if fty.kind == sema.SemaTypeKind.BitInt && fty.bit_width > 0 && fty.bit_width <= 64 {
+        fty.bit_width
+    } else if fty.size > 0 && fty.size <= 8 {
+        fty.size * 8
+    } else {
+        64
+    }
+    let bw = if f.bit_width > max_val_bits { max_val_bits } else { f.bit_width }
+    if bw <= 0 { return lc_const_i64(lc, 0) }
+
+    // 9-byte packed span (`bit_offset + bw > 64`, e.g. `#pragma pack(1)` with `u64 a:1; u64 b:64`)!
+    if f.bit_offset + bw > 64 {
+        let lo_bits = 64 - f.bit_offset
+        let hi_bits = bw - lo_bits
+        let raw_lo = lc_pack_bytes_to_i64(lc, base_addr, f.byte_offset, 8)
+        var sr = make_ir_inst(0, IrOp.LShr, IrTy.I64)
+        sr.a0 = raw_lo; sr.a1 = lc_const_i64(lc, f.bit_offset)
+        let lo_part = lc_emit(lc, sr)
+        let raw_hi = lc_pack_bytes_to_i64(lc, base_addr, f.byte_offset + 8, 1)
+        let hi_mask = lc_const_i64(lc, (1 << hi_bits).wrapping_sub(1))
+        var ha = make_ir_inst(0, IrOp.BitAnd, IrTy.I64)
+        ha.a0 = raw_hi; ha.a1 = hi_mask
+        var hs = make_ir_inst(0, IrOp.Shl, IrTy.I64)
+        hs.a0 = lc_emit(lc, ha); hs.a1 = lc_const_i64(lc, lo_bits)
+        var comb = make_ir_inst(0, IrOp.BitOr, IrTy.I64)
+        comb.a0 = lo_part; comb.a1 = lc_emit(lc, hs)
+        let v_raw = lc_emit(lc, comb)
+        if bw < 64 {
+            return trunc_extend_i64(lc, v_raw, bw, f.is_signed)
+        }
+        return v_raw
+    }
+
+    let w = (f.bit_offset + bw + 7) / 8
+    let raw = lc_pack_bytes_to_i64(lc, base_addr, f.byte_offset, w)
     if f.is_signed {
-        let lsh = lc_const_i64(lc, 64 - f.bit_offset - f.bit_width)
-        var s1 = make_ir_inst(0, IrOp.Shl, IrTy.I64)
-        s1.a0 = raw; s1.a1 = lsh
-        let v1 = lc_emit(lc, s1)
-        let rsh = lc_const_i64(lc, 64 - f.bit_width)
-        var s2 = make_ir_inst(0, IrOp.AShr, IrTy.I64)
-        s2.a0 = v1; s2.a1 = rsh
-        return lc_emit(lc, s2)
+        let shl_amt = 64 - f.bit_offset - bw
+        let v1 = if shl_amt > 0 {
+            var s1 = make_ir_inst(0, IrOp.Shl, IrTy.I64)
+            s1.a0 = raw; s1.a1 = lc_const_i64(lc, shl_amt)
+            lc_emit(lc, s1)
+        } else {
+            raw
+        }
+        let rsh_amt = 64 - bw
+        if rsh_amt > 0 {
+            var s2 = make_ir_inst(0, IrOp.AShr, IrTy.I64)
+            s2.a0 = v1; s2.a1 = lc_const_i64(lc, rsh_amt)
+            return lc_emit(lc, s2)
+        }
+        return v1
     }
     let shifted = if f.bit_offset > 0 {
         let sh = lc_const_i64(lc, f.bit_offset)
@@ -1074,25 +1331,68 @@ pure fn read_bitfield(inout lc LowerCtx, base_addr Int, f sema.SemaField) Int {
     } else {
         raw
     }
-    let mask = if f.bit_width >= 64 { -1 } else { (1 << f.bit_width) - 1 }
-    let mv = lc_const_i64(lc, mask)
+    if bw >= 64 { return shifted }
+    let mv = lc_const_i64(lc, (1 << bw).wrapping_sub(1))
     var an = make_ir_inst(0, IrOp.BitAnd, IrTy.I64)
     an.a0 = shifted; an.a1 = mv
     lc_emit(lc, an)
 }
 
 pure fn write_bitfield(inout lc LowerCtx, base_addr Int, f sema.SemaField, new_val Int) Int {
-    let unit_addr = lc_ptr_add_imm(lc, base_addr, f.byte_offset)
-    let w = if f.storage_size == 1 || f.storage_size == 2 || f.storage_size == 4 || f.storage_size == 8 {
-        f.storage_size
+    let fty = lc.cu.type_of(f.type_id)
+    let max_val_bits = if fty.kind == sema.SemaTypeKind.Bool {
+        1
+    } else if fty.kind == sema.SemaTypeKind.BitInt && fty.bit_width > 0 && fty.bit_width <= 64 {
+        fty.bit_width
+    } else if fty.size > 0 && fty.size <= 8 {
+        fty.size * 8
     } else {
-        4
+        64
     }
-    var ld = make_ir_inst(0, IrOp.Load, IrTy.I64)
-    ld.a0 = unit_addr; ld.aux = w; ld.int_val = 0
-    let old = lc_emit(lc, ld)
+    let bw = if f.bit_width > max_val_bits { max_val_bits } else { f.bit_width }
+    if bw <= 0 { return lc_const_i64(lc, 0) }
+    let eff_new = if fty.kind == sema.SemaTypeKind.Bool {
+        var ne = make_ir_inst(0, IrOp.CmpNe, IrTy.I64)
+        ne.a0 = new_val; ne.a1 = lc_const_i64(lc, 0)
+        lc_emit(lc, ne)
+    } else {
+        new_val
+    }
 
-    let mask = if f.bit_width >= 64 { -1 } else { (1 << f.bit_width) - 1 }
+    // 9-byte packed span (`bit_offset + bw > 64`)
+    if f.bit_offset + bw > 64 {
+        let lo_bits = 64 - f.bit_offset
+        let hi_bits = bw - lo_bits
+        let old_lo = lc_pack_bytes_to_i64(lc, base_addr, f.byte_offset, 8)
+        let keep_lo_mask = lc_const_i64(lc, (1 << f.bit_offset).wrapping_sub(1))
+        var klo = make_ir_inst(0, IrOp.BitAnd, IrTy.I64)
+        klo.a0 = old_lo; klo.a1 = keep_lo_mask
+        var sl = make_ir_inst(0, IrOp.Shl, IrTy.I64)
+        sl.a0 = eff_new; sl.a1 = lc_const_i64(lc, f.bit_offset)
+        var new_lo = make_ir_inst(0, IrOp.BitOr, IrTy.I64)
+        new_lo.a0 = lc_emit(lc, klo); new_lo.a1 = lc_emit(lc, sl)
+        let new_lo_v = lc_emit(lc, new_lo)
+        lc_unpack_i64_to_bytes(lc, base_addr, f.byte_offset, new_lo_v, 8)
+
+        let old_hi = lc_pack_bytes_to_i64(lc, base_addr, f.byte_offset + 8, 1)
+        let hi_mask_int = (1 << hi_bits).wrapping_sub(1)
+        var khi = make_ir_inst(0, IrOp.BitAnd, IrTy.I64)
+        khi.a0 = old_hi; khi.a1 = lc_const_i64(lc, hi_mask_int ^ -1)
+        var sr = make_ir_inst(0, IrOp.LShr, IrTy.I64)
+        sr.a0 = eff_new; sr.a1 = lc_const_i64(lc, lo_bits)
+        var nh = make_ir_inst(0, IrOp.BitAnd, IrTy.I64)
+        nh.a0 = lc_emit(lc, sr); nh.a1 = lc_const_i64(lc, hi_mask_int)
+        var new_hi = make_ir_inst(0, IrOp.BitOr, IrTy.I64)
+        new_hi.a0 = lc_emit(lc, khi); new_hi.a1 = lc_emit(lc, nh)
+        let new_hi_v = lc_emit(lc, new_hi)
+        lc_unpack_i64_to_bytes(lc, base_addr, f.byte_offset + 8, new_hi_v, 1)
+        return trunc_extend_i64(lc, eff_new, bw, f.is_signed)
+    }
+
+    let w = (f.bit_offset + bw + 7) / 8
+    let old = lc_pack_bytes_to_i64(lc, base_addr, f.byte_offset, w)
+
+    let mask = if bw >= 64 { -1 } else { (1 << bw).wrapping_sub(1) }
     let clr_mask = lc_const_i64(lc, (mask << f.bit_offset) ^ -1)
     var cleared = make_ir_inst(0, IrOp.BitAnd, IrTy.I64)
     cleared.a0 = old; cleared.a1 = clr_mask
@@ -1100,7 +1400,7 @@ pure fn write_bitfield(inout lc LowerCtx, base_addr Int, f sema.SemaField, new_v
 
     let m_v = lc_const_i64(lc, mask)
     var masked_new = make_ir_inst(0, IrOp.BitAnd, IrTy.I64)
-    masked_new.a0 = new_val; masked_new.a1 = m_v
+    masked_new.a0 = eff_new; masked_new.a1 = m_v
     let mn_id = lc_emit(lc, masked_new)
 
     let shifted_new = if f.bit_offset > 0 {
@@ -1115,8 +1415,6 @@ pure fn write_bitfield(inout lc LowerCtx, base_addr Int, f sema.SemaField, new_v
     combined.a0 = c_id; combined.a1 = shifted_new
     let u_id = lc_emit(lc, combined)
 
-    var st = make_ir_inst(0, IrOp.Store, IrTy.Void)
-    st.a0 = unit_addr; st.a1 = u_id; st.aux = w
-    discard lc_emit(lc, st)
-    trunc_extend_i64(lc, new_val, f.bit_width, f.is_signed)
+    lc_unpack_i64_to_bytes(lc, base_addr, f.byte_offset, u_id, w)
+    trunc_extend_i64(lc, eff_new, bw, f.is_signed)
 }

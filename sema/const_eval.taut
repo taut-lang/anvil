@@ -36,7 +36,8 @@ pub pure fn cast_const_int(val Int, ty SemaType) Int {
     }
 }
 
-/// Evaluates `offsetof(type, member)` patterns like `&(((type *)0)->member)` at compile time.
+/// Evaluates `offsetof(type, member)` and null-base index patterns like `&(((type *)0)->member)`
+/// or `((void*)&((char*)0)[idx])` (e.g. `SQLITE_INT_TO_PTR`) at compile time.
 pure fn try_eval_offsetof(inout cu CheckedUnit, expr_id Int) Option[Int] {
     if expr_id < 0 || expr_id >= len(cu.unit.exprs) { return None }
     let e = cu.unit.exprs[expr_id]
@@ -47,42 +48,86 @@ pure fn try_eval_offsetof(inout cu CheckedUnit, expr_id Int) Option[Int] {
         return None
     }
     if e.a < 0 || e.a >= len(cu.unit.exprs) { return None }
-    let m = cu.unit.exprs[e.a]
-    if m.kind != front.ExprKind.Member { return None }
-    // Base is `((type *)0)` (possibly chained `.sub`)
-    var cur_off = 0
+    let m0 = cu.unit.exprs[e.a]
+    if m0.kind != front.ExprKind.Member && m0.kind != front.ExprKind.Index { return None }
     var cur_e = e.a
-    var chain List[Text] = []
-    while cur_e >= 0 && cur_e < len(cu.unit.exprs) && cu.unit.exprs[cur_e].kind == front.ExprKind.Member {
-        chain.push(cu.unit.exprs[cur_e].text_val)
-        cur_e = cu.unit.exprs[cur_e].a
+    var step_is_idx List[Bool] = []
+    var step_fields List[Text] = []
+    var step_idxs List[Int] = []
+    while cur_e >= 0 && cur_e < len(cu.unit.exprs) {
+        let ce = cu.unit.exprs[cur_e]
+        if ce.kind == front.ExprKind.Member {
+            step_is_idx.push(false)
+            step_fields.push(ce.text_val)
+            step_idxs.push(-1)
+            cur_e = ce.a
+        } else if ce.kind == front.ExprKind.Index {
+            step_is_idx.push(true)
+            step_fields.push("")
+            step_idxs.push(ce.b)
+            cur_e = ce.a
+        } else {
+            break
+        }
     }
     if cur_e < 0 || cur_e >= len(cu.unit.exprs) { return None }
     let base_e = cu.unit.exprs[cur_e]
     if base_e.kind != front.ExprKind.Cast { return None }
+    let empty_c = collections.Map[Text, Int].new()
+    var cur_off = eval_const_int(cu, base_e.a, empty_c)?
     let pty = resolve_ast_type(cu, base_e.type_id)
     let pt = cu.type_of(pty)
     if pt.kind != SemaTypeKind.Ptr { return None }
     var rec_ty_id = pt.inner
-    // Walk field chain in reverse (outermost to innermost)
-    var ci = len(chain) - 1
+    var ci = len(step_is_idx) - 1
     while ci >= 0 {
-        let rt = cu.type_of(rec_ty_id)
-        if rt.rec_id < 0 { return None }
-        match cu.find_field(rt.rec_id, chain[ci]) {
-            Some(f) => {
-                cur_off += f.byte_offset
-                rec_ty_id = f.type_id
+        if step_is_idx[ci] {
+            let idx_v = eval_const_int(cu, step_idxs[ci], empty_c)?
+            if ci == len(step_is_idx) - 1 {
+                // Direct pointer indexing `((T*)0)[idx]`
+                let esz = cu.type_of(rec_ty_id).size
+                let eff = if esz > 0 { esz } else { 1 }
+                cur_off = cur_off.wrapping_add(idx_v.wrapping_mul(eff))
+            } else {
+                let at = cu.type_of(rec_ty_id)
+                if at.kind != SemaTypeKind.Array && at.kind != SemaTypeKind.Ptr { return None }
+                let elem_ty = at.inner
+                let esz = cu.type_of(elem_ty).size
+                let eff = if esz > 0 { esz } else { 1 }
+                cur_off = cur_off.wrapping_add(idx_v.wrapping_mul(eff))
+                rec_ty_id = elem_ty
             }
-            None => { return None }
+        } else {
+            let rt = cu.type_of(rec_ty_id)
+            if rt.rec_id < 0 { return None }
+            match cu.find_field(rt.rec_id, step_fields[ci]) {
+                Some(f) => {
+                    cur_off = cur_off.wrapping_add(f.byte_offset)
+                    rec_ty_id = f.type_id
+                }
+                None => { return None }
+            }
         }
         ci -= 1
     }
     Some(cur_off)
 }
 
-/// Evaluates an integer constant expression in `CheckedUnit`.
+/// Evaluates an integer constant expression in `CheckedUnit` with exact width & signedness (`P1-02`).
 pub pure fn eval_const_int(
+    inout cu CheckedUnit,
+    expr_id Int,
+    local_consts collections.Map[Text, Int]
+) Option[Int] {
+    let cv = eval_const_val(cu, expr_id, local_consts)?
+    if cv.kind == ConstKind.Float {
+        return None
+    }
+    Some(cv.int_val)
+}
+
+/// Evaluates non-compound leaf integer constant expressions (idents, sizeof, constexpr calls, traits).
+pure fn eval_const_int_leaf(
     inout cu CheckedUnit,
     expr_id Int,
     local_consts collections.Map[Text, Int]
@@ -141,7 +186,14 @@ pub pure fn eval_const_int(
             var eff_scopes = e.scopes
             if len(e.template_args) > 0 && len(e.scopes) >= 1 {
                 let tpl_name = e.scopes[len(e.scopes) - 1]
-                let ts_ty = instantiate_template_spec_type(cu, tpl_name, e.template_args, e.file, e.line, e.col)
+                var pfx_sc List[Text] = []
+                var pi = 0
+                while pi + 1 < len(e.scopes) {
+                    pfx_sc.push(e.scopes[pi])
+                    pi += 1
+                }
+                let eff_tpl = resolve_nested_tpl_name(cu, pfx_sc, tpl_name)
+                let ts_ty = instantiate_template_spec_type(cu, eff_tpl, e.template_args, e.file, e.line, e.col)
                 let trid = cu.type_of(ts_ty).rec_id
                 if trid >= 0 && trid < len(cu.records) {
                     let r = cu.records[trid]
@@ -200,16 +252,16 @@ pub pure fn eval_const_int(
             Some(total_off)
         }
         front.ExprKind.SizeofType => {
-            let tid = cu.strip_ref(resolve_ast_type(cu, e.type_id))
-            let tt = cu.type_of(tid)
-            if tt.vla_len_expr >= 0 { return None }
-            Some(tt.size)
+            let tid_raw = resolve_ast_type(cu, e.type_id)
+            let tid = cu.strip_ref(tid_raw)
+            if cu.is_vla_type(tid) { return None }
+            Some(cu.type_of(tid).size)
         }
         front.ExprKind.SizeofExpr => {
-            let tid = cu.strip_ref(infer_expr_type_quick(cu, e.a))
-            let tt = cu.type_of(tid)
-            if tt.vla_len_expr >= 0 { return None }
-            Some(tt.size)
+            let tid_raw = infer_expr_type_quick(cu, e.a)
+            let tid = cu.strip_ref(tid_raw)
+            if cu.is_vla_type(tid) { return None }
+            Some(cu.type_of(tid).size)
         }
         front.ExprKind.NoexceptExpr => {
             Some(if expr_is_noexcept(cu, e.a) { 1 } else { 0 })
@@ -224,7 +276,8 @@ pub pure fn eval_const_int(
                     || bname == "__builtin_popcountll" || bname == "__builtin_popcountg") && len(e.args) >= 1
                 {
                     let av = eval_const_int(cu, e.args[0], local_consts)?
-                    let aty = cu.type_of(infer_expr_type_quick(cu, e.args[0]))
+                    let aty_id = infer_expr_type_quick(cu, e.args[0])
+                    let aty = cu.type_of(aty_id)
                     let bits = if bname == "__builtin_popcountg" && aty.size > 0 && aty.size <= 8 {
                         aty.size * 8
                     } else if bname == "__builtin_popcount" {
@@ -362,7 +415,7 @@ pub pure fn expr_is_noexcept(cu CheckedUnit, expr_id Int) Bool {
     match e.kind {
         front.ExprKind.Throw | front.ExprKind.DynamicCast => false
         front.ExprKind.Call => {
-            var fid = if expr_id < len(cu.call_target_fn) { cu.call_target_fn[expr_id] } else { -1 }
+            var fid = cu.call_target_fn.get(expr_id).unwrap_or(-1)
             if fid < 0 && e.a >= 0 && e.a < len(cu.unit.exprs) {
                 let ce = cu.unit.exprs[e.a]
                 if ce.kind == front.ExprKind.Ident {
@@ -442,7 +495,8 @@ record ConstexprHeap {
 /// Checks if a C++26 P3068R6 `catch` clause type matches a thrown constexpr value type.
 pure fn ce_catch_matches(inout cu CheckedUnit, catch_ast_ty Int, exc_ty Int) Bool {
     if catch_ast_ty < 0 || exc_ty < 0 { return true }
-    let cty = cu.strip_ref(resolve_ast_type(cu, catch_ast_ty))
+    let cty_raw = resolve_ast_type(cu, catch_ast_ty)
+    let cty = cu.strip_ref(cty_raw)
     let ety = cu.strip_ref(exc_ty)
     if cu.types_equal_unqual(cty, ety) { return true }
     let ct = cu.type_of(cty)
@@ -604,7 +658,7 @@ pure fn eval_constexpr_call_with_heap(
 ) Option[Int] {
     if depth >= 32 || expr_id < 0 || expr_id >= len(cu.unit.exprs) { return None }
     let e = cu.unit.exprs[expr_id]
-    var fid = if expr_id < len(cu.call_target_fn) { cu.call_target_fn[expr_id] } else { -1 }
+    var fid = cu.call_target_fn.get(expr_id).unwrap_or(-1)
     if fid < 0 && e.a >= 0 && e.a < len(cu.unit.exprs) {
         let ce = cu.unit.exprs[e.a]
         if ce.kind == front.ExprKind.Ident {
@@ -819,7 +873,8 @@ pure fn eval_constexpr_stmt(
                     heap.has_exc = false
                     if !cc.is_catch_all && !cc.var_name.is_empty() {
                         let cv_v = if cc.type_id >= 0 {
-                            let cty = cu.strip_ref(resolve_ast_type(cu, cc.type_id))
+                            let cty_raw = resolve_ast_type(cu, cc.type_id)
+                            let cty = cu.strip_ref(cty_raw)
                             let ct = cu.type_of(cty)
                             if ct.kind == SemaTypeKind.Ptr { heap.caught_val } else { cast_const_int(heap.caught_val, ct) }
                         } else {

@@ -336,7 +336,12 @@ pub pure fn collect_method_candidates(cu CheckedUnit, rec_id Int, mname Text) Li
 }
 
 /// Ranks implicit conversion from `arg_ty` (with `arg_is_lval` / `arg_is_xval`) to `param_ty`.
-/// Returns: 0 = exact, 1 = ref-const/qual adj, 2 = promotion, 3 = standard conv, 4 = vararg, -1 = incompatible.
+/// Strict C++ [over.ics.rank] non-overlapping tiers:
+///   0..2   = Exact match (`0` exact/`T&&`, `1` `const T&&` rval / `const T&` lval / `const T*`, `2` `const T&` rval)
+///   4..6   = Integral/FP promotion (`4` value, `5` `const T&&`, `6` `const T&`)
+///   8..12  = Standard conversion & Derived->Base (`8` direct/`B&&`/`B&`, `9` `const B&&`/`const B&` lval, `10` `const B&` rval/`void*`/`bool`, `11..12` ref-to-std-conv temp)
+///   20..22 = User-defined converting constructor (`20` value, `21` `const T&&`, `22` `const T&`)
+///   -1     = incompatible
 pub pure fn rank_arg_conversion(
     cu CheckedUnit,
     param_ty Int,
@@ -348,40 +353,56 @@ pub pure fn rank_arg_conversion(
     let raw_at_id = cu.strip_ref(arg_ty)
     let at = cu.type_of(raw_at_id)
 
-    // Reference parameters: `T&`, `const T&`, `T&&`
+    // Reference parameters: `T&`, `const T&`, `T&&`, `const T&&`
     if pt.kind == SemaTypeKind.Ref {
         let inner_t = cu.type_of(pt.inner)
-        if !inner_t.is_const && (!arg_is_lval || arg_is_xval) {
-            return -1 // cannot bind non-const lvalue ref to rvalue/xvalue
+        if !inner_t.is_const && (!arg_is_lval || arg_is_xval || at.is_const) {
+            return -1 // cannot bind non-const lvalue ref to rvalue/xvalue or const lvalue
         }
         if cu.types_equal_unqual(pt.inner, raw_at_id) {
-            if inner_t.is_const && (!arg_is_lval || arg_is_xval || !at.is_const) {
-                return 1 // prefer `T&&` for rvalue/xvalue and `T&` for non-const lvalue
+            if inner_t.is_const && (!arg_is_lval || arg_is_xval) {
+                return 2 // `T&&` (0) and `const T&&` (1) strictly beat `const T&` (2) for rvalues!
+            }
+            if inner_t.is_const && !at.is_const {
+                return 1 // prefer `T&` (0) over `const T&` (1) for non-const lvalue
             }
             return 0
         }
-        // Derived& -> Base&
+        // Derived -> Base lvalue reference binding (Standard Conversion tier `8..10`)
         if inner_t.rec_id >= 0 && at.rec_id >= 0 {
             let (ok, _) = is_derived_from(cu, at.rec_id, inner_t.rec_id)
-            if ok { return 2 }
+            if ok {
+                if inner_t.is_const && (!arg_is_lval || arg_is_xval) {
+                    return 10 // `B&&` (8) and `const B&&` (9) strictly beat `const B&` (10) on rvalue `D{}`!
+                }
+                if inner_t.is_const && !at.is_const {
+                    return 9 // prefer `B&` (8) over `const B&` (9) for non-const lvalue `D`
+                }
+                return 8
+            }
         }
         if inner_t.is_const {
             let sub = rank_arg_conversion(cu, pt.inner, raw_at_id, arg_is_lval, arg_is_xval)
-            if sub >= 0 { return sub + 1 }
+            if sub >= 0 { return sub + 2 }
         }
         return -1
     }
     if pt.kind == SemaTypeKind.RValueRef {
-        if arg_is_lval && !arg_is_xval {
-            return -1 // cannot bind rvalue ref `T&&` to plain lvalue
+        let inner_t = cu.type_of(pt.inner)
+        if (arg_is_lval && !arg_is_xval) || (!inner_t.is_const && at.is_const) {
+            return -1 // cannot bind rvalue ref to plain lvalue, or non-const `T&&` to `const T&&`
         }
         if cu.types_equal_unqual(pt.inner, raw_at_id) {
-            return 0
+            return if inner_t.is_const && !at.is_const { 1 } else { 0 }
         }
-        let inner_t = cu.type_of(pt.inner)
+        // Derived -> Base rvalue reference binding (`B&&` = 8, `const B&&` = 9, both strictly beat `const B&` = 10!)
         if inner_t.rec_id >= 0 && at.rec_id >= 0 {
             let (ok, _) = is_derived_from(cu, at.rec_id, inner_t.rec_id)
-            if ok { return 2 }
+            if ok { return if inner_t.is_const && !at.is_const { 9 } else { 8 } }
+        }
+        if inner_t.is_const {
+            let sub = rank_arg_conversion(cu, pt.inner, raw_at_id, arg_is_lval, arg_is_xval)
+            if sub >= 0 { return sub + 1 }
         }
         return -1
     }
@@ -393,26 +414,26 @@ pub pure fn rank_arg_conversion(
     // Array decay to pointer
     if pt.kind == SemaTypeKind.Ptr && at.kind == SemaTypeKind.Array {
         if cu.types_equal_unqual(pt.inner, at.inner) { return 0 }
-        if cu.type_of(pt.inner).kind == SemaTypeKind.Void { return 3 }
+        if cu.type_of(pt.inner).kind == SemaTypeKind.Void { return 10 }
     }
     // Pointer conversions (`nullptr`, `Derived* -> Base*`, `T* -> void*`, `T* -> const T*`)
     if pt.kind == SemaTypeKind.Ptr {
-        if at.kind == SemaTypeKind.NullPtr { return 2 }
+        if at.kind == SemaTypeKind.NullPtr { return 8 }
         if at.kind == SemaTypeKind.Ptr {
             if cu.types_equal_unqual(pt.inner, at.inner) {
                 return if cu.type_of(pt.inner).is_const && !cu.type_of(at.inner).is_const { 1 } else { 0 }
             }
-            if cu.type_of(pt.inner).kind == SemaTypeKind.Void { return 3 }
+            if cu.type_of(pt.inner).kind == SemaTypeKind.Void { return 10 }
             let p_in = cu.type_of(pt.inner)
             let a_in = cu.type_of(at.inner)
             if p_in.rec_id >= 0 && a_in.rec_id >= 0 {
                 let (ok, _) = is_derived_from(cu, a_in.rec_id, p_in.rec_id)
-                if ok { return 2 }
+                if ok { return if p_in.is_const && !a_in.is_const { 9 } else { 8 } }
             }
         }
         // Captureless lambda -> function pointer decay
         if at.rec_id >= 0 && at.rec_id < len(cu.records) && cu.records[at.rec_id].lambda_fn_ptr_fid >= 0 {
-            if cu.type_of(pt.inner).kind == SemaTypeKind.Func { return 2 }
+            if cu.type_of(pt.inner).kind == SemaTypeKind.Func { return 8 }
         }
         // Function to function pointer decay
         if at.kind == SemaTypeKind.Func && cu.type_of(pt.inner).kind == SemaTypeKind.Func {
@@ -420,26 +441,26 @@ pub pure fn rank_arg_conversion(
         }
         return -1
     }
-    // Numeric promotions & standard conversions
+    // Numeric promotions (`4`) & standard conversions (`8`)
     if (cu.is_integer(param_ty) || cu.is_float(param_ty)) && (cu.is_integer(raw_at_id) || cu.is_float(raw_at_id)) {
         if pt.kind == SemaTypeKind.Int
             && (at.kind == SemaTypeKind.Bool || at.kind == SemaTypeKind.Char || at.kind == SemaTypeKind.SChar
             || at.kind == SemaTypeKind.UChar || at.kind == SemaTypeKind.Short || at.kind == SemaTypeKind.UShort)
         {
-            return 2 // integer promotion
+            return 4 // integer promotion (beats standard conversion `8` even through `const int&` = `6`!)
         }
         if pt.kind == SemaTypeKind.Double && at.kind == SemaTypeKind.Float {
-            return 2 // float promotion
+            return 4 // float promotion
         }
-        return 3 // standard arithmetic conversion
+        return 8 // standard arithmetic conversion
     }
     // `T*` -> `bool`
     if pt.kind == SemaTypeKind.Bool && (at.kind == SemaTypeKind.Ptr || at.kind == SemaTypeKind.NullPtr) {
-        return 3
+        return 10
     }
     if pt.rec_id >= 0 && pt.rec_id != at.rec_id {
         if pt.rec_id < len(cu.records) && cu.records[pt.rec_id].orig_tpl_name == "initializer_list" {
-            return 2
+            return 8
         }
         return rank_converting_ctor_conv(cu, pt.rec_id, raw_at_id, arg_is_lval, arg_is_xval)
     }
@@ -447,16 +468,16 @@ pub pure fn rank_arg_conversion(
 }
 
 /// Resolves the best overload from `candidates` (each `(fid, this_adj)`).
-/// Returns `(best_fid, best_this_adj)`.
-pub pure fn resolve_overload(
+/// Returns `(best_fid, best_this_adj, best_score)`.
+pub pure fn resolve_overload_with_score(
     cu CheckedUnit,
     candidates List[(Int, Int)],
     arg_tys List[Int],
     arg_lvals List[Bool],
     arg_xvals List[Bool],
     is_const_obj Bool
-) (Int, Int) {
-    if len(candidates) == 0 { return (-1, 0) }
+) (Int, Int, Int) {
+    if len(candidates) == 0 { return (-1, 0, 999999) }
     var best_fid = -1
     var best_adj = 0
     var best_score = 999999
@@ -500,7 +521,7 @@ pub pure fn resolve_overload(
                         }
                         score += r * 10
                     } else {
-                        score += 40 // variadic
+                        score += 250 // variadic
                     }
                     ai += 1
                 }
@@ -515,9 +536,24 @@ pub pure fn resolve_overload(
     }
     // Single-candidate fallback for C compatibility (e.g. implicit pointer casts)
     if best_fid < 0 && len(candidates) == 1 && !cu.opts.is_cxx {
-        return candidates[0]
+        let (sfid, sadj) = candidates[0]
+        return (sfid, sadj, 999999)
     }
-    (best_fid, best_adj)
+    (best_fid, best_adj, best_score)
+}
+
+/// Resolves the best overload from `candidates` (each `(fid, this_adj)`).
+/// Returns `(best_fid, best_this_adj)`.
+pub pure fn resolve_overload(
+    cu CheckedUnit,
+    candidates List[(Int, Int)],
+    arg_tys List[Int],
+    arg_lvals List[Bool],
+    arg_xvals List[Bool],
+    is_const_obj Bool
+) (Int, Int) {
+    let (bfid, badj, _) = resolve_overload_with_score(cu, candidates, arg_tys, arg_lvals, arg_xvals, is_const_obj)
+    (bfid, badj)
 }
 
 /// Resolves an overloaded C++ operator (member first, then free function).
@@ -962,7 +998,8 @@ pub pure fn build_class_vtable_and_specials(inout cu CheckedUnit, rid Int) {
 
     // Synthesize implicit destructor if bases or members have non-trivial dtors!
     if cu.records[rid].dtor_fn_id < 0 && class_needs_implicit_dtor(cu, rid) {
-        let this_ty = cu.make_ptr(make_record_sema_type(cu, rid))
+        let rec_ty = make_record_sema_type(cu, rid)
+        let this_ty = cu.make_ptr(rec_ty)
         let d_scopes = append_text(cu.records[rid].scopes, rec.name)
         let mangled = abi.mangle_itanium_fn(d_scopes, "<dtor>", [], false, false)
         var df = make_empty_sema_func(-1, "<dtor>", mangled)
@@ -975,6 +1012,7 @@ pub pure fn build_class_vtable_and_specials(inout cu CheckedUnit, rid Int) {
         df.param_types = [this_ty]
         df.param_names = ["this"]
         df.has_body = true
+        df.is_inline = true
         df.is_synthesized = true
         let dfid = len(cu.funcs)
         cu.funcs.push(df)
@@ -987,7 +1025,8 @@ pub pure fn build_class_vtable_and_specials(inout cu CheckedUnit, rid Int) {
     // Synthesize implicit default constructor when polymorphic, or base has ctor, or fields have default init/ctor,
     // and NO user constructor was declared!
     if len(cu.records[rid].ctor_ids) == 0 && class_needs_implicit_ctor(cu, rid) {
-        let this_ty = cu.make_ptr(make_record_sema_type(cu, rid))
+        let rec_ty = make_record_sema_type(cu, rid)
+        let this_ty = cu.make_ptr(rec_ty)
         let c_scopes = append_text(cu.records[rid].scopes, rec.name)
         let mangled = abi.mangle_itanium_fn(c_scopes, "<ctor>", [], false, false)
         var cf = make_empty_sema_func(-1, "<ctor>", mangled)
@@ -999,6 +1038,7 @@ pub pure fn build_class_vtable_and_specials(inout cu CheckedUnit, rid Int) {
         cf.param_types = [this_ty]
         cf.param_names = ["this"]
         cf.has_body = true
+        cf.is_inline = true
         cf.is_synthesized = true
         let cfid = len(cu.funcs)
         cu.funcs.push(cf)

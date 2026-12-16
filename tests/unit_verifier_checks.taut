@@ -1,0 +1,537 @@
+// tests/unit_verifier_checks.taut — Isolated Post-Lowering MIR Verifier & Soundness Unit Checks
+//
+// Each invariant is verified in its OWN isolated IrModule or translation unit so no test can
+// spuriously pass due to an unrelated violation bundled into the same module.
+
+import layout
+import options
+import preproc
+import front
+import sema
+import ir
+
+fn must_opts(argv0 Text, args List[Text]) options.LangOptions {
+    match options.parse_cli_args(argv0, args) {
+        Ok(o) => o
+        Err(_) => {
+            assert false
+            options.LangOptions.for_std(options.LangStd.C17, layout.TargetSpec.host())
+        }
+    }
+}
+
+fn make_test_ir_mod(name Text, target layout.TargetSpec) ir.IrModule {
+    ir.IrModule {
+        name,
+        target,
+        emit_data_reloc = false,
+        has_tls = false,
+        has_weak = false,
+        has_custom_section = false,
+        uses_cxx_eh = false,
+        uses_rtti_abi = false,
+        ext_data_syms = [],
+        lower_errors = [],
+        globals = [],
+        funcs = [],
+        externs = [],
+    }
+}
+
+fn lower_unit_for_test(name Text, src Text, opts options.LangOptions, reloc Bool) (ir.IrModule, options.DiagBag) {
+    let pp = preproc.preprocess_source(name, src, opts)
+    var d = pp.diags
+    let toks = front.lex_c_tokens(pp.output, name, opts, d)
+    let (ast, pd) = front.parse_translation_unit(name, toks, opts, d)
+    let cu = sema.check_unit(ast, opts, pd)
+    if cu.diags.has_errors() { return (make_test_ir_mod(name, opts.target), cu.diags) }
+    (ir.lower_unit(cu, reloc), cu.diags)
+}
+
+fn make_byval_check_module(target layout.TargetSpec, alloc_bytes Int, byval_bytes Int) ir.IrModule {
+    var m = make_test_ir_mod("bv_check.c", target)
+    var ext = ir.IrFunc.new_extern("take_bv", [ir.IrTy.Ptr], [], -1)
+    ext.param_byval = [byval_bytes]
+    m.externs.push(ext)
+    var f = ir.IrFunc.new_def("caller_bv", [], [])
+    var a0 = ir.make_ir_inst(0, ir.IrOp.Alloca, ir.IrTy.Ptr)
+    a0.int_val = alloc_bytes
+    a0.aux = 8
+    let p0 = f.emit_in(0, a0)
+    var c0 = ir.make_ir_inst(0, ir.IrOp.Call, ir.IrTy.Void)
+    c0.sym_name = "take_bv"
+    c0.args = [p0]
+    c0.arg_tys = [ir.IrTy.Ptr]
+    discard f.emit_in(0, c0)
+    discard f.emit_in(0, ir.make_ir_inst(0, ir.IrOp.Ret, ir.IrTy.Void))
+    m.funcs.push(f)
+    m
+}
+
+fn verify_err_contains(m ir.IrModule, needle Text) Bool {
+    match ir.verify_ir_module(m) {
+        Ok(_) => false
+        Err(errs) => {
+            var i = 0
+            while i < len(errs) {
+                if errs[i].contains(needle) { return true }
+                i += 1
+            }
+            false
+        }
+    }
+}
+
+fn count_dtor_calls_in_fn(m ir.IrModule, fn_substr Text, dtor_substr Text) Int {
+    var cnt = 0
+    var fi = 0
+    while fi < len(m.funcs) {
+        let f = m.funcs[fi]
+        if f.name.contains(fn_substr) {
+            var ii = 0
+            while ii < len(f.insts) {
+                let ins = f.insts[ii]
+                if (ins.op == ir.IrOp.Call || ins.op == ir.IrOp.Invoke) && ins.sym_name.contains(dtor_substr) {
+                    cnt += 1
+                }
+                ii += 1
+            }
+        }
+        fi += 1
+    }
+    cnt
+}
+
+fn count_normal_ret_dtors_in_fn(m ir.IrModule, fn_substr Text, dtor_substr Text) Int {
+    var cnt = 0
+    var fi = 0
+    while fi < len(m.funcs) {
+        let f = m.funcs[fi]
+        if f.name.contains(fn_substr) {
+            var bi = 0
+            while bi < len(f.blocks) {
+                let blk = f.blocks[bi]
+                var has_ret = false
+                var k = 0
+                while k < len(blk.insts) {
+                    if f.insts[blk.insts[k]].op == ir.IrOp.Ret { has_ret = true }
+                    k += 1
+                }
+                if has_ret {
+                    k = 0
+                    while k < len(blk.insts) {
+                        let ins = f.insts[blk.insts[k]]
+                        if (ins.op == ir.IrOp.Call || ins.op == ir.IrOp.Invoke)
+                            && ins.sym_name.contains(dtor_substr)
+                        {
+                            cnt += 1
+                        }
+                        k += 1
+                    }
+                }
+                bi += 1
+            }
+        }
+        fi += 1
+    }
+    cnt
+}
+
+fn count_eh_unwind_dtors_in_fn(m ir.IrModule, fn_substr Text, dtor_substr Text) Int {
+    var cnt = 0
+    var fi = 0
+    while fi < len(m.funcs) {
+        let f = m.funcs[fi]
+        if f.name.contains(fn_substr) {
+            var bi = 0
+            while bi < len(f.blocks) {
+                let blk = f.blocks[bi]
+                var is_lpad = false
+                var k = 0
+                while k < len(blk.insts) {
+                    if f.insts[blk.insts[k]].op == ir.IrOp.LandingPad { is_lpad = true }
+                    k += 1
+                }
+                if is_lpad {
+                    k = 0
+                    while k < len(blk.insts) {
+                        let ins = f.insts[blk.insts[k]]
+                        if (ins.op == ir.IrOp.Call || ins.op == ir.IrOp.Invoke)
+                            && ins.sym_name.contains(dtor_substr)
+                        {
+                            cnt += 1
+                        }
+                        k += 1
+                    }
+                }
+                bi += 1
+            }
+        }
+        fi += 1
+    }
+    cnt
+}
+
+fn run_isolated_verifier_and_soundness_checks() {
+    let c17 = must_opts("carve", ["-std=c17", "t.c"])
+    let cxx20 = must_opts("carve++", ["-std=c++20", "t.cpp"])
+    let x64_obj = must_opts("carve", ["-c", "-std=c17", "--target=x86_64-unknown-linux-gnu", "bv.c"])
+
+    // 1. Isolated padded `byval(N)` source-bounds verifier checks (17B, 19B, 25B unpadded FAIL; padded PASS!)
+    assert verify_err_contains(make_byval_check_module(x64_obj.target, 17, 17), "byval")
+    assert verify_err_contains(make_byval_check_module(x64_obj.target, 19, 19), "byval")
+    assert verify_err_contains(make_byval_check_module(x64_obj.target, 25, 25), "byval")
+    assert ir.verify_ir_module(make_byval_check_module(x64_obj.target, 24, 17)).is_ok()
+    assert ir.verify_ir_module(make_byval_check_module(x64_obj.target, 24, 19)).is_ok()
+    assert ir.verify_ir_module(make_byval_check_module(x64_obj.target, 32, 25)).is_ok()
+
+    // 2. Isolated `AtomicLoad` width-16 verifier check (NO unrelated violations bundled!)
+    var am = make_test_ir_mod("atom16_only.c", x64_obj.target)
+    var af = ir.IrFunc.new_def("bad_atom16", [], [])
+    var aa0 = ir.make_ir_inst(0, ir.IrOp.Alloca, ir.IrTy.Ptr)
+    aa0.int_val = 16
+    aa0.aux = 16
+    let ap0 = af.emit_in(0, aa0)
+    var al0 = ir.make_ir_inst(0, ir.IrOp.AtomicLoad, ir.IrTy.I64)
+    al0.a0 = ap0
+    al0.aux = 16
+    discard af.emit_in(0, al0)
+    discard af.emit_in(0, ir.make_ir_inst(0, ir.IrOp.Ret, ir.IrTy.Void))
+    am.funcs.push(af)
+    assert verify_err_contains(am, "Atomic width 16")
+
+    // 3. Isolated `INT64_MIN * 2` wrapping `PtrAdd` verifier checks (uses mul result directly as PtrAdd offset!)
+    var mm_ok = make_test_ir_mod("imin_mul_ok.c", layout.TargetSpec.host())
+    var mf_ok = ir.IrFunc.new_def("wrap_mul_zero", [], [ir.IrTy.I64])
+    var ma0 = ir.make_ir_inst(0, ir.IrOp.Alloca, ir.IrTy.Ptr)
+    ma0.int_val = 8
+    ma0.aux = 8
+    let mp0 = mf_ok.emit_in(0, ma0)
+    var mcmin = ir.make_ir_inst(0, ir.IrOp.ConstInt, ir.IrTy.I64)
+    mcmin.int_val = (-9223372036854775807) - 1
+    let cmin_v = mf_ok.emit_in(0, mcmin)
+    var mc2 = ir.make_ir_inst(0, ir.IrOp.ConstInt, ir.IrTy.I64)
+    mc2.int_val = 2
+    let c2_v = mf_ok.emit_in(0, mc2)
+    var mmul = ir.make_ir_inst(0, ir.IrOp.Mul, ir.IrTy.I64)
+    mmul.a0 = cmin_v
+    mmul.a1 = c2_v
+    let mul0 = mf_ok.emit_in(0, mmul)
+    var mpa = ir.make_ir_inst(0, ir.IrOp.PtrAdd, ir.IrTy.Ptr)
+    mpa.a0 = mp0
+    mpa.a1 = mul0
+    let mp1 = mf_ok.emit_in(0, mpa)
+    var mld = ir.make_ir_inst(0, ir.IrOp.Load, ir.IrTy.I64)
+    mld.a0 = mp1
+    mld.aux = 8
+    let mlv = mf_ok.emit_in(0, mld)
+    var mret = ir.make_ir_inst(0, ir.IrOp.Ret, ir.IrTy.Void)
+    mret.args = [mlv]
+    mret.arg_tys = [ir.IrTy.I64]
+    discard mf_ok.emit_in(0, mret)
+    mm_ok.funcs.push(mf_ok)
+    assert ir.verify_ir_module(mm_ok).is_ok()
+
+    // `INT64_MIN * 1 + (-1)` wraps to `INT64_MAX`, which MUST fail OOB when used in PtrAdd!
+    var mm_bad = make_test_ir_mod("imin_mul_oob.c", layout.TargetSpec.host())
+    var mf_bad = ir.IrFunc.new_def("wrap_mul_oob", [], [ir.IrTy.I64])
+    var ba0 = ir.make_ir_inst(0, ir.IrOp.Alloca, ir.IrTy.Ptr)
+    ba0.int_val = 8
+    ba0.aux = 8
+    let bp0 = mf_bad.emit_in(0, ba0)
+    var bcmin = ir.make_ir_inst(0, ir.IrOp.ConstInt, ir.IrTy.I64)
+    bcmin.int_val = (-9223372036854775807) - 1
+    let bcmin_v = mf_bad.emit_in(0, bcmin)
+    var bc1 = ir.make_ir_inst(0, ir.IrOp.ConstInt, ir.IrTy.I64)
+    bc1.int_val = 1
+    let bc1_v = mf_bad.emit_in(0, bc1)
+    var bmul = ir.make_ir_inst(0, ir.IrOp.Mul, ir.IrTy.I64)
+    bmul.a0 = bcmin_v
+    bmul.a1 = bc1_v
+    let bmul_v = mf_bad.emit_in(0, bmul)
+    var bcm1 = ir.make_ir_inst(0, ir.IrOp.ConstInt, ir.IrTy.I64)
+    bcm1.int_val = -1
+    let bcm1_v = mf_bad.emit_in(0, bcm1)
+    var badd = ir.make_ir_inst(0, ir.IrOp.Add, ir.IrTy.I64)
+    badd.a0 = bmul_v
+    badd.a1 = bcm1_v
+    let bmax_v = mf_bad.emit_in(0, badd)
+    var bpa = ir.make_ir_inst(0, ir.IrOp.PtrAdd, ir.IrTy.Ptr)
+    bpa.a0 = bp0
+    bpa.a1 = bmax_v
+    let bp1 = mf_bad.emit_in(0, bpa)
+    var bld = ir.make_ir_inst(0, ir.IrOp.Load, ir.IrTy.I64)
+    bld.a0 = bp1
+    bld.aux = 4
+    let blv = mf_bad.emit_in(0, bld)
+    var bret = ir.make_ir_inst(0, ir.IrOp.Ret, ir.IrTy.Void)
+    bret.args = [blv]
+    bret.arg_tys = [ir.IrTy.I64]
+    discard mf_bad.emit_in(0, bret)
+    mm_bad.funcs.push(mf_bad)
+    assert verify_err_contains(mm_bad, "OOB")
+
+    // P2-1: `(INT64_MIN * 2) + 8` == `0 + 8 == 8` against an 8B alloca MUST fail OOB!
+    // Proves overflowing `Mul` preserves exact wrapped `0` provenance rather than dropping constant tracking!
+    var mm_wrap8 = make_test_ir_mod("imin_mul_plus8_oob.c", layout.TargetSpec.host())
+    var mf_w8 = ir.IrFunc.new_def("wrap_mul_plus8", [], [ir.IrTy.I64])
+    var w8_a = ir.make_ir_inst(0, ir.IrOp.Alloca, ir.IrTy.Ptr)
+    w8_a.int_val = 8
+    w8_a.aux = 8
+    let w8_p0 = mf_w8.emit_in(0, w8_a)
+    var w8_min = ir.make_ir_inst(0, ir.IrOp.ConstInt, ir.IrTy.I64)
+    w8_min.int_val = (-9223372036854775807) - 1
+    let w8_min_v = mf_w8.emit_in(0, w8_min)
+    var w8_c2 = ir.make_ir_inst(0, ir.IrOp.ConstInt, ir.IrTy.I64)
+    w8_c2.int_val = 2
+    let w8_c2_v = mf_w8.emit_in(0, w8_c2)
+    var w8_mul = ir.make_ir_inst(0, ir.IrOp.Mul, ir.IrTy.I64)
+    w8_mul.a0 = w8_min_v
+    w8_mul.a1 = w8_c2_v
+    let w8_mul_v = mf_w8.emit_in(0, w8_mul)
+    var w8_c8 = ir.make_ir_inst(0, ir.IrOp.ConstInt, ir.IrTy.I64)
+    w8_c8.int_val = 8
+    let w8_c8_v = mf_w8.emit_in(0, w8_c8)
+    var w8_add = ir.make_ir_inst(0, ir.IrOp.Add, ir.IrTy.I64)
+    w8_add.a0 = w8_mul_v
+    w8_add.a1 = w8_c8_v
+    let w8_off = mf_w8.emit_in(0, w8_add)
+    var w8_pa = ir.make_ir_inst(0, ir.IrOp.PtrAdd, ir.IrTy.Ptr)
+    w8_pa.a0 = w8_p0
+    w8_pa.a1 = w8_off
+    let w8_p1 = mf_w8.emit_in(0, w8_pa)
+    var w8_ld = ir.make_ir_inst(0, ir.IrOp.Load, ir.IrTy.I64)
+    w8_ld.a0 = w8_p1
+    w8_ld.aux = 4
+    let w8_lv = mf_w8.emit_in(0, w8_ld)
+    var w8_ret = ir.make_ir_inst(0, ir.IrOp.Ret, ir.IrTy.Void)
+    w8_ret.args = [w8_lv]
+    w8_ret.arg_tys = [ir.IrTy.I64]
+    discard mf_w8.emit_in(0, w8_ret)
+    mm_wrap8.funcs.push(mf_w8)
+    assert verify_err_contains(mm_wrap8, "OOB")
+
+    // 4. External native interop fail-closed: `extern B *open();`, `extern "C" B *open();`,
+    //    `extern "C" B *__carve_external_factory();`, `extern B *stdin;`, and libc fn-ptr return ALL rejected!
+    let arm_exe = must_opts("carve++", ["-std=c++20", "--target=aarch64-apple-darwin", "ext_open.cpp"])
+    let ext_cpp_open = "struct S24 { long long a, b, c; };\nstruct B { virtual S24 get() { return S24{1,2,3}; } };\nextern B *open();\nint main() { return (int)open()->get().a; }\n"
+    let (eopen1, _) = lower_unit_for_test("ext_open1.cpp", ext_cpp_open, arm_exe, false)
+    assert len(eopen1.lower_errors) > 0 && eopen1.lower_errors[0].contains("E_ABI_AAPCS64_SRET_VIRTUAL")
+
+    let ext_c_open = "struct S24 { long long a, b, c; };\nstruct B { virtual S24 get() { return S24{1,2,3}; } };\nextern \"C\" B *open();\nint main() { return (int)open()->get().a; }\n"
+    let (eopen2, _) = lower_unit_for_test("ext_open2.cpp", ext_c_open, arm_exe, false)
+    assert len(eopen2.lower_errors) > 0 && eopen2.lower_errors[0].contains("E_ABI_AAPCS64_SRET_VIRTUAL")
+
+    let ext_carve_pfx = "struct S24 { long long a, b, c; };\nstruct B { virtual S24 get() { return S24{1,2,3}; } };\nextern \"C\" B *__carve_external_factory();\nint main() { return (int)__carve_external_factory()->get().a; }\n"
+    let (ecp_ir, _) = lower_unit_for_test("ext_carve_pfx.cpp", ext_carve_pfx, arm_exe, false)
+    assert len(ecp_ir.lower_errors) > 0 && ecp_ir.lower_errors[0].contains("E_ABI_AAPCS64_SRET_VIRTUAL")
+
+    let ext_stdin_b = "struct S24 { long long a, b, c; };\nstruct B { virtual S24 get() { return S24{1,2,3}; } };\nextern B *stdin;\nint main() { return (int)stdin->get().a; }\n"
+    let (estdin_ir, _) = lower_unit_for_test("ext_stdin_b.cpp", ext_stdin_b, arm_exe, false)
+    assert len(estdin_ir.lower_errors) > 0 && estdin_ir.lower_errors[0].contains("E_ABI_AAPCS64_SRET_VIRTUAL")
+
+    let ext_fnptr_ret = "struct S24 { long long a, b, c; };\nextern \"C\" S24 (*malloc(unsigned long))(void);\nint main() { return (int)malloc(8)().a; }\n"
+    let (efpr_ir, _) = lower_unit_for_test("ext_fnptr_ret.cpp", ext_fnptr_ret, arm_exe, false)
+    assert len(efpr_ir.lower_errors) > 0 && efpr_ir.lower_errors[0].contains("E_ABI_AAPCS64_SRET_INDIRECT")
+
+    // Purely local virtual >16B SRet alongside ordinary `extern "C" int puts(const char*)` STILL passes!
+    let local_puts_src = "extern \"C\" int puts(const char*);\nstruct S24 { long long a, b, c; };\nstruct B { virtual S24 get() { return S24{1,2,3}; } };\nint main() { B b; puts(\"ok\"); B *p = &b; return (int)p->get().a; }\n"
+    let (lputs_ir, lputs_d) = lower_unit_for_test("local_puts.cpp", local_puts_src, arm_exe, false)
+    assert !lputs_d.has_errors() && len(lputs_ir.lower_errors) == 0
+
+    // 5. Win64 destruction ownership (normal fn, explicit-return & fallthrough C1/C2 ctors) +
+    //    Itanium EH-enabled ctor subobject survival on normal return vs destruction on unwind!
+    let win_cxx = must_opts("carve++", ["-std=c++20", "--target=x86_64-pc-windows-msvc", "win_own.cpp"])
+    let w_fn_src = "struct Nt { int v; Nt(int x):v(x){} ~Nt(){} };\nNt mk() { return Nt(1); }\nvoid sink(Nt x) {}\nvoid caller() { sink(mk()); }\n"
+    let (wfn_ir, wfn_d) = lower_unit_for_test("win_fn.cpp", w_fn_src, win_cxx, false)
+    assert !wfn_d.has_errors() && len(wfn_ir.lower_errors) == 0
+    assert count_dtor_calls_in_fn(wfn_ir, "caller", "NtD1") == 0
+    assert count_dtor_calls_in_fn(wfn_ir, "sink", "NtD1") == 1
+
+    let w_ctor_src = "struct Nt { int v; Nt(int x):v(x){} ~Nt(){} };\nstruct Mem { int m; Mem():m(1){} ~Mem(){} };\nNt mk() { return Nt(1); }\nstruct Holder { Mem m; Holder(Nt x) : m() { if (x.v > 0) return; } };\nstruct Vb { int vb; Vb(int z=0):vb(z){} };\nstruct Mid : virtual Vb { Mem m; Mid(Nt x) : Vb(1), m() { if (x.v > 0) return; } };\nstruct Leaf : Mid { Leaf() : Vb(2), Mid(mk()) {} };\nvoid run_h() { Holder h(mk()); Leaf l; }\n"
+    let (wct_ir, wct_d) = lower_unit_for_test("win_ctor.cpp", w_ctor_src, win_cxx, false)
+    assert !wct_d.has_errors() && len(wct_ir.lower_errors) == 0
+    assert count_dtor_calls_in_fn(wct_ir, "run_h", "NtD1") == 0
+    // Both explicit `return;` and fallthrough return destroy `Nt` once each (2 return blocks -> 2 total, 0 MemD1)!
+    assert count_normal_ret_dtors_in_fn(wct_ir, "HolderC1", "NtD1") == 2
+    assert count_normal_ret_dtors_in_fn(wct_ir, "HolderC1", "MemD1") == 0
+    assert count_dtor_calls_in_fn(wct_ir, "LeafC1", "NtD1") == 0
+    assert count_normal_ret_dtors_in_fn(wct_ir, "__C2", "NtD1") == 2
+    assert count_normal_ret_dtors_in_fn(wct_ir, "__C2", "MemD1") == 0
+
+    // Itanium EH-enabled ctor: registered subobject `Mem` survives normal return (explicit & fallthrough)
+    // AND IS destroyed on the `LandingPad` unwind path when `may_throw()` throws!
+    let eh_ctor_src = "void may_throw();\nstruct Mem { int m; Mem():m(1){} ~Mem(){} };\nstruct EhHolder { Mem m; EhHolder(int f) : m() { if (f) return; may_throw(); } };\nvoid run_eh() { EhHolder h(0); }\n"
+    let (ehct_ir, ehct_d) = lower_unit_for_test("eh_ctor.cpp", eh_ctor_src, arm_exe, false)
+    assert !ehct_d.has_errors() && len(ehct_ir.lower_errors) == 0
+    assert count_normal_ret_dtors_in_fn(ehct_ir, "EhHolderC1", "MemD1") == 0
+    assert count_eh_unwind_dtors_in_fn(ehct_ir, "EhHolderC1", "MemD1") >= 1
+
+    // 6. Base subobject with virtual base + user copy ctor fails closed with E_ABI_CXX_VBASE_COPY_SUBOBJ!
+    let vb_copy_src = "struct V { int v; V(int x=0):v(x){} };\nstruct B : virtual V { B() = default; B(const B&) {} };\nstruct D : B {};\nD cp(const D& s) { return s; }\n"
+    let (vbc_ir, _) = lower_unit_for_test("vb_copy.cpp", vb_copy_src, cxx20, false)
+    assert len(vbc_ir.lower_errors) > 0 && vbc_ir.lower_errors[0].contains("E_ABI_CXX_VBASE_COPY_SUBOBJ")
+
+    // 7. `_Atomic __int128` index, pointer-offset, and FP-mixed operands ALL fail closed with E_ATOMIC_UNSUPPORTED_SIZE!
+    let (a128_idx, _) = lower_unit_for_test("a128_idx.c", "_Atomic __int128 gi;\nint f(int *p) { return p[gi]; }\n", c17, false)
+    assert len(a128_idx.lower_errors) > 0 && a128_idx.lower_errors[0].contains("E_ATOMIC_UNSUPPORTED_SIZE")
+    let (a128_ptr, _) = lower_unit_for_test("a128_ptr.c", "_Atomic __int128 gi;\nint *f(int *p) { return p + gi; }\n", c17, false)
+    assert len(a128_ptr.lower_errors) > 0 && a128_ptr.lower_errors[0].contains("E_ATOMIC_UNSUPPORTED_SIZE")
+    let (a128_sub, _) = lower_unit_for_test("a128_sub.c", "_Atomic __int128 gi;\nint *f(int *p) { return p - gi; }\n", c17, false)
+    assert len(a128_sub.lower_errors) > 0 && a128_sub.lower_errors[0].contains("E_ATOMIC_UNSUPPORTED_SIZE")
+    let (a128_fp, _) = lower_unit_for_test("a128_fp.c", "_Atomic __int128 gi;\ndouble f(void) { return gi * 0.5; }\n", c17, false)
+    assert len(a128_fp.lower_errors) > 0 && a128_fp.lower_errors[0].contains("E_ATOMIC_UNSUPPORTED_SIZE")
+    let (a128_padd, _) = lower_unit_for_test("a128_padd.c", "_Atomic __int128 gi;\nint *f(int *p) { p += gi; return p; }\n", c17, false)
+    assert len(a128_padd.lower_errors) > 0 && a128_padd.lower_errors[0].contains("E_ATOMIC_UNSUPPORTED_SIZE")
+    let (a128_psub, _) = lower_unit_for_test("a128_psub.c", "_Atomic __int128 gi;\nint *f(int *p) { p -= gi; return p; }\n", c17, false)
+    assert len(a128_psub.lower_errors) > 0 && a128_psub.lower_errors[0].contains("E_ATOMIC_UNSUPPORTED_SIZE")
+
+    // 8. Malformed & language-sensitive UCN / UTF character literals in `#if` MUST fail closed with E_PP_IF_EXPR!
+    let c23 = must_opts("carve", ["-std=c23", "t.c"])
+    assert preproc.preprocess_source(
+        "u_c17_basic.c",
+        "#if U'\\u0041' == 65\nint x;\n#endif\n",
+        c17
+    ).diags.has_code("E_PP_IF_EXPR")
+    assert !preproc.preprocess_source(
+        "u_c23_basic.c",
+        "#if U'\\u0041' == 65\nint x = 1;\n#endif\n",
+        c23
+    ).diags.has_errors()
+    assert !preproc.preprocess_source(
+        "u_cxx20_basic.cpp",
+        "#if U'\\u0041' == 65 && U'\\u000A' == 10\nint x = 1;\n#endif\n",
+        cxx20
+    ).diags.has_errors()
+    assert preproc.preprocess_source(
+        "u_c17_ctrl.c",
+        "#if U'\\u000A' == 10\nint x;\n#endif\n",
+        c17
+    ).diags.has_code("E_PP_IF_EXPR")
+    assert preproc.preprocess_source(
+        "u1.c",
+        "#if u'\\u12' == 0x12\nint x;\n#endif\n",
+        c17
+    ).diags.has_code("E_PP_IF_EXPR")
+    assert preproc.preprocess_source(
+        "u2.c",
+        "#if U'\\U00110000' == 0x110000\nint x;\n#endif\n",
+        c17
+    ).diags.has_code("E_PP_IF_EXPR")
+    assert preproc.preprocess_source(
+        "u3.c",
+        "#if u'\\uD800' == 0xD800\nint x;\n#endif\n",
+        c17
+    ).diags.has_code("E_PP_IF_EXPR")
+    assert preproc.preprocess_source("u4.c", "#if u8'é' == 0xC3\nint x;\n#endif\n", c17).diags.has_code("E_PP_IF_EXPR")
+    assert preproc.preprocess_source(
+        "u5.c",
+        "#if u'\\U0001F600' == 0\nint x;\n#endif\n",
+        c17
+    ).diags.has_code("E_PP_IF_EXPR")
+    assert preproc.preprocess_source(
+        "u6.c",
+        "#if u8'\\u00E9' == 0\nint x;\n#endif\n",
+        c17
+    ).diags.has_code("E_PP_IF_EXPR")
+    assert preproc.preprocess_source("u7.c", "#if '' == 0\nint x;\n#endif\n", c17).diags.has_code("E_PP_IF_EXPR")
+    assert !preproc.preprocess_source(
+        "u8.c",
+        "#if U'\\x110000' == 0x110000 && u8'\\xFF' == 0xFF\nint x = 1;\n#endif\n",
+        c17
+    ).diags.has_errors()
+
+    // 9. Exact macro expansion step budget boundary + lazy stringification (`#x` MUST NOT expand arg!):
+    //    262,143 (M17) + 1 (STR(E), NOT expanding E!) == 262,144 PASSES; 262,143 + ID(E) == 262,145 FAILS!
+    let exact_defs = "#define M0 1\n#define M1 M0 M0\n#define M2 M1 M1\n#define M3 M2 M2\n#define M4 M3 M3\n#define M5 M4 M4\n#define M6 M5 M5\n#define M7 M6 M6\n#define M8 M7 M7\n#define M9 M8 M8\n#define M10 M9 M9\n#define M11 M10 M10\n#define M12 M11 M11\n#define M13 M12 M12\n#define M14 M13 M13\n#define M15 M14 M14\n#define M16 M15 M15\n#define M17 M16 M16\n#define E 1\n#define STR(x) #x\n#define ID(x) x\n"
+    let exact_ok_src = f"{exact_defs}int ok = M17 M0; int tail = 1;\n"
+    assert !preproc.preprocess_source("budget_ok.c", exact_ok_src, c17).diags.has_errors()
+    let exact_str_ok = f"{exact_defs}int ok = M17; const char *s = STR(E);\n"
+    assert !preproc.preprocess_source("budget_str_ok.c", exact_str_ok, c17).diags.has_errors()
+    let exact_id_over = f"{exact_defs}int ok = M17; int over = ID(E);\n"
+    assert preproc.preprocess_source("budget_id_over.c", exact_id_over, c17).diags.has_code("E_PP_MACRO_LIMIT")
+    let exact_over_src = f"{exact_defs}int over = M17 M0 M0;\n"
+    assert preproc.preprocess_source("budget_over.c", exact_over_src, c17).diags.has_code("E_PP_MACRO_LIMIT")
+    // Discarded `__VA_OPT__` branch MUST NOT expand unused fixed arguments or burn step budget!
+    let vaopt_defs = f"{exact_defs}#define VA_M(x, ...) 0 __VA_OPT__(+ x)\n#define EMPTY\n"
+    let vaopt_empty_ok = f"{vaopt_defs}int ok = M17; int v = VA_M(E E E E E E E E, );\n"
+    assert !preproc.preprocess_source("budget_vaopt_empty.c", vaopt_empty_ok, c23).diags.has_errors()
+    let vaopt_exp_empty_ok = f"{vaopt_defs}int ok = M16; int v = VA_M(M17, EMPTY);\n"
+    assert !preproc.preprocess_source("budget_vaopt_exp_empty.c", vaopt_exp_empty_ok, c23).diags.has_errors()
+    let vaopt_active_over = f"{vaopt_defs}int ok = M17; int v = VA_M(E, 1);\n"
+    assert preproc.preprocess_source("budget_vaopt_active.c", vaopt_active_over, c23).diags.has_code("E_PP_MACRO_LIMIT")
+
+    // 10. Out-of-line member templates & nested class templates MUST NOT leak into global scope!
+    let ool_src = "struct A { template<class T> static int f(int); };\ntemplate<class T> int A::f(int x) { return x; }\nint compare(int f, int b, int c) { return f < b > (c); }\n"
+    let (_, ool_d) = lower_unit_for_test("ool_noleak.cpp", ool_src, cxx20, false)
+    assert !ool_d.has_errors()
+    let nest_src = "struct A { template<class T> struct N {}; };\nint increment(int N) { N++; return N; }\n"
+    let (_, nest_d) = lower_unit_for_test("nest_noleak.cpp", nest_src, cxx20, false)
+    assert !nest_d.has_errors()
+    let ns_iso_src = "namespace a { struct Owner { template<class T> struct K { static constexpr int v = 1; }; }; }\nnamespace b { struct Owner { static int K; }; }\nint b::Owner::K = 1;\nint cmp_b(int y, int z) { return b::Owner::K < y > (z); }\n"
+    let (_, ns_iso_d) = lower_unit_for_test("ns_iso.cpp", ns_iso_src, cxx20, false)
+    assert !ns_iso_d.has_errors()
+
+    // 11. R6 namespaced `extern "C"` stdlib stream interop + constructibility trait soundness checks!
+    let ns_stream_ok = "struct S24 { long long a, b, c; };\nstruct Base { virtual S24 get() { return S24{1,2,3}; } };\nstruct Der : Base { S24 get() override { return S24{4,5,6}; } };\nstruct __sFILE;\nnamespace io { extern \"C\" { extern __sFILE *__stdoutp; } }\nlong long use_it(Base *b) { S24 s = b->get(); return s.a + (io::__stdoutp != 0 ? 1 : 0); }\n"
+    let (ns_ir, ns_d) = lower_unit_for_test("ns_stream_ok.cpp", ns_stream_ok, arm_exe, false)
+    assert !ns_d.has_errors() && len(ns_ir.lower_errors) == 0
+    let ns_stream_bad = "struct S24 { long long a, b, c; };\nstruct Base { virtual S24 get() { return S24{1,2,3}; } };\nnamespace io { extern \"C\" { extern Base *__stdoutp; } }\nlong long use_bad(Base *b) { S24 s = b->get(); return s.a + (io::__stdoutp != 0 ? 1 : 0); }\n"
+    let (nsb_ir, _) = lower_unit_for_test("ns_stream_bad.cpp", ns_stream_bad, arm_exe, false)
+    assert len(nsb_ir.lower_errors) > 0 && nsb_ir.lower_errors[0].contains("E_ABI_AAPCS64_SRET_VIRTUAL")
+
+    let r6_traits_src = "struct RvalOrder1 { RvalOrder1(const int&) noexcept; RvalOrder1(const int&&); };\nstruct RvalOrder2 { RvalOrder2(const int&&); RvalOrder2(const int&) noexcept; };\nstatic_assert(__is_constructible(RvalOrder1, int), \"rval1\");\nstatic_assert(!__is_nothrow_constructible(RvalOrder1, int), \"rval1_nt\");\nstatic_assert(__is_constructible(RvalOrder2, int), \"rval2\");\nstatic_assert(!__is_nothrow_constructible(RvalOrder2, int), \"rval2_nt\");\nstatic_assert(__is_nothrow_constructible(RvalOrder1, const int&), \"lval1_nt\");\nstruct MutCopyM { MutCopyM(MutCopyM&); };\nstruct MutCopyWrap { MutCopyM m; };\nstatic_assert(__is_constructible(MutCopyWrap, MutCopyWrap&), \"mut_copy_lval\");\nstatic_assert(!__is_constructible(MutCopyWrap, const MutCopyWrap&), \"mut_copy_const\");\nstatic_assert(!__is_constructible(MutCopyWrap, MutCopyWrap), \"mut_copy_rval\");\nstruct PrivSelfR6 { private: PrivSelfR6(); public: static_assert(!__is_constructible(PrivSelfR6), \"priv_self\"); };\nstruct ProtBaseR6 { protected: ProtBaseR6() noexcept = default; ProtBaseR6(const ProtBaseR6&) noexcept = default; };\nstruct PubDerR6 : ProtBaseR6 {};\nstatic_assert(!__is_constructible(ProtBaseR6), \"prot_top\");\nstatic_assert(__is_constructible(PubDerR6), \"prot_der\");\nstatic_assert(__is_nothrow_constructible(PubDerR6), \"prot_der_nt\");\nstatic_assert(__is_nothrow_constructible(PubDerR6, const PubDerR6&), \"prot_der_copy_nt\");\nint boom_r6();\nint f_def_r6(int = boom_r6()) noexcept;\nstruct DefArgDmiR6 { int x = f_def_r6(); };\nstatic_assert(__is_constructible(DefArgDmiR6), \"defarg_dmi\");\nstatic_assert(!__is_nothrow_constructible(DefArgDmiR6), \"defarg_dmi_nt\");\nstruct DefArgCtorR6 { DefArgCtorR6(int = boom_r6()) noexcept; };\nstatic_assert(__is_constructible(DefArgCtorR6), \"defarg_ctor\");\nstatic_assert(!__is_nothrow_constructible(DefArgCtorR6), \"defarg_ctor_nt\");\n"
+    let (rt_ir, rt_d) = lower_unit_for_test("r6_traits.cpp", r6_traits_src, cxx20, false)
+    assert !rt_d.has_errors() && len(rt_ir.lower_errors) == 0
+
+    // 12. R7: overload rank hierarchy, deleted-const-copy [class.copy.ctor]/7, abstract base subobjects,
+    //     redeclared default-arg preservation, and polymorphic base user copy-ctor vptr overwrite!
+    let r7_traits_src = "struct BaseR7 {};\nstruct DerR7 : BaseR7 {};\nstruct DrvRank1 { DrvRank1(const BaseR7&) noexcept; DrvRank1(BaseR7&&); };\nstruct DrvRank2 { DrvRank2(BaseR7&&); DrvRank2(const BaseR7&) noexcept; };\nstatic_assert(!__is_nothrow_constructible(DrvRank1, DerR7), \"drv_rval1\");\nstatic_assert(!__is_nothrow_constructible(DrvRank2, DerR7), \"drv_rval2\");\nstruct PromoRank1 { PromoRank1(double) noexcept; PromoRank1(const int&); };\nstruct PromoRank2 { PromoRank2(const int&); PromoRank2(double) noexcept; };\nstatic_assert(!__is_nothrow_constructible(PromoRank1, short), \"promo1\");\nstatic_assert(!__is_nothrow_constructible(PromoRank2, short), \"promo2\");\nstruct DelConstM { DelConstM(DelConstM&); DelConstM(const DelConstM&) = delete; };\nstruct DelConstS { DelConstM m; };\nstatic_assert(!__is_constructible(DelConstS, DelConstS&), \"del_const_lval\");\nstatic_assert(!__is_constructible(DelConstS, const DelConstS&), \"del_const_clval\");\nstruct AbsBaseR7 { protected: AbsBaseR7() noexcept = default; AbsBaseR7(const AbsBaseR7&) noexcept = default; virtual void f() = 0; };\nstruct ConcDerR7 : AbsBaseR7 { void f() override {} };\nstatic_assert(!__is_constructible(AbsBaseR7), \"abs_top\");\nstatic_assert(__is_constructible(ConcDerR7), \"abs_der_def\");\nstatic_assert(__is_nothrow_constructible(ConcDerR7), \"abs_der_def_nt\");\nstatic_assert(__is_nothrow_constructible(ConcDerR7, const ConcDerR7&), \"abs_der_cp_nt\");\nint risky_r7();\nint f_redecl_r7(int = risky_r7()) noexcept;\nint f_redecl_r7(int x) noexcept { return x; }\nstruct RedeclDmiR7 { int v = f_redecl_r7(); };\nstatic_assert(__is_constructible(RedeclDmiR7), \"redecl_dmi\");\nstatic_assert(!__is_nothrow_constructible(RedeclDmiR7), \"redecl_dmi_nt\");\n"
+    let (r7_ir, r7_d) = lower_unit_for_test("r7_traits.cpp", r7_traits_src, cxx20, false)
+    assert !r7_d.has_errors() && len(r7_ir.lower_errors) == 0
+
+    // Verify left-to-right `__COUNTER__` order across active `__VA_OPT__` fixed & variadic arguments!
+    let va_order_pp = preproc.preprocess_source(
+        "va_order.c",
+        "#define VALUES(a, b, ...) { __VA_OPT__(a,) b }\n#define FIRST_VA(a, ...) { a, __VA_OPT__(__VA_ARGS__) }\nint v1[] = VALUES(__COUNTER__, __COUNTER__, 1);\nint v2[] = FIRST_VA(__COUNTER__, __COUNTER__);\n",
+        c23
+    )
+    assert !va_order_pp.diags.has_errors()
+        && va_order_pp.output.contains("{ 0, 1 }")
+        && va_order_pp.output.contains("{ 2, 3 }")
+
+    // 13. R8: non-overlapping ptr->const bool& vs user-conv tiers, 12-level deep non-const copy chain,
+    //     and base-subobject vbase skip on abstract virtual-base hierarchy!
+    let r8_traits_src = "struct BoolWrapR8 { BoolWrapR8(const bool&); };\nstruct AcceptWrapR8 { AcceptWrapR8(BoolWrapR8) noexcept; };\nstruct PtrVsUserR8 { PtrVsUserR8(const bool&) noexcept; PtrVsUserR8(BoolWrapR8); };\nstatic_assert(__is_constructible(AcceptWrapR8, int*), \"ptr_bool_conv\");\nstatic_assert(__is_nothrow_constructible(PtrVsUserR8, int*), \"ptr_bool_beats_user\");\nstruct C0R8 { C0R8(C0R8&); };\nstruct C1R8 : C0R8 {}; struct C2R8 : C1R8 {}; struct C3R8 : C2R8 {}; struct C4R8 : C3R8 {};\nstruct C5R8 : C4R8 {}; struct C6R8 : C5R8 {}; struct C7R8 : C6R8 {}; struct C8R8 : C7R8 {};\nstruct C9R8 : C8R8 {}; struct C10R8 : C9R8 {}; struct C11R8 : C10R8 {};\nstatic_assert(__is_constructible(C11R8, C11R8&), \"deep12_lval\");\nstatic_assert(!__is_constructible(C11R8, const C11R8&), \"deep12_clval\");\nstruct VMutR8 { VMutR8() = default; VMutR8(VMutR8&); VMutR8(const VMutR8&) = delete; };\nstruct AbsMidR8 : virtual VMutR8 { AbsMidR8() = default; AbsMidR8(const AbsMidR8&) = default; virtual void f() = 0; };\nstruct ConcDerR8 : AbsMidR8 { ConcDerR8(ConcDerR8&) = default; void f() override {} };\nstatic_assert(__is_constructible(ConcDerR8, ConcDerR8&), \"vbase_skip_lval\");\nstatic_assert(!__is_constructible(ConcDerR8, const ConcDerR8&), \"vbase_skip_clval\");\n"
+    let (r8_ir, r8_d) = lower_unit_for_test("r8_traits.cpp", r8_traits_src, cxx20, false)
+    assert !r8_d.has_errors() && len(r8_ir.lower_errors) == 0
+
+    // 14. R9: O(V+E) 30-deep virtual-base chain (no 2^30 blowup!), concrete vs abstract virtual-base copy rules,
+    //     and ISO C23 `#__VA_OPT__(x)` stringification + `tag ## __VA_OPT__(x)` pasting!
+    var vchain = "struct V0 { V0() = default; V0(V0&); };\n"
+    var vi = 1
+    while vi <= 30 {
+        vchain = f"{vchain}struct V{vi} : virtual V{vi - 1} {{}};\n"
+        vi += 1
+    }
+    vchain = f"{vchain}static_assert(__is_constructible(V30), \"v30_def\");\nstatic_assert(__is_constructible(V30, V30&), \"v30_lval\");\nstatic_assert(!__is_constructible(V30, const V30&), \"v30_clval\");\n"
+    let r9_vbase_src = f"{vchain}struct V2R9 {{ V2R9() = default; V2R9(V2R9&); V2R9(const V2R9&) = delete; }};\nstruct B2R9 : virtual V2R9 {{ B2R9() = default; B2R9(const B2R9&) = default; }};\nstruct D2R9 : B2R9 {{ D2R9(D2R9&) = default; }};\nstatic_assert(!__is_constructible(D2R9, D2R9&), \"concrete_b2_del\");\nstruct V3R9 {{ V3R9() = default; V3R9(V3R9&); V3R9(V3R9&&); }};\nstruct A3R9 : virtual V3R9 {{ ~A3R9() {{}} virtual void f() = 0; }};\nstruct D3R9 : A3R9 {{ void f() override {{}} }};\nconst bool g_can_d3_r10 = __is_constructible(D3R9, D3R9&&);\nconstexpr bool g_cx_can_d3_r10 = __is_constructible(D3R9, D3R9&&);\nconst bool g_can_a3_r10 = __is_constructible(A3R9);\nstatic_assert(g_can_d3_r10 && g_cx_can_d3_r10 && !g_can_a3_r10, \"global_init_abstract\");\nstatic_assert(__is_constructible(D3R9, D3R9&&), \"abs_d3_rval\");\nstatic_assert(__is_constructible(D3R9, D3R9&), \"abs_d3_lval\");\nstatic_assert(!__is_constructible(D3R9, const D3R9&), \"abs_d3_clval\");\nstruct B3R9 : virtual V3R9 {{ ~B3R9() {{}} }};\nstruct DB3R9 : B3R9 {{}};\nstatic_assert(!__is_constructible(DB3R9, DB3R9&&), \"conc_b3_rval\");\nstatic_assert(__is_constructible(DB3R9, DB3R9&), \"conc_b3_lval\");\nnamespace ns_r10 {{\n  struct X {{ static constexpr int key(int n) {{ return n + 1; }} }};\n  struct Y {{ static constexpr int key(int n) {{ return n + 2; }} }};\n}}\ntemplate<int K> struct TagR10 {{}};\nstruct OolQualR10 {{\n  int bias;\n  template<class X, int N> static int f(TagR10<(ns_r10::X::key(N))>, X);\n  template<class Y, int N> int f(TagR10<(ns_r10::Y::key(N))>, Y);\n}};\ntemplate<class A, int M> int OolQualR10::f(TagR10<(ns_r10::X::key(M))>, A) {{ return M + 10; }}\ntemplate<class X, int M> int OolQualR10::f(TagR10<(ns_r10::Y::key(M))>, X) {{ return this->bias + M; }}\nint call_ool_qual_r10() {{ OolQualR10 o{{50}}; return OolQualR10::f<int, 3>(TagR10<4>{{}}, 0) + o.f<int, 3>(TagR10<5>{{}}, 0); }}\n"
+    let (r9_ir, r9_d) = lower_unit_for_test("r9_vbase.cpp", r9_vbase_src, cxx20, false)
+    assert !r9_d.has_errors() && len(r9_ir.lower_errors) == 0
+
+    let va_sp_pp = preproc.preprocess_source(
+        "va_str_paste.c",
+        "#define S(x, ...) #__VA_OPT__(x)\n#define P(x, ...) tag ## __VA_OPT__(x)\n#define Q(x, ...) __VA_OPT__(x) ## _suf\n#define H(x, ...) #__VA_OPT__(#x)\n#define G(x, ...) a ## __VA_OPT__(b ## x)\n#define E word\nconst char *a = S(__COUNTER__);\nconst char *b = S(E, 1);\nconst char *h = H(E, 1);\nint c0 = __COUNTER__;\nint P(__COUNTER__) = 1;\nint P(__COUNTER__, 1) = 2;\nint P(E, 1) = 3;\nint Q(E, 1) = 4;\nint G(E, 1) = 5;\n",
+        c23
+    )
+    assert !va_sp_pp.diags.has_errors()
+        && va_sp_pp.output.contains("const char *a = \"\";")
+        && va_sp_pp.output.contains("const char *b = \"word\";")
+        && va_sp_pp.output.contains("const char *h = \"\\\"E\\\"\";")
+        && va_sp_pp.output.contains("int c0 = 0;")
+        && va_sp_pp.output.contains("int tag = 1;")
+        && va_sp_pp.output.contains("int tag1 = 2;")
+        && va_sp_pp.output.contains("int tagword = 3;")
+        && va_sp_pp.output.contains("int word_suf = 4;")
+        && va_sp_pp.output.contains("int abE = 5;")
+}

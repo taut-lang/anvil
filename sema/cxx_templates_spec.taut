@@ -1,0 +1,125 @@
+// sema/cxx_templates_spec.taut — Function-Template Explicit Specialization & Overload Conversion Ranking
+//
+// Isolated from `sema/cxx_templates.taut` to keep every semantic module well under the LOC budget:
+//   - P1-06: Exact explicit function-template specialization matching (`template<> int tag<int>()`)
+//   - P1-07: Pure conversion-sequence ranking for template candidates vs ordinary overloads
+
+import std.collections
+import abi
+import front
+
+/// Returns true iff explicit specialization `cand` matches the primary template instantiation `(prim, sm, key_codes)`.
+/// Checks BOTH explicit `<...>` specialization arguments (`cand.spec_targs`) and substituted parameter types (P1-06).
+pub pure fn match_func_template_spec(
+    inout cu CheckedUnit,
+    cand front.DeclNode,
+    prim front.DeclNode,
+    sm SubstMap,
+    key_codes List[Text]
+) Bool {
+    if !cand.is_template_spec || len(cand.params) != len(prim.params) { return false }
+
+    if len(cand.spec_targs) > 0 {
+        if len(cand.spec_targs) > len(key_codes) { return false }
+        if len(cand.params) == 0 && len(cand.spec_targs) != len(key_codes) { return false }
+        let empty_c = collections.Map[Text, Int].new()
+        var dummy_sm = make_empty_subst()
+        var si = 0
+        while si < len(cand.spec_targs) {
+            let sta = cand.spec_targs[si]
+            let spec_code = if sta.is_type {
+                let sta_ty = resolve_ast_type(cu, sta.type_id)
+                cu.mangle_type(sta_ty)
+            } else if si < len(prim.template_params) {
+                let (kc, _, _) = bind_nontype_template_arg(cu, prim.template_params[si], sta.expr_id, empty_c, dummy_sm)
+                kc
+            } else {
+                abi.mangle_nontype_int_arg(eval_const_int(cu, sta.expr_id, empty_c).unwrap_or(0))
+            }
+            if spec_code != key_codes[si] { return false }
+            si += 1
+        }
+    } else if len(cand.params) == 0 && len(prim.template_params) > 0 {
+        // 0-parameter function template cannot deduce specialization args without explicit `<...>`.
+        return false
+    }
+
+    var k = 0
+    while k < len(cand.params) {
+        let cp_raw = resolve_ast_type(cu, cand.params[k].type_id)
+        let cp_ty = cu.strip_ref(cp_raw)
+        let prim_sub_ast = subst_ast_type(cu, prim.params[k].type_id, sm)
+        let prim_raw = resolve_ast_type(cu, prim_sub_ast)
+        let prim_subst_ty = cu.strip_ref(prim_raw)
+        if !cu.types_equal_unqual(cp_ty, prim_subst_ty) { return false }
+        k += 1
+    }
+    true
+}
+
+/// Probes all non-specialization function templates in `decl_ids` under SFINAE without instantiating
+/// and returns the lowest pure argument conversion score (matching `resolve_overload_with_score`'s
+/// `rank_arg_conversion * 10` scale, excluding concept specificity bonus so non-templates win on ties; P1-07).
+/// Returns `999999` if no template candidate is viable.
+pub pure fn probe_best_func_template_conv_score(
+    inout cu CheckedUnit,
+    decl_ids List[Int],
+    explicit_targs List[front.TemplateArg],
+    arg_tys List[Int],
+    arg_lvals List[Bool],
+    arg_xvals List[Bool],
+    is_method Bool,
+    is_const_obj Bool
+) Int {
+    var best = 999999
+    var di = 0
+    while di < len(decl_ids) {
+        let did = decl_ids[di]
+        if did >= 0 && did < len(cu.unit.decls) {
+            let cand = cu.unit.decls[did]
+            if !cand.is_template_spec {
+                let (ok, _, cand_sm, _) = probe_func_template_sfinae(
+                    cu,
+                    cand,
+                    explicit_targs,
+                    arg_tys,
+                    arg_lvals,
+                    arg_xvals,
+                )
+                if ok {
+                    var conv_score = 0
+                    if is_method {
+                        if is_const_obj && !cand.is_const_meth {
+                            conv_score += 500
+                        } else if !is_const_obj && cand.is_const_meth {
+                            conv_score += 10
+                        }
+                    }
+                    var viable = true
+                    var pi = 0
+                    while pi < len(cand.params) && pi < len(arg_tys) {
+                        if cand.params[pi].is_pack {
+                            break
+                        }
+                        let sub_pt = subst_ast_type(cu, cand.params[pi].type_id, cand_sm)
+                        let conc_pt = resolve_ast_type(cu, sub_pt)
+                        let lv = if pi < len(arg_lvals) { arg_lvals[pi] } else { false }
+                        let xv = if pi < len(arg_xvals) { arg_xvals[pi] } else { false }
+                        let r = rank_arg_conversion(cu, conc_pt, arg_tys[pi], lv, xv)
+                        if r < 0 {
+                            viable = false
+                            break
+                        }
+                        conv_score += r * 10
+                        pi += 1
+                    }
+                    if viable && conv_score < best {
+                        best = conv_score
+                    }
+                }
+            }
+        }
+        di += 1
+    }
+    best
+}

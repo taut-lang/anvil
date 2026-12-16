@@ -177,7 +177,7 @@ pure fn trunc_extend_i64(inout lc LowerCtx, val Int, bits Int, is_signed Bool) I
         s2.a0 = v1; s2.a1 = sh
         return lc_emit(lc, s2)
     }
-    let mask = (1 << bits) - 1
+    let mask = (1 << bits).wrapping_sub(1)
     let mv = lc_const_i64(lc, mask)
     var an = make_ir_inst(0, IrOp.BitAnd, IrTy.I64)
     an.a0 = val; an.a1 = mv
@@ -259,15 +259,13 @@ pure fn lower_lval_addr(inout lc LowerCtx, expr_id Int) Int {
             }
             match lc.cu.fn_by_name.get(ql) {
                 Some(fid) => {
-                    let fsym = lc.cu.funcs[fid].mangled_name
-                    return lc_sym_addr(lc, fsym)
+                    return lc_fn_addr_by_fid(lc, fid)
                 }
                 None => {}
             }
             match lc.cu.fn_by_name.get(e.text_val) {
                 Some(fid) => {
-                    let fsym = lc.cu.funcs[fid].mangled_name
-                    return lc_sym_addr(lc, fsym)
+                    return lc_fn_addr_by_fid(lc, fid)
                 }
                 None => {}
             }
@@ -284,15 +282,14 @@ pure fn lower_lval_addr(inout lc LowerCtx, expr_id Int) Int {
             }
             match lc.cu.fn_by_name.get(qn) {
                 Some(fid) => {
-                    let sym = lc.cu.funcs[fid].mangled_name
-                    return lc_sym_addr(lc, sym)
+                    return lc_fn_addr_by_fid(lc, fid)
                 }
                 None => {}
             }
             lc_const_i64(lc, 0)
         }
         front.ExprKind.Unary if e.op == "*" => {
-            let op_fid = lc.cu.call_target_fn[expr_id]
+            let op_fid = lc.cu.call_target_fn.get(expr_id).unwrap_or(-1)
             if op_fid >= 0 {
                 let (pv, _) = lower_cxx_operator_expr(lc, expr_id, op_fid, e.a, -1)
                 return pv
@@ -301,7 +298,7 @@ pure fn lower_lval_addr(inout lc LowerCtx, expr_id Int) Int {
             pv
         }
         front.ExprKind.Index => {
-            let op_fid = lc.cu.call_target_fn[expr_id]
+            let op_fid = lc.cu.call_target_fn.get(expr_id).unwrap_or(-1)
             if op_fid >= 0 {
                 let (v, _) = lower_cxx23_index_op(lc, expr_id, op_fid, e)
                 return v
@@ -309,14 +306,24 @@ pure fn lower_lval_addr(inout lc LowerCtx, expr_id Int) Int {
             let bt_id = lc.cu.strip_ref(lc.cu.expr_types[e.a])
             let it_id = lc.cu.strip_ref(lc.cu.expr_types[e.b])
             let a_is_ptr = lc.cu.is_pointer_like(bt_id)
-            let (base_v, idx_v, ptr_ty) = if a_is_ptr {
+            let (base_v, idx_raw, ptr_ty, idx_ty) = if a_is_ptr {
                 let (bv, _) = lower_expr(lc, e.a)
                 let (iv, _) = lower_expr(lc, e.b)
-                (bv, iv, bt_id)
+                (bv, iv, bt_id, it_id)
             } else {
                 let (iv, _) = lower_expr(lc, e.a)
                 let (bv, _) = lower_expr(lc, e.b)
-                (bv, iv, it_id)
+                (bv, iv, it_id, bt_id)
+            }
+            let idx_v = if lc.cu.is_int128(idx_ty) {
+                if lc.cu.type_of(idx_ty).is_atomic {
+                    lc.mod.lower_errors.push(
+                        "error[E_ATOMIC_UNSUPPORTED_SIZE]: _Atomic 128-bit index operand is unsupported"
+                    )
+                }
+                lc_load128(lc, idx_raw).0
+            } else {
+                idx_raw
             }
             let elem_ty = lc.cu.type_of(ptr_ty).inner
             let stride = lower_runtime_type_size(lc, elem_ty)
@@ -328,7 +335,7 @@ pure fn lower_lval_addr(inout lc LowerCtx, expr_id Int) Int {
             lc_emit(lc, pa)
         }
         front.ExprKind.Member => {
-            let op_fid = lc.cu.call_target_fn[expr_id]
+            let op_fid = lc.cu.call_target_fn.get(expr_id).unwrap_or(-1)
             let bt_id = lc.cu.strip_ref(lc.cu.expr_types[e.a])
             let bt = lc.cu.type_of(bt_id)
             let (base_addr, rec_id) = if op_fid >= 0 && e.op == "->" {
@@ -441,7 +448,8 @@ pure fn emit_checked_int_binop(
             let hi_v = lc_emit(lc, c_hi)
             var bad = make_ir_inst(0, IrOp.BitOr, IrTy.I64)
             bad.a0 = lo_v; bad.a1 = hi_v
-            lc_br(lc, lc_emit(lc, bad), trap_bb, ok_bb)
+            let bad_v = lc_emit(lc, bad)
+            lc_br(lc, bad_v, trap_bb, ok_bb)
         } else {
             // 64-bit signed overflow detection
             let zero = lc_const_i64(lc, 0)
@@ -491,6 +499,11 @@ pure fn lower_expr(inout lc LowerCtx, expr_id Int) (Int, Int) {
     }
     let e = lc.cu.unit.exprs[expr_id]
     let ty_id = lc.cu.expr_types[expr_id]
+    // Preserve `sret_target_slot` ONLY for expressions that directly consume it (`Call`, `CompoundLit`, `Cond`)!
+    if e.kind != front.ExprKind.Call && e.kind != front.ExprKind.CompoundLit && e.kind != front.ExprKind.Cond {
+        lc.sret_target_slot = -1
+        lc.sret_target_ty = -1
+    }
     match lc.cu.expr_const_bool.get(expr_id) {
         Some(cv) => { return (lc_const_i64(lc, cv), ty_id) }
         None => {}
@@ -519,8 +532,8 @@ pure fn lower_expr(inout lc LowerCtx, expr_id Int) (Int, Int) {
             (lc_const_f64(lc, bits), ty_id)
         }
         front.ExprKind.StrLit => {
-            let sym = lc_intern_str(lc, e.text_val)
-            (lc_sym_addr(lc, sym), lc.cu.ty_char_ptr)
+            let sym = lc_intern_str_encoded(lc, e.text_val, e.int_suf)
+            (lc_sym_addr(lc, sym), lc.cu.decay_type(ty_id))
         }
         front.ExprKind.This => {
             match lc_lookup_local(lc, "this") {
@@ -542,13 +555,11 @@ pure fn lower_expr(inout lc LowerCtx, expr_id Int) (Int, Int) {
                     if lc.cu.global_by_name.get(ql).is_none() && lc.cu.global_by_name.get(e.text_val).is_none() {
                         match lc.cu.fn_by_name.get(ql) {
                             Some(fid) => {
-                                let sym = lc.cu.funcs[fid].mangled_name
-                                return (lc_sym_addr(lc, sym), ty_id)
+                                return (lc_fn_addr_by_fid(lc, fid), ty_id)
                             }
                             None => match lc.cu.fn_by_name.get(e.text_val) {
                                 Some(fid) => {
-                                    let sym = lc.cu.funcs[fid].mangled_name
-                                    return (lc_sym_addr(lc, sym), ty_id)
+                                    return (lc_fn_addr_by_fid(lc, fid), ty_id)
                                 }
                                 None => {}
                             }
@@ -579,7 +590,7 @@ pure fn lower_expr(inout lc LowerCtx, expr_id Int) (Int, Int) {
             }
         }
         front.ExprKind.SizeofExpr => {
-            // Runtime `sizeof(vla)` for C99 Variable-Length Arrays!
+            // Runtime `sizeof(vla)` for C99 Variable-Length Arrays (including `int a[2][n]` and `a[i++]`, P1-05)!
             if e.a >= 0 && e.a < len(lc.cu.unit.exprs) {
                 let sub = lc.cu.unit.exprs[e.a]
                 if sub.kind == front.ExprKind.Ident {
@@ -589,6 +600,12 @@ pure fn lower_expr(inout lc LowerCtx, expr_id Int) (Int, Int) {
                         }
                         _ => {}
                     }
+                }
+                let expr_t = lc.cu.strip_ref(lc.cu.expr_types[e.a])
+                if lc.cu.is_vla_type(expr_t) {
+                    // ISO C99 6.5.3.4p2: `sizeof` MUST evaluate an operand of VLA type for side effects (e.g. `sizeof a[i++]`)!
+                    discard lower_expr(lc, e.a)
+                    return (lower_runtime_type_size(lc, expr_t), ty_id)
                 }
             }
             let v = sema.eval_const_int(lc.cu, expr_id, collections.Map[Text, Int].new()).unwrap_or(0)
@@ -615,7 +632,7 @@ pure fn lower_expr(inout lc LowerCtx, expr_id Int) (Int, Int) {
             }
         }
         front.ExprKind.GenericSel => {
-            let sel = lc.cu.generic_selected[expr_id]
+            let sel = lc.cu.generic_selected.get(expr_id).unwrap_or(-1)
             if sel >= 0 { lower_expr(lc, sel) } else { (lc_const_i64(lc, 0), ty_id) }
         }
         front.ExprKind.StmtExpr => {
@@ -642,8 +659,24 @@ pure fn lower_expr(inout lc LowerCtx, expr_id Int) (Int, Int) {
             (lc_const_i64(lc, 0), ty_id)
         }
         front.ExprKind.CompoundLit => {
+            let saved_slot = lc.sret_target_slot
+            let saved_ty = lc.sret_target_ty
+            lc.sret_target_slot = -1
+            lc.sret_target_ty = -1
             let t = lc.cu.type_of(ty_id)
-            let slot = lc_alloca(lc, if t.size > 0 { t.size } else { 8 }, if t.align > 0 { t.align } else { 8 })
+            let elided_dst = if saved_slot >= 0 && saved_ty >= 0
+                && lc.cu.is_aggregate(ty_id) && t.rec_id >= 0
+                && lc.cu.type_of(saved_ty).rec_id == t.rec_id
+            {
+                saved_slot
+            } else {
+                -1
+            }
+            let slot = if elided_dst >= 0 {
+                elided_dst
+            } else {
+                lc_alloca(lc, if t.size > 0 { t.size } else { 8 }, if t.align > 0 { t.align } else { 8 })
+            }
             let cfid = lc.cu.expr_ctor_target.get(expr_id).unwrap_or(-1)
             if e.op == "ctor" && cfid >= 0 && e.a >= 0 {
                 let il = lc.cu.unit.exprs[e.a]
@@ -658,6 +691,9 @@ pure fn lower_expr(inout lc LowerCtx, expr_id Int) (Int, Int) {
                 lower_local_init(lc, slot, ty_id, e.a)
             }
             if lc.cu.is_aggregate(ty_id) || t.kind == sema.SemaTypeKind.Array {
+                if elided_dst < 0 && lc.in_call_temp_scope && lc.cu.opts.is_cxx && lc.cu.is_aggregate(ty_id) {
+                    register_local_raii(lc, slot, ty_id)
+                }
                 (slot, ty_id)
             } else {
                 (lc_load_ty(lc, slot, ty_id), ty_id)
@@ -681,7 +717,7 @@ pure fn lower_expr(inout lc LowerCtx, expr_id Int) (Int, Int) {
             }
         }
         front.ExprKind.Index => {
-            let op_fid = lc.cu.call_target_fn[expr_id]
+            let op_fid = lc.cu.call_target_fn.get(expr_id).unwrap_or(-1)
             if op_fid >= 0 {
                 let (v, rty) = lower_cxx23_index_op(lc, expr_id, op_fid, e)
                 if lc.cu.is_ref(rty) {
@@ -703,7 +739,7 @@ pure fn lower_expr(inout lc LowerCtx, expr_id Int) (Int, Int) {
             match lower_cxx_mptr_init(lc, expr_id, ty_id) {
                 Some(mp) => mp
                 None => {
-                    let op_fid = lc.cu.call_target_fn[expr_id]
+                    let op_fid = lc.cu.call_target_fn.get(expr_id).unwrap_or(-1)
                     if op_fid >= 0 {
                         lower_cxx_operator_expr(lc, expr_id, op_fid, e.a, -1)
                     } else {
@@ -719,7 +755,7 @@ pure fn lower_expr(inout lc LowerCtx, expr_id Int) (Int, Int) {
                 match lc.cu.expr_spaceship_rewrite.get(expr_id) {
                     Some(rw) => lower_cxx20_spaceship_expr(lc, expr_id, e, ty_id, rw)
                     None => {
-                        let op_fid = lc.cu.call_target_fn[expr_id]
+                        let op_fid = lc.cu.call_target_fn.get(expr_id).unwrap_or(-1)
                         if op_fid >= 0 {
                             lower_cxx_operator_expr(lc, expr_id, op_fid, e.a, e.b)
                         } else {
@@ -730,22 +766,38 @@ pure fn lower_expr(inout lc LowerCtx, expr_id Int) (Int, Int) {
             }
         }
         front.ExprKind.Assign => {
-            let op_fid = lc.cu.call_target_fn[expr_id]
+            let op_fid = lc.cu.call_target_fn.get(expr_id).unwrap_or(-1)
             if op_fid >= 0 {
                 return lower_cxx_operator_expr(lc, expr_id, op_fid, e.a, e.b)
             }
             lower_assign_expr(lc, e, ty_id)
         }
         front.ExprKind.Cond => {
+            let saved_slot = lc.sret_target_slot
+            let saved_ty = lc.sret_target_ty
+            lc.sret_target_slot = -1
+            lc.sret_target_ty = -1
+            let rt = lc.cu.type_of(ty_id)
+            let elided_dst = if saved_slot >= 0 && saved_ty >= 0
+                && lc.cu.is_aggregate(ty_id) && rt.rec_id >= 0
+                && lc.cu.type_of(saved_ty).rec_id == rt.rec_id
+            {
+                saved_slot
+            } else {
+                -1
+            }
             let (cv, ct) = lower_expr(lc, e.a)
             let cond = lower_to_bool_i64(lc, cv, ct)
             let t_bb = lc.cur_f.add_block()
             let f_bb = lc.cur_f.add_block()
             let end_bb = lc.cur_f.add_block()
-            let rt = lc.cu.type_of(ty_id)
             let is_void = rt.kind == sema.SemaTypeKind.Void
             let res_slot = if !is_void {
-                lc_alloca(lc, if rt.size > 0 { rt.size } else { 8 }, if rt.align > 0 { rt.align } else { 8 })
+                if elided_dst >= 0 {
+                    elided_dst
+                } else {
+                    lc_alloca(lc, if rt.size > 0 { rt.size } else { 8 }, if rt.align > 0 { rt.align } else { 8 })
+                }
             } else {
                 -1
             }
@@ -754,6 +806,8 @@ pure fn lower_expr(inout lc LowerCtx, expr_id Int) (Int, Int) {
             } else {
                 -1
             }
+            let br_temps = lc.cu.opts.is_cxx && lc.in_call_temp_scope && !lc.coro.active
+            if br_temps { lc.cond_pre_bbs.push(lc.cur_bb) }
             lc_br(lc, cond, t_bb, f_bb)
 
             lc.cur_bb = t_bb
@@ -763,8 +817,17 @@ pure fn lower_expr(inout lc LowerCtx, expr_id Int) (Int, Int) {
             } else if cond_copy_fid >= 0 && sema.is_lvalue_expr(lc.cu, e.b) {
                 lower_call_ctor(lc, res_slot, cond_copy_fid, [e.b])
             } else {
+                if !is_void && lc.cu.is_aggregate(ty_id) {
+                    lc.sret_target_slot = res_slot
+                    lc.sret_target_ty = ty_id
+                }
                 let (tv, tt) = lower_expr(lc, e.b)
-                if !is_void { lc_store_ty(lc, res_slot, tv, tt, ty_id) }
+                lc.sret_target_slot = -1
+                lc.sret_target_ty = -1
+                if !is_void && tv != res_slot {
+                    lc_store_ty(lc, res_slot, tv, tt, ty_id)
+                    if br_temps && lc.cu.is_aggregate(ty_id) { lc_disarm_raii_temp(lc, tv) }
+                }
             }
             lc_jmp(lc, end_bb)
 
@@ -772,16 +835,27 @@ pure fn lower_expr(inout lc LowerCtx, expr_id Int) (Int, Int) {
             if cond_copy_fid >= 0 && sema.is_lvalue_expr(lc.cu, e.c) {
                 lower_call_ctor(lc, res_slot, cond_copy_fid, [e.c])
             } else {
+                if !is_void && lc.cu.is_aggregate(ty_id) {
+                    lc.sret_target_slot = res_slot
+                    lc.sret_target_ty = ty_id
+                }
                 let (fv, ft) = lower_expr(lc, e.c)
-                if !is_void { lc_store_ty(lc, res_slot, fv, ft, ty_id) }
+                lc.sret_target_slot = -1
+                lc.sret_target_ty = -1
+                if !is_void && fv != res_slot {
+                    lc_store_ty(lc, res_slot, fv, ft, ty_id)
+                    if br_temps && lc.cu.is_aggregate(ty_id) { lc_disarm_raii_temp(lc, fv) }
+                }
             }
             lc_jmp(lc, end_bb)
+            if br_temps { discard lc.cond_pre_bbs.pop() }
 
             lc.cur_bb = end_bb
             if is_void {
                 return (lc_const_i64(lc, 0), ty_id)
             }
             if lc.cu.is_aggregate(ty_id) {
+                if elided_dst < 0 && br_temps { register_local_raii(lc, res_slot, ty_id) }
                 return (res_slot, ty_id)
             }
             (lc_load_ty(lc, res_slot, ty_id), ty_id)
@@ -882,12 +956,22 @@ pure fn lower_unary_expr(inout lc LowerCtx, e front.ExprNode, ty_id Int) (Int, I
                 let delta = lc_const_i64(lc, if is_inc { 1 } else { -1 })
                 var add = make_ir_inst(0, IrOp.Add, IrTy.I64)
                 add.a0 = old_v; add.a1 = delta
-                let new_v = write_bitfield(lc, base_addr, bf, lc_emit(lc, add))
+                let add_v = lc_emit(lc, add)
+                let new_v = write_bitfield(lc, base_addr, bf, add_v)
                 return (if is_post { old_v } else { new_v }, l_ty)
             }
             None => {}
         }
         let addr = lower_lval_addr(lc, e.a)
+        if lt.is_atomic {
+            if lt.size == 1 || lt.size == 2 || lt.size == 4 || lt.size == 8 {
+                return lower_atomic_inc_dec(lc, addr, l_ty, step_amt, is_inc, is_post)
+            }
+            lc.mod.lower_errors.push(
+                f"error[E_ATOMIC_UNSUPPORTED_SIZE]: _Atomic inc/dec of unsupported size {lt.size}"
+            )
+            return (if lc.cu.is_aggregate(l_ty) { addr } else { lc_const_i64(lc, 0) }, l_ty)
+        }
         if lc.cu.is_int128(l_ty) {
             return lower_inc_dec_int128(lc, addr, l_ty, is_inc, is_post)
         }
@@ -928,12 +1012,14 @@ pure fn lower_unary_expr(inout lc LowerCtx, e front.ExprNode, ty_id Int) (Int, I
                 return (lc_emit(lc, fn_ins), ty_id)
             }
             let z = lc_const_i64(lc, 0)
-            (emit_checked_int_binop(lc, "-", z, lower_coerce(lc, v, vt, ty_id), ty_id), ty_id)
+            let cv = lower_coerce(lc, v, vt, ty_id)
+            (emit_checked_int_binop(lc, "-", z, cv, ty_id), ty_id)
         }
         "~" => {
             var bn = make_ir_inst(0, IrOp.BitNot, IrTy.I64)
             bn.a0 = lower_coerce(lc, v, vt, ty_id)
-            (lower_coerce(lc, lc_emit(lc, bn), lc.cu.ty_llong, ty_id), ty_id)
+            let bn_v = lc_emit(lc, bn)
+            (lower_coerce(lc, bn_v, lc.cu.ty_llong, ty_id), ty_id)
         }
         "!" => {
             let bv = lower_to_bool_i64(lc, v, vt)
@@ -958,6 +1044,8 @@ pure fn lower_binary_expr(inout lc LowerCtx, e front.ExprNode, ty_id Int) (Int, 
 
         let rhs_bb = lc.cur_f.add_block()
         let end_bb = lc.cur_f.add_block()
+        let rhs_temps = lc.cu.opts.is_cxx && lc.in_call_temp_scope && !lc.coro.active
+        if rhs_temps { lc.cond_pre_bbs.push(lc.cur_bb) }
         if is_and { lc_br(lc, lb, rhs_bb, end_bb) } else { lc_br(lc, lb, end_bb, rhs_bb) }
 
         lc.cur_bb = rhs_bb
@@ -967,6 +1055,7 @@ pure fn lower_binary_expr(inout lc LowerCtx, e front.ExprNode, ty_id Int) (Int, 
         st1.a0 = res_slot; st1.a1 = rb; st1.aux = 8
         discard lc_emit(lc, st1)
         lc_jmp(lc, end_bb)
+        if rhs_temps { discard lc.cond_pre_bbs.pop() }
 
         lc.cur_bb = end_bb
         var ld = make_ir_inst(0, IrOp.Load, IrTy.I64)
@@ -978,16 +1067,13 @@ pure fn lower_binary_expr(inout lc LowerCtx, e front.ExprNode, ty_id Int) (Int, 
     let (rv_raw, rt_raw) = lower_expr(lc, e.b)
     let lt = lc.cu.decay_type(lt_raw)
     let rt = lc.cu.decay_type(rt_raw)
-    if lc.cu.is_int128(lt) || lc.cu.is_int128(rt) || lc.cu.is_int128(ty_id) {
-        return lower_binary_int128(lc, e.op, lv_raw, lt, rv_raw, rt, ty_id)
-    }
     let l_is_ptr = lc.cu.type_of(lt).kind == sema.SemaTypeKind.Ptr
     let r_is_ptr = lc.cu.type_of(rt).kind == sema.SemaTypeKind.Ptr
     if lc.cu.is_complex(lt) || lc.cu.is_complex(rt) || lc.cu.is_complex(ty_id) {
         return lower_binary_complex(lc, e.op, lv_raw, lt, rv_raw, rt, ty_id)
     }
 
-    // Pointer arithmetic (`ptr + int`, `int + ptr`, `ptr - int`, `ptr - ptr`)
+    // Pointer arithmetic (`ptr + int`, `int + ptr`, `ptr - int`, `ptr - ptr`) — handles `__int128` offsets & rejects `_Atomic __int128`!
     if (e.op == "+" || e.op == "-") && (l_is_ptr || r_is_ptr) {
         if e.op == "-" && l_is_ptr && r_is_ptr {
             var sub = make_ir_inst(0, IrOp.Sub, IrTy.I64)
@@ -1002,7 +1088,17 @@ pure fn lower_binary_expr(inout lc LowerCtx, e front.ExprNode, ty_id Int) (Int, 
             }
             return (diff, ty_id)
         }
-        let (pv, iv, pty) = if l_is_ptr { (lv_raw, rv_raw, lt) } else { (rv_raw, lv_raw, rt) }
+        let (pv, iv_raw, pty, ity) = if l_is_ptr { (lv_raw, rv_raw, lt, rt) } else { (rv_raw, lv_raw, rt, lt) }
+        let iv = if lc.cu.is_int128(ity) {
+            if lc.cu.type_of(ity).is_atomic {
+                lc.mod.lower_errors.push(
+                    "error[E_ATOMIC_UNSUPPORTED_SIZE]: _Atomic 128-bit pointer-offset operand is unsupported"
+                )
+            }
+            lc_load128(lc, iv_raw).0
+        } else {
+            iv_raw
+        }
         let esz = lc.cu.type_of(lc.cu.type_of(pty).inner).size
         let scaled = if esz > 1 {
             let sv = lc_const_i64(lc, esz)
@@ -1024,11 +1120,20 @@ pure fn lower_binary_expr(inout lc LowerCtx, e front.ExprNode, ty_id Int) (Int, 
         return (lc_emit(lc, pa), ty_id)
     }
 
-    // Comparison operators
+    // Dispatch pure 128-bit integer ops to `lower_binary_int128`; mixed `__int128` x floating-point
+    // arithmetic and comparisons fall through to IEEE-754 floating-point lowering below!
+    let any_fp = lc.cu.is_float(lt) || lc.cu.is_float(rt) || lc.cu.is_float(ty_id)
+    if !any_fp && (lc.cu.is_int128(lt) || lc.cu.is_int128(rt) || lc.cu.is_int128(ty_id)) {
+        return lower_binary_int128(lc, e.op, lv_raw, lt, rv_raw, rt, ty_id)
+    }
+
+    // Comparison operators (with narrow bitfield integer promotion `P1-03`!)
     if e.op == "==" || e.op == "!=" || e.op == "<" || e.op == "<=" || e.op == ">" || e.op == ">=" {
-        let common = if l_is_ptr || r_is_ptr { lc.cu.ty_ullong } else { lc.cu.usual_arith_conv(lt, rt) }
-        let lv = lower_coerce(lc, lv_raw, lt, common)
-        let rv = lower_coerce(lc, rv_raw, rt, common)
+        let lt_p = lc.cu.promote_expr_type(e.a, lt)
+        let rt_p = lc.cu.promote_expr_type(e.b, rt)
+        let common = if l_is_ptr || r_is_ptr { lc.cu.ty_ullong } else { lc.cu.usual_arith_conv(lt_p, rt_p) }
+        let lv = lower_coerce(lc, lv_raw, lt_p, common)
+        let rv = lower_coerce(lc, rv_raw, rt_p, common)
         if lc.cu.is_float(common) {
             let fop = match e.op {
                 "==" => IrOp.FCmpEq
@@ -1056,10 +1161,12 @@ pure fn lower_binary_expr(inout lc LowerCtx, e front.ExprNode, ty_id Int) (Int, 
         return (lc_emit(lc, ic), ty_id)
     }
 
-    // Arithmetic & bitwise binary ops
-    let common = if e.op == "<<" || e.op == ">>" { lc.cu.promote_integer(lt) } else { ty_id }
-    let lv = lower_coerce(lc, lv_raw, lt, common)
-    let rv = lower_coerce(lc, rv_raw, rt, if e.op == "<<" || e.op == ">>" { lc.cu.ty_llong } else { common })
+    // Arithmetic & bitwise binary ops (with narrow bitfield integer promotion `P1-03`!)
+    let lt_p = lc.cu.promote_expr_type(e.a, lt)
+    let rt_p = lc.cu.promote_expr_type(e.b, rt)
+    let common = if e.op == "<<" || e.op == ">>" { lt_p } else { ty_id }
+    let lv = lower_coerce(lc, lv_raw, lt_p, common)
+    let rv = lower_coerce(lc, rv_raw, rt_p, if e.op == "<<" || e.op == ">>" { lc.cu.ty_llong } else { common })
 
     if lc.cu.is_float(common) {
         let fop = match e.op {
@@ -1084,7 +1191,8 @@ pure fn lower_binary_expr(inout lc LowerCtx, e front.ExprNode, ty_id Int) (Int, 
         cz.a0 = rv; cz.a1 = z
         let t_bb = lc.cur_f.add_block()
         let ok_bb = lc.cur_f.add_block()
-        lc_br(lc, lc_emit(lc, cz), t_bb, ok_bb)
+        let cz_v = lc_emit(lc, cz)
+        lc_br(lc, cz_v, t_bb, ok_bb)
         lc.cur_bb = t_bb
         var tr = make_ir_inst(0, IrOp.Trap, IrTy.Void)
         tr.int_val = 2
@@ -1110,15 +1218,18 @@ pure fn lower_binary_expr(inout lc LowerCtx, e front.ExprNode, ty_id Int) (Int, 
 pure fn lower_assign_expr(inout lc LowerCtx, e front.ExprNode, ty_id Int) (Int, Int) {
     let l_ty = lc.cu.strip_ref(lc.cu.expr_types[e.a])
     let (rv, rt) = lower_expr(lc, e.b)
+    // Promote narrow bitfield RHS as well as LHS in compound assignments (`n /= b.x`; P1-03)!
+    let rt_prom = lc.cu.promote_expr_type(e.b, rt)
 
-    // Bitfield assignment
+    // Bitfield assignment (using narrow-bitfield promoted type for compound ops: `b.x /= -2`, P1-03!)
     match try_lower_bitfield_lval(lc, e.a) {
         Some((base_addr, bf)) => {
             let final_v = if e.op == "=" {
                 lower_coerce(lc, rv, rt, l_ty)
             } else {
                 let old_v = read_bitfield(lc, base_addr, bf)
-                lower_compound_op(lc, e.op, old_v, l_ty, rv, rt)
+                let bf_prom = lc.cu.promote_expr_type(e.a, l_ty)
+                lower_compound_op_prom(lc, e.op, old_v, l_ty, bf_prom, rv, rt_prom)
             }
             let written = write_bitfield(lc, base_addr, bf, final_v)
             return (written, l_ty)
@@ -1138,8 +1249,18 @@ pure fn lower_assign_expr(inout lc LowerCtx, e front.ExprNode, ty_id Int) (Int, 
         lc_store_ty(lc, addr, nv, l_ty, l_ty)
         return (addr, l_ty)
     }
+    let lt = lc.cu.type_of(l_ty)
+    if lt.is_atomic {
+        if lt.size == 1 || lt.size == 2 || lt.size == 4 || lt.size == 8 {
+            return lower_atomic_compound_assign(lc, e.op, addr, l_ty, rv, rt_prom)
+        }
+        lc.mod.lower_errors.push(
+            f"error[E_ATOMIC_UNSUPPORTED_SIZE]: _Atomic compound assign of unsupported size {lt.size}"
+        )
+        return (if lc.cu.is_aggregate(l_ty) { addr } else { lc_const_i64(lc, 0) }, l_ty)
+    }
     let old_v = if lc.cu.is_int128(l_ty) { addr } else { lc_load_ty(lc, addr, l_ty) }
-    let new_v = lower_compound_op(lc, e.op, old_v, l_ty, rv, rt)
+    let new_v = lower_compound_op_prom(lc, e.op, old_v, l_ty, lc.cu.promote_integer(l_ty), rv, rt_prom)
     lc_store_ty(lc, addr, new_v, l_ty, l_ty)
     (if lc.cu.is_int128(l_ty) { addr } else { new_v }, l_ty)
 }

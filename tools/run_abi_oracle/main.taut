@@ -1,0 +1,330 @@
+// tools/run_abi_oracle/main.taut — Bidirectional Cross-Compiler Clang <-> Carve C-ABI Differential Oracle
+//
+// Compiles & links 4 cross-compiler combinations:
+//   1. Reference:        clang caller  x clang callee  (ground truth stdout + exit 0)
+//   2. Callee-under-test: clang caller x carve callee  (MUST match reference byte-for-byte!)
+//   3. Caller-under-test: carve caller x clang callee  (MUST match reference byte-for-byte!)
+//   4. Self-consistency: carve caller  x carve callee  (MUST match reference byte-for-byte!)
+// Plus C++ virtual multi-reg / HFA / SRet / non-trivial return parity (`abi_cxx.cpp`: carve++ vs clang++).
+
+import std.os.args
+import std.os.fs
+import std.os.io
+import std.os.process
+
+fn run_cmd(prog Text, argv List[Text]) (Int, Text, Text) {
+    let res = process.Process.spawn_capture(prog, argv)
+    (res.exit_code, res.stdout, res.stderr)
+}
+
+fn pick_tool(candidates List[Text]) Text {
+    var i = 0
+    while i < len(candidates) {
+        let (rc, _, _) = run_cmd(candidates[i], ["--version"])
+        if rc == 0 {
+            return candidates[i]
+        }
+        i += 1
+    }
+    candidates[0]
+}
+
+fn compile_c_obj(cc Text, src Text, obj Text) Result[Bool, Text] {
+    let (rc, out, err) = run_cmd(cc, ["-c", src, "-o", obj])
+    if rc != 0 {
+        return Err(f"compile failed ({cc} -c {src}): rc={rc}\n{out}\n{err}")
+    }
+    Ok(true)
+}
+
+fn link_and_run(
+    linker Text,
+    objs List[Text],
+    exe Text
+) Result[(Int, Text, Text), Text] {
+    var argv List[Text] = []
+    var i = 0
+    while i < len(objs) {
+        argv.push(objs[i])
+        i += 1
+    }
+    argv.push("-o")
+    argv.push(exe)
+    let (lrc, lout, lerr) = run_cmd(linker, argv)
+    if lrc != 0 {
+        return Err(f"link failed ({linker}): rc={lrc}\n{lout}\n{lerr}")
+    }
+    Ok(run_cmd(exe, []))
+}
+
+pub fn main() Int {
+    var carve_bin = "./carve"
+    var carvexx_bin = "./carve++"
+    let argv = args.argv()
+    var ai = 1
+    while ai < len(argv) {
+        if argv[ai] == "--carve" && ai + 1 < len(argv) {
+            carve_bin = argv[ai + 1]
+            ai += 2
+        } else if argv[ai] == "--carvexx" && ai + 1 < len(argv) {
+            carvexx_bin = argv[ai + 1]
+            ai += 2
+        } else {
+            ai += 1
+        }
+    }
+
+    let host_cc = pick_tool(["clang", "cc", "gcc"])
+    let host_cxx = pick_tool(["clang++", "c++", "g++"])
+    let tmp = "build/abi_oracle_tmp"
+    discard fs.mkdir_all(tmp)
+
+    let caller_src = "tests/abi_oracle/abi_caller.c"
+    let callee_src = "tests/abi_oracle/abi_callee.c"
+    let va_src = "tests/abi_oracle/abi_va_callee.c"
+    let cxx_src = "tests/abi_oracle/abi_cxx.cpp"
+
+    let clang_caller = f"{tmp}/clang_caller.o"
+    let clang_callee = f"{tmp}/clang_callee.o"
+    let clang_va = f"{tmp}/clang_va.o"
+    let carve_caller = f"{tmp}/carve_caller.o"
+    let carve_callee = f"{tmp}/carve_callee.o"
+
+    var fails = 0
+    io.println(f"[abi_oracle] host_cc={host_cc} host_cxx={host_cxx} carve={carve_bin}")
+
+    // Compile all object files sequentially
+    match compile_c_obj(host_cc, caller_src, clang_caller) {
+        Ok(_) => {}
+        Err(e) => {
+            io.eprintln(f"FAIL: {e}")
+            return 1
+        }
+    }
+    match compile_c_obj(host_cc, callee_src, clang_callee) {
+        Ok(_) => {}
+        Err(e) => {
+            io.eprintln(f"FAIL: {e}")
+            return 1
+        }
+    }
+    match compile_c_obj(host_cc, va_src, clang_va) {
+        Ok(_) => {}
+        Err(e) => {
+            io.eprintln(f"FAIL: {e}")
+            return 1
+        }
+    }
+    let carve_caller_ok = match compile_c_obj(carve_bin, caller_src, carve_caller) {
+        Ok(_) => true
+        Err(e) => {
+            io.eprintln(f"FAIL [carve -c caller]: {e}")
+            fails += 1
+            false
+        }
+    }
+    let carve_callee_ok = match compile_c_obj(carve_bin, callee_src, carve_callee) {
+        Ok(_) => true
+        Err(e) => {
+            io.eprintln(f"FAIL [carve -c callee]: {e}")
+            fails += 1
+            false
+        }
+    }
+
+    // Direction 0: clang x clang reference
+    var ref_out = ""
+    match link_and_run(host_cc, [clang_caller, clang_callee, clang_va], f"{tmp}/ref_exe") {
+        Ok((rc, out, err)) => {
+            if rc != 0 {
+                io.eprintln(f"FAIL [clang x clang reference]: rc={rc}\n{out}\n{err}")
+                return 1
+            }
+            ref_out = out
+            io.println("  PASS  [ref]   clang caller x clang callee (exit 0)")
+        }
+        Err(e) => {
+            io.eprintln(f"FAIL [ref]: {e}")
+            return 1
+        }
+    }
+
+    // Direction 1: clang caller x carve callee
+    if carve_callee_ok {
+        match link_and_run(host_cc, [clang_caller, carve_callee, clang_va], f"{tmp}/dir1_exe") {
+            Ok((rc, out, err)) => {
+                if rc == 0 && out == ref_out {
+                    io.println("  PASS  [dir1]  clang caller x carve callee (byte-exact parity)")
+                } else {
+                    io.eprintln(f"  FAIL  [dir1]  clang caller x carve callee: rc={rc}")
+                    if out != ref_out {
+                        io.eprintln(f"--- EXPECTED ---\n{ref_out}--- ACTUAL ---\n{out}")
+                    }
+                    if err.len() > 0 { io.eprintln(err) }
+                    fails += 1
+                }
+            }
+            Err(e) => {
+                io.eprintln(f"  FAIL  [dir1]: {e}")
+                fails += 1
+            }
+        }
+    }
+
+    // Direction 2: carve caller x clang callee
+    if carve_caller_ok {
+        match link_and_run(host_cc, [carve_caller, clang_callee, clang_va], f"{tmp}/dir2_exe") {
+            Ok((rc, out, err)) => {
+                if rc == 0 && out == ref_out {
+                    io.println("  PASS  [dir2]  carve caller x clang callee (byte-exact parity)")
+                } else {
+                    io.eprintln(f"  FAIL  [dir2]  carve caller x clang callee: rc={rc}")
+                    if out != ref_out {
+                        io.eprintln(f"--- EXPECTED ---\n{ref_out}--- ACTUAL ---\n{out}")
+                    }
+                    if err.len() > 0 { io.eprintln(err) }
+                    fails += 1
+                }
+            }
+            Err(e) => {
+                io.eprintln(f"  FAIL  [dir2]: {e}")
+                fails += 1
+            }
+        }
+    }
+
+    // Direction 3: carve caller x carve callee
+    if carve_caller_ok && carve_callee_ok {
+        match link_and_run(host_cc, [carve_caller, carve_callee, clang_va], f"{tmp}/dir3_exe") {
+            Ok((rc, out, err)) => {
+                if rc == 0 && out == ref_out {
+                    io.println("  PASS  [dir3]  carve caller x carve callee (byte-exact parity)")
+                } else {
+                    io.eprintln(f"  FAIL  [dir3]  carve caller x carve callee: rc={rc}")
+                    if out != ref_out {
+                        io.eprintln(f"--- EXPECTED ---\n{ref_out}--- ACTUAL ---\n{out}")
+                    }
+                    if err.len() > 0 { io.eprintln(err) }
+                    fails += 1
+                }
+            }
+            Err(e) => {
+                io.eprintln(f"  FAIL  [dir3]: {e}")
+                fails += 1
+            }
+        }
+    }
+
+    // Direction 4: Bidirectional Cross-TU C++ ABI Interop (clang++ <-> carve++: ~T()=default, NonTrivialByVal, ImplicitNtWrap)
+    let cxx_caller_src = "tests/abi_oracle/abi_cxx_caller.cpp"
+    let cxx_callee_src = "tests/abi_oracle/abi_cxx_callee.cpp"
+    let clang_cxx_caller = f"{tmp}/clang_cxx_caller.o"
+    let clang_cxx_callee = f"{tmp}/clang_cxx_callee.o"
+    let carve_cxx_caller = f"{tmp}/carve_cxx_caller.o"
+    let carve_cxx_callee = f"{tmp}/carve_cxx_callee.o"
+    let (ccx0, _, ccxe0) = run_cmd(host_cxx, ["-std=c++17", "-c", cxx_caller_src, "-o", clang_cxx_caller])
+    let (ccx1, _, ccxe1) = run_cmd(host_cxx, ["-std=c++17", "-c", cxx_callee_src, "-o", clang_cxx_callee])
+    let (cvx0, cvxo0, cvxe0) = run_cmd(carvexx_bin, ["-std=c++17", "-c", cxx_caller_src, "-o", carve_cxx_caller])
+    let (cvx1, cvxo1, cvxe1) = run_cmd(carvexx_bin, ["-std=c++17", "-c", cxx_callee_src, "-o", carve_cxx_callee])
+    if ccx0 != 0 || ccx1 != 0 {
+        io.eprintln(f"  FAIL  [cxx interop clang++ -c]: {ccxe0}\n{ccxe1}")
+        fails += 1
+    } else if cvx0 != 0 || cvx1 != 0 {
+        io.eprintln(f"  FAIL  [cxx interop carve++ -c]: rc={cvx0}/{cvx1}\n{cvxo0}{cvxe0}\n{cvxo1}{cvxe1}")
+        fails += 1
+    } else {
+        var cxx_ref_out = ""
+        match link_and_run(host_cxx, [clang_cxx_caller, clang_cxx_callee], f"{tmp}/cxx_interop_ref") {
+            Ok((rc, out, err)) => {
+                if rc != 0 {
+                    io.eprintln(f"  FAIL  [cxx_interop ref]: rc={rc}\n{out}\n{err}")
+                    fails += 1
+                } else {
+                    cxx_ref_out = out
+                    io.println("  PASS  [cxx_ref] clang++ caller x clang++ callee (exit 0)")
+                }
+            }
+            Err(e) => {
+                io.eprintln(f"  FAIL  [cxx_ref]: {e}")
+                fails += 1
+            }
+        }
+        if !cxx_ref_out.is_empty() {
+            match link_and_run(host_cxx, [clang_cxx_caller, carve_cxx_callee], f"{tmp}/cxx_interop_d1") {
+                Ok((rc, out, err)) => {
+                    if rc == 0 && out == cxx_ref_out {
+                        io.println("  PASS  [cxx_d1] clang++ caller x carve++ callee (byte-exact parity)")
+                    } else {
+                        io.eprintln(f"  FAIL  [cxx_d1] clang++ x carve++: rc={rc}\n--- EXP ---\n{cxx_ref_out}--- ACT ---\n{out}{err}")
+                        fails += 1
+                    }
+                }
+                Err(e) => {
+                    io.eprintln(f"  FAIL  [cxx_d1]: {e}")
+                    fails += 1
+                }
+            }
+            match link_and_run(host_cxx, [carve_cxx_caller, clang_cxx_callee], f"{tmp}/cxx_interop_d2") {
+                Ok((rc, out, err)) => {
+                    if rc == 0 && out == cxx_ref_out {
+                        io.println("  PASS  [cxx_d2] carve++ caller x clang++ callee (byte-exact parity)")
+                    } else {
+                        io.eprintln(f"  FAIL  [cxx_d2] carve++ x clang++: rc={rc}\n--- EXP ---\n{cxx_ref_out}--- ACT ---\n{out}{err}")
+                        fails += 1
+                    }
+                }
+                Err(e) => {
+                    io.eprintln(f"  FAIL  [cxx_d2]: {e}")
+                    fails += 1
+                }
+            }
+            match link_and_run(host_cxx, [carve_cxx_caller, carve_cxx_callee], f"{tmp}/cxx_interop_d3") {
+                Ok((rc, out, err)) => {
+                    if rc == 0 && out == cxx_ref_out {
+                        io.println("  PASS  [cxx_d3] carve++ caller x carve++ callee (byte-exact parity)")
+                    } else {
+                        io.eprintln(f"  FAIL  [cxx_d3] carve++ x carve++: rc={rc}\n--- EXP ---\n{cxx_ref_out}--- ACT ---\n{out}{err}")
+                        fails += 1
+                    }
+                }
+                Err(e) => {
+                    io.eprintln(f"  FAIL  [cxx_d3]: {e}")
+                    fails += 1
+                }
+            }
+        }
+    }
+
+    // Direction 5: C++ virtual multi-reg / HFA / SRet / non-trivial return parity
+    let cxx_ref_exe = f"{tmp}/cxx_ref"
+    let cxx_carve_exe = f"{tmp}/cxx_carve"
+    let (crc0, _, cerr0) = run_cmd(host_cxx, ["-std=c++17", cxx_src, "-o", cxx_ref_exe])
+    if crc0 != 0 {
+        io.eprintln(f"  FAIL  [cxx ref compile]: {cerr0}")
+        fails += 1
+    } else {
+        let (rrc0, rout0, _) = run_cmd(cxx_ref_exe, [])
+        let (crc1, cout1, cerr1) = run_cmd(carvexx_bin, ["-std=c++17", cxx_src, "-o", cxx_carve_exe])
+        if crc1 != 0 {
+            io.eprintln(f"  FAIL  [cxx carve compile]: rc={crc1}\n{cout1}\n{cerr1}")
+            fails += 1
+        } else {
+            let (rrc1, rout1, rerr1) = run_cmd(cxx_carve_exe, [])
+            if rrc0 == 0 && rrc1 == 0 && rout0 == rout1 {
+                io.println("  PASS  [cxx]   virtual S3/S12/S16/HFA/S24 + non-trivial return (byte-exact parity)")
+            } else {
+                io.eprintln(f"  FAIL  [cxx]   rc={rrc1} (expected {rrc0})")
+                io.eprintln(f"--- EXPECTED ---\n{rout0}--- ACTUAL ---\n{rout1}{rerr1}")
+                fails += 1
+            }
+        }
+    }
+
+    if fails == 0 {
+        io.println("[abi_oracle] ALL PASS")
+        0
+    } else {
+        io.eprintln(f"[abi_oracle] {fails} FAILURE(S)")
+        1
+    }
+}
