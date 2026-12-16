@@ -13,432 +13,423 @@ import layout
 import front
 import sema
 
-/// Lowers direct calls, C++ member method calls, variadics, C-ABI struct args/returns, and indirect fn-ptr calls.
-pure fn lower_call_expr(inout lc LowerCtx, expr_id Int, e front.ExprNode, ty_id Int) (Int, Int) {
-    // Capture & clear any enclosing C++17 guaranteed-elision target slot BEFORE lowering subexpressions!
-    let saved_elide_slot = lc.sret_target_slot
-    let saved_elide_ty = lc.sret_target_ty
-    lc.sret_target_slot = -1
-    lc.sret_target_ty = -1
-    let elided_dst = if saved_elide_slot >= 0 && saved_elide_ty >= 0
-        && lc.cu.is_aggregate(ty_id) && !lc.cu.is_ref(ty_id)
-        && lc.cu.type_of(saved_elide_ty).rec_id >= 0
-        && lc.cu.type_of(saved_elide_ty).rec_id == lc.cu.type_of(ty_id).rec_id
-    {
-        saved_elide_slot
-    } else {
-        -1
-    }
-    match try_lower_cxx26_meta_call(lc, expr_id, ty_id) {
-        Some(mr) => { return mr }
-        None => {}
-    }
-    // Check C11 `_Atomic` & GNU/Clang `__builtin_*` compiler intrinsics first!
-    if e.a >= 0 && e.a < len(lc.cu.unit.exprs) {
-        let ce0 = lc.cu.unit.exprs[e.a]
-        if ce0.kind == front.ExprKind.Binary && (ce0.op == ".*" || ce0.op == "->*") {
-            return lower_cxx_mptr_call(lc, ce0, e.args, ty_id)
-        }
-        if ce0.kind == front.ExprKind.Ident {
-            match try_lower_builtin_call(lc, ce0.text_val, e.args, ty_id) {
-                Some(res) => { return res }
-                None => {}
-            }
-        }
-    }
-    // Fast-path `std::move(x)` -> zero-overhead lvalue address cast to `T&&`!
-    if e.a >= 0 && e.a < len(lc.cu.unit.exprs) {
-        let ce0 = lc.cu.unit.exprs[e.a]
-        if ce0.kind == front.ExprKind.ScopedIdent && ce0.text_val == "move"
-            && len(ce0.scopes) == 1 && ce0.scopes[0] == "std" && len(e.args) == 1
+impl LowerCtx {
+    /// Lowers direct calls, C++ member method calls, variadics, C-ABI struct args/returns, and indirect fn-ptr calls.
+    pure fn lower_call_expr(inout self, expr_id Int, e front.ExprNode, ty_id Int) (Int, Int) {
+        // Capture & clear any enclosing C++17 guaranteed-elision target slot BEFORE lowering subexpressions!
+        let saved_elide_slot = self.sret_target_slot
+        let saved_elide_ty = self.sret_target_ty
+        self.sret_target_slot = -1
+        self.sret_target_ty = -1
+        let elided_dst = if saved_elide_slot >= 0 && saved_elide_ty >= 0
+            && self.cu.is_aggregate(ty_id) && !self.cu.is_ref(ty_id)
+            && self.cu.type_of(saved_elide_ty).rec_id >= 0
+            && self.cu.type_of(saved_elide_ty).rec_id == self.cu.type_of(ty_id).rec_id
         {
-            let addr = if sema.is_lvalue_expr(lc.cu, e.args[0]) {
-                lower_lval_addr(lc, e.args[0])
-            } else {
-                let (v, _) = lower_expr(lc, e.args[0])
-                v
+            saved_elide_slot
+        } else {
+            -1
+        }
+        match self.try_lower_cxx26_meta_call(expr_id, ty_id) {
+            Some(mr) => { return mr }
+            None => {}
+        }
+        // Check C11 `_Atomic` & GNU/Clang `__builtin_*` compiler intrinsics first!
+        if e.a >= 0 && e.a < len(self.cu.unit.exprs) {
+            let ce0 = self.cu.unit.exprs[e.a]
+            if ce0.kind == front.ExprKind.Binary && (ce0.op == ".*" || ce0.op == "->*") {
+                return self.lower_cxx_mptr_call(ce0, e.args, ty_id)
             }
-            return (addr, ty_id)
-        }
-    }
-    let target_fid = lc.cu.call_target_fn.get(expr_id).unwrap_or(-1)
-    if target_fid < 0 {
-        let ce0 = lc.cu.unit.exprs[e.a]
-        if ce0.kind == front.ExprKind.Member && ce0.text_val.starts_with("~") {
-            return (lc_const_i64(lc, 0), lc.cu.ty_void)
-        }
-    }
-    if target_fid >= 0 {
-        let sf = lc.cu.funcs[target_fid]
-        var this_ptr = -1
-        if sf.is_method {
-            let is_mem_op = lc.cu.expr_is_member_op.get(expr_id).unwrap_or(false)
-            let ce = lc.cu.unit.exprs[e.a]
-            if is_mem_op {
-                // Functor / Lambda closure `obj(args...)` -> `operator()`!
-                this_ptr = if sema.is_lvalue_expr(lc.cu, e.a) {
-                    lower_lval_addr(lc, e.a)
-                } else {
-                    let (v, _) = lower_expr(lc, e.a)
-                    v
-                }
-            } else if ce.kind == front.ExprKind.Member {
-                let mem_op_fid = lc.cu.call_target_fn.get(e.a).unwrap_or(-1)
-                if mem_op_fid >= 0 && ce.op == "->" {
-                    let (pv, _) = lower_cxx_operator_expr(lc, e.a, mem_op_fid, ce.a, -1)
-                    this_ptr = pv
-                } else if ce.op == "->" {
-                    let (pv, _) = lower_expr(lc, ce.a)
-                    this_ptr = pv
-                } else if sema.is_lvalue_expr(lc.cu, ce.a) {
-                    this_ptr = lower_lval_addr(lc, ce.a)
-                } else {
-                    let (pv, _) = lower_expr(lc, ce.a)
-                    this_ptr = pv
-                }
-            } else {
-                match lc_lookup_local(lc, "this") {
-                    Some(ts) => { this_ptr = lc_load_ty(lc, ts.addr_val, ts.type_id) }
+            if ce0.kind == front.ExprKind.Ident {
+                match self.try_lower_builtin_call(ce0.text_val, e.args, ty_id) {
+                    Some(res) => { return res }
                     None => {}
                 }
             }
-            let this_adj = match lc.cu.expr_call_this_adj.get(expr_id) {
-                Some(a) => a.raw()
-                None => 0
-            }
-            if ce.kind == front.ExprKind.Member && sf.owner_rec_id >= 0 {
-                let b_t = lc.cu.type_of(lc.cu.strip_ref(lc.cu.expr_types[ce.a]))
-                let o_rid = if ce.op == "->" && b_t.kind == sema.SemaTypeKind.Ptr {
-                    lc.cu.type_of(b_t.inner).rec_id
-                } else {
-                    b_t.rec_id
-                }
-                let (is_vb, _, _) = sema.find_vbase_conversion(lc.cu, o_rid, sf.owner_rec_id)
-                if is_vb {
-                    this_ptr = lower_adjust_derived_to_base_ptr(lc, this_ptr, o_rid, sf.owner_rec_id, false)
-                } else if this_adj != 0 {
-                    this_ptr = lc_ptr_add_imm(lc, this_ptr, this_adj)
-                }
-            } else if this_adj != 0 {
-                this_ptr = lc_ptr_add_imm(lc, this_ptr, this_adj)
-            }
         }
-        let vslot = match lc.cu.expr_call_vslot.get(expr_id) {
-            Some(vs) => vs.raw()
-            None => -1
-        }
-        if vslot >= 0 && this_ptr >= 0 {
-            return lower_cxx_virtual_call_to(lc, target_fid, vslot, this_ptr, e.args, elided_dst)
-        }
-        return lower_direct_fn_call_to(lc, target_fid, this_ptr, e.args, elided_dst)
-    }
-
-    // Indirect function pointer call (`fp(a, b)`) — unified ABI packing (P0-05) + EH invoke (P0-11)
-    let (fp_val, fp_ty_id) = lower_expr(lc, e.a)
-    let fp_t = lc.cu.type_of(fp_ty_id)
-    let fn_t = if fp_t.kind == sema.SemaTypeKind.Ptr { lc.cu.type_of(fp_t.inner) } else { fp_t }
-    let ind_r_tr = classify_abi_transfer(lc.cu, ty_id, true)
-    let (ind_p_trs, ind_p_pads) = classify_fn_param_transfers(lc.cu, ind_r_tr.kind == AbiPassKind.SRet, fn_t.param_tys)
-    let va_kind = if fn_t.is_variadic {
-        classify_indirect_vararg_abi(lc, e.a, fn_t.param_tys, ty_id)
-    } else {
-        0
-    }
-
-    var kir_args List[Int] = []
-    var kir_arg_tys List[IrTy] = []
-    let n_fixed = len(fn_t.param_tys)
-    var fixed_gprs = if ind_r_tr.kind == AbiPassKind.SRet && is_sysv_x64_target(lc.cu.opts.target.id) { 1 } else { 0 }
-    var has_byval_arg = false
-    let n_non_va = if fn_t.is_variadic && n_fixed < len(e.args) { n_fixed } else { len(e.args) }
-    var ai = 0
-    while ai < n_non_va {
-        let pty = if ai < n_fixed { fn_t.param_tys[ai] } else { lc.cu.decay_type(lc.cu.expr_types[e.args[ai]]) }
-        let pa_tr = if ai < len(ind_p_trs) { ind_p_trs[ai] } else { classify_abi_transfer(lc.cu, pty, false) }
-        let pad_n = if ai < len(ind_p_pads) { ind_p_pads[ai] } else { 0 }
-        if pa_tr.kind == AbiPassKind.ByValStack {
-            has_byval_arg = true
-        }
-        let before_n = len(kir_arg_tys)
-        lc_push_abi_reg_pads(lc, pad_n, kir_args, kir_arg_tys)
-        let pa_legacy = lc.cu.classify_param_abi(pty)
-        lower_pass_single_arg_tr(lc, e.args[ai], pty, pa_legacy, pa_tr, kir_args, kir_arg_tys)
-        var ki = before_n
-        while ki < len(kir_arg_tys) {
-            if kir_arg_tys[ki] != IrTy.F32 && kir_arg_tys[ki] != IrTy.F64 {
-                fixed_gprs += 1
-            }
-            ki += 1
-        }
-        ai += 1
-    }
-
-    // Handle trailing variadic args AFTER the fixed loop so 0-vararg calls STILL append `va_buf` when `va_kind == 1`!
-    if fn_t.is_variadic {
-        if va_kind == 1 {
-            let n_va = len(e.args) - ai
-            let buf_sz = if n_va > 0 { n_va * 8 } else { 8 }
-            let va_buf = lc_alloca(lc, buf_sz, 8)
-            var vi = 0
-            while ai < len(e.args) {
-                let (av0, at0) = lower_expr(lc, e.args[ai])
-                let (av, _) = if lc.cu.is_ref(at0) { lower_deref_scalar_ref(lc, av0, at0) } else { (av0, at0) }
-                let dst = lc_ptr_add_imm(lc, va_buf, vi * 8)
-                var st = make_ir_inst(0, IrOp.Store, IrTy.Void)
-                st.a0 = dst; st.a1 = av; st.aux = 8
-                discard lc_emit(lc, st)
-                ai += 1
-                vi += 1
-            }
-            kir_args.push(va_buf)
-            kir_arg_tys.push(IrTy.Ptr)
-        } else if va_kind == 0 {
-            if lc.cu.opts.target.id == layout.TargetId.DarwinArm64 && ai < len(e.args) {
-                var pad = fixed_gprs
-                while pad < 8 {
-                    kir_args.push(lc_const_i64(lc, 0))
-                    kir_arg_tys.push(IrTy.I64)
-                    pad += 1
-                }
-            }
-            while ai < len(e.args) {
-                let (av0, at0) = lower_expr(lc, e.args[ai])
-                let (av, at_raw) = if lc.cu.is_ref(at0) { lower_deref_scalar_ref(lc, av0, at0) } else { (av0, at0) }
-                let at = lc.cu.decay_type(at_raw)
-                let t = lc.cu.type_of(at)
-                if lc.cu.is_float(at) {
-                    if lc.cu.opts.target.id == layout.TargetId.DarwinArm64 || lc.cu.opts.target.is_windows {
-                        kir_args.push(av)
-                        kir_arg_tys.push(IrTy.I64)
-                    } else {
-                        kir_args.push(av)
-                        kir_arg_tys.push(IrTy.F64)
-                    }
-                } else if t.kind == sema.SemaTypeKind.Ptr || t.kind == sema.SemaTypeKind.NullPtr {
-                    kir_args.push(av)
-                    kir_arg_tys.push(IrTy.Ptr)
-                } else if lc.cu.opts.target.id == layout.TargetId.DarwinArm64 {
-                    let promoted = if t.size < 4 {
-                        lower_coerce(lc, av, at, if t.is_signed { lc.cu.ty_int } else { lc.cu.ty_uint })
-                    } else {
-                        av
-                    }
-                    kir_args.push(promoted)
-                    kir_arg_tys.push(IrTy.I64)
-                } else if t.size <= 4 {
-                    kir_args.push(lower_coerce(lc, av, at, if t.is_signed { lc.cu.ty_int } else { lc.cu.ty_uint }))
-                    kir_arg_tys.push(IrTy.I32)
-                } else {
-                    kir_args.push(av)
-                    kir_arg_tys.push(IrTy.I64)
-                }
-                ai += 1
-            }
-        }
-    }
-
-    lower_indirect_call_with_abi_to(lc, fp_val, ty_id, kir_args, kir_arg_tys, has_byval_arg, elided_dst)
-}
-
-pure fn lower_direct_fn_call(
-    inout lc LowerCtx,
-    fid Int,
-    this_ptr Int,
-    arg_exprs List[Int]
-) (Int, Int) {
-    lower_direct_fn_call_to(lc, fid, this_ptr, arg_exprs, -1)
-}
-
-pure fn lower_direct_fn_call_to(
-    inout lc LowerCtx,
-    fid Int,
-    this_ptr Int,
-    arg_exprs List[Int],
-    elided_dst Int
-) (Int, Int) {
-    let sf = lc.cu.funcs[fid]
-    let abi = lc.fn_abis[fid]
-    var kir_args List[Int] = []
-    var kir_arg_tys List[IrTy] = []
-
-    var sret_slot = -1
-    if abi.has_sret {
-        if !sf.has_body && is_aapcs64_target(lc.cu.opts.target.id) {
-            lc.mod.lower_errors.push(
-                f"error[E_ABI_AAPCS64_SRET_EXTERNAL]: call to external function `{sf.name}` returning >16B/non-trivial aggregate requires AAPCS64 `x8` sret register, which Kova 1.3.4 does not yet support"
-            )
-        }
-        let rt = lc.cu.type_of(sf.ret_type)
-        sret_slot = if elided_dst >= 0 {
-            elided_dst
-        } else {
-            lc_alloca(lc, if rt.size > 0 { rt.size } else { 8 }, if rt.align > 0 { rt.align } else { 8 })
-        }
-        kir_args.push(sret_slot)
-        kir_arg_tys.push(IrTy.Ptr)
-    }
-
-    // Build unified parameter argument list (prepend implicit `this` for C++ methods)
-    let param_offset = if sf.is_method { 1 } else { 0 }
-    if sf.is_method {
-        kir_args.push(this_ptr)
-        kir_arg_tys.push(IrTy.Ptr)
-    }
-
-    // P1-08: When already inside a full-expression temporary scope, do NOT prematurely destroy
-    // call temporaries right after this sub-call; let the enclosing full-expression destroy them!
-    let track_temps = lc.cu.opts.is_cxx && len(arg_exprs) > 0 && !lc.coro.active && !lc.in_call_temp_scope
-    let prev_raii_depth = len(lc.raii_scopes)
-    let prev_track = lc.in_call_temp_scope
-    if track_temps {
-        lc.raii_scopes.push([])
-        lc.in_call_temp_scope = true
-    }
-
-    let n_fixed = len(sf.param_types) - param_offset
-    var ai = 0
-    while ai < n_fixed {
-        let p_idx = ai + param_offset
-        let pty = sf.param_types[p_idx]
-        let pa = abi.param_abis[p_idx]
-        let ptr = abi.param_trs[p_idx]
-        let pad_n = abi.param_reg_pads[p_idx]
-        lc_push_abi_reg_pads(lc, pad_n, kir_args, kir_arg_tys)
-        let aexpr = if ai < len(arg_exprs) {
-            arg_exprs[ai]
-        } else if ai < len(sf.param_defaults) {
-            sf.param_defaults[ai]
-        } else {
-            -1
-        }
-        if aexpr >= 0 {
-            if abi.is_extern_var
-                && try_lower_extern_printf_fmt_arg(lc, sf.mangled_name, ai, aexpr, kir_args, kir_arg_tys)
+        // Fast-path `std::move(x)` -> zero-overhead lvalue address cast to `T&&`!
+        if e.a >= 0 && e.a < len(self.cu.unit.exprs) {
+            let ce0 = self.cu.unit.exprs[e.a]
+            if ce0.kind == front.ExprKind.ScopedIdent && ce0.text_val == "move"
+                && len(ce0.scopes) == 1 && ce0.scopes[0] == "std" && len(e.args) == 1
             {
-                // Normalized `%L[fFeEgGaA]` -> `%[fFeEgGaA]` for 64-bit `long double` ABI on 128-bit libc targets.
-            } else {
-                lower_pass_single_arg_tr(lc, aexpr, pty, pa, ptr, kir_args, kir_arg_tys)
+                let addr = if self.cu.is_lvalue_expr(e.args[0]) {
+                    self.lower_lval_addr(e.args[0])
+                } else {
+                    let (v, _) = self.lower_expr(e.args[0])
+                    v
+                }
+                return (addr, ty_id)
             }
-        } else {
-            kir_args.push(lc_const_i64(lc, 0))
-            kir_arg_tys.push(IrTy.I64)
         }
-        ai += 1
+        let target_fid = self.cu.call_target_fn.get(expr_id).unwrap_or(-1)
+        if target_fid < 0 {
+            let ce0 = self.cu.unit.exprs[e.a]
+            if ce0.kind == front.ExprKind.Member && ce0.text_val.starts_with("~") {
+                return (self.const_i64(0), self.cu.ty_void)
+            }
+        }
+        if target_fid >= 0 {
+            let sf = self.cu.funcs[target_fid]
+            var this_ptr = -1
+            if sf.is_method {
+                let is_mem_op = self.cu.expr_is_member_op.get(expr_id).unwrap_or(false)
+                let ce = self.cu.unit.exprs[e.a]
+                if is_mem_op {
+                    // Functor / Lambda closure `obj(args...)` -> `operator()`!
+                    this_ptr = if self.cu.is_lvalue_expr(e.a) {
+                        self.lower_lval_addr(e.a)
+                    } else {
+                        let (v, _) = self.lower_expr(e.a)
+                        v
+                    }
+                } else if ce.kind == front.ExprKind.Member {
+                    let mem_op_fid = self.cu.call_target_fn.get(e.a).unwrap_or(-1)
+                    if mem_op_fid >= 0 && ce.op == "->" {
+                        let (pv, _) = self.lower_cxx_operator_expr(e.a, mem_op_fid, ce.a, -1)
+                        this_ptr = pv
+                    } else if ce.op == "->" {
+                        let (pv, _) = self.lower_expr(ce.a)
+                        this_ptr = pv
+                    } else if self.cu.is_lvalue_expr(ce.a) {
+                        this_ptr = self.lower_lval_addr(ce.a)
+                    } else {
+                        let (pv, _) = self.lower_expr(ce.a)
+                        this_ptr = pv
+                    }
+                } else {
+                    match self.lookup_local("this") {
+                        Some(ts) => { this_ptr = self.load_ty(ts.addr_val, ts.type_id) }
+                        None => {}
+                    }
+                }
+                let this_adj = match self.cu.expr_call_this_adj.get(expr_id) {
+                    Some(a) => a.raw()
+                    None => 0
+                }
+                if ce.kind == front.ExprKind.Member && sf.owner_rec_id >= 0 {
+                    let b_t = self.cu.type_of(self.cu.strip_ref(self.cu.expr_types[ce.a]))
+                    let o_rid = if ce.op == "->" && b_t.kind == sema.SemaTypeKind.Ptr {
+                        self.cu.type_of(b_t.inner).rec_id
+                    } else {
+                        b_t.rec_id
+                    }
+                    let (is_vb, _, _) = self.cu.find_vbase_conversion(o_rid, sf.owner_rec_id)
+                    if is_vb {
+                        this_ptr = self.lower_adjust_derived_to_base_ptr(this_ptr, o_rid, sf.owner_rec_id, false)
+                    } else if this_adj != 0 {
+                        this_ptr = self.ptr_add_imm(this_ptr, this_adj)
+                    }
+                } else if this_adj != 0 {
+                    this_ptr = self.ptr_add_imm(this_ptr, this_adj)
+                }
+            }
+            let vslot = match self.cu.expr_call_vslot.get(expr_id) {
+                Some(vs) => vs.raw()
+                None => -1
+            }
+            if vslot >= 0 && this_ptr >= 0 {
+                return self.lower_cxx_virtual_call_to(target_fid, vslot, this_ptr, e.args, elided_dst)
+            }
+            return self.lower_direct_fn_call_to(target_fid, this_ptr, e.args, elided_dst)
+        }
+
+        // Indirect function pointer call (`fp(a, b)`) — unified ABI packing (P0-05) + EH invoke (P0-11)
+        let (fp_val, fp_ty_id) = self.lower_expr(e.a)
+        let fp_t = self.cu.type_of(fp_ty_id)
+        let fn_t = if fp_t.kind == sema.SemaTypeKind.Ptr { self.cu.type_of(fp_t.inner) } else { fp_t }
+        let ind_r_tr = classify_abi_transfer(self.cu, ty_id, true)
+        let (ind_p_trs, ind_p_pads) = classify_fn_param_transfers(self.cu, ind_r_tr.kind == AbiPassKind.SRet, fn_t.param_tys)
+        let va_kind = if fn_t.is_variadic {
+            self.classify_indirect_vararg_abi(e.a, fn_t.param_tys, ty_id)
+        } else {
+            0
+        }
+
+        var kir_args List[Int] = []
+        var kir_arg_tys List[IrTy] = []
+        let n_fixed = len(fn_t.param_tys)
+        var fixed_gprs = if ind_r_tr.kind == AbiPassKind.SRet
+            && is_sysv_x64_target(self.cu.opts.target.id) { 1 } else { 0 }
+        var has_byval_arg = false
+        let n_non_va = if fn_t.is_variadic && n_fixed < len(e.args) { n_fixed } else { len(e.args) }
+        var ai = 0
+        while ai < n_non_va {
+            let pty = if ai < n_fixed { fn_t.param_tys[ai] } else { self.cu.decay_type(self.cu.expr_types[e.args[ai]]) }
+            let pa_tr = if ai < len(ind_p_trs) { ind_p_trs[ai] } else { classify_abi_transfer(self.cu, pty, false) }
+            let pad_n = if ai < len(ind_p_pads) { ind_p_pads[ai] } else { 0 }
+            if pa_tr.kind == AbiPassKind.ByValStack {
+                has_byval_arg = true
+            }
+            let before_n = len(kir_arg_tys)
+            self.push_abi_reg_pads(pad_n, kir_args, kir_arg_tys)
+            let pa_legacy = self.cu.classify_param_abi(pty)
+            self.lower_pass_single_arg_tr(e.args[ai], pty, pa_legacy, pa_tr, kir_args, kir_arg_tys)
+            var ki = before_n
+            while ki < len(kir_arg_tys) {
+                if kir_arg_tys[ki] != IrTy.F32 && kir_arg_tys[ki] != IrTy.F64 {
+                    fixed_gprs += 1
+                }
+                ki += 1
+            }
+            ai += 1
+        }
+
+        // Handle trailing variadic args AFTER the fixed loop so 0-vararg calls STILL append `va_buf` when `va_kind == 1`!
+        if fn_t.is_variadic {
+            if va_kind == 1 {
+                let n_va = len(e.args) - ai
+                let buf_sz = if n_va > 0 { n_va * 8 } else { 8 }
+                let va_buf = self.alloca(buf_sz, 8)
+                var vi = 0
+                while ai < len(e.args) {
+                    let (av0, at0) = self.lower_expr(e.args[ai])
+                    let (av, _) = if self.cu.is_ref(at0) { self.lower_deref_scalar_ref(av0, at0) } else { (av0, at0) }
+                    let dst = self.ptr_add_imm(va_buf, vi * 8)
+                    var st = IrInst.new(0, IrOp.Store, IrTy.Void)
+                    st.a0 = dst; st.a1 = av; st.aux = 8
+                    discard self.emit(st)
+                    ai += 1
+                    vi += 1
+                }
+                kir_args.push(va_buf)
+                kir_arg_tys.push(IrTy.Ptr)
+            } else if va_kind == 0 {
+                if self.cu.opts.target.id == layout.TargetId.DarwinArm64 && ai < len(e.args) {
+                    var pad = fixed_gprs
+                    while pad < 8 {
+                        kir_args.push(self.const_i64(0))
+                        kir_arg_tys.push(IrTy.I64)
+                        pad += 1
+                    }
+                }
+                while ai < len(e.args) {
+                    let (av0, at0) = self.lower_expr(e.args[ai])
+                    let (av, at_raw) = if self.cu.is_ref(at0) { self.lower_deref_scalar_ref(av0, at0) } else { (av0, at0) }
+                    let at = self.cu.decay_type(at_raw)
+                    let t = self.cu.type_of(at)
+                    if self.cu.is_float(at) {
+                        if self.cu.opts.target.id == layout.TargetId.DarwinArm64 || self.cu.opts.target.is_windows {
+                            kir_args.push(av)
+                            kir_arg_tys.push(IrTy.I64)
+                        } else {
+                            kir_args.push(av)
+                            kir_arg_tys.push(IrTy.F64)
+                        }
+                    } else if t.kind == sema.SemaTypeKind.Ptr || t.kind == sema.SemaTypeKind.NullPtr {
+                        kir_args.push(av)
+                        kir_arg_tys.push(IrTy.Ptr)
+                    } else if self.cu.opts.target.id == layout.TargetId.DarwinArm64 {
+                        let promoted = if t.size < 4 {
+                            self.lower_coerce(av, at, if t.is_signed { self.cu.ty_int } else { self.cu.ty_uint })
+                        } else {
+                            av
+                        }
+                        kir_args.push(promoted)
+                        kir_arg_tys.push(IrTy.I64)
+                    } else if t.size <= 4 {
+                        kir_args.push(self.lower_coerce(av, at, if t.is_signed { self.cu.ty_int } else { self.cu.ty_uint }))
+                        kir_arg_tys.push(IrTy.I32)
+                    } else {
+                        kir_args.push(av)
+                        kir_arg_tys.push(IrTy.I64)
+                    }
+                    ai += 1
+                }
+            }
+        }
+
+        self.lower_indirect_call_with_abi_to(fp_val, ty_id, kir_args, kir_arg_tys, has_byval_arg, elided_dst)
     }
 
-    // Handle variadic trailing arguments
-    if sf.is_variadic {
-        if abi.is_extern_var {
-            // Native C variadic call (e.g. `printf`, `snprintf`) with ISO C default argument promotions!
-            while ai < len(arg_exprs) {
-                let (av0, at0) = lower_expr(lc, arg_exprs[ai])
-                let (av, at_raw) = if lc.cu.is_ref(at0) { lower_deref_scalar_ref(lc, av0, at0) } else { (av0, at0) }
-                let at = lc.cu.decay_type(at_raw)
-                let t = lc.cu.type_of(at)
-                if lc.cu.is_float(at) {
-                    kir_args.push(av)
-                    // Win64 x64 & Win64 ARM64 ABI: variadic `double` arguments are read via `va_start`
-                    // from integer register home space (`rcx`/`rdx`/`r8`/`r9` or `x0`..`x7`) and stack.
-                    // Passing `f64` bitcast to `i64` places exact IEEE-754 bits in the positional GPR slot
-                    // (slots 0..3 / 0..7) and identically in 8-byte stack slots (>=4 / >=8)!
-                    if lc.cu.opts.target.is_windows {
-                        kir_arg_tys.push(IrTy.I64)
-                    } else {
-                        kir_arg_tys.push(IrTy.F64) // float promotes to double in C variadics!
-                    }
-                } else if t.kind == sema.SemaTypeKind.Ptr || t.kind == sema.SemaTypeKind.NullPtr {
-                    kir_args.push(av)
-                    kir_arg_tys.push(IrTy.Ptr)
-                } else if t.size <= 4 {
-                    kir_args.push(lower_coerce(lc, av, at, if t.is_signed { lc.cu.ty_int } else { lc.cu.ty_uint }))
-                    kir_arg_tys.push(IrTy.I32)
-                } else {
-                    kir_args.push(av)
-                    kir_arg_tys.push(IrTy.I64)
-                }
-                ai += 1
+    pure fn lower_direct_fn_call(inout self, fid Int, this_ptr Int, arg_exprs List[Int]) (Int, Int) {
+        self.lower_direct_fn_call_to(fid, this_ptr, arg_exprs, -1)
+    }
+
+    pure fn lower_direct_fn_call_to(inout self, fid Int, this_ptr Int, arg_exprs List[Int], elided_dst Int) (Int, Int) {
+        let sf = self.cu.funcs[fid]
+        let abi = self.fn_abis[fid]
+        var kir_args List[Int] = []
+        var kir_arg_tys List[IrTy] = []
+
+        var sret_slot = -1
+        if abi.has_sret {
+            if !sf.has_body && is_aapcs64_target(self.cu.opts.target.id) {
+                self.mod.lower_errors.push(
+                    f"error[E_ABI_AAPCS64_SRET_EXTERNAL]: call to external function `{sf.name}` returning >16B/non-trivial aggregate requires AAPCS64 `x8` sret register, which Kova 1.3.4 does not yet support"
+                )
             }
-        } else {
-            // Portable stack-packed vararg buffer for user-defined variadic functions!
-            let n_va = len(arg_exprs) - ai
-            let buf_sz = if n_va > 0 { n_va * 8 } else { 8 }
-            let va_buf = lc_alloca(lc, buf_sz, 8)
-            var vi = 0
-            while ai < len(arg_exprs) {
-                let (av0, at0) = lower_expr(lc, arg_exprs[ai])
-                let (av, at_raw) = if lc.cu.is_ref(at0) { lower_deref_scalar_ref(lc, av0, at0) } else { (av0, at0) }
-                let at = lc.cu.decay_type(at_raw)
-                let dst = lc_ptr_add_imm(lc, va_buf, vi * 8)
-                var st = make_ir_inst(0, IrOp.Store, IrTy.Void)
-                st.a0 = dst; st.a1 = av; st.aux = 8
-                discard lc_emit(lc, st)
-                ai += 1
-                vi += 1
+            let rt = self.cu.type_of(sf.ret_type)
+            sret_slot = if elided_dst >= 0 {
+                elided_dst
+            } else {
+                self.alloca(if rt.size > 0 { rt.size } else { 8 }, if rt.align > 0 { rt.align } else { 8 })
             }
-            kir_args.push(va_buf)
+            kir_args.push(sret_slot)
             kir_arg_tys.push(IrTy.Ptr)
         }
-    }
 
-    if track_temps {
-        lc.in_call_temp_scope = prev_track
-    }
-    let call_sym = if !abi.internal_va_sym.is_empty() { abi.internal_va_sym } else { sf.mangled_name }
-    let rvals = emit_call_or_invoke_vals(
-        lc,
-        call_sym,
-        kir_args,
-        kir_arg_tys,
-        abi.ret_tys,
-        lc.cu.type_of(sf.ret_type).is_signed,
-        sf.is_noexcept,
-    )
-    if track_temps {
-        let ret_ref_rid = if lc.cu.is_ref(sf.ret_type) {
-            lc.cu.type_of(lc.cu.strip_ref(sf.ret_type)).rec_id
-        } else {
-            -1
+        // Build unified parameter argument list (prepend implicit `this` for C++ methods)
+        let param_offset = if sf.is_method { 1 } else { 0 }
+        if sf.is_method {
+            kir_args.push(this_ptr)
+            kir_arg_tys.push(IrTy.Ptr)
         }
-        if ret_ref_rid < 0 {
-            emit_raii_dtors_down_to(lc, prev_raii_depth)
-            discard lc.raii_scopes.pop()
-        } else if len(lc.raii_scopes) > prev_raii_depth {
-            let entries = lc.raii_scopes[len(lc.raii_scopes) - 1]
-            discard lc.raii_scopes.pop()
-            var ei = len(entries) - 1
-            while ei >= 0 {
-                let ent = entries[ei]
-                if ent.rec_id == ret_ref_rid && len(lc.raii_scopes) > 0 {
-                    let top = len(lc.raii_scopes) - 1
-                    var outer = lc.raii_scopes[top]
-                    outer.push(ent)
-                    lc.raii_scopes[top] = outer
-                } else if ent.dtor_fid >= 0 && ent.dtor_fid < len(lc.cu.funcs) {
-                    let df = lc.cu.funcs[ent.dtor_fid]
-                    var dc = make_ir_inst(0, IrOp.Call, IrTy.Void)
-                    dc.sym_name = df.mangled_name
-                    dc.args = [ent.addr_val.raw()]
-                    dc.arg_tys = [IrTy.Ptr]
-                    dc.ret_tys = []
-                    discard lc_emit(lc, dc)
+
+        // P1-08: When already inside a full-expression temporary scope, do NOT prematurely destroy
+        // call temporaries right after this sub-call; let the enclosing full-expression destroy them!
+        let track_temps = self.cu.opts.is_cxx && len(arg_exprs) > 0 && !self.coro.active && !self.in_call_temp_scope
+        let prev_raii_depth = len(self.raii_scopes)
+        let prev_track = self.in_call_temp_scope
+        if track_temps {
+            self.raii_scopes.push([])
+            self.in_call_temp_scope = true
+        }
+
+        let n_fixed = len(sf.param_types) - param_offset
+        var ai = 0
+        while ai < n_fixed {
+            let p_idx = ai + param_offset
+            let pty = sf.param_types[p_idx]
+            let pa = abi.param_abis[p_idx]
+            let ptr = abi.param_trs[p_idx]
+            let pad_n = abi.param_reg_pads[p_idx]
+            self.push_abi_reg_pads(pad_n, kir_args, kir_arg_tys)
+            let aexpr = if ai < len(arg_exprs) {
+                arg_exprs[ai]
+            } else if ai < len(sf.param_defaults) {
+                sf.param_defaults[ai]
+            } else {
+                -1
+            }
+            if aexpr >= 0 {
+                if abi.is_extern_var
+                    && self.try_lower_extern_printf_fmt_arg(sf.mangled_name, ai, aexpr, kir_args, kir_arg_tys)
+                {
+                    // Normalized `%L[fFeEgGaA]` -> `%[fFeEgGaA]` for 64-bit `long double` ABI on 128-bit libc targets.
+                } else {
+                    self.lower_pass_single_arg_tr(aexpr, pty, pa, ptr, kir_args, kir_arg_tys)
                 }
-                ei -= 1
+            } else {
+                kir_args.push(self.const_i64(0))
+                kir_arg_tys.push(IrTy.I64)
+            }
+            ai += 1
+        }
+
+        // Handle variadic trailing arguments
+        if sf.is_variadic {
+            if abi.is_extern_var {
+                // Native C variadic call (e.g. `printf`, `snprintf`) with ISO C default argument promotions!
+                while ai < len(arg_exprs) {
+                    let (av0, at0) = self.lower_expr(arg_exprs[ai])
+                    let (av, at_raw) = if self.cu.is_ref(at0) { self.lower_deref_scalar_ref(av0, at0) } else { (av0, at0) }
+                    let at = self.cu.decay_type(at_raw)
+                    let t = self.cu.type_of(at)
+                    if self.cu.is_float(at) {
+                        kir_args.push(av)
+                        // Win64 x64 & Win64 ARM64 ABI: variadic `double` arguments are read via `va_start`
+                        // from integer register home space (`rcx`/`rdx`/`r8`/`r9` or `x0`..`x7`) and stack.
+                        // Passing `f64` bitcast to `i64` places exact IEEE-754 bits in the positional GPR slot
+                        // (slots 0..3 / 0..7) and identically in 8-byte stack slots (>=4 / >=8)!
+                        if self.cu.opts.target.is_windows {
+                            kir_arg_tys.push(IrTy.I64)
+                        } else {
+                            kir_arg_tys.push(IrTy.F64) // float promotes to double in C variadics!
+                        }
+                    } else if t.kind == sema.SemaTypeKind.Ptr || t.kind == sema.SemaTypeKind.NullPtr {
+                        kir_args.push(av)
+                        kir_arg_tys.push(IrTy.Ptr)
+                    } else if t.size <= 4 {
+                        kir_args.push(self.lower_coerce(av, at, if t.is_signed { self.cu.ty_int } else { self.cu.ty_uint }))
+                        kir_arg_tys.push(IrTy.I32)
+                    } else {
+                        kir_args.push(av)
+                        kir_arg_tys.push(IrTy.I64)
+                    }
+                    ai += 1
+                }
+            } else {
+                // Portable stack-packed vararg buffer for user-defined variadic functions!
+                let n_va = len(arg_exprs) - ai
+                let buf_sz = if n_va > 0 { n_va * 8 } else { 8 }
+                let va_buf = self.alloca(buf_sz, 8)
+                var vi = 0
+                while ai < len(arg_exprs) {
+                    let (av0, at0) = self.lower_expr(arg_exprs[ai])
+                    let (av, at_raw) = if self.cu.is_ref(at0) { self.lower_deref_scalar_ref(av0, at0) } else { (av0, at0) }
+                    let at = self.cu.decay_type(at_raw)
+                    let dst = self.ptr_add_imm(va_buf, vi * 8)
+                    var st = IrInst.new(0, IrOp.Store, IrTy.Void)
+                    st.a0 = dst; st.a1 = av; st.aux = 8
+                    discard self.emit(st)
+                    ai += 1
+                    vi += 1
+                }
+                kir_args.push(va_buf)
+                kir_arg_tys.push(IrTy.Ptr)
             }
         }
+
+        if track_temps {
+            self.in_call_temp_scope = prev_track
+        }
+        let call_sym = if !abi.internal_va_sym.is_empty() { abi.internal_va_sym } else { sf.mangled_name }
+        let rvals = self.emit_call_or_invoke_vals(
+            call_sym,
+            kir_args,
+            kir_arg_tys,
+            abi.ret_tys,
+            self.cu.type_of(sf.ret_type).is_signed,
+            sf.is_noexcept
+        )
+        if track_temps {
+            let ret_ref_rid = if self.cu.is_ref(sf.ret_type) {
+                self.cu.type_of(self.cu.strip_ref(sf.ret_type)).rec_id
+            } else {
+                -1
+            }
+            if ret_ref_rid < 0 {
+                self.emit_raii_dtors_down_to(prev_raii_depth)
+                discard self.raii_scopes.pop()
+            } else if len(self.raii_scopes) > prev_raii_depth {
+                let entries = self.raii_scopes[len(self.raii_scopes) - 1]
+                discard self.raii_scopes.pop()
+                var ei = len(entries) - 1
+                while ei >= 0 {
+                    let ent = entries[ei]
+                    if ent.rec_id == ret_ref_rid && len(self.raii_scopes) > 0 {
+                        let top = len(self.raii_scopes) - 1
+                        var outer = self.raii_scopes[top]
+                        outer.push(ent)
+                        self.raii_scopes[top] = outer
+                    } else if ent.dtor_fid >= 0 && ent.dtor_fid < len(self.cu.funcs) {
+                        let df = self.cu.funcs[ent.dtor_fid]
+                        var dc = IrInst.new(0, IrOp.Call, IrTy.Void)
+                        dc.sym_name = df.mangled_name
+                        dc.args = [ent.addr_val.raw()]
+                        dc.arg_tys = [IrTy.Ptr]
+                        dc.ret_tys = []
+                        discard self.emit(dc)
+                    }
+                    ei -= 1
+                }
+            }
+        }
+
+        self.unpack_abi_return_vals_to(sf.ret_type, abi.ret_tr, sret_slot, rvals, elided_dst)
     }
 
-    lc_unpack_abi_return_vals_to(lc, sf.ret_type, abi.ret_tr, sret_slot, rvals, elided_dst)
-}
-
-pure fn push_abi_arg(
-    inout lc LowerCtx,
-    av Int,
-    at Int,
-    pty Int,
-    pa layout.ClassifiedValue,
-    inout kir_args List[Int],
-    inout kir_arg_tys List[IrTy]
-) {
-    let tr = classify_abi_transfer(lc.cu, pty, false)
-    lc_push_abi_transfer_arg(lc, av, at, pty, tr, kir_args, kir_arg_tys)
+    pure fn push_abi_arg(
+        inout self,
+        av Int,
+        at Int,
+        pty Int,
+        pa layout.ClassifiedValue,
+        inout kir_args List[Int],
+        inout kir_arg_tys List[IrTy]
+    ) {
+        let tr = classify_abi_transfer(self.cu, pty, false)
+        self.push_abi_transfer_arg(av, at, pty, tr, kir_args, kir_arg_tys)
+    }
 }

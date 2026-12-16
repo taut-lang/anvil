@@ -83,10 +83,126 @@ comptime fn gen_cabi_profile_arms() Any {
     out
 }
 
-@verify.checkfree
-pub pure fn abi_profile(tid TargetId) TargetAbiProfile {
-    match tid {
-        comptime { gen_cabi_profile_arms() }
+impl TargetId {
+    @verify.checkfree
+    pub pure fn abi_profile(self) TargetAbiProfile {
+        match self {
+            comptime { gen_cabi_profile_arms() }
+        }
+    }
+
+    /// Formally verified C-ABI parameter classification for scalar and aggregate types.
+    @verify.checkfree
+    pub pure fn classify_c_param(
+        self,
+        size LayoutSize,
+        is_float Bool,
+        is_aggregate Bool,
+        is_hfa Bool,
+        hfa_lanes Int where 0 <= self && self <= 4,
+        hfa_lane_bytes Int where self == 0 || self == 4 || self == 8
+    ) ClassifiedValue
+        ensures size != 0 || result.class == AbiClass.Ignore
+        ensures !(size == 0) || result.reg_slots == 0
+    {
+        if size == 0 {
+            return ClassifiedValue { class = AbiClass.Ignore, reg_slots = 0, byte_size = 0, lane_bytes = 0 }
+        }
+        if is_float && !is_aggregate && (size == 4 || size == 8) {
+            let lb = if size == 4 { 4 } else { 8 }
+            return ClassifiedValue { class = AbiClass.DirectFp, reg_slots = 1, byte_size = size, lane_bytes = lb }
+        }
+        let prof = self.abi_profile()
+        if is_aggregate && is_hfa && hfa_lanes >= 1 && (hfa_lane_bytes == 4 || hfa_lane_bytes == 8) {
+            if prof.supports_hfa {
+                return ClassifiedValue {
+                    class = AbiClass.DirectHfa,
+                    reg_slots = hfa_lanes,
+                    byte_size = size,
+                    lane_bytes = hfa_lane_bytes,
+                }
+            }
+            // SysV AMD64 passes up to 16B all-float aggregates in 1-2 XMM SSE registers
+            if !prof.win64_pow2_only && size <= 16 && (self == TargetId.LinuxAmd64 || self == TargetId.DarwinAmd64) {
+                let slots = if size <= 8 { 1 } else { 2 }
+                let lb = if size == 4 { 4 } else { 8 }
+                return ClassifiedValue {
+                    class = AbiClass.DirectHfa,
+                    reg_slots = slots,
+                    byte_size = size,
+                    lane_bytes = lb,
+                }
+            }
+        }
+        if prof.win64_pow2_only {
+            if is_win64_direct_size(size) {
+                return ClassifiedValue { class = AbiClass.DirectInt, reg_slots = 1, byte_size = size, lane_bytes = 0 }
+            }
+            return ClassifiedValue { class = AbiClass.Indirect, reg_slots = 1, byte_size = size, lane_bytes = 0 }
+        }
+        if size <= 8 {
+            ClassifiedValue { class = AbiClass.DirectInt, reg_slots = 1, byte_size = size, lane_bytes = 0 }
+        } else if size <= prof.max_direct_bytes.raw() {
+            ClassifiedValue { class = AbiClass.DirectPairInt, reg_slots = 2, byte_size = size, lane_bytes = 0 }
+        } else {
+            ClassifiedValue { class = AbiClass.Indirect, reg_slots = 1, byte_size = size, lane_bytes = 0 }
+        }
+    }
+
+    /// Formally verified C-ABI return value classification for scalar and aggregate types.
+    @verify.checkfree
+    pub pure fn classify_c_return(
+        self,
+        size LayoutSize,
+        is_float Bool,
+        is_aggregate Bool,
+        is_hfa Bool,
+        hfa_lanes Int where 0 <= self && self <= 4,
+        hfa_lane_bytes Int where self == 0 || self == 4 || self == 8
+    ) ClassifiedValue
+        ensures size != 0 || result.class == AbiClass.Ignore
+    {
+        if size == 0 {
+            return ClassifiedValue { class = AbiClass.Ignore, reg_slots = 0, byte_size = 0, lane_bytes = 0 }
+        }
+        if is_float && !is_aggregate && (size == 4 || size == 8) {
+            let lb = if size == 4 { 4 } else { 8 }
+            return ClassifiedValue { class = AbiClass.DirectFp, reg_slots = 1, byte_size = size, lane_bytes = lb }
+        }
+        let prof = self.abi_profile()
+        if is_aggregate && is_hfa && hfa_lanes >= 1 && (hfa_lane_bytes == 4 || hfa_lane_bytes == 8) {
+            if prof.supports_hfa {
+                return ClassifiedValue {
+                    class = AbiClass.DirectHfa,
+                    reg_slots = hfa_lanes,
+                    byte_size = size,
+                    lane_bytes = hfa_lane_bytes,
+                }
+            }
+            if !prof.win64_pow2_only && size <= 16 && (self == TargetId.LinuxAmd64 || self == TargetId.DarwinAmd64) {
+                let slots = if size <= 8 { 1 } else { 2 }
+                let lb = if size == 4 { 4 } else { 8 }
+                return ClassifiedValue {
+                    class = AbiClass.DirectHfa,
+                    reg_slots = slots,
+                    byte_size = size,
+                    lane_bytes = lb,
+                }
+            }
+        }
+        if prof.win64_pow2_only {
+            if is_win64_direct_size(size) {
+                return ClassifiedValue { class = AbiClass.DirectInt, reg_slots = 1, byte_size = size, lane_bytes = 0 }
+            }
+            return ClassifiedValue { class = AbiClass.SRet, reg_slots = 1, byte_size = size, lane_bytes = 0 }
+        }
+        if size <= 8 {
+            ClassifiedValue { class = AbiClass.DirectInt, reg_slots = 1, byte_size = size, lane_bytes = 0 }
+        } else if size <= prof.max_direct_bytes.raw() {
+            ClassifiedValue { class = AbiClass.DirectPairInt, reg_slots = 2, byte_size = size, lane_bytes = 0 }
+        } else {
+            ClassifiedValue { class = AbiClass.SRet, reg_slots = 1, byte_size = size, lane_bytes = 0 }
+        }
     }
 }
 
@@ -120,136 +236,26 @@ pub pure fn is_win64_direct_size(sz Int) Bool {
     }
 }
 
-/// Formally verified C-ABI parameter classification for scalar and aggregate types.
-@verify.checkfree
-pub pure fn classify_c_param(
-    tid TargetId,
-    size LayoutSize,
-    is_float Bool,
-    is_aggregate Bool,
-    is_hfa Bool,
-    hfa_lanes Int where 0 <= self && self <= 4,
-    hfa_lane_bytes Int where self == 0 || self == 4 || self == 8
-) ClassifiedValue
-    ensures size != 0 || result.class == AbiClass.Ignore
-    ensures !(size == 0) || result.reg_slots == 0
-{
-    if size == 0 {
-        return ClassifiedValue { class = AbiClass.Ignore, reg_slots = 0, byte_size = 0, lane_bytes = 0 }
-    }
-    if is_float && !is_aggregate && (size == 4 || size == 8) {
-        let lb = if size == 4 { 4 } else { 8 }
-        return ClassifiedValue { class = AbiClass.DirectFp, reg_slots = 1, byte_size = size, lane_bytes = lb }
-    }
-    let prof = abi_profile(tid)
-    if is_aggregate && is_hfa && hfa_lanes >= 1 && (hfa_lane_bytes == 4 || hfa_lane_bytes == 8) {
-        if prof.supports_hfa {
-            return ClassifiedValue {
-                class = AbiClass.DirectHfa,
-                reg_slots = hfa_lanes,
-                byte_size = size,
-                lane_bytes = hfa_lane_bytes,
-            }
+impl CVarArgKind {
+    /// ISO C 6.5.2.2p6 default argument promotions for C variadic (`...`) calls.
+    @verify.checkfree
+    pub pure fn promote(self) CVarArgKind {
+        match self {
+            CVarArgKind.Bool | CVarArgKind.I8 | CVarArgKind.I16 => CVarArgKind.I32
+            CVarArgKind.U8 | CVarArgKind.U16 => CVarArgKind.U32
+            CVarArgKind.F32 => CVarArgKind.F64
+            _ => self
         }
-        // SysV AMD64 passes up to 16B all-float aggregates in 1-2 XMM SSE registers
-        if !prof.win64_pow2_only && size <= 16 && (tid == TargetId.LinuxAmd64 || tid == TargetId.DarwinAmd64) {
-            let slots = if size <= 8 { 1 } else { 2 }
-            let lb = if size == 4 { 4 } else { 8 }
-            return ClassifiedValue {
-                class = AbiClass.DirectHfa,
-                reg_slots = slots,
-                byte_size = size,
-                lane_bytes = lb,
-            }
-        }
-    }
-    if prof.win64_pow2_only {
-        if is_win64_direct_size(size) {
-            return ClassifiedValue { class = AbiClass.DirectInt, reg_slots = 1, byte_size = size, lane_bytes = 0 }
-        }
-        return ClassifiedValue { class = AbiClass.Indirect, reg_slots = 1, byte_size = size, lane_bytes = 0 }
-    }
-    if size <= 8 {
-        ClassifiedValue { class = AbiClass.DirectInt, reg_slots = 1, byte_size = size, lane_bytes = 0 }
-    } else if size <= prof.max_direct_bytes.raw() {
-        ClassifiedValue { class = AbiClass.DirectPairInt, reg_slots = 2, byte_size = size, lane_bytes = 0 }
-    } else {
-        ClassifiedValue { class = AbiClass.Indirect, reg_slots = 1, byte_size = size, lane_bytes = 0 }
     }
 }
 
-/// Formally verified C-ABI return value classification for scalar and aggregate types.
-@verify.checkfree
-pub pure fn classify_c_return(
-    tid TargetId,
-    size LayoutSize,
-    is_float Bool,
-    is_aggregate Bool,
-    is_hfa Bool,
-    hfa_lanes Int where 0 <= self && self <= 4,
-    hfa_lane_bytes Int where self == 0 || self == 4 || self == 8
-) ClassifiedValue
-    ensures size != 0 || result.class == AbiClass.Ignore
-{
-    if size == 0 {
-        return ClassifiedValue { class = AbiClass.Ignore, reg_slots = 0, byte_size = 0, lane_bytes = 0 }
-    }
-    if is_float && !is_aggregate && (size == 4 || size == 8) {
-        let lb = if size == 4 { 4 } else { 8 }
-        return ClassifiedValue { class = AbiClass.DirectFp, reg_slots = 1, byte_size = size, lane_bytes = lb }
-    }
-    let prof = abi_profile(tid)
-    if is_aggregate && is_hfa && hfa_lanes >= 1 && (hfa_lane_bytes == 4 || hfa_lane_bytes == 8) {
-        if prof.supports_hfa {
-            return ClassifiedValue {
-                class = AbiClass.DirectHfa,
-                reg_slots = hfa_lanes,
-                byte_size = size,
-                lane_bytes = hfa_lane_bytes,
-            }
+impl TargetSpec {
+    /// Canonical Kova KIR `cc(...)` calling convention name for target C ABI.
+    pub pure fn kova_cc_name(self) Text {
+        if self.is_windows && self.ptr_size == 8 && self.arch_name == "x86_64" {
+            "win64"
+        } else {
+            "c"
         }
-        if !prof.win64_pow2_only && size <= 16 && (tid == TargetId.LinuxAmd64 || tid == TargetId.DarwinAmd64) {
-            let slots = if size <= 8 { 1 } else { 2 }
-            let lb = if size == 4 { 4 } else { 8 }
-            return ClassifiedValue {
-                class = AbiClass.DirectHfa,
-                reg_slots = slots,
-                byte_size = size,
-                lane_bytes = lb,
-            }
-        }
-    }
-    if prof.win64_pow2_only {
-        if is_win64_direct_size(size) {
-            return ClassifiedValue { class = AbiClass.DirectInt, reg_slots = 1, byte_size = size, lane_bytes = 0 }
-        }
-        return ClassifiedValue { class = AbiClass.SRet, reg_slots = 1, byte_size = size, lane_bytes = 0 }
-    }
-    if size <= 8 {
-        ClassifiedValue { class = AbiClass.DirectInt, reg_slots = 1, byte_size = size, lane_bytes = 0 }
-    } else if size <= prof.max_direct_bytes.raw() {
-        ClassifiedValue { class = AbiClass.DirectPairInt, reg_slots = 2, byte_size = size, lane_bytes = 0 }
-    } else {
-        ClassifiedValue { class = AbiClass.SRet, reg_slots = 1, byte_size = size, lane_bytes = 0 }
-    }
-}
-
-/// ISO C 6.5.2.2p6 default argument promotions for C variadic (`...`) calls.
-@verify.checkfree
-pub pure fn promote_c_vararg(k CVarArgKind) CVarArgKind {
-    match k {
-        CVarArgKind.Bool | CVarArgKind.I8 | CVarArgKind.I16 => CVarArgKind.I32
-        CVarArgKind.U8 | CVarArgKind.U16 => CVarArgKind.U32
-        CVarArgKind.F32 => CVarArgKind.F64
-        _ => k
-    }
-}
-
-/// Canonical Kova KIR `cc(...)` calling convention name for target C ABI.
-pub pure fn kova_cc_name(spec TargetSpec) Text {
-    if spec.is_windows && spec.ptr_size == 8 && spec.arch_name == "x86_64" {
-        "win64"
-    } else {
-        "c"
     }
 }

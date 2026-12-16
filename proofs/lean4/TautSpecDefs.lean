@@ -450,7 +450,7 @@ def pack_field_meta (bit_width : Int) (bit_offset : Int) (unit_bytes : Int) (is_
 theorem taut_obl_pack_field_meta_ensures_0 (bit_width : Int) (bit_offset : Int) (unit_bytes : Int) (is_bitfield : Int) (is_signed : Int) (is_flex : Int) (h_ref_bit_width : ((0 ≤ bit_width) ∧ (bit_width ≤ 127))) (h_ref_bit_offset : ((0 ≤ bit_offset) ∧ (bit_offset ≤ 127))) (h_ref_unit_bytes : ((0 ≤ unit_bytes) ∧ (unit_bytes ≤ 15))) (h_ref_is_bitfield : ((0 ≤ is_bitfield) ∧ (is_bitfield ≤ 1))) (h_ref_is_signed : ((0 ≤ is_signed) ∧ (is_signed ≤ 1))) (h_ref_is_flex : ((0 ≤ is_flex) ∧ (is_flex ≤ 1))) : (let result := (pack_field_meta bit_width bit_offset unit_bytes is_bitfield is_signed is_flex); ((tautBand result 127) = bit_width)) := by
   dsimp only [pack_field_meta]
   apply taut_bv_band_eq_int _ _ _ (by omega)
-  simp only [taut_bv_ofInt_band, taut_bv_ofInt_shr, taut_bv_ofInt_bor, taut_bv_ofInt_shl, taut_bv_and_idem, taut_bv_and_or]
+  simp only [taut_bv_ofInt_band, taut_bv_ofInt_shr, taut_bv_ofInt_ushr, taut_bv_ofInt_bor, taut_bv_ofInt_shl, taut_bv_and_idem, taut_bv_and_or]
   rw [show ((7 : Int)).toNat = 7 from rfl, show ((14 : Int)).toNat = 14 from rfl, show ((18 : Int)).toNat = 18 from rfl, show ((19 : Int)).toNat = 19 from rfl, show ((20 : Int)).toNat = 20 from rfl, show (1 : Int) = ((2^1 - 1 : Nat) : Int) from rfl, show (15 : Int) = ((2^4 - 1 : Nat) : Int) from rfl, show (127 : Int) = ((2^7 - 1 : Nat) : Int) from rfl, taut_bv_disjoint_hi0 _ 20 7 (by omega) (by omega), taut_bv_disjoint_hi0 _ 19 7 (by omega) (by omega), taut_bv_disjoint_hi0 _ 18 7 (by omega) (by omega), taut_bv_disjoint_hi0 _ 14 7 (by omega) (by omega), taut_bv_disjoint_hi0 _ 7 7 (by omega) (by omega), taut_bv_extract_self0 bit_width 7 (by omega) (by omega)]
   simp only [BitVec.zero_or, BitVec.or_zero]
 
@@ -458,7 +458,7 @@ theorem taut_obl_pack_field_meta_ensures_0 (bit_width : Int) (bit_offset : Int) 
 theorem taut_obl_pack_field_meta_ensures_1 (bit_width : Int) (bit_offset : Int) (unit_bytes : Int) (is_bitfield : Int) (is_signed : Int) (is_flex : Int) (h_ref_bit_width : ((0 ≤ bit_width) ∧ (bit_width ≤ 127))) (h_ref_bit_offset : ((0 ≤ bit_offset) ∧ (bit_offset ≤ 127))) (h_ref_unit_bytes : ((0 ≤ unit_bytes) ∧ (unit_bytes ≤ 15))) (h_ref_is_bitfield : ((0 ≤ is_bitfield) ∧ (is_bitfield ≤ 1))) (h_ref_is_signed : ((0 ≤ is_signed) ∧ (is_signed ≤ 1))) (h_ref_is_flex : ((0 ≤ is_flex) ∧ (is_flex ≤ 1))) : (let result := (pack_field_meta bit_width bit_offset unit_bytes is_bitfield is_signed is_flex); ((tautBand (tautShr result 7) 127) = bit_offset)) := by
   dsimp only [pack_field_meta]
   apply taut_bv_band_eq_int _ _ _ (by omega)
-  simp only [taut_bv_ofInt_band, taut_bv_ofInt_shr, taut_bv_ofInt_bor, taut_bv_ofInt_shl, taut_bv_and_idem, taut_bv_extract_or]
+  simp only [taut_bv_ofInt_band, taut_bv_ofInt_shr, taut_bv_ofInt_ushr, taut_bv_ofInt_bor, taut_bv_ofInt_shl, taut_bv_and_idem, taut_bv_extract_or]
   rw [show ((7 : Int)).toNat = 7 from rfl, show ((14 : Int)).toNat = 14 from rfl, show ((18 : Int)).toNat = 18 from rfl, show ((19 : Int)).toNat = 19 from rfl, show ((20 : Int)).toNat = 20 from rfl, show (1 : Int) = ((2^1 - 1 : Nat) : Int) from rfl, show (15 : Int) = ((2^4 - 1 : Nat) : Int) from rfl, show (127 : Int) = ((2^7 - 1 : Nat) : Int) from rfl, taut_bv_disjoint_hi _ 20 7 7 (by omega) (by omega), taut_bv_disjoint_hi _ 19 7 7 (by omega) (by omega), taut_bv_disjoint_hi _ 18 7 7 (by omega) (by omega), taut_bv_disjoint_hi _ 14 7 7 (by omega) (by omega), taut_bv_extract_masked_self bit_offset 7 7 (by omega) (by omega), taut_bv_disjoint_lo_masked0 _ 7 7 7 (by omega) (by omega) (by omega)]
   simp only [BitVec.zero_or, BitVec.or_zero]
 
@@ -466,7 +466,7 @@ theorem taut_obl_pack_field_meta_ensures_1 (bit_width : Int) (bit_offset : Int) 
 theorem taut_obl_pack_field_meta_ensures_2 (bit_width : Int) (bit_offset : Int) (unit_bytes : Int) (is_bitfield : Int) (is_signed : Int) (is_flex : Int) (h_ref_bit_width : ((0 ≤ bit_width) ∧ (bit_width ≤ 127))) (h_ref_bit_offset : ((0 ≤ bit_offset) ∧ (bit_offset ≤ 127))) (h_ref_unit_bytes : ((0 ≤ unit_bytes) ∧ (unit_bytes ≤ 15))) (h_ref_is_bitfield : ((0 ≤ is_bitfield) ∧ (is_bitfield ≤ 1))) (h_ref_is_signed : ((0 ≤ is_signed) ∧ (is_signed ≤ 1))) (h_ref_is_flex : ((0 ≤ is_flex) ∧ (is_flex ≤ 1))) : (let result := (pack_field_meta bit_width bit_offset unit_bytes is_bitfield is_signed is_flex); ((tautBand (tautShr result 14) 15) = unit_bytes)) := by
   dsimp only [pack_field_meta]
   apply taut_bv_band_eq_int _ _ _ (by omega)
-  simp only [taut_bv_ofInt_band, taut_bv_ofInt_shr, taut_bv_ofInt_bor, taut_bv_ofInt_shl, taut_bv_and_idem, taut_bv_extract_or]
+  simp only [taut_bv_ofInt_band, taut_bv_ofInt_shr, taut_bv_ofInt_ushr, taut_bv_ofInt_bor, taut_bv_ofInt_shl, taut_bv_and_idem, taut_bv_extract_or]
   rw [show ((7 : Int)).toNat = 7 from rfl, show ((14 : Int)).toNat = 14 from rfl, show ((18 : Int)).toNat = 18 from rfl, show ((19 : Int)).toNat = 19 from rfl, show ((20 : Int)).toNat = 20 from rfl, show (1 : Int) = ((2^1 - 1 : Nat) : Int) from rfl, show (15 : Int) = ((2^4 - 1 : Nat) : Int) from rfl, show (127 : Int) = ((2^7 - 1 : Nat) : Int) from rfl, taut_bv_disjoint_hi _ 20 14 4 (by omega) (by omega), taut_bv_disjoint_hi _ 19 14 4 (by omega) (by omega), taut_bv_disjoint_hi _ 18 14 4 (by omega) (by omega), taut_bv_extract_masked_self unit_bytes 14 4 (by omega) (by omega), taut_bv_disjoint_lo_masked _ 7 7 14 4 (by omega) (by omega) (by omega), taut_bv_disjoint_lo_masked0 _ 7 14 4 (by omega) (by omega) (by omega)]
   simp only [BitVec.zero_or, BitVec.or_zero]
 
@@ -474,7 +474,7 @@ theorem taut_obl_pack_field_meta_ensures_2 (bit_width : Int) (bit_offset : Int) 
 theorem taut_obl_pack_field_meta_ensures_3 (bit_width : Int) (bit_offset : Int) (unit_bytes : Int) (is_bitfield : Int) (is_signed : Int) (is_flex : Int) (h_ref_bit_width : ((0 ≤ bit_width) ∧ (bit_width ≤ 127))) (h_ref_bit_offset : ((0 ≤ bit_offset) ∧ (bit_offset ≤ 127))) (h_ref_unit_bytes : ((0 ≤ unit_bytes) ∧ (unit_bytes ≤ 15))) (h_ref_is_bitfield : ((0 ≤ is_bitfield) ∧ (is_bitfield ≤ 1))) (h_ref_is_signed : ((0 ≤ is_signed) ∧ (is_signed ≤ 1))) (h_ref_is_flex : ((0 ≤ is_flex) ∧ (is_flex ≤ 1))) : (let result := (pack_field_meta bit_width bit_offset unit_bytes is_bitfield is_signed is_flex); ((tautBand (tautShr result 18) 1) = is_bitfield)) := by
   dsimp only [pack_field_meta]
   apply taut_bv_band_eq_int _ _ _ (by omega)
-  simp only [taut_bv_ofInt_band, taut_bv_ofInt_shr, taut_bv_ofInt_bor, taut_bv_ofInt_shl, taut_bv_and_idem, taut_bv_extract_or]
+  simp only [taut_bv_ofInt_band, taut_bv_ofInt_shr, taut_bv_ofInt_ushr, taut_bv_ofInt_bor, taut_bv_ofInt_shl, taut_bv_and_idem, taut_bv_extract_or]
   rw [show ((7 : Int)).toNat = 7 from rfl, show ((14 : Int)).toNat = 14 from rfl, show ((18 : Int)).toNat = 18 from rfl, show ((19 : Int)).toNat = 19 from rfl, show ((20 : Int)).toNat = 20 from rfl, show (1 : Int) = ((2^1 - 1 : Nat) : Int) from rfl, show (15 : Int) = ((2^4 - 1 : Nat) : Int) from rfl, show (127 : Int) = ((2^7 - 1 : Nat) : Int) from rfl, taut_bv_disjoint_hi _ 20 18 1 (by omega) (by omega), taut_bv_disjoint_hi _ 19 18 1 (by omega) (by omega), taut_bv_extract_masked_self is_bitfield 18 1 (by omega) (by omega), taut_bv_disjoint_lo_masked _ 4 14 18 1 (by omega) (by omega) (by omega), taut_bv_disjoint_lo_masked _ 7 7 18 1 (by omega) (by omega) (by omega), taut_bv_disjoint_lo_masked0 _ 7 18 1 (by omega) (by omega) (by omega)]
   simp only [BitVec.zero_or, BitVec.or_zero]
 
@@ -482,7 +482,7 @@ theorem taut_obl_pack_field_meta_ensures_3 (bit_width : Int) (bit_offset : Int) 
 theorem taut_obl_pack_field_meta_ensures_4 (bit_width : Int) (bit_offset : Int) (unit_bytes : Int) (is_bitfield : Int) (is_signed : Int) (is_flex : Int) (h_ref_bit_width : ((0 ≤ bit_width) ∧ (bit_width ≤ 127))) (h_ref_bit_offset : ((0 ≤ bit_offset) ∧ (bit_offset ≤ 127))) (h_ref_unit_bytes : ((0 ≤ unit_bytes) ∧ (unit_bytes ≤ 15))) (h_ref_is_bitfield : ((0 ≤ is_bitfield) ∧ (is_bitfield ≤ 1))) (h_ref_is_signed : ((0 ≤ is_signed) ∧ (is_signed ≤ 1))) (h_ref_is_flex : ((0 ≤ is_flex) ∧ (is_flex ≤ 1))) : (let result := (pack_field_meta bit_width bit_offset unit_bytes is_bitfield is_signed is_flex); ((tautBand (tautShr result 19) 1) = is_signed)) := by
   dsimp only [pack_field_meta]
   apply taut_bv_band_eq_int _ _ _ (by omega)
-  simp only [taut_bv_ofInt_band, taut_bv_ofInt_shr, taut_bv_ofInt_bor, taut_bv_ofInt_shl, taut_bv_and_idem, taut_bv_extract_or]
+  simp only [taut_bv_ofInt_band, taut_bv_ofInt_shr, taut_bv_ofInt_ushr, taut_bv_ofInt_bor, taut_bv_ofInt_shl, taut_bv_and_idem, taut_bv_extract_or]
   rw [show ((7 : Int)).toNat = 7 from rfl, show ((14 : Int)).toNat = 14 from rfl, show ((18 : Int)).toNat = 18 from rfl, show ((19 : Int)).toNat = 19 from rfl, show ((20 : Int)).toNat = 20 from rfl, show (1 : Int) = ((2^1 - 1 : Nat) : Int) from rfl, show (15 : Int) = ((2^4 - 1 : Nat) : Int) from rfl, show (127 : Int) = ((2^7 - 1 : Nat) : Int) from rfl, taut_bv_disjoint_hi _ 20 19 1 (by omega) (by omega), taut_bv_extract_masked_self is_signed 19 1 (by omega) (by omega), taut_bv_disjoint_lo_masked _ 1 18 19 1 (by omega) (by omega) (by omega), taut_bv_disjoint_lo_masked _ 4 14 19 1 (by omega) (by omega) (by omega), taut_bv_disjoint_lo_masked _ 7 7 19 1 (by omega) (by omega) (by omega), taut_bv_disjoint_lo_masked0 _ 7 19 1 (by omega) (by omega) (by omega)]
   simp only [BitVec.zero_or, BitVec.or_zero]
 
@@ -490,7 +490,7 @@ theorem taut_obl_pack_field_meta_ensures_4 (bit_width : Int) (bit_offset : Int) 
 theorem taut_obl_pack_field_meta_ensures_5 (bit_width : Int) (bit_offset : Int) (unit_bytes : Int) (is_bitfield : Int) (is_signed : Int) (is_flex : Int) (h_ref_bit_width : ((0 ≤ bit_width) ∧ (bit_width ≤ 127))) (h_ref_bit_offset : ((0 ≤ bit_offset) ∧ (bit_offset ≤ 127))) (h_ref_unit_bytes : ((0 ≤ unit_bytes) ∧ (unit_bytes ≤ 15))) (h_ref_is_bitfield : ((0 ≤ is_bitfield) ∧ (is_bitfield ≤ 1))) (h_ref_is_signed : ((0 ≤ is_signed) ∧ (is_signed ≤ 1))) (h_ref_is_flex : ((0 ≤ is_flex) ∧ (is_flex ≤ 1))) : (let result := (pack_field_meta bit_width bit_offset unit_bytes is_bitfield is_signed is_flex); ((tautBand (tautShr result 20) 1) = is_flex)) := by
   dsimp only [pack_field_meta]
   apply taut_bv_band_eq_int _ _ _ (by omega)
-  simp only [taut_bv_ofInt_band, taut_bv_ofInt_shr, taut_bv_ofInt_bor, taut_bv_ofInt_shl, taut_bv_and_idem, taut_bv_extract_or]
+  simp only [taut_bv_ofInt_band, taut_bv_ofInt_shr, taut_bv_ofInt_ushr, taut_bv_ofInt_bor, taut_bv_ofInt_shl, taut_bv_and_idem, taut_bv_extract_or]
   rw [show ((7 : Int)).toNat = 7 from rfl, show ((14 : Int)).toNat = 14 from rfl, show ((18 : Int)).toNat = 18 from rfl, show ((19 : Int)).toNat = 19 from rfl, show ((20 : Int)).toNat = 20 from rfl, show (1 : Int) = ((2^1 - 1 : Nat) : Int) from rfl, show (15 : Int) = ((2^4 - 1 : Nat) : Int) from rfl, show (127 : Int) = ((2^7 - 1 : Nat) : Int) from rfl, taut_bv_extract_masked_self is_flex 20 1 (by omega) (by omega), taut_bv_disjoint_lo_masked _ 1 19 20 1 (by omega) (by omega) (by omega), taut_bv_disjoint_lo_masked _ 1 18 20 1 (by omega) (by omega) (by omega), taut_bv_disjoint_lo_masked _ 4 14 20 1 (by omega) (by omega) (by omega), taut_bv_disjoint_lo_masked _ 7 7 20 1 (by omega) (by omega) (by omega), taut_bv_disjoint_lo_masked0 _ 7 20 1 (by omega) (by omega) (by omega)]
   simp only [BitVec.zero_or, BitVec.or_zero]
 
@@ -1025,7 +1025,7 @@ def pcm_header_tag (ver : Int) (yr_off : Int) : Int :=
 theorem taut_obl_pcm_header_tag_ensures_0 (ver : Int) (yr_off : Int) (h_ref_ver : ((0 ≤ ver) ∧ (ver ≤ 255))) (h_ref_yr_off : ((0 ≤ yr_off) ∧ (yr_off ≤ 63))) : (let result := (pcm_header_tag ver yr_off); ((tautBand result 255) = ver)) := by
   dsimp only [pcm_header_tag]
   apply taut_bv_band_eq_int _ _ _ (by omega)
-  simp only [taut_bv_ofInt_band, taut_bv_ofInt_shr, taut_bv_ofInt_bor, taut_bv_ofInt_shl, taut_bv_and_idem, taut_bv_and_or]
+  simp only [taut_bv_ofInt_band, taut_bv_ofInt_shr, taut_bv_ofInt_ushr, taut_bv_ofInt_bor, taut_bv_ofInt_shl, taut_bv_and_idem, taut_bv_and_or]
   rw [show ((8 : Int)).toNat = 8 from rfl, show (63 : Int) = ((2^6 - 1 : Nat) : Int) from rfl, show (255 : Int) = ((2^8 - 1 : Nat) : Int) from rfl, taut_bv_disjoint_hi0 _ 8 8 (by omega) (by omega), taut_bv_extract_self0 ver 8 (by omega) (by omega)]
   simp only [BitVec.zero_or, BitVec.or_zero]
 
@@ -1033,7 +1033,7 @@ theorem taut_obl_pcm_header_tag_ensures_0 (ver : Int) (yr_off : Int) (h_ref_ver 
 theorem taut_obl_pcm_header_tag_ensures_1 (ver : Int) (yr_off : Int) (h_ref_ver : ((0 ≤ ver) ∧ (ver ≤ 255))) (h_ref_yr_off : ((0 ≤ yr_off) ∧ (yr_off ≤ 63))) : (let result := (pcm_header_tag ver yr_off); ((tautBand (tautShr result 8) 63) = yr_off)) := by
   dsimp only [pcm_header_tag]
   apply taut_bv_band_eq_int _ _ _ (by omega)
-  simp only [taut_bv_ofInt_band, taut_bv_ofInt_shr, taut_bv_ofInt_bor, taut_bv_ofInt_shl, taut_bv_and_idem, taut_bv_extract_or]
+  simp only [taut_bv_ofInt_band, taut_bv_ofInt_shr, taut_bv_ofInt_ushr, taut_bv_ofInt_bor, taut_bv_ofInt_shl, taut_bv_and_idem, taut_bv_extract_or]
   rw [show ((8 : Int)).toNat = 8 from rfl, show (63 : Int) = ((2^6 - 1 : Nat) : Int) from rfl, show (255 : Int) = ((2^8 - 1 : Nat) : Int) from rfl, taut_bv_extract_masked_self yr_off 8 6 (by omega) (by omega), taut_bv_disjoint_lo_masked0 _ 8 8 6 (by omega) (by omega) (by omega)]
   simp only [BitVec.zero_or, BitVec.or_zero]
 
@@ -1149,7 +1149,7 @@ def reflection_kind_tag (kind : Int) (is_type : Int) (payload : Int) : Int :=
 theorem taut_obl_reflection_kind_tag_ensures_0 (kind : Int) (is_type : Int) (payload : Int) (h_ref_kind : ((0 ≤ kind) ∧ (kind ≤ 15))) (h_ref_is_type : ((0 ≤ is_type) ∧ (is_type ≤ 1))) (h_ref_payload : ((0 ≤ payload) ∧ (payload ≤ 65535))) : (let result := (reflection_kind_tag kind is_type payload); ((tautBand result 15) = kind)) := by
   dsimp only [reflection_kind_tag]
   apply taut_bv_band_eq_int _ _ _ (by omega)
-  simp only [taut_bv_ofInt_band, taut_bv_ofInt_shr, taut_bv_ofInt_bor, taut_bv_ofInt_shl, taut_bv_and_idem, taut_bv_and_or]
+  simp only [taut_bv_ofInt_band, taut_bv_ofInt_shr, taut_bv_ofInt_ushr, taut_bv_ofInt_bor, taut_bv_ofInt_shl, taut_bv_and_idem, taut_bv_and_or]
   rw [show ((4 : Int)).toNat = 4 from rfl, show ((5 : Int)).toNat = 5 from rfl, show (1 : Int) = ((2^1 - 1 : Nat) : Int) from rfl, show (15 : Int) = ((2^4 - 1 : Nat) : Int) from rfl, show (65535 : Int) = ((2^16 - 1 : Nat) : Int) from rfl, taut_bv_disjoint_hi0 _ 5 4 (by omega) (by omega), taut_bv_disjoint_hi0 _ 4 4 (by omega) (by omega), taut_bv_extract_self0 kind 4 (by omega) (by omega)]
   simp only [BitVec.zero_or, BitVec.or_zero]
 
@@ -1157,7 +1157,7 @@ theorem taut_obl_reflection_kind_tag_ensures_0 (kind : Int) (is_type : Int) (pay
 theorem taut_obl_reflection_kind_tag_ensures_1 (kind : Int) (is_type : Int) (payload : Int) (h_ref_kind : ((0 ≤ kind) ∧ (kind ≤ 15))) (h_ref_is_type : ((0 ≤ is_type) ∧ (is_type ≤ 1))) (h_ref_payload : ((0 ≤ payload) ∧ (payload ≤ 65535))) : (let result := (reflection_kind_tag kind is_type payload); ((tautBand (tautShr result 4) 1) = is_type)) := by
   dsimp only [reflection_kind_tag]
   apply taut_bv_band_eq_int _ _ _ (by omega)
-  simp only [taut_bv_ofInt_band, taut_bv_ofInt_shr, taut_bv_ofInt_bor, taut_bv_ofInt_shl, taut_bv_and_idem, taut_bv_extract_or]
+  simp only [taut_bv_ofInt_band, taut_bv_ofInt_shr, taut_bv_ofInt_ushr, taut_bv_ofInt_bor, taut_bv_ofInt_shl, taut_bv_and_idem, taut_bv_extract_or]
   rw [show ((4 : Int)).toNat = 4 from rfl, show ((5 : Int)).toNat = 5 from rfl, show (1 : Int) = ((2^1 - 1 : Nat) : Int) from rfl, show (15 : Int) = ((2^4 - 1 : Nat) : Int) from rfl, show (65535 : Int) = ((2^16 - 1 : Nat) : Int) from rfl, taut_bv_disjoint_hi _ 5 4 1 (by omega) (by omega), taut_bv_extract_masked_self is_type 4 1 (by omega) (by omega), taut_bv_disjoint_lo_masked0 _ 4 4 1 (by omega) (by omega) (by omega)]
   simp only [BitVec.zero_or, BitVec.or_zero]
 
@@ -1165,7 +1165,7 @@ theorem taut_obl_reflection_kind_tag_ensures_1 (kind : Int) (is_type : Int) (pay
 theorem taut_obl_reflection_kind_tag_ensures_2 (kind : Int) (is_type : Int) (payload : Int) (h_ref_kind : ((0 ≤ kind) ∧ (kind ≤ 15))) (h_ref_is_type : ((0 ≤ is_type) ∧ (is_type ≤ 1))) (h_ref_payload : ((0 ≤ payload) ∧ (payload ≤ 65535))) : (let result := (reflection_kind_tag kind is_type payload); ((tautBand (tautShr result 5) 65535) = payload)) := by
   dsimp only [reflection_kind_tag]
   apply taut_bv_band_eq_int _ _ _ (by omega)
-  simp only [taut_bv_ofInt_band, taut_bv_ofInt_shr, taut_bv_ofInt_bor, taut_bv_ofInt_shl, taut_bv_and_idem, taut_bv_extract_or]
+  simp only [taut_bv_ofInt_band, taut_bv_ofInt_shr, taut_bv_ofInt_ushr, taut_bv_ofInt_bor, taut_bv_ofInt_shl, taut_bv_and_idem, taut_bv_extract_or]
   rw [show ((4 : Int)).toNat = 4 from rfl, show ((5 : Int)).toNat = 5 from rfl, show (1 : Int) = ((2^1 - 1 : Nat) : Int) from rfl, show (15 : Int) = ((2^4 - 1 : Nat) : Int) from rfl, show (65535 : Int) = ((2^16 - 1 : Nat) : Int) from rfl, taut_bv_extract_masked_self payload 5 16 (by omega) (by omega), taut_bv_disjoint_lo_masked _ 1 4 5 16 (by omega) (by omega) (by omega), taut_bv_disjoint_lo_masked0 _ 4 5 16 (by omega) (by omega) (by omega)]
   simp only [BitVec.zero_or, BitVec.or_zero]
 

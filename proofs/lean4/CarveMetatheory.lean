@@ -973,7 +973,7 @@ def cxaGuardNext (cur op : Nat) : Nat :=
   else (if op = 1 then 2 else if op = 2 then 0 else 1)
 
 theorem cxa_guard_next_preserves_domain_and_absorbing (cur op : Nat)
-    (hc : cur ≤ 2) (_ho : op ≤ 2) :
+    (_hc : cur ≤ 2) (_ho : op ≤ 2) :
     cxaGuardNext cur op ≤ 2 ∧
     cxaGuardNext 2 op = 2 ∧
     cxaGuardNext (cxaGuardNext 0 0) 1 = 2 ∧
@@ -982,7 +982,7 @@ theorem cxa_guard_next_preserves_domain_and_absorbing (cur op : Nat)
   · by_cases hc2 : cur = 2
     · simp [cxaGuardNext, hc2]
     · by_cases hc0 : cur = 0
-      · by_cases ho0 : op = 0 <;> simp [cxaGuardNext, hc2, hc0, ho0]
+      · by_cases ho0 : op = 0 <;> simp [cxaGuardNext, hc0, ho0]
       · by_cases ho1 : op = 1
         · simp [cxaGuardNext, hc2, hc0, ho1]
         · by_cases ho2 : op = 2 <;> simp [cxaGuardNext, hc2, hc0, ho1, ho2]
@@ -1025,7 +1025,7 @@ def sroaFieldInBounds (fieldOff fieldSz slotSz : Nat) : Bool :=
   decide (fieldOff + fieldSz ≤ slotSz)
 
 theorem sroa_field_in_bounds_subslice (off1 sz1 off2 sz2 slotSz : Nat)
-    (h_sub_lo : off1 ≤ off2) (h_sub_hi : off2 + sz2 ≤ off1 + sz1)
+    (_h_sub_lo : off1 ≤ off2) (h_sub_hi : off2 + sz2 ≤ off1 + sz1)
     (h_outer : sroaFieldInBounds off1 sz1 slotSz = true) :
     sroaFieldInBounds off2 sz2 slotSz = true := by
   unfold sroaFieldInBounds at h_outer ⊢
@@ -1033,13 +1033,13 @@ theorem sroa_field_in_bounds_subslice (off1 sz1 off2 sz2 slotSz : Nat)
   omega
 
 theorem sroa_disjoint_fields_no_overlap (o1 s1 o2 s2 slotSz : Nat)
-    (hb1 : sroaFieldInBounds o1 s1 slotSz = true)
+    (_hb1 : sroaFieldInBounds o1 s1 slotSz = true)
     (hb2 : sroaFieldInBounds o2 s2 slotSz = true)
     (hsep : o1 + s1 ≤ o2) :
     ∀ addr : Nat, ¬ ((o1 ≤ addr ∧ addr < o1 + s1) ∧ (o2 ≤ addr ∧ addr < o2 + s2)) ∧
                   (addr < o1 + s1 → addr < slotSz) ∧ (addr < o2 + s2 → addr < slotSz) := by
-  unfold sroaFieldInBounds at hb1 hb2
-  simp only [decide_eq_true_eq] at hb1 hb2
+  unfold sroaFieldInBounds at hb2
+  simp only [decide_eq_true_eq] at hb2
   intro addr
   omega
 
