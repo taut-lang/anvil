@@ -504,7 +504,7 @@ theorem taut_obl_bitfield_next_cursor_ensures_0 (cursor : Int) (bw : Int) (unit_
   repeat (first | omega | split | decide | (intro _h; exact _h) | trivial)
 
 def win64_direct_size_flag (sz : Int) : Int :=
-  (if ((((sz = 1) ∨ (sz = 2)) ∨ (sz = 4)) ∨ (sz = 8)) then 1 else 0)
+  (if ((sz = 1) ∨ (sz = 2)) then 1 else (if ((sz = 4) ∨ (sz = 8)) then 1 else 0))
 
 -- Taut Obligation: win64_direct_size_flag::ensures_0 [ensures] sha256=8fc8e92baa73f846
 theorem taut_obl_win64_direct_size_flag_ensures_0 (sz : Int) (h_alias_sz : ((0 ≤ sz) ∧ (sz ≤ 1073741824))) : (let result := (win64_direct_size_flag sz); ((result = 0) ∨ (result = 1))) := by
@@ -1425,7 +1425,7 @@ theorem taut_obl_hive_slot_accessible_ensures_2 (idx : Int) (cap : Int) (occupie
   repeat (first | omega | split | decide | (intro _h; exact _h) | trivial)
 
 def basic_charset_cxx26_ok (byte_val : Int) (is_cxx26 : Int) : Int :=
-  (if ((is_cxx26 = 1) ∧ (((byte_val = 36) ∨ (byte_val = 64)) ∨ (byte_val = 96))) then 1 else 0)
+  (if (is_cxx26 ≠ 1) then 0 else (if ((byte_val = 36) ∨ (byte_val = 64)) then 1 else (if (byte_val = 96) then 1 else 0)))
 
 -- Taut Obligation: basic_charset_cxx26_ok::ensures_0 [ensures] sha256=35c98c1818e87d87
 theorem taut_obl_basic_charset_cxx26_ok_ensures_0 (byte_val : Int) (is_cxx26 : Int) (h_ref_byte_val : ((0 ≤ byte_val) ∧ (byte_val ≤ 127))) (h_ref_is_cxx26 : ((0 ≤ is_cxx26) ∧ (is_cxx26 ≤ 1))) : (let result := (basic_charset_cxx26_ok byte_val is_cxx26); ((result = 0) ∨ (result = 1))) := by
