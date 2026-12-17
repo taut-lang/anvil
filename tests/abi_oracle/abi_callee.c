@@ -266,3 +266,28 @@ struct S15 abi_load_edge_s15(const struct S15 *p) { return abi_echo_s15(*p); }
 uint64_t abi_load_edge_s17(const struct S17 *p) { return abi_sum_s17(*p); }
 uint64_t abi_load_edge_s19(const struct S19 *p) { return abi_sum_s19(*p); }
 uint64_t abi_load_edge_s25(const struct S25 *p) { return abi_sum_s25(*p); }
+
+_Complex float abi_echo_cf(_Complex float x, _Complex float y) {
+    return (x + y) * __builtin_conjf(y);
+}
+
+_Complex double abi_echo_cd(_Complex double x, _Complex double y) {
+    return x * y + __builtin_complex(1.5, -2.5);
+}
+
+struct CplxWrapF abi_echo_cplx_wrap_f(struct CplxWrapF w) {
+    struct CplxWrapF r;
+    r.z = w.z + __builtin_complex(0.5f, -1.5f);
+    return r;
+}
+
+struct CplxWrapD2 abi_echo_cplx_wrap_d2(struct CplxWrapD2 w) {
+    struct CplxWrapD2 r;
+    r.a = w.a + w.b;
+    r.b = w.a - w.b;
+    return r;
+}
+
+double abi_reg_pressure_cplx_fpr7(double d0, double d1, double d2, double d3, double d4, double d5, double d6, _Complex double z, double tail) {
+    return d0 + d1 + d2 + d3 + d4 + d5 + d6 + __real__ z * 10.0 + __imag__ z * 100.0 + tail * 1000.0;
+}

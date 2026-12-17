@@ -126,7 +126,11 @@ impl Parser {
         let lhs = self.parse_cond_expr()
         if self.peek().kind.is_assign_op() {
             let op_t = self.advance()
-            let rhs = self.parse_assign_expr()
+            let rhs = if self.opts.is_cxx && self.check(TokKind.LBrace) {
+                self.parse_init_list()
+            } else {
+                self.parse_assign_expr()
+            }
             var e = ExprNode.empty(ExprKind.Assign, op_t.file, op_t.line, op_t.col)
             e.op = op_t.text
             e.a = lhs
@@ -349,6 +353,18 @@ impl Parser {
                                 return false
                             }
                         }
+                    }
+                    if self.peek_at(k).kind == TokKind.LParen {
+                        let p3 = self.peek_at(k + 1).kind
+                        if !p3.match(TokKind.Star | TokKind.Amp | TokKind.AmpAmp | TokKind.LParen)
+                            && !(p3 == TokKind.Ident && self.peek_at(k + 2).kind == TokKind.ColonColon
+                            && self.peek_at(k + 3).kind == TokKind.Star)
+                        {
+                            return false
+                        }
+                    }
+                    if self.peek_at(k).kind == TokKind.LBrace {
+                        return false
                     }
                 }
                 true
@@ -597,6 +613,8 @@ impl Parser {
                     || self.template_fns.contains(cur_e.text_val)
                     || self.is_tpl_cls(cur_e.text_val)
                     || self.is_member_tpl_fn(cur_e.text_val)
+                    || len(self.member_owner_scopes) > 0
+                    || (self.opts.std_year >= 2020 && cur_e.kind == ExprKind.Ident)
                 if !can_be_tpl { break }
                 // Tentative parse of `<targs>(` with full rollback of position, diagnostics (errors + warnings), and split `>>` tokens (P1-10).
                 let saved_pos = self.pos
@@ -604,6 +622,8 @@ impl Parser {
                 let saved_split_n = len(self.shr_split_undo)
                 let targs = self.parse_template_arg_list()
                 if len(self.diags.items) == saved_diag.item_count && self.match_tok(TokKind.LParen) {
+                    let prev_ta = self.in_template_args
+                    self.in_template_args = false
                     var args List[Int] = []
                     while !self.check(TokKind.RParen) && !self.check(TokKind.Eof) {
                         var arg = self.parse_initializer()
@@ -615,12 +635,21 @@ impl Parser {
                         args.push(arg)
                         if !self.match_tok(TokKind.Comma) { break }
                     }
+                    self.in_template_args = prev_ta
                     discard self.expect(TokKind.RParen, "`)` closing template call arguments")
                     var e = ExprNode.empty(ExprKind.Call, t.file, t.line, t.col)
                     e.a = cur
                     e.args = args
                     e.template_args = targs
                     cur = self.unit.add_expr(e)
+                } else if len(self.diags.items) == saved_diag.item_count
+                    && !self.in_template_args
+                    && self.peek().kind.match(TokKind.RParen | TokKind.Comma | TokKind.RBrace | TokKind.Semi |
+                    TokKind.RBracket)
+                {
+                    var ce = self.unit.exprs[cur]
+                    ce.template_args = targs
+                    self.unit.exprs[cur] = ce
                 } else {
                     // Roll back tentative template parse including any `>>` tokens split into `>` and any warnings emitted.
                     while len(self.shr_split_undo) > saved_split_n {
@@ -637,6 +666,8 @@ impl Parser {
                     break
                 }
             } else if self.match_tok(TokKind.LParen) {
+                let prev_ta = self.in_template_args
+                self.in_template_args = false
                 var args List[Int] = []
                 while !self.check(TokKind.RParen) && !self.check(TokKind.Eof) {
                     var arg = self.parse_initializer()
@@ -648,6 +679,7 @@ impl Parser {
                     args.push(arg)
                     if !self.match_tok(TokKind.Comma) { break }
                 }
+                self.in_template_args = prev_ta
                 discard self.expect(TokKind.RParen, "`)` closing call arguments")
                 var e = ExprNode.empty(ExprKind.Call, t.file, t.line, t.col)
                 e.a = cur
@@ -825,6 +857,7 @@ impl Parser {
                     self.unit.add_expr(ExprNode.empty(ExprKind.IntLit, t.file, t.line, t.col))
                 }
             }
+            TokKind.KwTypename if self.opts.is_cxx => self.parse_cxx_typename_cast_expr()
             TokKind.KwVoid | TokKind.KwInt | TokKind.KwDouble | TokKind.KwFloat | TokKind.KwComplex | TokKind.KwLong | TokKind.KwShort
                 | TokKind.KwChar | TokKind.KwBool | TokKind.KwUnsigned | TokKind.KwSigned
             if self.opts.is_cxx
@@ -844,6 +877,12 @@ impl Parser {
                 ce.a = operand
                 self.unit.add_expr(ce)
             }
+            TokKind.KwOperator if self.opts.is_cxx => {
+                let op_nm = self.parse_cxx_operator_name()
+                var id = ExprNode.empty(ExprKind.Ident, t.file, t.line, t.col)
+                id.text_val = op_nm
+                self.unit.add_expr(id)
+            }
             TokKind.ColonColon if self.opts.is_cxx && self.peek_at(1).kind == TokKind.KwOperator => {
                 discard self.advance()
                 let op_nm = self.parse_cxx_operator_name()
@@ -853,10 +892,7 @@ impl Parser {
             }
             TokKind.ColonColon if self.opts.is_cxx && self.peek_at(1).kind == TokKind.Ident => {
                 discard self.advance()
-                let gt = self.advance()
-                var id = ExprNode.empty(ExprKind.Ident, gt.file, gt.line, gt.col)
-                id.text_val = gt.text
-                self.unit.add_expr(id)
+                self.parse_primary_expr()
             }
             TokKind.LParen => {
                 discard self.advance()
@@ -985,42 +1021,47 @@ impl Parser {
                 // C++ template class temporary construction `Box<int>(42)` or scoped `Box<int>::val`
                 if self.opts.is_cxx && self.is_tpl_cls(t.text) && self.check(TokKind.Lt) {
                     let targs = self.parse_template_arg_list()
-                    if self.match_tok(TokKind.ColonColon) {
-                        discard self.match_tok(TokKind.KwTemplate)
-                        let memb = if self.check(TokKind.KwOperator) {
-                            self.parse_cxx_operator_name()
-                        } else if self.check(TokKind.Ident) {
-                            self.advance().text
-                        } else {
-                            ""
-                        }
-                        if self.check(TokKind.Lt) && !self.check(TokKind.Semi) {
-                            if self.looks_like_template_call_args() {
-                                discard self.parse_template_arg_list()
-                            } else if self.opts.is_cxx && self.in_template_args == false {
-                                // e.g. `return __dispatcher<_Is...>::template __dispatch<_Fp, _Vs...>;`
-                                var k = 1
-                                var ang = 1
-                                while ang > 0 && k < 64 && self.peek_at(k).kind != TokKind.Eof {
-                                    let tk = self.peek_at(k).kind
-                                    if tk == TokKind.Semi { break }
-                                    if tk == TokKind.Lt { ang += 1 }
-                                    else if tk == TokKind.Gt { ang -= 1 }
-                                    else if tk == TokKind.Shr {
-                                        if ang < 2 { break }
-                                        ang -= 2
+                    if self.check(TokKind.ColonColon) {
+                        var chain_scs List[Text] = [t.text]
+                        var memb = ""
+                        var last_targs = targs
+                        while self.match_tok(TokKind.ColonColon) {
+                            let had_tpl_kw = self.match_tok(TokKind.KwTemplate)
+                            if !memb.is_empty() { chain_scs.push(memb) }
+                            memb = if self.check(TokKind.KwOperator) {
+                                self.parse_cxx_operator_name()
+                            } else if self.check(TokKind.Ident) {
+                                self.advance().text
+                            } else {
+                                ""
+                            }
+                            if self.check(TokKind.Lt) && !self.check(TokKind.Semi) {
+                                if had_tpl_kw || self.looks_like_template_call_args() {
+                                    last_targs = self.parse_template_arg_list()
+                                } else if self.opts.is_cxx && self.in_template_args == false {
+                                    var k = 1
+                                    var ang = 1
+                                    while ang > 0 && k < 64 && self.peek_at(k).kind != TokKind.Eof {
+                                        let tk = self.peek_at(k).kind
+                                        if tk == TokKind.Semi { break }
+                                        if tk == TokKind.Lt { ang += 1 }
+                                        else if tk == TokKind.Gt { ang -= 1 }
+                                        else if tk == TokKind.Shr {
+                                            if ang < 2 { break }
+                                            ang -= 2
+                                        }
+                                        k += 1
                                     }
-                                    k += 1
-                                }
-                                if ang == 0 && self.peek_at(k).kind == TokKind.Semi {
-                                    discard self.parse_template_arg_list()
+                                    if ang == 0 && self.peek_at(k).kind == TokKind.Semi {
+                                        last_targs = self.parse_template_arg_list()
+                                    }
                                 }
                             }
                         }
                         var se = ExprNode.empty(ExprKind.ScopedIdent, t.file, t.line, t.col)
-                        se.scopes = [t.text]
+                        se.scopes = chain_scs
                         se.text_val = memb
-                        se.template_args = targs
+                        se.template_args = last_targs
                         return self.unit.add_expr(se)
                     }
                     if self.check(TokKind.LParen) || self.check(TokKind.LBrace) {
@@ -1030,7 +1071,13 @@ impl Parser {
                             discard self.advance()
                             var elems List[InitElem] = []
                             while !self.check(TokKind.RParen) && !self.check(TokKind.Eof) {
-                                elems.push(InitElem { desigs = [], value = self.parse_assign_expr() })
+                                var arg = self.parse_assign_expr()
+                                if self.opts.is_cxx && self.match_tok(TokKind.Ellipsis) {
+                                    var pe = ExprNode.empty(ExprKind.PackExpand, t.file, t.line, t.col)
+                                    pe.a = arg
+                                    arg = self.unit.add_expr(pe)
+                                }
+                                elems.push(InitElem { desigs = [], value = arg })
                                 if !self.match_tok(TokKind.Comma) { break }
                             }
                             discard self.expect(TokKind.RParen, "closing delimiter")
@@ -1058,7 +1105,13 @@ impl Parser {
                         discard self.advance()
                         var elems List[InitElem] = []
                         while !self.check(TokKind.RParen) && !self.check(TokKind.Eof) {
-                            elems.push(InitElem { desigs = [], value = self.parse_assign_expr() })
+                            var arg = self.parse_assign_expr()
+                            if self.opts.is_cxx && self.match_tok(TokKind.Ellipsis) {
+                                var pe = ExprNode.empty(ExprKind.PackExpand, t.file, t.line, t.col)
+                                pe.a = arg
+                                arg = self.unit.add_expr(pe)
+                            }
+                            elems.push(InitElem { desigs = [], value = arg })
                             if !self.match_tok(TokKind.Comma) { break }
                         }
                         discard self.expect(TokKind.RParen, "closing delimiter")
@@ -1082,6 +1135,9 @@ impl Parser {
                         discard self.match_tok(TokKind.KwTemplate)
                         if self.check(TokKind.Ident) {
                             scs.push(self.advance().text)
+                        } else if self.check(TokKind.KwOperator) {
+                            scs.push(self.parse_cxx_operator_name())
+                            break
                         } else {
                             break
                         }
@@ -1095,16 +1151,24 @@ impl Parser {
                     }
                     if self.is_qual_tpl_cls(prefix, final_name) && self.check(TokKind.Lt) {
                         let targs = self.parse_template_arg_list()
-                        if self.match_tok(TokKind.ColonColon) {
-                            let memb = if self.check(TokKind.KwOperator) {
-                                self.parse_cxx_operator_name()
-                            } else if self.check(TokKind.Ident) {
-                                self.advance().text
-                            } else {
-                                ""
-                            }
+                        if self.check(TokKind.ColonColon) {
                             var full_sc = prefix
                             full_sc.push(final_name)
+                            var memb = ""
+                            while self.match_tok(TokKind.ColonColon) {
+                                let had_tk = self.match_tok(TokKind.KwTemplate)
+                                if !memb.is_empty() { full_sc.push(memb) }
+                                memb = if self.check(TokKind.KwOperator) {
+                                    self.parse_cxx_operator_name()
+                                } else if self.check(TokKind.Ident) {
+                                    self.advance().text
+                                } else {
+                                    ""
+                                }
+                                if self.check(TokKind.Lt) && (had_tk || self.looks_like_template_call_args()) {
+                                    discard self.parse_template_arg_list()
+                                }
+                            }
                             var se = ExprNode.empty(ExprKind.ScopedIdent, t.file, t.line, t.col)
                             se.scopes = full_sc
                             se.text_val = memb
@@ -1146,15 +1210,22 @@ impl Parser {
                         se.template_args = cargs
                         return self.unit.add_expr(se)
                     }
-                    if self.is_qual_cxx_tag(prefix, final_name)
-                        && (self.check(TokKind.LParen) || self.check(TokKind.LBrace)) {
+                    if (self.is_qual_cxx_tag(prefix, final_name) && self.check(TokKind.LParen))
+                        || self.check(TokKind.LBrace)
+                    {
                         let il_id = if self.check(TokKind.LBrace) {
                             self.parse_init_list()
                         } else {
                             discard self.advance()
                             var elems List[InitElem] = []
                             while !self.check(TokKind.RParen) && !self.check(TokKind.Eof) {
-                                elems.push(InitElem { desigs = [], value = self.parse_assign_expr() })
+                                var arg = self.parse_assign_expr()
+                                if self.opts.is_cxx && self.match_tok(TokKind.Ellipsis) {
+                                    var pe = ExprNode.empty(ExprKind.PackExpand, t.file, t.line, t.col)
+                                    pe.a = arg
+                                    arg = self.unit.add_expr(pe)
+                                }
+                                elems.push(InitElem { desigs = [], value = arg })
                                 if !self.match_tok(TokKind.Comma) { break }
                             }
                             discard self.expect(TokKind.RParen, "closing delimiter")

@@ -339,5 +339,23 @@ int main(void) {
     printf("VA=%d,%.2f\n", vas, vam);
     if (vas != 150 || vam != 7.50) fails++;
 
+    /* Cross-TU C99 _Complex ABI interop (pass/return + wrapped HFA + FPR exhaustion rollback) */
+    _Complex float rcf = abi_echo_cf(__builtin_complex(2.0f, 3.0f), __builtin_complex(1.0f, -1.0f));
+    _Complex double rcd = abi_echo_cd(__builtin_complex(3.0, 4.0), __builtin_complex(1.0, 2.0));
+    struct CplxWrapF rwf = abi_echo_cplx_wrap_f((struct CplxWrapF){ __builtin_complex(4.0f, 5.0f) });
+    struct CplxWrapD2 rwd2 = abi_echo_cplx_wrap_d2((struct CplxWrapD2){
+        __builtin_complex(10.0, 20.0), __builtin_complex(3.0, 5.0)
+    });
+    double rcfpr = abi_reg_pressure_cplx_fpr7(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, __builtin_complex(2.5, 3.5), 9.0);
+    printf("CPLX=%.1f,%.1f|%.1f,%.1f|%.1f,%.1f|%.1f,%.1f,%.1f,%.1f|%.1f\n",
+           __real__ rcf, __imag__ rcf, __real__ rcd, __imag__ rcd,
+           __real__ rwf.z, __imag__ rwf.z,
+           __real__ rwd2.a, __imag__ rwd2.a, __real__ rwd2.b, __imag__ rwd2.b, rcfpr);
+    if (__real__ rcf != 1.0f || __imag__ rcf != 5.0f) fails++;
+    if (__real__ rcd != -3.5 || __imag__ rcd != 7.5) fails++;
+    if (__real__ rwf.z != 4.5f || __imag__ rwf.z != 3.5f) fails++;
+    if (__real__ rwd2.a != 13.0 || __imag__ rwd2.b != 15.0) fails++;
+    if (rcfpr != 9403.0) fails++;
+
     return fails;
 }

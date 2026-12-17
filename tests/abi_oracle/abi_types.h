@@ -171,4 +171,13 @@ uint64_t abi_load_edge_s25(const struct S25 *p);
 int abi_clang_va_sum(int count, ...);
 double abi_clang_va_mixed(int n, ...);
 
+/* C99 _Complex ABI interop (AAPCS64 HFA 2xf32/2xf64, SysV AMD64 packed-XMM/2xXMM, Win64 GPR/Indirect) */
+struct CplxWrapF { _Complex float z; };
+struct CplxWrapD2 { _Complex double a; _Complex double b; };
+_Complex float abi_echo_cf(_Complex float x, _Complex float y);
+_Complex double abi_echo_cd(_Complex double x, _Complex double y);
+struct CplxWrapF abi_echo_cplx_wrap_f(struct CplxWrapF w);
+struct CplxWrapD2 abi_echo_cplx_wrap_d2(struct CplxWrapD2 w);
+double abi_reg_pressure_cplx_fpr7(double d0, double d1, double d2, double d3, double d4, double d5, double d6, _Complex double z, double tail);
+
 #endif

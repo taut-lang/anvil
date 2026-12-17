@@ -187,6 +187,10 @@ impl CheckedUnit {
     /// Resolves a possibly-nested class/alias template name against explicit scopes or enclosing record.
     pure fn resolve_nested_tpl_name(self, scopes List[Text], name Text) Text {
         if len(scopes) > 0 {
+            let qfull = join_scopes(scopes, name)
+            if self.template_records.contains_key(qfull) || self.template_aliases.contains_key(qfull) {
+                return qfull
+            }
             let cand = f"{scopes[len(scopes) - 1]}__{name}"
             if self.template_records.contains_key(cand) || self.template_aliases.contains_key(cand) {
                 return cand
@@ -977,10 +981,9 @@ impl CheckedUnit {
         }
 
         var owner_rid = -1
-        if d.is_method && !d.owner_record.is_empty() {
-            owner_rid = self.ensure_record_slot(d.owner_record, false)
-        } else if d.is_static && !d.owner_record.is_empty() {
-            owner_rid = self.ensure_record_slot(d.owner_record, false)
+        var eff_scopes = d.scopes
+        if (d.is_method || d.is_static) && !d.owner_record.is_empty() {
+            owner_rid = self.resolve_func_owner_record(d, eff_scopes)
         }
         let prev_owner_rid = self.cur_owner_rec_id
         if owner_rid >= 0 { self.cur_owner_rec_id = RecordId.from(owner_rid) }
@@ -1013,9 +1016,9 @@ impl CheckedUnit {
             pi += 1
         }
 
-        let qn = join_scopes(d.scopes, d.name)
+        let qn = join_scopes(eff_scopes, d.name)
         let mangled = if self.opts.is_cxx && !d.is_extern_c {
-            abi.mangle_itanium_fn(d.scopes, d.name, mangle_pcodes, d.is_const_meth, false)
+            abi.mangle_itanium_fn(eff_scopes, d.name, mangle_pcodes, d.is_const_meth, false)
         } else {
             d.name
         }
@@ -1085,7 +1088,7 @@ impl CheckedUnit {
             self.register_fn_overload(qn, existing)
         } else if existing < 0 {
             var sf = SemaFunc.empty(di, d.name, mangled)
-            sf.scopes = d.scopes
+            sf.scopes = eff_scopes
             sf.owner_rec_id = owner_rid
             sf.is_method = d.is_method
             sf.is_ctor = d.is_ctor
@@ -1185,14 +1188,21 @@ pub pure fn check_unit(
                     cu.finalize_record_decl(d, di)
                 }
             }
-            front.DeclKind.Enum => cu.finalize_enum_decl(d)
+            front.DeclKind.Enum => if !d.is_template_spec { cu.finalize_enum_decl(d) }
             front.DeclKind.Typedef => {
                 let tid = cu.resolve_ast_type(d.type_id)
                 cu.typedef_map.set(d.name, tid)
             }
             front.DeclKind.UsingAlias => {
                 if len(d.template_params) > 0 {
-                    cu.template_aliases.set(d.name, di)
+                    if len(d.scopes) > 0 {
+                        cu.template_aliases.set(join_scopes(d.scopes, d.name), di)
+                        cu.template_aliases.set(f"{d.scopes[len(d.scopes) - 1]}__{d.name}", di)
+                    }
+                    // Never allow a sub-namespace alias (e.g. `std::pmr::basic_string`) to shadow a primary class template `std::basic_string`!
+                    if !cu.template_records.contains_key(d.name) {
+                        cu.template_aliases.set(d.name, di)
+                    }
                 } else {
                     let tid = cu.resolve_ast_type(d.type_id)
                     cu.typedef_map.set(d.name, tid)
@@ -1401,8 +1411,16 @@ pub pure fn check_unit(
     while gi < len(cu.globals) {
         let g = cu.globals[gi]
         if g.init_expr >= 0 {
+            let prev_own = cu.cur_owner_rec_id
+            if len(g.scopes) > 0 {
+                match cu.rec_by_name.get(g.scopes[len(g.scopes) - 1]) {
+                    Some(orid) => { cu.cur_owner_rec_id = RecordId.from(orid) }
+                    None => {}
+                }
+            }
             var gctx = CheckCtx.new(cu.ty_void, -1, g.scopes, cu.using_namespaces)
             discard cu.check_expr(gctx, g.init_expr)
+            cu.cur_owner_rec_id = prev_own
         }
         gi += 1
     }

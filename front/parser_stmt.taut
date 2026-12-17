@@ -134,7 +134,9 @@ impl Parser {
                 stmts.push(self.parse_stmt())
                 continue
             }
-            if self.is_type_starter() {
+            if (self.is_type_starter() && !self.looks_like_cxx_expr_stmt_not_decl())
+                || self.looks_like_cxx_fwd_local_decl()
+            {
                 if saw_stmt && !self.opts.mixed_decls {
                     let dt = self.peek()
                     self.diags.pedantic_ext(
@@ -188,7 +190,12 @@ impl Parser {
                     let pt = self.advance()
                     var elems List[InitElem] = []
                     while !self.check(TokKind.RParen) && !self.check(TokKind.Eof) {
-                        let arg = self.parse_assign_expr()
+                        var arg = self.parse_assign_expr()
+                        if self.match_tok(TokKind.Ellipsis) {
+                            var pe = ExprNode.empty(ExprKind.PackExpand, pt.file, pt.line, pt.col)
+                            pe.a = arg
+                            arg = self.unit.add_expr(pe)
+                        }
                         elems.push(InitElem { desigs = [], value = arg })
                         if !self.match_tok(TokKind.Comma) { break }
                     }
@@ -232,6 +239,8 @@ impl Parser {
     }
 
     pure fn parse_stmt(inout self) Int {
+        var st_attrs = AttrInfo.new()
+        self.parse_attributes(st_attrs)
         let t = self.peek()
         if self.try_diagnose_disabled_coro_kw() {
             return self.unit.add_stmt(StmtNode.empty(StmtKind.Empty, t.file, t.line, t.col))
@@ -239,6 +248,12 @@ impl Parser {
         if self.looks_like_cxx23_assume_stmt() { return self.parse_cxx23_assume_stmt() }
         if self.looks_like_cxx26_contract_assert() { return self.parse_cxx26_contract_assert() }
         if self.looks_like_cxx26_template_for() { return self.parse_cxx26_template_for() }
+        if self.opts.is_cxx && !(t.kind == TokKind.Ident && self.peek_at(1).kind == TokKind.Colon)
+            && ((self.is_type_starter() && !self.looks_like_cxx_expr_stmt_not_decl())
+            || self.looks_like_cxx_fwd_local_decl())
+        {
+            return self.parse_local_decl_stmt()
+        }
         match t.kind {
             TokKind.KwStaticAssert => self.parse_static_assert_stmt()
             TokKind.KwCoReturn => self.parse_co_return_stmt()
@@ -265,7 +280,44 @@ impl Parser {
                     }
                 }
                 discard self.expect(TokKind.LParen, "`(` after `if`")
-                if self.opts.is_cxx && !is_ce && self.is_type_starter() {
+                if self.opts.is_cxx && self.check(TokKind.KwUsing) {
+                    // C++23 P2360R0: `if [constexpr] (using Alias = Type; cond)`
+                    self.push_scope()
+                    let ut = self.advance()
+                    if self.check(TokKind.Ident) {
+                        let alias = self.advance().text
+                        var ua = AttrInfo.new()
+                        self.parse_attributes(ua)
+                        if self.match_tok(TokKind.Assign) {
+                            let target_ty = self.parse_type_name()
+                            self.add_typedef(alias)
+                            var td = DeclNode.empty(DeclKind.Typedef, ut.file, ut.line, ut.col)
+                            td.name = alias
+                            td.type_id = target_ty
+                            discard self.unit.add_decl(td)
+                        }
+                    }
+                    discard self.expect(TokKind.Semi, "`;` after `using` in `if`")
+                    let cond = self.parse_expr()
+                    discard self.expect(TokKind.RParen, "`)` after `if` condition")
+                    let th = self.parse_stmt()
+                    var el = -1
+                    if self.match_tok(TokKind.KwElse) {
+                        el = self.parse_stmt()
+                    }
+                    self.pop_scope()
+                    var ifs = StmtNode.empty(
+                        if is_ce { StmtKind.IfConstexpr } else { StmtKind.If },
+                        t.file,
+                        t.line,
+                        t.col
+                    )
+                    ifs.expr_a = cond
+                    ifs.stmt_a = th
+                    ifs.stmt_b = el
+                    return self.unit.add_stmt(ifs)
+                }
+                if self.opts.is_cxx && !is_ce && self.is_type_starter() && !self.looks_like_cxx_expr_stmt_not_decl() {
                     // C++ condition-declaration: `if (Type x = expr) { ... } else { ... }`
                     self.push_scope()
                     let dt = self.peek()
@@ -331,6 +383,55 @@ impl Parser {
             TokKind.KwWhile => {
                 discard self.advance()
                 discard self.expect(TokKind.LParen, "`(` after `while`")
+                if self.opts.is_cxx && self.is_type_starter() && !self.looks_like_cxx_expr_stmt_not_decl() {
+                    // C++98 condition-declaration: `while (Type x = expr) body`
+                    self.push_scope()
+                    let dt = self.peek()
+                    let dspec = self.parse_decl_spec()
+                    let (vname, vty, _, _, _) = self.parse_declarator(dspec.base_type)
+                    var init_e = -1
+                    if self.match_tok(TokKind.Assign) {
+                        init_e = self.parse_initializer()
+                    }
+                    discard self.expect(TokKind.RParen, "`)` after `while` condition")
+                    let body = self.parse_stmt()
+                    self.pop_scope()
+                    var vd = StmtNode.empty(StmtKind.VarDecl, dt.file, dt.line, dt.col)
+                    vd.decls = [LocalVarItem {
+                            name = vname,
+                            type_id = vty,
+                            init_expr = init_e,
+                            is_static = dspec.is_static,
+                            is_thread_local = dspec.is_thread_local,
+                            is_const = dspec.is_const,
+                            is_constexpr = dspec.is_constexpr,
+                            is_constinit = dspec.is_constinit,
+                            is_unused = dspec.attrs.is_unused,
+                            is_indeterminate = dspec.attrs.is_indeterminate,
+                            align_expr = dspec.align_expr,
+                    }]
+                    let vd_id = self.unit.add_stmt(vd)
+                    var id_e = ExprNode.empty(ExprKind.Ident, dt.file, dt.line, dt.col)
+                    id_e.text_val = vname
+                    let cond_e = self.unit.add_expr(id_e)
+                    var brk = StmtNode.empty(StmtKind.Break, dt.file, dt.line, dt.col)
+                    let brk_id = self.unit.add_stmt(brk)
+                    var neg = ExprNode.empty(ExprKind.Unary, dt.file, dt.line, dt.col)
+                    neg.op = "!"
+                    neg.a = cond_e
+                    var guard_if = StmtNode.empty(StmtKind.If, dt.file, dt.line, dt.col)
+                    guard_if.expr_a = self.unit.add_expr(neg)
+                    guard_if.stmt_a = brk_id
+                    let gif_id = self.unit.add_stmt(guard_if)
+                    var inner_blk = StmtNode.empty(StmtKind.Block, dt.file, dt.line, dt.col)
+                    inner_blk.stmts = [vd_id, gif_id, body]
+                    var true_e = ExprNode.empty(ExprKind.IntLit, dt.file, dt.line, dt.col)
+                    true_e.int_val = 1
+                    var ws = StmtNode.empty(StmtKind.While, t.file, t.line, t.col)
+                    ws.expr_a = self.unit.add_expr(true_e)
+                    ws.stmt_a = self.unit.add_stmt(inner_blk)
+                    return self.unit.add_stmt(ws)
+                }
                 let cond = self.parse_expr()
                 discard self.expect(TokKind.RParen, "`)` after `while` condition")
                 let body = self.parse_stmt()
@@ -366,7 +467,7 @@ impl Parser {
                 var init_expr = -1
                 if self.match_tok(TokKind.Semi) {
                     // empty init
-                } else if self.is_type_starter() {
+                } else if self.is_type_starter() && !self.looks_like_cxx_expr_stmt_not_decl() {
                     if !self.opts.for_init_decl {
                         let dt = self.peek()
                         self.diags.pedantic_ext(
@@ -568,9 +669,14 @@ impl Parser {
             return
         }
 
-        // C++ `template<...> ...`
+        // C++ `template<...> ...` or explicit template instantiation definition `template ...;`
         if self.opts.is_cxx && self.check(TokKind.KwTemplate) {
-            self.parse_cxx_template_decl()
+            if self.peek_at(1).kind == TokKind.Lt {
+                self.parse_cxx_template_decl()
+            } else {
+                discard self.advance()
+                self.parse_top_level_item()
+            }
             return
         }
 
@@ -641,6 +747,22 @@ impl Parser {
                 ud.scopes = self.scopes
                 ud.using_ns = full_ns_path
                 discard self.unit.add_decl(ud)
+            }
+            return
+        }
+
+        // C++11 `extern template ...;` explicit template instantiation declaration
+        if self.opts.is_cxx && self.check(TokKind.KwExtern) && self.peek_at(1).kind == TokKind.KwTemplate {
+            discard self.advance()
+            discard self.advance()
+            let before_n = len(self.unit.decls)
+            self.parse_top_level_item()
+            var k = before_n
+            while k < len(self.unit.decls) {
+                var dd = self.unit.decls[k]
+                dd.is_extern = true
+                self.unit.decls[k] = dd
+                k += 1
             }
             return
         }
@@ -770,12 +892,14 @@ impl Parser {
                 continue
             }
 
-            // Function definition or prototype
-            if is_direct_fn || self.check(TokKind.LBrace) {
+            // Function definition or prototype (in C++, `{` after non-fn declarator is C++11 direct-list-init!)
+            if is_direct_fn || (!self.opts.is_cxx && self.check(TokKind.LBrace)) {
                 var fd = DeclNode.empty(DeclKind.Func, start_tok.file, start_tok.line, start_tok.col)
                 fd.is_static = dspec.is_static
                 if self.opts.is_cxx {
                     fd.apply_cxx_qualified_decl_name(dname, self.scopes)
+                    fd.spec_targs = self.last_decl_spec_targs
+                    self.last_decl_spec_targs = []
                 } else {
                     fd.name = dname
                     fd.scopes = self.scopes
@@ -834,7 +958,13 @@ impl Parser {
                 let pt = self.advance()
                 var elems List[InitElem] = []
                 while !self.check(TokKind.RParen) && !self.check(TokKind.Eof) {
-                    elems.push(InitElem { desigs = [], value = self.parse_assign_expr() })
+                    var arg = self.parse_assign_expr()
+                    if self.match_tok(TokKind.Ellipsis) {
+                        var pe = ExprNode.empty(ExprKind.PackExpand, pt.file, pt.line, pt.col)
+                        pe.a = arg
+                        arg = self.unit.add_expr(pe)
+                    }
+                    elems.push(InitElem { desigs = [], value = arg })
                     if !self.match_tok(TokKind.Comma) { break }
                 }
                 discard self.expect(TokKind.RParen, "`)`")
@@ -941,6 +1071,7 @@ impl Parser {
             anon_counter = AnonCounter.from(0),
             last_decl_spec_targs = [],
             shr_split_undo = [],
+            fwd_tpl_defaults = collections.Map[Text, List[TemplateParam]].new(),
         }
     }
 }
