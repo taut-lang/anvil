@@ -126,6 +126,7 @@ record Parser {
     anon_counter          AnonCounter
     last_decl_spec_targs  List[TemplateArg]
     shr_split_undo        List[Int]
+    fwd_tpl_defaults      collections.Map[Text, List[TemplateParam]]
 }
 
 impl Parser {
@@ -266,6 +267,7 @@ impl Parser {
                 | TokKind.KwTypeof | TokKind.KwTypeofUnqual | TokKind.KwBitInt | TokKind.KwInt128
                 | TokKind.KwUInt128 | TokKind.KwChar8 | TokKind.KwDecltype
                 | TokKind.KwMutable | TokKind.KwVirtual | TokKind.KwExplicit | TokKind.KwTypename => true
+            TokKind.ColonColon => self.starts_with_global_qual_type()
             TokKind.LBracket => self.peek_at(1).kind == TokKind.LBracket
                 || (self.opts.is_cxx && self.peek_at(1).kind == TokKind.Colon)
             TokKind.Ident => {
@@ -469,6 +471,16 @@ impl Parser {
                     has_complex = true
                     discard self.advance()
                 }
+                TokKind.KwImaginary => {
+                    let it = self.advance()
+                    self.diags.error(
+                        "E_UNSUPPORTED_IMAGINARY",
+                        it.file,
+                        it.line,
+                        it.col,
+                        "imaginary types (`_Imaginary`) are not supported"
+                    )
+                }
                 TokKind.KwAuto => {
                     has_auto = true
                     discard self.advance()
@@ -519,12 +531,16 @@ impl Parser {
                         tt.is_unqual = is_uq
                         custom_ty = self.unit.add_type(tt)
                     } else {
+                        let prev_ta = self.in_template_args
+                        self.in_template_args = false
                         let e = self.parse_expr()
+                        self.in_template_args = prev_ta
                         discard self.expect(TokKind.RParen, "`)` after typeof/decltype")
                         var tt = AstType.simple(if is_dt { AstTypeKind.DecltypeExpr } else { AstTypeKind.TypeofExpr })
                         tt.expr_id = e
                         tt.is_unqual = is_uq
-                        custom_ty = self.unit.add_type(tt)
+                        let dt_id = self.unit.add_type(tt)
+                        custom_ty = self.parse_decltype_member_chain(dt_id)
                     }
                 }
                 TokKind.KwStruct | TokKind.KwUnion | TokKind.KwClass => {
@@ -532,6 +548,10 @@ impl Parser {
                 }
                 TokKind.KwEnum => {
                     custom_ty = self.parse_enum_spec()
+                }
+                TokKind.ColonColon if self.opts.is_cxx => {
+                    let gty = self.try_parse_global_qual_type()
+                    if gty >= 0 { custom_ty = gty } else { break }
                 }
                 TokKind.Ident => {
                     if self.opts.is_cxx && self.opts.std_year < 2020
@@ -574,7 +594,8 @@ impl Parser {
                             off += 2
                         }
                         if self.peek_at(off).kind == TokKind.Ident
-                            && self.is_qual_type_name(sc_la, self.peek_at(off).text)
+                            && (self.is_qual_type_name(sc_la, self.peek_at(off).text)
+                            || self.is_alias_qual_type_member(sc_la, off))
                         {
                             var scs List[Text] = []
                             var sc_k = 0
@@ -655,7 +676,10 @@ impl Parser {
                         }
                     } else if !already_has_base {
                         let ca_id = self.try_parse_cxx20_concept_auto()
-                        if ca_id >= 0 { custom_ty = ca_id } else { break }
+                        if ca_id >= 0 { custom_ty = ca_id } else {
+                            let fw_id = self.try_parse_cxx_fwd_local_type()
+                            if fw_id >= 0 { custom_ty = fw_id } else { break }
+                        }
                     } else {
                         break
                     }
@@ -757,6 +781,12 @@ impl Parser {
         if self.check(TokKind.Ident) {
             tag = self.advance().text
         }
+        var spec_targs List[TemplateArg] = []
+        var is_spec = false
+        if self.opts.is_cxx && !tag.is_empty() && self.check(TokKind.Lt) {
+            spec_targs = self.parse_template_arg_list()
+            is_spec = true
+        }
         // Check whether a body follows (accounting for optional attrs & class properties) WITHOUT consuming
         // declaration attributes on bodyless references like `struct S __attribute__((aligned(32))) obj;`!
         let la_after_attr = self.skip_attr_lookahead(0)
@@ -808,7 +838,16 @@ impl Parser {
 
         var decl_id = -1
         if has_body {
-            decl_id = self.parse_record_body_impl(kw, tag, is_union, is_class, rec_attrs, tpl_params, false, [])
+            decl_id = self.parse_record_body_impl(
+                kw,
+                tag,
+                is_union,
+                is_class,
+                rec_attrs,
+                tpl_params,
+                is_spec,
+                spec_targs
+            )
         }
 
         var rt = AstType.simple(if is_union { AstTypeKind.UnionRef } else { AstTypeKind.StructRef })
@@ -874,6 +913,7 @@ impl Parser {
             ed.scopes = self.scopes
             ed.type_id = fixed_ty
             ed.is_scoped_enum = is_scoped
+            ed.is_template_spec = len(self.template_param_scopes) > 0
             while !self.check(TokKind.RBrace) && !self.check(TokKind.Eof) {
                 if !self.check(TokKind.Ident) {
                     let bt = self.advance()
@@ -887,6 +927,7 @@ impl Parser {
                     break
                 }
                 let ename = self.advance().text
+                var e_attrs = AttrInfo.new(); self.parse_attributes(e_attrs)
                 var val_e = -1
                 if self.match_tok(TokKind.Assign) {
                     val_e = self.parse_cond_expr()
@@ -934,7 +975,7 @@ impl Parser {
             }
             var def_e = -1
             if self.opts.is_cxx && self.match_tok(TokKind.Assign) {
-                def_e = self.parse_assign_expr()
+                def_e = self.parse_initializer()
             }
             params.push(ParamItem { name = pname, type_id = pty, default_expr = def_e, is_pack = is_pk, is_explicit_this = is_exp_this })
             if !self.match_tok(TokKind.Comma) { break }
@@ -1074,6 +1115,9 @@ impl Parser {
             discard self.expect(TokKind.RParen, "`)` closing nested declarator")
         } else if self.opts.is_cxx && self.check(TokKind.KwOperator) {
             out_name = self.parse_cxx_operator_name()
+            if self.check(TokKind.Lt) && self.looks_like_template_call_args() {
+                self.last_decl_spec_targs = self.parse_template_arg_list()
+            }
         } else if self.check(TokKind.Ident) {
             var nm = self.advance().text
             if self.opts.is_cxx && self.check(TokKind.Lt) && self.looks_like_template_call_args() {
@@ -1127,8 +1171,15 @@ impl Parser {
                         is_variadic = false,
                         mptr_class = "",
                 })
-            } else if self.check(TokKind.LParen) && (!self.opts.is_cxx || self.looks_like_param_list_start()) {
+            } else if self.check(TokKind.LParen) {
+                let ool_own = if self.opts.is_cxx { self.push_ool_param_owner_if_any(out_name) } else { false }
+                let is_pl = !self.opts.is_cxx || self.looks_like_param_list_start()
+                if !is_pl {
+                    if ool_own { self.pop_member_tpl_scope() }
+                    break
+                }
                 let (fps, fvar) = self.parse_param_list()
+                if ool_own { self.pop_member_tpl_scope() }
                 var fn_const = false
                 var fn_vol = false
                 var fn_rq = RefQual.None
@@ -1202,69 +1253,12 @@ impl Parser {
         }
     }
 
-    pure fn looks_like_cxx_temp_ctor_after_type(self, after_off Int) Bool {
-        var off = after_off
-        if self.peek_at(off).kind == TokKind.Lt {
-            var depth = 0
-            var parens = 0
-            while off < 256 {
-                let tk = self.peek_at(off).kind
-                if tk.match(TokKind.Eof | TokKind.Semi | TokKind.LBrace | TokKind.RBrace) {
-                    return false
-                }
-                if tk == TokKind.LParen || tk == TokKind.LBracket {
-                    parens += 1
-                } else if tk == TokKind.RParen || tk == TokKind.RBracket {
-                    if parens == 0 { return false }
-                    parens -= 1
-                } else if parens == 0 && tk == TokKind.Lt {
-                    depth += 1
-                } else if parens == 0 && tk == TokKind.Gt {
-                    depth -= 1
-                    if depth == 0 {
-                        off += 1
-                        break
-                    }
-                } else if parens == 0 && tk == TokKind.Shr {
-                    if depth < 2 { return false }
-                    depth -= 2
-                    if depth == 0 {
-                        off += 1
-                        break
-                    }
-                }
-                off += 1
-            }
-        }
-        let nx = self.peek_at(off).kind
-        if nx == TokKind.LBrace {
-            return true // `Type{...}` braced temporary ctor arg in direct-init!
-        }
-        if nx == TokKind.LParen {
-            let inner = self.peek_at(off + 1).kind
-            if inner.match(TokKind.Star | TokKind.Amp | TokKind.AmpAmp | TokKind.LParen | TokKind.RParen) {
-                return false // grouped declarator `(*fp)` / `(&r)` or MVP abstract `T()`
-            }
-            if inner == TokKind.Ident {
-                let n2 = self.peek_at(off + 2).kind
-                if n2 == TokKind.RParen || n2 == TokKind.LBracket {
-                    return false // MVP `T(x)` or `T(a[3])`
-                }
-                if n2 == TokKind.ColonColon && self.peek_at(off + 3).kind == TokKind.Star {
-                    return false // member pointer `T (C::*mp)`
-                }
-            }
-            return true // functional cast / ctor temporary `T(-7)`, `T(1, 2)`, `T(a + b)`!
-        }
-        false
-    }
-
     pure fn looks_like_param_list_start(self) Bool {
         // At `(`, decide if this starts a function parameter list `(void)`, `()`, `(int ...)` vs grouped declarator `(*fp)`
         let s_off = self.skip_attr_lookahead(1)
         let nx = self.peek_at(s_off)
         if nx.kind == TokKind.RParen || nx.kind == TokKind.Ellipsis
-            || (self.opts.is_cxx && nx.kind == TokKind.KwThis)
+            || (self.opts.is_cxx && nx.kind == TokKind.KwThis && self.looks_like_deducing_this_next(s_off + 1))
         {
             return true
         }
@@ -1284,6 +1278,13 @@ impl Parser {
                 | TokKind.KwDouble | TokKind.KwComplex | TokKind.KwStruct | TokKind.KwUnion | TokKind.KwClass
                 | TokKind.KwEnum | TokKind.KwConst | TokKind.KwVolatile | TokKind.KwRestrict
                 | TokKind.KwAuto | TokKind.KwDecltype | TokKind.KwTypename => true
+            TokKind.ColonColon if self.opts.is_cxx => {
+                var off = s_off + 1
+                while self.peek_at(off).kind == TokKind.Ident && self.peek_at(off + 1).kind == TokKind.ColonColon {
+                    off += 2
+                }
+                self.peek_at(off).kind == TokKind.Ident && self.is_typedef_name(self.peek_at(off).text)
+            }
             TokKind.Ident => {
                 if self.opts.is_cxx && self.peek_at(s_off + 1).kind == TokKind.ColonColon {
                     var off = s_off

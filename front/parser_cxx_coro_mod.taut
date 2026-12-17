@@ -34,8 +34,9 @@ impl Parser {
         var v_attrs = AttrInfo.new()
         self.parse_attributes(v_attrs)
         var has_spec_args = is_spec
+        var spec_targs List[TemplateArg] = []
         if self.check(TokKind.Lt) {
-            discard self.parse_template_arg_list()
+            spec_targs = self.parse_template_arg_list()
             has_spec_args = true
         }
         self.parse_attributes(v_attrs)
@@ -46,13 +47,15 @@ impl Parser {
             init_e = self.parse_init_list()
         }
         discard self.match_tok(TokKind.Semi)
-        if !dname.is_empty() && !has_spec_args {
-            // Register boolean/constexpr variable templates (e.g. `is_convertible_v<A, B>`) for template-arg expr parsing!
+        if !dname.is_empty() {
+            // Register boolean/constexpr variable templates (and their explicit/partial specializations!)
             self.concept_names.insert(dname)
             var cd = DeclNode.empty(DeclKind.Concept, start_tok.file, start_tok.line, start_tok.col)
             cd.name = dname
             cd.scopes = self.scopes
             cd.template_params = tparams
+            cd.is_template_spec = has_spec_args
+            cd.spec_targs = spec_targs
             cd.init_expr = init_e
             cd.type_id = dty
             cd.is_const = dspec.is_const
@@ -655,7 +658,7 @@ impl Parser {
         var off = self.skip_attr_lookahead(1)
         let id_t = self.peek_at(off)
         if id_t.kind != TokKind.Ident { return false }
-        off = self.skip_attr_lookahead(off + 1)
+        off = self.skip_opt_angle_lookahead(self.skip_attr_lookahead(off + 1))
         while self.is_cxx_class_prop_tok_at(off) {
             off = self.skip_attr_lookahead(off + 1)
         }
@@ -910,7 +913,20 @@ impl Parser {
                 return
             }
         }
-        while !self.check(TokKind.Semi) && !self.check(TokKind.Eof) { discard self.advance() }
+        // Handle `using [typename] Base::member;` member using-declarations!
+        let had_typename = self.match_tok(TokKind.KwTypename)
+        var last_id = ""
+        while !self.check(TokKind.Semi) && !self.check(TokKind.Eof) {
+            if self.check(TokKind.Ident) {
+                last_id = self.advance().text
+            } else {
+                discard self.advance()
+            }
+        }
+        if had_typename && !last_id.is_empty() {
+            self.add_typedef(last_id)
+            self.add_member_cxx_tag(last_id)
+        }
         discard self.match_tok(TokKind.Semi)
     }
 
@@ -1231,7 +1247,13 @@ impl Parser {
     }
 
     /// Parses `[attrs] [constexpr|consteval|inline]* friend class|struct ...;` or `... friend Ret fn(...) ...`.
-    pure fn parse_cxx_member_friend(inout self, kw Token, inout rdecl DeclNode, inout method_decls List[DeclNode]) {
+    pure fn parse_cxx_member_friend(
+        inout self,
+        kw Token,
+        inout rdecl DeclNode,
+        inout method_decls List[DeclNode],
+        enclosing_tpl List[TemplateParam]
+    ) {
         var fa = AttrInfo.new()
         self.parse_attributes(fa)
         var is_ce = false
@@ -1241,11 +1263,17 @@ impl Parser {
             self.parse_attributes(fa)
         }
         discard self.advance() // 'friend'
-        if self.check(TokKind.KwClass) || self.check(TokKind.KwStruct) {
+        if self.check(TokKind.KwClass) || self.check(TokKind.KwStruct) || self.check(TokKind.KwUnion) {
             discard self.advance()
-            if self.check(TokKind.Ident) {
-                rdecl.friend_names.push(self.advance().text)
+            discard self.match_tok(TokKind.ColonColon)
+            var fnm = ""
+            while self.check(TokKind.Ident) {
+                let seg = self.advance().text
+                if self.check(TokKind.Lt) { discard self.parse_template_arg_list() }
+                fnm = if fnm.is_empty() { seg } else { f"{fnm}::{seg}" }
+                if !self.match_tok(TokKind.ColonColon) { break }
             }
+            if !fnm.is_empty() { rdecl.friend_names.push(fnm) }
             discard self.expect(TokKind.Semi, "`;` after friend class")
             return
         }
@@ -1262,82 +1290,12 @@ impl Parser {
         fd.is_friend = true
         fd.is_inline = true
         fd.is_constexpr = is_ce || fd_spec.is_constexpr
+        fd.template_params = enclosing_tpl
         self.parse_cxx_method_qualifiers(fd)
         self.parse_cxx_fn_body_or_spec(fd)
         if fd.has_body || fd.is_defaulted || fd.is_deleted {
             method_decls.push(fd)
         }
-    }
-
-    pure fn parse_cxx_new_expr(inout self) Int {
-        let nt = self.advance() // 'new'
-        var place_e = -1
-        // Placement new: `new (ptr_expr) Type(args)` (distinguished from `new (Type)`)
-        if self.check(TokKind.LParen) && !self.looks_like_cast_or_compound(true) {
-            discard self.advance()
-            place_e = self.parse_expr()
-            discard self.expect(TokKind.RParen, "`)` closing placement new")
-        }
-        let dspec = self.parse_decl_spec()
-        var cur_ty = dspec.base_type
-        while self.match_tok(TokKind.Star) {
-            var pt = AstType.simple(AstTypeKind.Ptr)
-            pt.inner = cur_ty
-            cur_ty = self.unit.add_type(pt)
-        }
-        var is_arr = false
-        var arr_n = -1
-        var args List[Int] = []
-        if self.match_tok(TokKind.LBracket) {
-            is_arr = true
-            arr_n = self.parse_expr()
-            discard self.expect(TokKind.RBracket, "`]` in new[]")
-        } else if self.match_tok(TokKind.LParen) {
-            while !self.check(TokKind.RParen) && !self.check(TokKind.Eof) {
-                var a = self.parse_assign_expr()
-                if self.match_tok(TokKind.Ellipsis) {
-                    var pe = ExprNode.empty(ExprKind.PackExpand, nt.file, nt.line, nt.col)
-                    pe.a = a
-                    a = self.unit.add_expr(pe)
-                }
-                args.push(a)
-                if !self.match_tok(TokKind.Comma) { break }
-            }
-            discard self.expect(TokKind.RParen, "`)` in new()")
-        } else if self.match_tok(TokKind.LBrace) {
-            while !self.check(TokKind.RBrace) && !self.check(TokKind.Eof) {
-                var a = self.parse_assign_expr()
-                if self.match_tok(TokKind.Ellipsis) {
-                    var pe = ExprNode.empty(ExprKind.PackExpand, nt.file, nt.line, nt.col)
-                    pe.a = a
-                    a = self.unit.add_expr(pe)
-                }
-                args.push(a)
-                if !self.match_tok(TokKind.Comma) { break }
-            }
-            discard self.expect(TokKind.RBrace, "`}` in new{}")
-        }
-        var ne = ExprNode.empty(ExprKind.NewExpr, nt.file, nt.line, nt.col)
-        ne.type_id = cur_ty
-        ne.a = arr_n
-        ne.b = place_e
-        ne.args = args
-        ne.is_array_op = is_arr
-        self.unit.add_expr(ne)
-    }
-
-    pure fn parse_cxx_delete_expr(inout self) Int {
-        let dt = self.advance() // 'delete'
-        var is_arr = false
-        if self.match_tok(TokKind.LBracket) {
-            discard self.expect(TokKind.RBracket, "`]` in delete[]")
-            is_arr = true
-        }
-        let ptr_e = self.parse_cast_expr()
-        var de = ExprNode.empty(ExprKind.DeleteExpr, dt.file, dt.line, dt.col)
-        de.a = ptr_e
-        de.is_array_op = is_arr
-        self.unit.add_expr(de)
     }
 
     pure fn looks_like_tpl_value_expr(self) Bool {

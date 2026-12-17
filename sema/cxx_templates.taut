@@ -654,13 +654,20 @@ impl CheckedUnit {
         line Int,
         col Int
     ) Int {
-        // 1. Check alias template `template<typename T> using Ptr = T*;`
+        // 1. Check alias template `template<typename T> using Ptr = T*;` (with recursion depth guard!)
         match self.template_aliases.get(name) {
             Some(ad_id) => {
+                if self.template_depth.raw() >= MAX_TEMPLATE_DEPTH {
+                    return self.ty_int
+                }
                 let ad = self.unit.decls[ad_id]
+                let prev_d = self.template_depth
+                self.template_depth = TemplateDepth.from(prev_d.raw() + 1)
                 let (sm, _) = self.bind_explicit_template_args(ad.template_params, targs)
                 let conc_ast = self.subst_ast_type(ad.type_id, sm)
-                return self.resolve_ast_type(conc_ast)
+                let res = self.resolve_ast_type(conc_ast)
+                self.template_depth = prev_d
+                return res
             }
             None => {}
         }
@@ -757,13 +764,17 @@ impl CheckedUnit {
         // 2. Check partial specializations `template<typename T> struct Box<T*>`, picking highest specificity!
         if !found_full_spec {
             var best_ps_score = -1
+            var best_has_def = false
             di = 0
             while di < len(decl_ids) {
                 let cand = self.unit.decls[decl_ids[di]]
                 if cand.is_template_spec && len(cand.template_params) > 0 && len(cand.spec_targs) == len(arg_is_ty) {
                     let (ok, sc, ps_sm) = self.match_class_partial_spec(cand, arg_is_ty, arg_sema_tys, arg_vals)
-                    if ok && sc > best_ps_score {
+                    let cand_has_def = cand.has_body || len(cand.bases) > 0 || len(cand.fields) > 0
+                        || len(cand.method_decls) > 0
+                    if ok && (sc > best_ps_score || (sc == best_ps_score && cand_has_def && !best_has_def)) {
                         best_ps_score = sc
+                        best_has_def = cand_has_def
                         chosen_id = decl_ids[di]
                         use_sm = ps_sm
                     }
@@ -907,22 +918,61 @@ impl CheckedUnit {
         if rid >= 0 && rid < len(self.records) {
             var r_tpl = self.records[rid]
             r_tpl.orig_tpl_name = name
+            r_tpl.orig_tpl_arg_is_ty = arg_is_ty
             r_tpl.orig_tpl_arg_tys = arg_sema_tys
+            r_tpl.orig_tpl_arg_vals = arg_vals
             self.records[rid] = r_tpl
         }
 
-        // Register concrete methods of instantiated class
+        // Register concrete methods of instantiated class (ISO C++ [temp.inst]/2: non-virtual methods
+        // are lazily checked/emitted only when odr-used!)
         mi = 0
         while mi < len(conc_mdecl_ids) {
             let md_id = conc_mdecl_ids[mi]
             let md_copy = self.unit.decls[md_id]
+            let prev_fn_n = len(self.funcs)
             self.register_func_decl(md_copy, md_id)
+            if len(self.funcs) > prev_fn_n {
+                let new_fid = len(self.funcs) - 1
+                let nf = self.funcs[new_fid]
+                if !nf.is_virtual && !nf.is_ctor && !nf.is_dtor
+                    && !nf.name.starts_with("operator ")
+                    && nf.name != "operator==" && nf.name != "operator<=>"
+                {
+                    self.lazy_class_tpl_methods.insert(new_fid)
+                }
+            }
             mi += 1
         }
         self.build_class_vtable_and_specials(rid)
         self.template_depth = TemplateDepth.from(self.template_depth.raw() - 1)
 
         self.make_record_sema_type(rid)
+    }
+
+    /// Resolves the owner record of an out-of-line member definition, instantiating explicit
+    /// class-template specializations (`char_traits<char16_t>::compare`) so inherited static
+    /// methods and member typedefs resolve cleanly.
+    pub pure fn resolve_func_owner_record(inout self, d front.DeclNode, inout eff_scopes List[Text]) Int {
+        if len(d.spec_targs) > 0 && self.template_records.contains_key(d.owner_record) {
+            let ts_ty = self.instantiate_template_spec_type(d.owner_record, d.spec_targs, d.file, d.line, d.col)
+            let rid = self.type_of(ts_ty).rec_id
+            if rid >= 0 && rid < len(self.records) {
+                let n = len(eff_scopes)
+                if n > 0 && eff_scopes[n - 1] == d.owner_record {
+                    var ns List[Text] = []
+                    var i = 0
+                    while i + 1 < n {
+                        ns.push(eff_scopes[i])
+                        i += 1
+                    }
+                    ns.push(self.records[rid].name)
+                    eff_scopes = ns
+                }
+                return rid
+            }
+        }
+        self.ensure_record_slot(d.owner_record, false)
     }
 
     /// Binds a non-type template parameter `tp` (scalar integer OR C++20 structural class NTTP) into `sm`,
@@ -1037,6 +1087,9 @@ impl CheckedUnit {
                         let st = self.resolve_ast_type(targs[k].type_id)
                         pk_asts.push(self.sema_type_to_ast_type(st))
                         codes.push(self.mangle_type(st))
+                        arg_is_ty.push(true)
+                        arg_sema_tys.push(st)
+                        arg_vals.push(0)
                     }
                     k += 1
                 }

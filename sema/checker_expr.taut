@@ -81,9 +81,15 @@ impl CheckedUnit {
                                 None => match self.global_by_name.get(e.text_val) {
                                     Some(gid) => { found_ty = self.strip_ref(self.globals[gid].type_id) }
                                     None => match self.fn_by_name.get(q_local) {
-                                        Some(fid) => { found_ty = self.func_sema_type(fid) }
+                                        Some(fid) => {
+                                            self.mark_func_odr_used(fid)
+                                            found_ty = self.func_sema_type(fid)
+                                        }
                                         None => match self.fn_by_name.get(e.text_val) {
-                                            Some(fid) => { found_ty = self.func_sema_type(fid) }
+                                            Some(fid) => {
+                                                self.mark_func_odr_used(fid)
+                                                found_ty = self.func_sema_type(fid)
+                                            }
                                             None => {}
                                         }
                                     }
@@ -171,7 +177,12 @@ impl CheckedUnit {
                         sc_cur.push(eff_scopes[ni])
                         ni += 1
                     }
-                    cand_scopes.push(sc_cur)
+                    let exp_cur = self.expand_inline_ns_candidates(sc_cur)
+                    var ei = 0
+                    while ei < len(exp_cur) {
+                        cand_scopes.push(exp_cur[ei])
+                        ei += 1
+                    }
                     plen -= 1
                 }
                 var ui = 0
@@ -207,6 +218,7 @@ impl CheckedUnit {
                             }
                             None => match self.fn_by_name.get(qn) {
                                 Some(fid) => {
+                                    self.mark_func_odr_used(fid)
                                     found_ty = self.func_sema_type(fid)
                                     found_scopes = cand_scopes[ci]
                                 }
@@ -214,6 +226,20 @@ impl CheckedUnit {
                                     if self.template_funcs.contains_key(qn) {
                                         found_ty = self.ty_int
                                         found_scopes = cand_scopes[ci]
+                                    } else if len(cand_scopes[ci]) >= 1 {
+                                        let rlast = cand_scopes[ci][len(cand_scopes[ci]) - 1]
+                                        match self.rec_by_name.get(rlast) {
+                                            Some(crid) => {
+                                                let mcands = self.collect_method_candidates(crid, e.text_val)
+                                                if len(mcands) > 0 {
+                                                    let (mfid, _) = mcands[0]
+                                                    self.mark_func_odr_used(mfid)
+                                                    found_ty = self.func_sema_type(mfid)
+                                                    found_scopes = self.funcs[mfid].scopes
+                                                }
+                                            }
+                                            None => {}
+                                        }
                                     }
                                 }
                             }
@@ -266,7 +292,7 @@ impl CheckedUnit {
                                 f"attempt to use deleted operator `{op_nm}`"
                             )
                         }
-                        self.call_target_fn.set(expr_id, op_fid)
+                        self.set_call_target(expr_id, op_fid)
                         self.expr_is_member_op.set(expr_id, is_mem)
                         let rty = self.funcs[op_fid].ret_type
                         self.expr_types[expr_id] = rty
@@ -347,7 +373,7 @@ impl CheckedUnit {
                                     f"attempt to use deleted operator `{op_nm}`"
                                 )
                             }
-                            self.call_target_fn.set(bid, op_fid)
+                            self.set_call_target(bid, op_fid)
                             self.expr_is_member_op.set(bid, is_mem)
                             res_t = self.funcs[op_fid].ret_type
                             done_b = true
@@ -410,7 +436,7 @@ impl CheckedUnit {
                                 f"attempt to use deleted `{op_nm}`"
                             )
                         }
-                        self.call_target_fn.set(expr_id, op_fid)
+                        self.set_call_target(expr_id, op_fid)
                         self.expr_is_member_op.set(expr_id, is_mem)
                         let rty = self.funcs[op_fid].ret_type
                         self.expr_types[expr_id] = rty
@@ -459,7 +485,7 @@ impl CheckedUnit {
                     let mcands = self.collect_method_candidates(rid, "operator[]")
                     let (bfid, _) = self.resolve_overload(mcands, iatys, ialvs, iaxvs, self.type_of(bt_raw).is_const)
                     if bfid >= 0 {
-                        self.call_target_fn.set(expr_id, bfid)
+                        self.set_call_target(expr_id, bfid)
                         self.expr_is_member_op.set(expr_id, !self.funcs[bfid].is_static)
                         let rty = self.funcs[bfid].ret_type
                         self.expr_types[expr_id] = rty
@@ -471,7 +497,7 @@ impl CheckedUnit {
                 if self.opts.is_cxx && self.is_aggregate(bt_raw) {
                     let (op_fid, is_mem) = self.resolve_operator_overload("operator[]", bt_raw, it_raw, self.is_lvalue_expr(e.a), self.is_lvalue_expr(e.b), self.is_xvalue_expr(e.b), false)
                     if op_fid >= 0 {
-                        self.call_target_fn.set(expr_id, op_fid)
+                        self.set_call_target(expr_id, op_fid)
                         self.expr_is_member_op.set(expr_id, is_mem && !self.funcs[op_fid].is_static)
                         let rty = self.funcs[op_fid].ret_type
                         self.expr_types[expr_id] = rty
@@ -496,7 +522,7 @@ impl CheckedUnit {
                 if self.opts.is_cxx && e.op == "->" && base_t.rec_id >= 0 {
                     let (op_fid, _) = self.resolve_operator_overload("operator->", bt, self.ty_int, true, false, false, true)
                     if op_fid >= 0 {
-                        self.call_target_fn.set(expr_id, op_fid)
+                        self.set_call_target(expr_id, op_fid)
                         self.expr_is_member_op.set(expr_id, true)
                         base_t = self.type_of(self.funcs[op_fid].ret_type)
                     }
@@ -571,7 +597,7 @@ impl CheckedUnit {
                     if self.opts.is_cxx && ce.op == "->" && base_t.rec_id >= 0 {
                         let (op_fid, _) = self.resolve_operator_overload("operator->", bt, self.ty_int, true, false, false, true)
                         if op_fid >= 0 {
-                            self.call_target_fn.set(e.a, op_fid)
+                            self.set_call_target(e.a, op_fid)
                             self.expr_is_member_op.set(e.a, true)
                             base_t = self.type_of(self.funcs[op_fid].ret_type)
                         }
@@ -685,7 +711,7 @@ impl CheckedUnit {
                                     format_deleted_diag(f"call to deleted member function `{mname}`", rf.delete_reason),
                                 )
                             }
-                            self.call_target_fn.set(expr_id, resolved_fid)
+                            self.set_call_target(expr_id, resolved_fid)
                             discard self.check_consteval_call(ctx, expr_id, resolved_fid, e.file, e.line, e.col)
                             if resolved_adj != 0 {
                                 self.expr_call_this_adj.set(expr_id, abi.ThisAdjBytes.from(resolved_adj))
@@ -707,12 +733,16 @@ impl CheckedUnit {
                         return self.ty_void
                     }
                 }
-                if ce.kind == front.ExprKind.Ident {
+                if ce.kind == front.ExprKind.Ident
+                    || (ce.kind == front.ExprKind.ScopedIdent && len(ce.scopes) == 0)
+                {
                     let bty = self.check_builtin_call_type(ce.text_val, e.args)
                     if bty >= 0 {
                         self.expr_types[expr_id] = bty
                         return bty
                     }
+                }
+                if ce.kind == front.ExprKind.Ident {
                     let local_opt = ctx.lookup_mark_used(ce.text_val)
                     if local_opt.is_none() {
                         var resolved_f = -1
@@ -799,7 +829,7 @@ impl CheckedUnit {
                                     format_deleted_diag(f"call to deleted function `{ce.text_val}`", rf.delete_reason),
                                 )
                             }
-                            self.call_target_fn.set(expr_id, resolved_f)
+                            self.set_call_target(expr_id, resolved_f)
                             discard self.check_consteval_call(ctx, expr_id, resolved_f, e.file, e.line, e.col)
                             if resolved_adj != 0 {
                                 self.expr_call_this_adj.set(expr_id, abi.ThisAdjBytes.from(resolved_adj))
@@ -952,7 +982,7 @@ impl CheckedUnit {
                                 format_deleted_diag(f"call to deleted function `{qn}`", rf.delete_reason),
                             )
                         }
-                        self.call_target_fn.set(expr_id, resolved_f)
+                        self.set_call_target(expr_id, resolved_f)
                         discard self.check_consteval_call(ctx, expr_id, resolved_f, e.file, e.line, e.col)
                         if self.type_of(rf.ret_type).kind == SemaTypeKind.RValueRef {
                             self.expr_is_xvalue.set(expr_id, true)
@@ -988,7 +1018,7 @@ impl CheckedUnit {
                         )
                     }
                     if op_fid >= 0 {
-                        self.call_target_fn.set(expr_id, op_fid)
+                        self.set_call_target(expr_id, op_fid)
                         self.expr_is_member_op.set(expr_id, !self.funcs[op_fid].is_static)
                         let rty = self.funcs[op_fid].ret_type
                         self.expr_types[expr_id] = rty
@@ -1013,8 +1043,7 @@ impl CheckedUnit {
             front.ExprKind.CompoundLit => {
                 let ct = if self.opts.is_cxx && e.type_id >= 0 && e.type_id < len(self.unit.types)
                     && (self.unit.types[e.type_id].is_ctad
-                    || ((self.unit.types[e.type_id].kind == front.AstTypeKind.TypedefRef
-                            || self.unit.types[e.type_id].kind == front.AstTypeKind.TemplateSpec)
+                    || (self.unit.types[e.type_id].kind == front.AstTypeKind.TypedefRef
                         && len(self.unit.types[e.type_id].template_args) == 0
                         && self.template_records.contains_key(self.unit.types[e.type_id].tag_name)))
                 {

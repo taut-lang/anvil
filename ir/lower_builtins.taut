@@ -199,13 +199,17 @@ impl LowerCtx {
 
     /// Attempts to lower a C11 `_Atomic` or GNU/Clang `__builtin_*` call.
     pure fn try_lower_builtin_call(inout self, name Text, args List[Int], ret_ty Int) Option[(Int, Int)] {
-        // 0. C++20 `<coroutine>` handle intrinsics
+        // 0. C++20 `<coroutine>` handle intrinsics & C99/C11 `_Complex` builtins
         match self.try_lower_coro_builtin(name, args) {
             Some(res) => { return Some(res) }
             None => {}
         }
-        // 1. C11 `<stdatomic.h>` native Kova atomics
-        if name == "__carve_atomic_load" && len(args) >= 1 {
+        match self.try_lower_complex_builtin(name, args, ret_ty) {
+            Some(res) => { return Some(res) }
+            None => {}
+        }
+        // 1. C11 `<stdatomic.h>` & GNU/Clang `__atomic_*` native Kova atomics
+        if (name == "__carve_atomic_load" || name == "__atomic_load_n") && len(args) >= 1 {
             let (ptr_v, ptr_t) = self.lower_expr(args[0])
             let ord = self.eval_mem_order_arg(args, 1)
             let (w, is_sgn, elem_ty) = self.pointee_width_signed(ptr_t)
@@ -214,7 +218,7 @@ impl LowerCtx {
             ins.sw_vals = [if is_sgn { 1 } else { 0 }]
             return Some((self.emit(ins), elem_ty))
         }
-        if name == "__carve_atomic_store" && len(args) >= 2 {
+        if (name == "__carve_atomic_store" || name == "__atomic_store_n") && len(args) >= 2 {
             let (ptr_v, ptr_t) = self.lower_expr(args[0])
             let (val_v, val_t) = self.lower_expr(args[1])
             let ord = self.eval_mem_order_arg(args, 2)
@@ -227,30 +231,50 @@ impl LowerCtx {
         if name.match(
             "__carve_atomic_xchg" | "__carve_atomic_fetch_add" | "__carve_atomic_fetch_sub"
             | "__carve_atomic_fetch_and" | "__carve_atomic_fetch_or"
+            | "__atomic_exchange_n" | "__atomic_fetch_add" | "__atomic_fetch_sub"
+            | "__atomic_fetch_and" | "__atomic_fetch_or"
+            | "__atomic_add_fetch" | "__atomic_sub_fetch"
+            | "__atomic_and_fetch" | "__atomic_or_fetch"
         ) && len(args) >= 2 {
             let (ptr_v, ptr_t) = self.lower_expr(args[0])
             let (val_v, val_t) = self.lower_expr(args[1])
             let ord = self.eval_mem_order_arg(args, 2)
             let (w, is_sgn, elem_ty) = self.pointee_width_signed(ptr_t)
-            var cv = self.lower_coerce(val_v, val_t, elem_ty)
-            if name == "__carve_atomic_fetch_sub" {
+            let raw_cv = self.lower_coerce(val_v, val_t, elem_ty)
+            var cv = raw_cv
+            if name.match("__carve_atomic_fetch_sub" | "__atomic_fetch_sub" | "__atomic_sub_fetch") {
                 var ng = IrInst.new(0, IrOp.Neg, IrTy.I64)
-                ng.a0 = cv
+                ng.a0 = raw_cv
                 cv = self.emit(ng)
             }
             let op = match name {
-                "__carve_atomic_xchg" => IrOp.AtomicXchg
-                "__carve_atomic_fetch_and" => IrOp.AtomicAnd
-                "__carve_atomic_fetch_or" => IrOp.AtomicOr
+                "__carve_atomic_xchg" | "__atomic_exchange_n" => IrOp.AtomicXchg
+                "__carve_atomic_fetch_and" | "__atomic_fetch_and" | "__atomic_and_fetch" => IrOp.AtomicAnd
+                "__carve_atomic_fetch_or" | "__atomic_fetch_or" | "__atomic_or_fetch" => IrOp.AtomicOr
                 _ => IrOp.AtomicAdd
             }
             var ins = IrInst.new(0, op, IrTy.I64)
             ins.a0 = ptr_v; ins.a1 = cv; ins.aux = w; ins.int_val = ord
             ins.sw_vals = [if is_sgn { 1 } else { 0 }]
-            return Some((self.emit(ins), elem_ty))
+            let old_v = self.emit(ins)
+            if name.match("__atomic_add_fetch" | "__atomic_sub_fetch" | "__atomic_and_fetch" | "__atomic_or_fetch") {
+                let post_op = match name {
+                    "__atomic_sub_fetch" => IrOp.Sub
+                    "__atomic_and_fetch" => IrOp.BitAnd
+                    "__atomic_or_fetch" => IrOp.BitOr
+                    _ => IrOp.Add
+                }
+                var pv = IrInst.new(0, post_op, IrTy.I64)
+                pv.a0 = old_v; pv.a1 = raw_cv
+                let new_v = self.emit(pv)
+                return Some((self.trunc_extend_i64(new_v, w * 8, is_sgn), elem_ty))
+            }
+            return Some((old_v, elem_ty))
         }
-        if name == "__carve_atomic_fetch_xor" && len(args) >= 2 {
-            // Lower `atomic_fetch_xor` via lock-free CAS retry loop!
+        if name.match("__carve_atomic_fetch_xor" | "__atomic_fetch_xor" | "__atomic_xor_fetch")
+            && len(args) >= 2
+        {
+            // Lower `atomic_fetch_xor` / `__atomic_xor_fetch` via lock-free CAS retry loop!
             let (ptr_v, ptr_t) = self.lower_expr(args[0])
             let (val_v, val_t) = self.lower_expr(args[1])
             let ord = self.eval_mem_order_arg(args, 2)
@@ -273,7 +297,7 @@ impl LowerCtx {
             cas.sw_vals = [if is_sgn { 1 } else { 0 }]
             let got = self.emit(cas)
             var st_o = IrInst.new(0, IrOp.Store, IrTy.Void)
-            st_o.a0 = old_slot; st_o.a1 = got; st_o.aux = 8
+            st_o.a0 = old_slot; st_o.a1 = if name == "__atomic_xor_fetch" { des } else { got }; st_o.aux = 8
             discard self.emit(st_o)
             let c_cur = self.trunc_extend_i64(cur, w * 8, is_sgn)
             let c_got = self.trunc_extend_i64(got, w * 8, is_sgn)
@@ -286,11 +310,11 @@ impl LowerCtx {
             fin.a0 = old_slot; fin.aux = 8
             return Some((self.emit(fin), elem_ty))
         }
-        if name == "__carve_atomic_cas" && len(args) >= 3 {
+        if (name == "__carve_atomic_cas" || name == "__atomic_compare_exchange_n") && len(args) >= 3 {
             let (obj_v, obj_t) = self.lower_expr(args[0])
             let (exp_ptr, _) = self.lower_expr(args[1])
             let (des_v, des_t) = self.lower_expr(args[2])
-            let ord = self.eval_mem_order_arg(args, 3)
+            let ord = self.eval_mem_order_arg(args, if name == "__atomic_compare_exchange_n" { 4 } else { 3 })
             let (w, is_sgn, elem_ty) = self.pointee_width_signed(obj_t)
             let exp_val = self.load_ty(exp_ptr, elem_ty)
             let des_c = self.lower_coerce(des_v, des_t, elem_ty)
@@ -318,7 +342,7 @@ impl LowerCtx {
             ld_r.a0 = res_slot; ld_r.aux = 8
             return Some((self.emit(ld_r), self.cu.ty_bool))
         }
-        if name == "__carve_atomic_fence" {
+        if name.match("__carve_atomic_fence" | "__atomic_thread_fence" | "__atomic_signal_fence") {
             let ord = self.eval_mem_order_arg(args, 0)
             var fn_i = IrInst.new(0, IrOp.AtomicFence, IrTy.Void)
             fn_i.int_val = ord
@@ -476,6 +500,54 @@ impl LowerCtx {
             ins.a0 = a_v; ins.a1 = b_v; ins.args = [n_v]
             return Some((self.emit(ins), self.cu.ty_int))
         }
+        if name == "__builtin_strlen" && len(args) >= 1 {
+            let (s_v, _) = self.lower_expr(args[0])
+            var ci = IrInst.new(0, IrOp.Call, IrTy.I64)
+            ci.sym_name = "strlen"
+            ci.args = [s_v]
+            ci.arg_tys = [IrTy.Ptr]
+            ci.ret_tys = [IrTy.I64]
+            return Some((self.emit(ci), self.cu.ty_ulong))
+        }
+        if name == "__builtin_strcmp" && len(args) >= 2 {
+            let (a_v, _) = self.lower_expr(args[0])
+            let (b_v, _) = self.lower_expr(args[1])
+            var ci = IrInst.new(0, IrOp.Call, IrTy.I64)
+            ci.sym_name = "strcmp"
+            ci.args = [a_v, b_v]
+            ci.arg_tys = [IrTy.Ptr, IrTy.Ptr]
+            ci.ret_tys = [IrTy.I64]
+            return Some((self.emit(ci), self.cu.ty_int))
+        }
+        if name == "__builtin_memchr" && len(args) >= 3 {
+            let (s_v, _) = self.lower_expr(args[0])
+            let (c_v, _) = self.lower_expr(args[1])
+            let (n_v, _) = self.lower_expr(args[2])
+            var ci = IrInst.new(0, IrOp.Call, IrTy.I64)
+            ci.sym_name = "memchr"
+            ci.args = [s_v, c_v, n_v]
+            ci.arg_tys = [IrTy.Ptr, IrTy.I64, IrTy.I64]
+            ci.ret_tys = [IrTy.Ptr]
+            return Some((self.emit(ci), self.cu.ty_void_ptr))
+        }
+        if name == "__builtin_operator_new" && len(args) >= 1 {
+            let (sz_v, _) = self.lower_expr(args[0])
+            var ci = IrInst.new(0, IrOp.Call, IrTy.I64)
+            ci.sym_name = "malloc"
+            ci.args = [sz_v]
+            ci.arg_tys = [IrTy.I64]
+            ci.ret_tys = [IrTy.Ptr]
+            return Some((self.emit(ci), self.cu.ty_void_ptr))
+        }
+        if name == "__builtin_operator_delete" && len(args) >= 1 {
+            let (p_v, _) = self.lower_expr(args[0])
+            var ci = IrInst.new(0, IrOp.Call, IrTy.Void)
+            ci.sym_name = "free"
+            ci.args = [p_v]
+            ci.arg_tys = [IrTy.Ptr]
+            ci.ret_tys = []
+            return Some((self.emit(ci), self.cu.ty_void))
+        }
 
         // 4. Checked integer overflow builtins (`__builtin_add/sub/mul_overflow`)
         if name.match("__builtin_add_overflow" | "__builtin_sub_overflow" | "__builtin_mul_overflow")
@@ -484,7 +556,83 @@ impl LowerCtx {
             return Some((self.lower_overflow_builtin(name, args[0], args[1], args[2]), self.cu.ty_bool))
         }
 
+        // 5. GCC/Clang C99/C++ `<cmath>` builtins (`__builtin_<fn>[f|l]`, `inf`/`nan`/`huge_val`)
+        let (msym, mrk, msig) = options.lookup_math_builtin(name)
+        if mrk > 0 {
+            return self.lower_math_builtin(msym, mrk, msig, args)
+        }
+
         None
+    }
+
+    pure fn lower_math_builtin(inout self, c_sym Text, rk Int, sig Int, args List[Int]) Option[(Int, Int)] {
+        if rk == 6 || rk == 8 {
+            // float +inf (0x7f800000) / qNaN (0x7fc00000)
+            let bits = if rk == 6 { 2139095040 } else { 2143289344 }
+            var fc = IrInst.new(0, IrOp.ConstFloat, IrTy.F32)
+            fc.int_val = bits
+            return Some((self.emit(fc), self.cu.ty_float))
+        }
+        if rk == 7 || rk == 9 {
+            // double +inf (0x7ff0000000000000) / qNaN (0x7ff8000000000000)
+            let bits = if rk == 7 { 9218868437227405312 } else { 9221120237041090560 }
+            var fc = IrInst.new(0, IrOp.ConstFloat, IrTy.F64)
+            fc.int_val = bits
+            return Some((self.emit(fc), self.cu.ty_double))
+        }
+        let is_f = rk == 1 || (rk >= 3 && c_sym.ends_with("f"))
+        let fp_sema = if is_f { self.cu.ty_float } else { self.cu.ty_double }
+        let fp_ir = if is_f { IrTy.F32 } else { IrTy.F64 }
+        let (ret_sema, ret_ir) = match rk {
+            1 => (self.cu.ty_float, IrTy.F32)
+            2 => (self.cu.ty_double, IrTy.F64)
+            3 => (self.cu.ty_int, IrTy.I64)
+            4 => (self.cu.ty_long, IrTy.I64)
+            _ => (self.cu.ty_llong, IrTy.I64)
+        }
+        var cargs List[Int] = []
+        var catys List[IrTy] = []
+        if sig == 1 && len(args) >= 1 {
+            let (v0, t0) = self.lower_expr(args[0])
+            cargs = [self.lower_coerce(v0, t0, fp_sema)]
+            catys = [fp_ir]
+        } else if sig == 2 && len(args) >= 2 {
+            let (v0, t0) = self.lower_expr(args[0])
+            let (v1, t1) = self.lower_expr(args[1])
+            cargs = [self.lower_coerce(v0, t0, fp_sema), self.lower_coerce(v1, t1, fp_sema)]
+            catys = [fp_ir, fp_ir]
+        } else if (sig == 3 || sig == 4) && len(args) >= 2 {
+            let (v0, t0) = self.lower_expr(args[0])
+            let (v1, t1) = self.lower_expr(args[1])
+            let it = if sig == 3 { self.cu.ty_int } else { self.cu.ty_long }
+            cargs = [self.lower_coerce(v0, t0, fp_sema), self.lower_coerce(v1, t1, it)]
+            catys = [fp_ir, IrTy.I64]
+        } else if sig == 5 && len(args) >= 2 {
+            let (v0, t0) = self.lower_expr(args[0])
+            let (v1, _) = self.lower_expr(args[1])
+            cargs = [self.lower_coerce(v0, t0, fp_sema), v1]
+            catys = [fp_ir, IrTy.Ptr]
+        } else if sig == 6 && len(args) >= 3 {
+            let (v0, t0) = self.lower_expr(args[0])
+            let (v1, t1) = self.lower_expr(args[1])
+            let (v2, t2) = self.lower_expr(args[2])
+            cargs = [self.lower_coerce(v0, t0, fp_sema), self.lower_coerce(v1, t1, fp_sema), self.lower_coerce(v2, t2, fp_sema)]
+            catys = [fp_ir, fp_ir, fp_ir]
+        } else if sig == 7 && len(args) >= 3 {
+            let (v0, t0) = self.lower_expr(args[0])
+            let (v1, t1) = self.lower_expr(args[1])
+            let (v2, _) = self.lower_expr(args[2])
+            cargs = [self.lower_coerce(v0, t0, fp_sema), self.lower_coerce(v1, t1, fp_sema), v2]
+            catys = [fp_ir, fp_ir, IrTy.Ptr]
+        } else {
+            return None
+        }
+        var ci = IrInst.new(0, IrOp.Call, ret_ir)
+        ci.sym_name = c_sym
+        ci.args = cargs
+        ci.arg_tys = catys
+        ci.ret_tys = [ret_ir]
+        Some((self.emit(ci), ret_sema))
     }
 
     pure fn lower_overflow_builtin(inout self, name Text, a_expr Int, b_expr Int, res_expr Int) Int {

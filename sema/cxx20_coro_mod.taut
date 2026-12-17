@@ -10,6 +10,7 @@
 
 import std.collections
 import spec
+import options
 import front
 
 pub record CoAwaitSemaInfo {
@@ -204,6 +205,11 @@ impl CheckedUnit {
             }
         }
         let info = self.resolve_awaiter_info(awaitable_ty, is_yield, yield_fid)
+        self.mark_func_odr_used(info.yield_fid)
+        self.mark_func_odr_used(info.op_co_await_id)
+        self.mark_func_odr_used(info.ready_fid)
+        self.mark_func_odr_used(info.suspend_fid)
+        self.mark_func_odr_used(info.resume_fid)
         self.co_await_info.set(expr_id, info)
         info.resume_ret_ty
     }
@@ -710,69 +716,86 @@ impl CheckedUnit {
         }
     }
 
-    /// Phase-3 semantic checking pass over all concrete function bodies (including late-instantiated templates).
+    /// Phase-3 semantic checking pass over all concrete function bodies (including late-instantiated templates
+    /// and ISO C++ `[temp.inst]/2` lazily checked class-template member functions once odr-used).
     pub pure fn check_all_function_bodies(inout self) {
-        var fi = 0
-        while fi < len(self.funcs) {
-            let f = self.funcs[fi]
-            if f.has_body && !f.is_synthesized && f.name != "declval" && (f.body_stmt >= 0 || len(f.member_inits) > 0) {
-                var ctx = CheckCtx.new(f.ret_type, f.owner_rec_id, f.scopes, self.using_namespaces)
-                ctx.push()
-                var pi = 0
-                while pi < len(f.param_names) {
-                    let pn = f.param_names[pi]
-                    if !pn.is_empty() {
-                        ctx.define(pn, LocalVarInfo {
-                                type_id = f.param_types[pi],
-                                is_const = false,
-                                has_cval = false,
-                                cval = 0,
-                                used = true,
-                                name = pn,
-                                file = self.unit.filename,
-                                line = 1,
-                                col = 1,
-                        })
-                    }
-                    pi += 1
+        var checked = collections.Set[Int].new()
+        var progress = true
+        while progress {
+            progress = false
+            var fi = 0
+            while fi < len(self.funcs) {
+                if checked.contains(fi) {
+                    fi += 1
+                    continue
                 }
-                // Type-check constructor member initializer list expressions
-                var mi = 0
-                while mi < len(f.member_inits) {
-                    var aj = 0
-                    while aj < len(f.member_inits[mi].args) {
-                        discard self.check_expr(ctx, f.member_inits[mi].args[aj])
-                        aj += 1
-                    }
-                    mi += 1
+                if self.lazy_class_tpl_methods.contains(fi) && !self.odr_used_tpl_methods.contains(fi) {
+                    fi += 1
+                    continue
                 }
-                // Check in-class default member initializers when checking a constructor
-                if f.is_ctor && f.owner_rec_id >= 0 && f.owner_rec_id < len(self.records) {
-                    let rfs = self.records[f.owner_rec_id].fields
-                    var rfi = 0
-                    while rfi < len(rfs) {
-                        if rfs[rfi].owner_rec_id == f.owner_rec_id && rfs[rfi].init_expr >= 0 {
-                            discard self.check_expr(ctx, rfs[rfi].init_expr)
+                checked.insert(fi)
+                progress = true
+                let f = self.funcs[fi]
+                if f.has_body && !f.is_synthesized && f.name != "declval"
+                    && (f.body_stmt >= 0 || len(f.member_inits) > 0) {
+                    var ctx = CheckCtx.new(f.ret_type, f.owner_rec_id, f.scopes, self.using_namespaces)
+                    ctx.push()
+                    var pi = 0
+                    while pi < len(f.param_names) {
+                        let pn = f.param_names[pi]
+                        if !pn.is_empty() {
+                            ctx.define(pn, LocalVarInfo {
+                                    type_id = f.param_types[pi],
+                                    is_const = false,
+                                    has_cval = false,
+                                    cval = 0,
+                                    used = true,
+                                    name = pn,
+                                    file = self.unit.filename,
+                                    line = 1,
+                                    col = 1,
+                            })
                         }
-                        rfi += 1
+                        pi += 1
                     }
-                }
-                if f.body_stmt >= 0 {
-                    self.cur_check_fid = FuncId.from(fi)
-                    self.cur_owner_rec_id = RecordId.from(f.owner_rec_id)
-                    if len(f.contracts) > 0 {
-                        self.check_cxx26_fn_contracts(ctx, f.contracts, f.ret_type)
+                    // Type-check constructor member initializer list expressions
+                    var mi = 0
+                    while mi < len(f.member_inits) {
+                        var aj = 0
+                        while aj < len(f.member_inits[mi].args) {
+                            discard self.check_expr(ctx, f.member_inits[mi].args[aj])
+                            aj += 1
+                        }
+                        mi += 1
                     }
-                    self.prepare_coroutine_func(fi, f.body_stmt)
-                    self.in_consteval_fn = self.consteval_fns.contains(FuncId.from(fi))
-                    self.check_stmt(ctx, f.body_stmt)
-                    self.in_consteval_fn = false
-                    self.cur_check_fid = NO_FUNC
-                    self.cur_owner_rec_id = NO_RECORD
+                    // Check in-class default member initializers when checking a constructor
+                    if f.is_ctor && f.owner_rec_id >= 0 && f.owner_rec_id < len(self.records) {
+                        let rfs = self.records[f.owner_rec_id].fields
+                        var rfi = 0
+                        while rfi < len(rfs) {
+                            if rfs[rfi].owner_rec_id == f.owner_rec_id && rfs[rfi].init_expr >= 0 {
+                                discard self.check_expr(ctx, rfs[rfi].init_expr)
+                            }
+                            rfi += 1
+                        }
+                    }
+                    if f.body_stmt >= 0 {
+                        self.cur_check_fid = FuncId.from(fi)
+                        self.cur_owner_rec_id = RecordId.from(f.owner_rec_id)
+                        if len(f.contracts) > 0 {
+                            self.check_cxx26_fn_contracts(ctx, f.contracts, f.ret_type)
+                        }
+                        self.prepare_coroutine_func(fi, f.body_stmt)
+                        self.in_consteval_fn = self.consteval_fns.contains(FuncId.from(fi))
+                        self.check_stmt(ctx, f.body_stmt)
+                        self.in_consteval_fn = false
+                        self.cur_check_fid = NO_FUNC
+                        self.cur_owner_rec_id = NO_RECORD
+                    }
+                    ctx.pop(self)
                 }
-                ctx.pop(self)
+                fi += 1
             }
-            fi += 1
         }
     }
 
@@ -781,7 +804,12 @@ impl CheckedUnit {
             "__carve_atomic_load" | "__carve_atomic_xchg"
                 | "__carve_atomic_fetch_add" | "__carve_atomic_fetch_sub"
                 | "__carve_atomic_fetch_and" | "__carve_atomic_fetch_or"
-                | "__carve_atomic_fetch_xor" => {
+                | "__carve_atomic_fetch_xor"
+                | "__atomic_load_n" | "__atomic_exchange_n"
+                | "__atomic_add_fetch" | "__atomic_sub_fetch"
+                | "__atomic_fetch_add" | "__atomic_fetch_sub"
+                | "__atomic_and_fetch" | "__atomic_or_fetch" | "__atomic_xor_fetch"
+                | "__atomic_fetch_and" | "__atomic_fetch_or" | "__atomic_fetch_xor" => {
                 if len(args) > 0 {
                     let pt = self.type_of(self.expr_types[args[0]])
                     if pt.kind == SemaTypeKind.Ptr && pt.inner >= 0 {
@@ -791,11 +819,15 @@ impl CheckedUnit {
                 self.ty_int
             }
             "__carve_atomic_store" | "__carve_atomic_fence"
+                | "__atomic_store_n" | "__atomic_thread_fence" | "__atomic_signal_fence"
+                | "__builtin_operator_delete"
                 | "__carve_coro_resume" | "__carve_coro_destroy"
                 | "__builtin_unreachable" | "__builtin_trap" => self.ty_void
-            "__carve_atomic_cas" | "__carve_coro_done" | "__builtin_add_overflow"
+            "__carve_atomic_cas" | "__atomic_compare_exchange_n"
+                | "__carve_coro_done" | "__builtin_add_overflow"
                 | "__builtin_sub_overflow" | "__builtin_mul_overflow"
                 | "__builtin_is_constant_evaluated" => self.ty_bool
+            "__builtin_strlen" => self.ty_ulong
             "__builtin_addressof" => if len(args) > 0 { self.make_ptr(self.strip_ref(self.expr_types[args[0]])) } else { self.ty_void_ptr }
             "__builtin_expect" | "__builtin_launder" => {
                 if len(args) > 0 { self.expr_types[args[0]] } else { self.ty_long }
@@ -804,15 +836,38 @@ impl CheckedUnit {
                 | "__builtin_ctz" | "__builtin_ctzl" | "__builtin_ctzll" | "__builtin_ctzg"
                 | "__builtin_popcount" | "__builtin_popcountl" | "__builtin_popcountll" | "__builtin_popcountg"
                 | "__builtin_isnan" | "__builtin_isinf" | "__builtin_isfinite" | "__builtin_isnormal"
-                | "__builtin_signbit" | "__builtin_memcmp" => self.ty_int
-            "__builtin_fabs" | "__builtin_fabsl" => self.ty_double
-            "__builtin_fabsf" => self.ty_float
+                | "__builtin_signbit" | "__builtin_memcmp" | "__builtin_strcmp" => self.ty_int
+            "__builtin_fabs" | "__builtin_fabsl" | "__builtin_creal" | "__builtin_creall"
+                | "__builtin_cimag" | "__builtin_cimagl" => self.ty_double
+            "__builtin_fabsf" | "__builtin_crealf" | "__builtin_cimagf" => self.ty_float
+            "__builtin_conj" | "__builtin_conjl" => self.ty_cdouble
+            "__builtin_conjf" => self.ty_cfloat
+            "__builtin_complex" => {
+                if len(args) >= 2 {
+                    let t0 = self.type_of(self.strip_ref(self.expr_types[args[0]]))
+                    let t1 = self.type_of(self.strip_ref(self.expr_types[args[1]]))
+                    if t0.kind == SemaTypeKind.Float && t1.kind == SemaTypeKind.Float {
+                        return self.ty_cfloat
+                    }
+                }
+                self.ty_cdouble
+            }
             "__builtin_bswap16" => self.ty_ushort
             "__builtin_bswap32" => self.ty_uint
             "__builtin_bswap64" => self.ty_ullong
             "__builtin_alloca" | "__builtin_memcpy" | "__builtin_memmove"
-                | "__builtin_memset" => self.ty_void_ptr
-            _ => -1
+                | "__builtin_memset" | "__builtin_memchr" | "__builtin_operator_new" => self.ty_void_ptr
+            _ => {
+                let (_, rk, _) = options.lookup_math_builtin(name)
+                match rk {
+                    1 | 6 | 8 => self.ty_float
+                    2 | 7 | 9 => self.ty_double
+                    3 => self.ty_int
+                    4 => self.ty_long
+                    5 => self.ty_llong
+                    _ => -1
+                }
+            }
         }
     }
 }

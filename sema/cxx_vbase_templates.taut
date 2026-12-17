@@ -136,6 +136,7 @@ impl CheckedUnit {
                 ft.ref_qual = mf.ref_qual
                 let fty_id = self.add_type(ft)
                 let mty = self.make_member_ptr(rid, fty_id)
+                self.mark_func_odr_used(fid)
                 self.expr_mptr_init.set(
                     expr_id,
                     MemberPtrInit {
@@ -167,15 +168,23 @@ impl CheckedUnit {
 // =========================================================================
 // 3. Class Template Partial Specialization Pattern Matching & Ordering
 // =========================================================================
+record PartialSpecMatchState {
+    tp_names      collections.Set[Text]
+    val_tp_names  collections.Set[Text]
+    pack_tp_names collections.Set[Text]
+    deduced_tys   collections.Map[Text, Int]
+    deduced_vals  collections.Map[Text, Int]
+    deduced_packs collections.Map[Text, List[Int]]
+}
+
 impl CheckedUnit {
     /// Matches an AST type pattern `pat_ast_id` against concrete `SemaType` `arg_sema_id`.
-    /// Updates `deduced_tys` and returns `(matched, specificity_points)`.
+    /// Updates `st` and returns `(matched, specificity_points)`.
     pure fn match_type_pattern(
         inout self,
         pat_ast_id Int,
         arg_sema_id Int,
-        tp_names collections.Set[Text],
-        inout deduced collections.Map[Text, Int]
+        inout st PartialSpecMatchState
     ) (Bool, Int) {
         if pat_ast_id < 0 || pat_ast_id >= len(self.unit.types) { return (false, 0) }
         let pat = self.unit.types[pat_ast_id]
@@ -190,8 +199,8 @@ impl CheckedUnit {
         }
 
         // Template type parameter `T`
-        if (pat.kind == front.AstTypeKind.TemplateParamRef || pat.kind == front.AstTypeKind.TypedefRef)
-            && tp_names.contains(pat.tag_name)
+        if pat.kind.match(front.AstTypeKind.TemplateParamRef | front.AstTypeKind.TypedefRef)
+            && st.tp_names.contains(pat.tag_name)
         {
             var bind_ty = arg_sema_id
             if (pat.is_const && arg_t.is_const) || (pat.is_volatile && arg_t.is_volatile) {
@@ -200,7 +209,7 @@ impl CheckedUnit {
                 if pat.is_volatile { unq.is_volatile = false }
                 bind_ty = self.add_type(unq)
             }
-            match deduced.get(pat.tag_name) {
+            match st.deduced_tys.get(pat.tag_name) {
                 Some(prev) => {
                     // Repeated parameter e.g. `is_same<T, T>`!
                     if self.types_equal_unqual(prev, bind_ty)
@@ -213,7 +222,7 @@ impl CheckedUnit {
                     return (false, 0)
                 }
                 None => {
-                    deduced.set(pat.tag_name, bind_ty)
+                    st.deduced_tys.set(pat.tag_name, bind_ty)
                     let cv_sc = (if pat.is_const { 8 } else { 0 }) + (if pat.is_volatile { 8 } else { 0 })
                     return (true, 1 + cv_sc)
                 }
@@ -222,22 +231,22 @@ impl CheckedUnit {
 
         if pat.kind == front.AstTypeKind.Ptr {
             if arg_t.kind != SemaTypeKind.Ptr || arg_t.inner < 0 { return (false, 0) }
-            let (ok, sub_sc) = self.match_type_pattern(pat.inner, arg_t.inner, tp_names, deduced)
+            let (ok, sub_sc) = self.match_type_pattern(pat.inner, arg_t.inner, st)
             return (ok, if ok { 10 + sub_sc } else { 0 })
         }
         if pat.kind == front.AstTypeKind.Ref {
             if arg_t.kind != SemaTypeKind.Ref || arg_t.inner < 0 { return (false, 0) }
-            let (ok, sub_sc) = self.match_type_pattern(pat.inner, arg_t.inner, tp_names, deduced)
+            let (ok, sub_sc) = self.match_type_pattern(pat.inner, arg_t.inner, st)
             return (ok, if ok { 10 + sub_sc } else { 0 })
         }
         if pat.kind == front.AstTypeKind.RValueRef {
             if arg_t.kind != SemaTypeKind.RValueRef || arg_t.inner < 0 { return (false, 0) }
-            let (ok, sub_sc) = self.match_type_pattern(pat.inner, arg_t.inner, tp_names, deduced)
+            let (ok, sub_sc) = self.match_type_pattern(pat.inner, arg_t.inner, st)
             return (ok, if ok { 10 + sub_sc } else { 0 })
         }
         if pat.kind == front.AstTypeKind.Array {
             if arg_t.kind != SemaTypeKind.Array || arg_t.inner < 0 { return (false, 0) }
-            let (ok, sub_sc) = self.match_type_pattern(pat.inner, arg_t.inner, tp_names, deduced)
+            let (ok, sub_sc) = self.match_type_pattern(pat.inner, arg_t.inner, st)
             return (ok, if ok { 10 + sub_sc } else { 0 })
         }
         if pat.kind == front.AstTypeKind.MemberPtr {
@@ -245,7 +254,7 @@ impl CheckedUnit {
                 return (false, 0)
             }
             var cls_sc = 12
-            if tp_names.contains(pat.tag_name) {
+            if st.tp_names.contains(pat.tag_name) {
                 let rec_r = self.records[arg_t.rec_id]
                 var cls_st = SemaType.new(
                     if rec_r.is_union { SemaTypeKind.Union } else { SemaTypeKind.Struct },
@@ -255,13 +264,13 @@ impl CheckedUnit {
                 )
                 cls_st.rec_id = arg_t.rec_id
                 let cls_ty = self.add_type(cls_st)
-                match deduced.get(pat.tag_name) {
+                match st.deduced_tys.get(pat.tag_name) {
                     Some(prev) => {
                         if !self.types_equal_unqual(prev, cls_ty) { return (false, 0) }
                         cls_sc = 20
                     }
                     None => {
-                        deduced.set(pat.tag_name, cls_ty)
+                        st.deduced_tys.set(pat.tag_name, cls_ty)
                     }
                 }
             } else {
@@ -269,7 +278,7 @@ impl CheckedUnit {
                 if exp_rid != arg_t.rec_id { return (false, 0) }
                 cls_sc = 25
             }
-            let (ok, sub_sc) = self.match_type_pattern(pat.inner, arg_t.inner, tp_names, deduced)
+            let (ok, sub_sc) = self.match_type_pattern(pat.inner, arg_t.inner, st)
             return (ok, if ok { cls_sc + sub_sc } else { 0 })
         }
         if pat.kind == front.AstTypeKind.Func {
@@ -279,7 +288,7 @@ impl CheckedUnit {
             {
                 return (false, 0)
             }
-            let (rok, rsc) = self.match_type_pattern(pat.inner, arg_t.inner, tp_names, deduced)
+            let (rok, rsc) = self.match_type_pattern(pat.inner, arg_t.inner, st)
             if !rok { return (false, 0) }
             let qbonus = (if pat.is_const { 5 } else { 0 })
             + (if pat.is_volatile { 5 } else { 0 })
@@ -287,12 +296,137 @@ impl CheckedUnit {
             var total = 15 + qbonus + rsc
             var pi = 0
             while pi < len(pat.params) {
-                let (pok, psc) = self.match_type_pattern(pat.params[pi], arg_t.param_tys[pi], tp_names, deduced)
+                let (pok, psc) = self.match_type_pattern(pat.params[pi], arg_t.param_tys[pi], st)
                 if !pok { return (false, 0) }
                 total += psc
                 pi += 1
             }
             return (true, total)
+        }
+        if pat.kind == front.AstTypeKind.TemplateSpec {
+            // Nested class template pattern (e.g. `array<_Tp, _Size>`, `tuple<_Tp...>`, `variant<_Types...>`)
+            if arg_t.rec_id >= 0 && arg_t.rec_id < len(self.records) {
+                let arec = self.records[arg_t.rec_id]
+                if arec.orig_tpl_name == pat.tag_name {
+                    var sub_sc = 25
+                    var tk = 0
+                    var ak = 0
+                    let n_pat = len(pat.template_args)
+                    let n_arg = len(arec.orig_tpl_arg_is_ty)
+                    var matched_all = true
+                    while tk < n_pat {
+                        let pta = pat.template_args[tk]
+                        if pta.is_type && pta.type_id >= 0 && pta.type_id < len(self.unit.types) {
+                            let pty = self.unit.types[pta.type_id]
+                            if pty.kind == front.AstTypeKind.PackExpansion && tk + 1 == n_pat {
+                                var pk_name = ""
+                                if pty.inner >= 0 && pty.inner < len(self.unit.types) {
+                                    let in_t = self.unit.types[pty.inner]
+                                    if in_t.kind.match(
+                                        front.AstTypeKind.TemplateParamRef | front.AstTypeKind.TypedefRef
+                                    ) && st.pack_tp_names.contains(in_t.tag_name) {
+                                        pk_name = in_t.tag_name
+                                    }
+                                }
+                                if pk_name.is_empty() {
+                                    matched_all = false
+                                    break
+                                }
+                                var rest List[Int] = []
+                                while ak < n_arg {
+                                    if !arec.orig_tpl_arg_is_ty[ak] {
+                                        matched_all = false
+                                        break
+                                    }
+                                    rest.push(arec.orig_tpl_arg_tys[ak])
+                                    ak += 1
+                                }
+                                if !matched_all { break }
+                                st.deduced_packs.set(pk_name, rest)
+                                return (true, sub_sc + 5)
+                            }
+                        }
+                        if ak >= n_arg {
+                            matched_all = false
+                            break
+                        }
+                        if pta.is_type {
+                            if !arec.orig_tpl_arg_is_ty[ak] {
+                                matched_all = false
+                                break
+                            }
+                            let (mok, msc) = self.match_type_pattern(pta.type_id, arec.orig_tpl_arg_tys[ak], st)
+                            if !mok {
+                                matched_all = false
+                                break
+                            }
+                            sub_sc += msc
+                        } else {
+                            if arec.orig_tpl_arg_is_ty[ak] {
+                                matched_all = false
+                                break
+                            }
+                            let pe = self.unit.exprs[pta.expr_id]
+                            if pe.kind == front.ExprKind.Ident && st.val_tp_names.contains(pe.text_val) {
+                                match st.deduced_vals.get(pe.text_val) {
+                                    Some(prev_v) => {
+                                        if prev_v != arec.orig_tpl_arg_vals[ak] {
+                                            matched_all = false
+                                            break
+                                        }
+                                        sub_sc += 12
+                                    }
+                                    None => {
+                                        st.deduced_vals.set(pe.text_val, arec.orig_tpl_arg_vals[ak])
+                                        sub_sc += 1
+                                    }
+                                }
+                            } else {
+                                match self.eval_const_int(pta.expr_id, collections.Map[Text, Int].new()) {
+                                    Some(cv) if cv == arec.orig_tpl_arg_vals[ak] => { sub_sc += 20 }
+                                    _ => {
+                                        matched_all = false
+                                        break
+                                    }
+                                }
+                            }
+                        }
+                        tk += 1
+                        ak += 1
+                    }
+                    if matched_all && ak == n_arg {
+                        return (true, sub_sc)
+                    }
+                }
+            }
+            // Never instantiate an un-substituted dependent template-id pattern (prevents recursion on `variant<_Types...>`)
+            if ast_type_is_dependent(self.unit, pat_ast_id, 0) || self.template_aliases.contains_key(pat.tag_name) {
+                return (false, 0)
+            }
+            var has_tp_arg = false
+            var dk = 0
+            while dk < len(pat.template_args) {
+                let da = pat.template_args[dk]
+                if da.is_type && da.type_id >= 0 && da.type_id < len(self.unit.types) {
+                    let dt = self.unit.types[da.type_id]
+                    if dt.kind == front.AstTypeKind.PackExpansion
+                        || st.tp_names.contains(dt.tag_name) || st.pack_tp_names.contains(dt.tag_name)
+                    {
+                        has_tp_arg = true
+                        break
+                    }
+                } else if !da.is_type && da.expr_id >= 0 && da.expr_id < len(self.unit.exprs) {
+                    let de = self.unit.exprs[da.expr_id]
+                    if de.kind == front.ExprKind.Ident && st.val_tp_names.contains(de.text_val) {
+                        has_tp_arg = true
+                        break
+                    }
+                }
+                dk += 1
+            }
+            if has_tp_arg {
+                return (false, 0)
+            }
         }
 
         // Concrete type pattern (e.g. `int`, `void`, `MyStruct`)
@@ -313,19 +447,30 @@ impl CheckedUnit {
         arg_vals List[Int]
     ) (Bool, Int, SubstMap) {
         var sm = SubstMap.empty()
-        if len(cand.spec_targs) != len(arg_is_ty) || len(cand.template_params) == 0 {
+        if len(cand.spec_targs) == 0 || len(cand.spec_targs) > len(arg_is_ty) || len(cand.template_params) == 0 {
             return (false, 0, sm)
         }
-        var tp_names = collections.Set[Text].new()
-        var val_tp_names = collections.Set[Text].new()
+        var pst = PartialSpecMatchState {
+            tp_names = collections.Set[Text].new(),
+            val_tp_names = collections.Set[Text].new(),
+            pack_tp_names = collections.Set[Text].new(),
+            deduced_tys = collections.Map[Text, Int].new(),
+            deduced_vals = collections.Map[Text, Int].new(),
+            deduced_packs = collections.Map[Text, List[Int]].new(),
+        }
         var ti = 0
         while ti < len(cand.template_params) {
             let tp = cand.template_params[ti]
-            if tp.is_type { tp_names.insert(tp.name) } else { val_tp_names.insert(tp.name) }
+            if tp.is_type && tp.is_pack {
+                pst.pack_tp_names.insert(tp.name)
+            } else if tp.is_type {
+                pst.tp_names.insert(tp.name)
+            } else {
+                pst.val_tp_names.insert(tp.name)
+            }
             ti += 1
         }
 
-        var deduced = collections.Map[Text, Int].new()
         let empty_c = collections.Map[Text, Int].new()
         var total_score = 0
         var k = 0
@@ -333,20 +478,20 @@ impl CheckedUnit {
             let st = cand.spec_targs[k]
             if arg_is_ty[k] {
                 if !st.is_type { return (false, 0, sm) }
-                let (ok, sc) = self.match_type_pattern(st.type_id, arg_sema_tys[k], tp_names, deduced)
+                let (ok, sc) = self.match_type_pattern(st.type_id, arg_sema_tys[k], pst)
                 if !ok { return (false, 0, sm) }
                 total_score += sc
             } else {
                 if st.is_type { return (false, 0, sm) }
                 let pe = self.unit.exprs[st.expr_id]
-                if pe.kind == front.ExprKind.Ident && val_tp_names.contains(pe.text_val) {
-                    match sm.val_map.get(pe.text_val) {
+                if pe.kind == front.ExprKind.Ident && pst.val_tp_names.contains(pe.text_val) {
+                    match pst.deduced_vals.get(pe.text_val) {
                         Some(prev_v) => {
                             if prev_v != arg_vals[k] { return (false, 0, sm) }
                             total_score += 12
                         }
                         None => {
-                            sm.val_map.set(pe.text_val, arg_vals[k])
+                            pst.deduced_vals.set(pe.text_val, arg_vals[k])
                             total_score += 1
                         }
                     }
@@ -360,12 +505,26 @@ impl CheckedUnit {
             k += 1
         }
 
-        // Populate `sm.type_map` from deduced bindings (ensure every template type param was bound!)
+        // Populate `sm` from deduced type, non-type value, and pack bindings!
         ti = 0
         while ti < len(cand.template_params) {
             let tp = cand.template_params[ti]
-            if tp.is_type && !tp.is_pack {
-                match deduced.get(tp.name) {
+            if tp.is_type && tp.is_pack {
+                match pst.deduced_packs.get(tp.name) {
+                    Some(rest) => {
+                        sm.pack_ty_name = tp.name
+                        var pk_asts List[Int] = []
+                        var ri = 0
+                        while ri < len(rest) {
+                            pk_asts.push(self.sema_type_to_ast_type(rest[ri]))
+                            ri += 1
+                        }
+                        sm.pack_ast_tys = pk_asts
+                    }
+                    None => { return (false, 0, sm) }
+                }
+            } else if tp.is_type {
+                match pst.deduced_tys.get(tp.name) {
                     Some(st_id) => {
                         sm.type_map.set(tp.name, self.sema_type_to_ast_type(st_id))
                     }
@@ -373,6 +532,17 @@ impl CheckedUnit {
                         if tp.default_ty >= 0 {
                             let dst = self.resolve_ast_type(tp.default_ty)
                             sm.type_map.set(tp.name, self.sema_type_to_ast_type(dst))
+                        } else {
+                            return (false, 0, sm)
+                        }
+                    }
+                }
+            } else {
+                match pst.deduced_vals.get(tp.name) {
+                    Some(dv) => { sm.val_map.set(tp.name, dv) }
+                    None => {
+                        if tp.default_expr >= 0 {
+                            sm.val_map.set(tp.name, self.eval_const_int(tp.default_expr, empty_c).unwrap_or(0))
                         } else {
                             return (false, 0, sm)
                         }
@@ -933,7 +1103,11 @@ impl CheckedUnit {
             i += 1
         }
         let key = join_scopes(pref, scopes[n - 1])
-        match self.typedef_map.get(key) {
+        let td_opt = match self.typedef_map.get(key) {
+            Some(t) => Some(t)
+            None => self.typedef_map.get(scopes[n - 1])
+        }
+        match td_opt {
             Some(td_ty) => {
                 let trid = self.type_of(self.strip_ref(td_ty)).rec_id
                 if trid >= 0 && trid < len(self.records) {

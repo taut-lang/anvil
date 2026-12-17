@@ -1339,3 +1339,57 @@ fn test_m10_fail_closed_and_regressions() {
     let forced = must_opts("carve", ["-c", "-x", "c", "a.c", "b.cpp"])
     assert !forced.for_input_file("b.cpp").is_cxx
 }
+
+@test
+fn test_phase4_complex_and_libcxx_conformance() {
+    // 1. C11+ advertises full C99 `_Complex` support (`__STDC_NO_COMPLEX__` MUST NOT be predefined!)
+    let c11 = must_opts("carve", ["-std=c11", "cplx.c"])
+    let pre = c11.synthesize_predefined_macros()
+    var has_no_cplx = false
+    var has_atomic_relaxed = false
+    var has_dbl_min = false
+    var pi = 0
+    while pi < len(pre) {
+        if pre[pi].name == "__STDC_NO_COMPLEX__" { has_no_cplx = true }
+        if pre[pi].name == "__ATOMIC_RELAXED" && pre[pi].value == "0" { has_atomic_relaxed = true }
+        if pre[pi].name == "__DBL_MIN__" { has_dbl_min = true }
+        pi += 1
+    }
+    assert !has_no_cplx
+    assert has_atomic_relaxed
+    assert has_dbl_min
+
+    // 2. `_Imaginary` rejected cleanly with `E_UNSUPPORTED_IMAGINARY`; `<complex.h>` provides `CMPLX`/`I`
+    let (_, img_d) = lower_unit_for_test("img.c", "double _Imaginary z;\nint main(void) { return 0; }\n", c11, false)
+    assert img_d.has_code("E_UNSUPPORTED_IMAGINARY")
+    let (_, cplx_d) = lower_unit_for_test(
+        "cplx_hdr.c",
+        "#include <complex.h>\nstatic double _Complex gz = CMPLX(-0.0, 2.5);\nint main(void) { double _Complex a = 1.0 + 2.0i; __real__ a = 3.0; return (int)(creal(a) + cimag(gz)); }\n",
+        c11,
+        false
+    )
+    assert !cplx_d.has_errors()
+
+    // 3. Itanium C++ ABI: INT64_MIN NTTP mangling (no signed overflow), UDL `operator""sv`, `_Complex` Cf/Cd, unbounded `T[]`
+    assert abi.mangle_nontype_int_arg(-9223372036854775807 - 1) == "Lin9223372036854775808E"
+    assert abi.mangle_nontype_int_arg(-5) == "Lin5E"
+    assert abi.mangle_nontype_int_arg(42) == "Li42E"
+    assert abi.mangle_unqual_name("operator\"\"sv") == "li2sv"
+    let cxx20 = must_opts("carve++", ["-stdlib=libc++", "-std=c++20", "t.cpp"])
+    assert cxx20.cxx_stdlib == "libc++" && !cxx20.nostdincxx
+    let pp_dg = preproc.preprocess_source("dg.cpp", "template<class T> struct S{}; struct A{}; S<::A> x;\n", cxx20)
+    assert !pp_dg.diags.has_errors() && !pp_dg.output.contains("[")
+
+    // 4. Math builtin single source of truth (`options.lookup_math_builtin`) & `preproc.carve_has_builtin`
+    let (s_expf, rk_expf, sg_expf) = options.lookup_math_builtin("__builtin_expf")
+    assert s_expf == "expf" && rk_expf == 1 && sg_expf == 1
+    let (s_erf, rk_erf, _) = options.lookup_math_builtin("__builtin_erf")
+    assert s_erf == "erf" && rk_erf == 2
+    let (s_modf, rk_modf, sg_modf) = options.lookup_math_builtin("__builtin_modf")
+    assert s_modf == "modf" && rk_modf == 2 && sg_modf == 5
+    assert options.lookup_math_builtin("__builtin_inff").1 == 6
+    assert preproc.carve_has_builtin("__builtin_expf")
+    assert preproc.carve_has_builtin("__builtin_strlen")
+    assert preproc.carve_has_builtin("__atomic_load_n")
+    assert preproc.carve_has_builtin("__builtin_complex")
+}
