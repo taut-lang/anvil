@@ -1224,6 +1224,14 @@ theorem explicit_spec_arg_matches_fail_closed (argResolvedOk codeEq : Bool) :
     explicitSpecArgMatches argResolvedOk codeEq = true ↔ (argResolvedOk = true ∧ codeEq = true) := by
   cases argResolvedOk <;> cases codeEq <;> simp [explicitSpecArgMatches]
 
+def win64AddrThunkEmitInTu (isWin isStatic isWeak isCommon : Bool) : Bool :=
+  isWin && !isStatic && !isWeak && !isCommon
+
+theorem win64_addr_thunk_strong_only (isWin isStatic isWeak isCommon : Bool) :
+    win64AddrThunkEmitInTu isWin isStatic isWeak isCommon = true ↔
+      (isWin = true ∧ isStatic = false ∧ isWeak = false ∧ isCommon = false) := by
+  cases isWin <;> cases isStatic <;> cases isWeak <;> cases isCommon <;> simp [win64AddrThunkEmitInTu]
+
 -- Print axioms for machine-auditable zero-`sorry` / zero-custom-axiom verification!
 #print axioms std_c_monotonic_line_comments
 #print axioms std_c_monotonic_mixed_decls
@@ -1325,5 +1333,6 @@ theorem explicit_spec_arg_matches_fail_closed (argResolvedOk codeEq : Bool) :
 #print axioms concept_cache_epoch_reflexive_and_strict
 #print axioms tpl_alias_cache_sound_nondep
 #print axioms explicit_spec_arg_matches_fail_closed
+#print axioms win64_addr_thunk_strong_only
 
 end CarveMetatheory
