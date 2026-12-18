@@ -1,0 +1,835 @@
+// sema/cxx_variadic.taut — C++11–C++20 Variadic Base-Class & Member-Initializer Pack Expansion
+//
+// Handles simultaneous outer+inner parameter pack expansion in standard library types such as
+// `std::__tuple_impl<__index_sequence<_Indx...>, _Tp...> : public __tuple_leaf<_Indx, _Tp>...`
+// and constructor member initializers `: __tuple_leaf<_Indx, _Tp>(std::forward<_Args>(__args))...`.
+
+import std.collections
+import abi
+import spec
+import front
+
+impl CheckedUnit {
+    /// Substitutes a list of `BaseSpec` items, expanding variadic base-class pack specifiers
+    /// (`: public __tuple_leaf<_Indx, _Tp>...`) simultaneously across bound type & value packs.
+    pub pure fn subst_base_specs(inout self, bases List[front.BaseSpec], use_sm SubstMap) List[front.BaseSpec] {
+        var nbases List[front.BaseSpec] = []
+        var bi = 0
+        while bi < len(bases) {
+            let bs = bases[bi]
+            let n_ty_raw = if !use_sm.pack_ty_name.is_empty() { len(use_sm.pack_ast_tys) } else { 0 }
+            let n_val_raw = if !use_sm.pack_val_name.is_empty() { len(use_sm.pack_vals) } else { 0 }
+            let n_ty = if n_ty_raw > 64 { 64 } else { n_ty_raw }
+            let n_val = if n_val_raw > 64 { 64 } else { n_val_raw }
+            let exp_len = spec.variadic_base_pack_expand_len(if bs.is_pack { 1 } else { 0 }, n_ty, n_val)
+            if bs.is_pack {
+                var pk = 0
+                while pk < exp_len {
+                    var sub_sm = use_sm
+                    if !use_sm.pack_ty_name.is_empty() && pk < len(use_sm.pack_ast_tys) {
+                        var tm = use_sm.type_map
+                        tm.set(use_sm.pack_ty_name, use_sm.pack_ast_tys[pk])
+                        sub_sm.type_map = tm
+                    }
+                    if !use_sm.pack_val_name.is_empty() && pk < len(use_sm.pack_vals) {
+                        var vm = use_sm.val_map
+                        vm.set(use_sm.pack_val_name, use_sm.pack_vals[pk])
+                        sub_sm.val_map = vm
+                    }
+                    nbases.push(self.subst_single_base_spec(bs, sub_sm, false))
+                    pk += 1
+                }
+            } else {
+                nbases.push(self.subst_single_base_spec(bs, use_sm, false))
+            }
+            bi += 1
+        }
+        nbases
+    }
+
+    pure fn subst_single_base_spec(inout self, bs front.BaseSpec, use_sm SubstMap, keep_pack Bool) front.BaseSpec {
+        var btargs List[front.TemplateArg] = []
+        var j = 0
+        while j < len(bs.template_args) {
+            let ta = bs.template_args[j]
+            if ta.is_type {
+                btargs.push(front.TemplateArg { is_type = true, type_id = self.subst_ast_type(ta.type_id, use_sm), expr_id = -1 })
+            } else {
+                self.subst_nontype_template_arg_into(ta.expr_id, use_sm, btargs)
+            }
+            j += 1
+        }
+        var bname = bs.name
+        var bscopes = bs.scopes
+        var did_sub_b = false
+        match use_sm.ttp_map.get(bs.name) {
+            Some(rep_id) if rep_id >= 0 && rep_id < len(self.unit.types) => {
+                let rt = self.unit.types[rep_id]
+                if !rt.tag_name.is_empty() {
+                    bname = rt.tag_name
+                    bscopes = rt.scopes
+                    did_sub_b = true
+                }
+            }
+            _ => {}
+        }
+        if !did_sub_b && len(bs.template_args) == 0 {
+            match use_sm.type_map.get(bs.name) {
+                Some(rep_id) if rep_id >= 0 && rep_id < len(self.unit.types) => {
+                    let rt = self.unit.types[rep_id]
+                    if !rt.tag_name.is_empty() {
+                        bname = rt.tag_name
+                        bscopes = rt.scopes
+                    }
+                }
+                _ => {}
+            }
+        }
+        front.BaseSpec {
+            name = bname,
+            scopes = bscopes,
+            template_args = btargs,
+            access = bs.access,
+            is_virtual = bs.is_virtual,
+            is_pack = keep_pack,
+        }
+    }
+
+    /// Substitutes constructor `member_inits`, expanding both:
+    ///   - variadic pack initializers (`: __tuple_leaf<_Indx, _Tp>(std::forward<_Args>(__args))...`),
+    ///     tagging each expanded element with `pack_elem_idx = pk` so a subsequent inner member-template
+    ///     instantiation zips `_Args`/`__args` element-for-element (`pk -> __pk_<pk>`);
+    ///   - `PackExpand` arguments inside single initializers (`: __base_(std::forward<_Args>(__args)...)`).
+    pub pure fn subst_member_inits(inout self, inits List[front.MemberInit], sm SubstMap) List[front.MemberInit] {
+        var ninits List[front.MemberInit] = []
+        var mi = 0
+        while mi < len(inits) {
+            let m = inits[mi]
+            if m.is_pack {
+                let n_ty_raw = if !sm.pack_ty_name.is_empty() { len(sm.pack_ast_tys) } else { 0 }
+                let n_val_raw = if !sm.pack_val_name.is_empty() { len(sm.pack_vals) } else { 0 }
+                let n_ty = if n_ty_raw > 64 { 64 } else { n_ty_raw }
+                let n_val = if n_val_raw > 64 { 64 } else { n_val_raw }
+                let exp_len = spec.variadic_base_pack_expand_len(1, n_ty, n_val)
+                var pk = 0
+                while pk < exp_len {
+                    var sub_sm = sm
+                    if !sm.pack_ty_name.is_empty() && pk < len(sm.pack_ast_tys) {
+                        var tm = sm.type_map
+                        tm.set(sm.pack_ty_name, sm.pack_ast_tys[pk])
+                        sub_sm.type_map = tm
+                    }
+                    if !sm.pack_val_name.is_empty() && pk < len(sm.pack_vals) {
+                        var vm = sm.val_map
+                        vm.set(sm.pack_val_name, sm.pack_vals[pk])
+                        sub_sm.val_map = vm
+                    }
+                    if !sm.pack_var_name.is_empty() && pk < len(sm.pack_var_names) {
+                        var vr = sm.var_rename
+                        vr.set(sm.pack_var_name, sm.pack_var_names[pk])
+                        sub_sm.var_rename = vr
+                    }
+                    ninits.push(self.subst_single_member_init(m, sub_sm, pk))
+                    pk += 1
+                }
+            } else if m.pack_elem_idx >= 0 {
+                let pk = m.pack_elem_idx
+                var sub_sm = sm
+                if !sm.pack_ty_name.is_empty() && pk < len(sm.pack_ast_tys) {
+                    var tm = sm.type_map
+                    tm.set(sm.pack_ty_name, sm.pack_ast_tys[pk])
+                    sub_sm.type_map = tm
+                }
+                if !sm.pack_val_name.is_empty() && pk < len(sm.pack_vals) {
+                    var vm = sm.val_map
+                    vm.set(sm.pack_val_name, sm.pack_vals[pk])
+                    sub_sm.val_map = vm
+                }
+                if !sm.pack_var_name.is_empty() && pk < len(sm.pack_var_names) {
+                    var vr = sm.var_rename
+                    vr.set(sm.pack_var_name, sm.pack_var_names[pk])
+                    sub_sm.var_rename = vr
+                }
+                ninits.push(self.subst_single_member_init(m, sub_sm, -1))
+            } else {
+                ninits.push(self.subst_single_member_init(m, sm, -1))
+            }
+            mi += 1
+        }
+        ninits
+    }
+
+    pure fn subst_single_member_init(
+        inout self,
+        m front.MemberInit,
+        sm SubstMap,
+        out_pack_idx Int
+    ) front.MemberInit {
+        var mtargs List[front.TemplateArg] = []
+        var ti = 0
+        while ti < len(m.template_args) {
+            let ta = m.template_args[ti]
+            if ta.is_type {
+                mtargs.push(front.TemplateArg { is_type = true, type_id = self.subst_ast_type(ta.type_id, sm), expr_id = -1 })
+            } else {
+                self.subst_nontype_template_arg_into(ta.expr_id, sm, mtargs)
+            }
+            ti += 1
+        }
+        var margs List[Int] = []
+        var j = 0
+        while j < len(m.args) {
+            let a_id = m.args[j]
+            if a_id >= 0 && a_id < len(self.unit.exprs) && self.unit.exprs[a_id].kind == front.ExprKind.PackExpand {
+                let pat = self.unit.exprs[a_id].a
+                if self.expr_uses_active_pack(pat, sm) {
+                    self.expand_pack_expr_into(pat, sm, margs)
+                } else {
+                    margs.push(self.subst_ast_expr(a_id, sm))
+                }
+            } else {
+                margs.push(self.subst_ast_expr(a_id, sm))
+            }
+            j += 1
+        }
+        var out_name = m.name
+        if len(mtargs) == 0 {
+            match sm.type_map.get(m.name) {
+                Some(sub_tid) if sub_tid >= 0 && sub_tid < len(self.unit.types) => {
+                    let st = self.unit.types[sub_tid]
+                    let mapped_nm = if !st.tag_name.is_empty() { st.tag_name } else { "" }
+                    if spec.base_mem_init_subst_tp(0, if !mapped_nm.is_empty() { 1 } else { 0 }) == 1 {
+                        out_name = mapped_nm
+                    }
+                }
+                _ => {}
+            }
+        }
+        front.MemberInit {
+            name = out_name,
+            template_args = mtargs,
+            args = margs,
+            is_base_or_del = m.is_base_or_del,
+            is_pack = false,
+            pack_elem_idx = out_pack_idx,
+        }
+    }
+
+    /// Infers the exact reference-qualified result type of `obj.*pm` / `ptr->*pm` for unevaluated
+    /// `decltype(...)` contexts (`std::invoke_result_t<int Item::*, Item&>` -> `int&` / `int&&`).
+    pub pure fn infer_quick_memptr_deref_ty(inout self, op Text, raw_lt Int, raw_rt Int) Int {
+        let rt_id = self.strip_ref(raw_rt)
+        let rt = self.type_of(rt_id)
+        if rt.kind != SemaTypeKind.MemberPtr || rt.inner < 0 { return -1 }
+        if self.type_of(rt.inner).kind == SemaTypeKind.Func { return rt.inner }
+        let is_arr = if op == "->*" { 1 } else { 0 }
+        let obj_rv = if self.type_of(raw_lt).kind == SemaTypeKind.RValueRef { 1 } else { 0 }
+        let rkind = spec.memptr_deref_ref_kind(is_arr, obj_rv)
+        let lt_s = self.type_of(self.strip_ref(raw_lt))
+        let base_t = if op == "->*" && lt_s.inner >= 0 { self.type_of(lt_s.inner) } else { lt_s }
+        var elem_ty = rt.inner
+        if base_t.is_const && !self.type_of(elem_ty).is_const {
+            var ct = self.type_of(elem_ty)
+            ct.is_const = true
+            elem_ty = self.add_type(ct)
+        }
+        self.make_ref(elem_ty, rkind == 2)
+    }
+
+    /// Deduces a function template's type parameter pack (`_Tp...`) from a `TemplateSpec`
+    /// parameter pattern such as `tuple<_Tp...>&` in `std::get<_Ip>(tuple<_Tp...>&)`.
+    pub pure fn deduce_tpl_spec_type_pack(
+        self,
+        param_ast_id Int,
+        arg_sema_id Int,
+        pack_tp_name Text,
+        inout pack_sema_tys List[Int]
+    ) {
+        if pack_tp_name.is_empty() || len(pack_sema_tys) > 0 { return }
+        if param_ast_id < 0 || param_ast_id >= len(self.unit.types) { return }
+        var pid = param_ast_id
+        var pt = self.unit.types[pid]
+        if (pt.kind == front.AstTypeKind.Ref || pt.kind == front.AstTypeKind.RValueRef || pt.kind == front.AstTypeKind.Ptr)
+            && pt.inner >= 0 && pt.inner < len(self.unit.types)
+        {
+            pid = pt.inner
+            pt = self.unit.types[pid]
+        }
+        if pt.kind != front.AstTypeKind.TemplateSpec { return }
+        var arg_t = self.type_of(self.strip_ref(arg_sema_id))
+        if arg_t.kind == SemaTypeKind.Ptr && arg_t.inner >= 0 {
+            arg_t = self.type_of(arg_t.inner)
+        }
+        if arg_t.rec_id < 0 || arg_t.rec_id >= len(self.records) { return }
+        let match_rid = self.find_matching_base_tpl_rec_id(arg_t.rec_id, pt.tag_name, 0, 0)
+        if match_rid < 0 || match_rid >= len(self.records) { return }
+        let arec = self.records[match_rid]
+        var tk = 0
+        while tk < len(pt.template_args) {
+            let pta = pt.template_args[tk]
+            if pta.is_type && pta.type_id >= 0 && pta.type_id < len(self.unit.types)
+                && self.unit.types[pta.type_id].kind == front.AstTypeKind.PackExpansion
+            {
+                let in_id = self.unit.types[pta.type_id].inner
+                if in_id >= 0 && in_id < len(self.unit.types) && self.unit.types[in_id].tag_name == pack_tp_name {
+                    var ak = tk
+                    while ak < len(arec.orig_tpl_arg_tys) {
+                        if ak < len(arec.orig_tpl_arg_is_ty) && arec.orig_tpl_arg_is_ty[ak] {
+                            pack_sema_tys.push(arec.orig_tpl_arg_tys[ak])
+                        }
+                        ak += 1
+                    }
+                    return
+                }
+            }
+            tk += 1
+        }
+    }
+
+    /// Marks default constructors of unmentioned bases and record fields as ODR-used when a constructor
+    /// of `owner_rec_id` is checked (so lazy class-template constructors stay sound per `[temp.inst]/2`).
+    pub pure fn mark_implicit_subobj_ctors_used(inout self, owner_rec_id Int, inits List[front.MemberInit]) {
+        if owner_rec_id < 0 || owner_rec_id >= len(self.records) { return }
+        var mentioned = collections.Set[Text].new()
+        var mi = 0
+        while mi < len(inits) {
+            mentioned.insert(inits[mi].name)
+            mi += 1
+        }
+        let rec = self.records[owner_rec_id]
+        let fnm = self.unit.filename
+        var bi = 0
+        while bi < len(rec.bases) {
+            let brid = rec.bases[bi].base_rec_id
+            if brid >= 0 && brid < len(self.records) && !mentioned.contains(self.records[brid].name) {
+                discard self.resolve_ctor_overload(brid, [], [], [], false, fnm, 1, 1)
+            }
+            bi += 1
+        }
+        var fi = 0
+        while fi < len(rec.fields) {
+            let fl = rec.fields[fi]
+            if fl.owner_rec_id == owner_rec_id && !mentioned.contains(fl.name) && fl.init_expr < 0 {
+                let ft = self.type_of(fl.type_id)
+                if ft.rec_id >= 0 && ft.rec_id < len(self.records) {
+                    discard self.resolve_ctor_overload(ft.rec_id, [], [], [], false, fnm, 1, 1)
+                }
+            }
+            fi += 1
+        }
+    }
+
+    /// Expands a single-segment scope prefix `Alias::member` from `cur_local_typedefs` when `Alias`
+    /// is a function-local `using Alias = Rec;` (e.g. `using _Ops = _IterOps<_AlgPolicy>; _Ops::iter_swap`).
+    pub pure fn expand_local_typedef_scope_prefix(self, scopes List[Text]) Option[List[Text]] {
+        let has_lt = if len(scopes) == 1 && self.cur_local_typedefs.contains_key(scopes[0]) { 1 } else { 0 }
+        if spec.scoped_prefix_checks_local_typedef(len(scopes), has_lt) == 1 {
+            let lty = self.cur_local_typedefs.get(scopes[0]).unwrap_or(-1)
+            let trid = self.type_of(self.strip_ref(lty)).rec_id
+            if trid >= 0 && trid < len(self.records) {
+                let r = self.records[trid]
+                return Some(append_text(r.scopes, r.name))
+            }
+        }
+        None
+    }
+
+    /// Resolves an unqualified `Ident` in `infer_expr_type_quick` across locals, implicit class
+    /// member fields (`__bound_args_` in `std::__perfect_forward_impl`), and globals.
+    pub pure fn infer_quick_ident_ty(self, expr_id Int, name Text) Int {
+        match self.cur_local_tys.get(name) {
+            Some(lty) => { return lty }
+            None => {}
+        }
+        let has_or = if self.cur_owner_rec_id.raw() >= 0 { 1 } else { 0 }
+        let mty = if has_or == 1 { self.lookup_implicit_member_ty(self.cur_owner_rec_id.raw(), name) } else { -1 }
+        if spec.quick_ident_checks_member_field(0, has_or, if mty >= 0 { 1 } else { 0 }) == 1 {
+            return mty
+        }
+        match self.global_by_name.get(name) {
+            Some(gid) => self.globals[gid].type_id
+            None => if expr_id < len(self.expr_types) { self.expr_types[expr_id] } else { self.ty_int }
+        }
+    }
+
+    /// Walks enclosing records (`enclosing_rec_id`) when resolving an unqualified nested member class
+    /// template (e.g. `__sentinel<!_Const>` inside `take_view<V>::__sentinel<false>`).
+    pub pure fn lookup_member_tpl_class_in_chain(self, start_rid Int, name Text) Option[Text] {
+        var cur = start_rid
+        var depth = 0
+        while cur >= 0 && cur < len(self.records) && depth < 8 {
+            match self.member_tpl_classes.get(f"{cur}:{name}") {
+                Some(mck) => { return Some(mck) }
+                None => {}
+            }
+            let enc = self.records[cur].enclosing_rec_id
+            if spec.member_tpl_walk_enclosing(0, if enc >= 0 { 1 } else { 0 }) == 1 {
+                cur = enc
+                depth += 1
+            } else {
+                break
+            }
+        }
+        None
+    }
+
+    /// Propagates ODR-use from a defaulted or synthesized constructor down to implicitly invoked
+    /// base and member subobject default constructors (keeping lazy `[temp.inst]/2` ctors sound).
+    pub pure fn mark_defaulted_ctor_subobjs_used(inout self, rec_id Int, ctor_fid Int) {
+        if ctor_fid < 0 || ctor_fid >= len(self.funcs) { return }
+        let bf = self.funcs[ctor_fid]
+        let is_def_or_syn = if bf.is_synthesized || bf.body_stmt < 0 { 1 } else { 0 }
+        if spec.defaulted_ctor_marks_subobjs(if bf.is_ctor { 1 } else { 0 }, is_def_or_syn) == 1 {
+            self.odr_used_tpl_methods.insert(ctor_fid)
+            self.mark_implicit_subobj_ctors_used(rec_id, bf.member_inits)
+        }
+    }
+
+    /// Resolves the enclosing record ID for a hidden friend function template (`is_friend && !owner_record.is_empty()`),
+    /// enabling member-typedef & nested-class-template lookup during SFINAE probing and constraint checking.
+    pub pure fn friend_tpl_owner_rec_id(self, prim front.DeclNode) Int {
+        let keep = spec.friend_tpl_preserves_owner_scope(
+            if prim.is_friend { 1 } else { 0 },
+            if !prim.owner_record.is_empty() { 1 } else { 0 }
+        )
+        if keep == 1 {
+            return self.resolve_scoped_record(self.owner_ns_scopes(prim.scopes, prim.owner_record), prim.owner_record).unwrap_or(-1)
+        }
+        -1
+    }
+
+    /// Evaluates a substituted trailing `requires`-clause on a non-template member function of
+    /// instantiated class template `rid` (ISO C++20 `[temp.constr.decl]/4`).
+    pub pure fn is_instantiated_member_constraint_ok(inout self, rid Int, req_expr Int) Bool {
+        if req_expr < 0 {
+            return spec.constrained_member_viable(0, 1) == 1
+        }
+        let prev_orid = self.cur_owner_rec_id
+        if rid >= 0 { self.cur_owner_rec_id = RecordId.from(rid) }
+        let ok = self.eval_constraint_expr(req_expr)
+        self.cur_owner_rec_id = prev_orid
+        spec.constrained_member_viable(1, if ok { 1 } else { 0 }) == 1
+    }
+
+    /// Marks any matching converting constructor ODR-used on plain class-type assignment
+    /// (`basic_string::__rep_ = __l`) so lazy `[temp.inst]/2` class-template constructors emit cleanly.
+    pub pure fn mark_assign_converting_ctor_used(
+        inout self,
+        op Text,
+        lt Int,
+        rt Int,
+        rhs_lval Bool,
+        rhs_xval Bool,
+        file Text,
+        line Int,
+        col Int
+    ) {
+        let lt_rec = self.type_of(lt).rec_id
+        let rt_rec = self.type_of(self.strip_ref(rt)).rec_id
+        let need = spec.assign_conv_ctor_odr_used(
+            if op == "=" { 1 } else { 0 },
+            if lt_rec >= 0 && lt_rec < len(self.records) { 1 } else { 0 },
+            if lt_rec >= 0 && lt_rec == rt_rec { 1 } else { 0 },
+            0
+        )
+        if need == 1 {
+            discard self.resolve_ctor_overload(lt_rec, [rt], [rhs_lval], [rhs_xval], true, file, line, col)
+        }
+    }
+
+    /// Encodes a template type argument per Itanium C++ ABI `[5.1.5]`, preserving top-level
+    /// `const`/`volatile` qualifiers (`K`/`V`/`KV`) for non-reference types so `__to_address<const int>`
+    /// (`IKiEE`) and `__to_address<int>` (`IiEE`) never collide.
+    pub pure fn mangle_tpl_type_arg(self, ty_id Int) Text {
+        let t = self.type_of(ty_id)
+        let is_ref = if t.kind == SemaTypeKind.Ref || t.kind == SemaTypeKind.RValueRef { 1 } else { 0 }
+        let mode = spec.tpl_arg_cv_mangle_mode(
+            is_ref,
+            if t.is_const { 1 } else { 0 },
+            if t.is_volatile { 1 } else { 0 }
+        )
+        let mc = self.mangle_type(ty_id)
+        if mode == 3 {
+            f"KV{mc}"
+        } else if mode == 1 {
+            f"K{mc}"
+        } else if mode == 2 {
+            f"V{mc}"
+        } else {
+            mc
+        }
+    }
+
+    /// Evaluates `__is_constructible` / `__is_nothrow_constructible` / `__is_trivially_constructible`
+    /// for a record `rec_id` and argument list `r_tys[1..]`, probing ordinary constructors first and
+    /// falling back to constructor templates and inherited constructors under a SFINAE guard.
+    pub pure fn check_record_args_constructible(
+        inout self,
+        rec_id Int,
+        r_tys List[Int],
+        req_nothrow Bool,
+        req_trivial Bool
+    ) Bool {
+        if rec_id < 0 || rec_id >= len(self.records) { return false }
+        let rec = self.records[rec_id]
+        let n = len(r_tys)
+        var atys List[Int] = []
+        var alvs List[Bool] = []
+        var axvs List[Bool] = []
+        var k = 1
+        while k < n {
+            atys.push(r_tys[k])
+            alvs.push(self.type_of(r_tys[k]).kind == SemaTypeKind.Ref)
+            axvs.push(self.type_of(r_tys[k]).kind == SemaTypeKind.RValueRef)
+            k += 1
+        }
+        var cfid = -1
+        if len(rec.ctor_ids) > 0 {
+            var ccands List[(Int, Int)] = []
+            k = 0
+            while k < len(rec.ctor_ids) {
+                ccands.push((rec.ctor_ids[k], 0))
+                k += 1
+            }
+            let (bfid, _) = self.resolve_overload(ccands, atys, alvs, axvs, false)
+            cfid = bfid
+        }
+        let has_tpl_or_inh = self.template_methods.contains_key(f"{rec_id}:<ctor>") || rec.has_inherited_ctors
+        if spec.is_constructible_probes_tpl_ctor(
+            if cfid >= 0 { 1 } else { 0 },
+            if req_trivial { 1 } else { 0 },
+            if has_tpl_or_inh { 1 } else { 0 }
+        ) == 1 {
+            let prev_diags = self.diags
+            let prev_probe = self.in_sfinae_probe
+            let prev_sf = self.sfinae_failed
+            self.in_sfinae_probe = true
+            self.sfinae_failed = false
+            let pfid = self.resolve_ctor_overload(rec_id, atys, alvs, axvs, false, "<trait>", 1, 1)
+            let ok = pfid >= 0 && !self.sfinae_failed && !self.diags.has_errors()
+            self.diags = prev_diags
+            self.in_sfinae_probe = prev_probe
+            self.sfinae_failed = prev_sf
+            if ok { cfid = pfid }
+        }
+        cfid >= 0 && !self.funcs[cfid].is_deleted && self.funcs[cfid].ctor_is_accessible(false)
+            && !req_trivial && (!req_nothrow || self.callee_and_default_args_nothrow(cfid, n - 1, 0))
+    }
+
+    /// Filters hidden-friend functions out of qualified lookup candidate lists per ISO C++ `[class.friend]/7`.
+    pub pure fn filter_qualified_fn_cands(self, flst List[Int]) List[(Int, Int)] {
+        var scands List[(Int, Int)] = []
+        var i = 0
+        while i < len(flst) {
+            let fid = flst[i]
+            let is_fr = if fid >= 0 && fid < len(self.funcs) && self.funcs[fid].is_friend { 1 } else { 0 }
+            if spec.hidden_friend_visible_in_lookup(is_fr, 1) == 1 {
+                scands.push((fid, 0))
+            }
+            i += 1
+        }
+        scands
+    }
+
+    /// Filters hidden-friend function templates out of qualified lookup candidate lists per ISO C++ `[class.friend]/7`.
+    pub pure fn filter_qualified_tpl_cands(self, cands List[Int]) List[Int] {
+        var out List[Int] = []
+        var i = 0
+        while i < len(cands) {
+            let did = cands[i]
+            let is_fr = if did >= 0 && did < len(self.unit.decls) && self.unit.decls[did].is_friend { 1 } else { 0 }
+            if spec.hidden_friend_visible_in_lookup(is_fr, 1) == 1 {
+                out.push(did)
+            }
+            i += 1
+        }
+        out
+    }
+
+    /// Probes a function template's substituted return type under SFINAE with parameter names bound in scope
+    /// (ISO C++11 `[dcl.fct]/2`, e.g. `auto to_address(const _Pointer& __p) -> decltype(std::__to_address(__p))`).
+    pub pure fn probe_tpl_ret_ty_with_params(
+        inout self,
+        ret_ast_id Int,
+        sm SubstMap,
+        pnames List[Text],
+        ptys List[Int],
+        fn_scopes List[Text]
+    ) {
+        let sub_ret = self.subst_ast_type(ret_ast_id, sm)
+        let has_ret = if sub_ret >= 0 && sub_ret < len(self.unit.types)
+            && self.unit.types[sub_ret].kind != front.AstTypeKind.Auto { 1 } else { 0 }
+        if has_ret == 0 { return }
+        var pkey = f"ret:{ret_ast_id}"
+        var pk_i = 0
+        while pk_i < len(ptys) {
+            pkey = f"{pkey}:{ptys[pk_i]}"
+            pk_i += 1
+        }
+        if spec.tpl_partial_spec_cycle_guard(if self.active_tpl_records.contains(pkey) { 1 } else { 0 }) == 1 {
+            self.sfinae_failed = true
+            return
+        }
+        self.active_tpl_records.insert(pkey)
+        if spec.sfinae_ret_probe_binds_params(has_ret, len(pnames)) == 1 {
+            discard self.resolve_fn_ret_ty_with_params(sub_ret, pnames, ptys, fn_scopes)
+        } else {
+            discard self.resolve_ast_type(sub_ret)
+        }
+        discard self.active_tpl_records.remove(pkey)
+    }
+
+    /// Memoized alias-template instantiation (keyed by concept cache epoch + decl ID + mangled args)
+    /// to eliminate exponential re-evaluation across C++20 `<ranges>` / `common_reference_t` chains.
+    pub pure fn instantiate_template_alias(
+        inout self,
+        ad_id Int,
+        targs List[front.TemplateArg]
+    ) Int {
+        if self.template_depth.raw() >= MAX_TEMPLATE_DEPTH { return self.ty_int }
+        let ad = self.unit.decls[ad_id]
+        var a_has_dep = false
+        var adk = 0
+        while adk < len(targs) {
+            if targs[adk].is_type && ast_type_is_dependent(self.unit, targs[adk].type_id, 0) {
+                a_has_dep = true
+                break
+            }
+            adk += 1
+        }
+        let prev_a_sf = self.sfinae_failed
+        let prev_d = self.template_depth
+        self.template_depth = TemplateDepth.from(prev_d.raw() + 1)
+        let (sm, a_codes) = self.bind_explicit_template_args(ad.template_params, targs, ad.scopes)
+        let a_key = f"{self.concept_cache_epoch}:{self.cur_owner_rec_id.raw()}:{ad_id}:{abi.mangle_template_args(a_codes)}"
+        let cached_a = self.instantiated_aliases.get(a_key)
+        if spec.tpl_alias_cache_hit_valid(
+            if cached_a.is_some() && !prev_a_sf && !self.sfinae_failed { 1 } else { 0 },
+            if a_has_dep { 1 } else { 0 }
+        ) == 1 {
+            self.template_depth = prev_d
+            return cached_a.unwrap_or(self.ty_int)
+        }
+        let conc_ast = self.subst_ast_type(ad.type_id, sm)
+        let prev_sc = self.cur_eval_scopes
+        self.cur_eval_scopes = ad.scopes
+        let res = self.resolve_ast_type(conc_ast)
+        self.cur_eval_scopes = prev_sc
+        self.template_depth = prev_d
+        if !a_has_dep && !prev_a_sf && !self.sfinae_failed {
+            self.instantiated_aliases.set(a_key, res)
+        }
+        res
+    }
+
+    pure fn class_needs_implicit_ctor(self, rid Int) Bool {
+        let r = self.records[rid]
+        if r.is_polymorphic { return true }
+        var bi = 0
+        while bi < len(r.bases) {
+            let brid = r.bases[bi].base_rec_id
+            if brid >= 0 && brid < len(self.records) && len(self.records[brid].ctor_ids) > 0 {
+                return true
+            }
+            bi += 1
+        }
+        var vi = 0
+        while vi < len(r.vbases) {
+            let vbrid = r.vbases[vi].base_rec_id
+            if vbrid >= 0 && vbrid < len(self.records) && len(self.records[vbrid].ctor_ids) > 0 {
+                return true
+            }
+            vi += 1
+        }
+        var fi = 0
+        while fi < len(r.fields) {
+            let f = r.fields[fi]
+            if f.owner_rec_id == rid {
+                if f.init_expr >= 0 { return true }
+                let ft = self.type_of(self.unwrap_array_elem_type(f.type_id))
+                if ft.rec_id >= 0 && ft.rec_id < len(self.records) && len(self.records[ft.rec_id].ctor_ids) > 0 {
+                    return true
+                }
+            }
+            fi += 1
+        }
+        false
+    }
+
+    /// Resolves a qualified function call `scopes::name` across direct scopes, inline namespaces,
+    /// enclosing `ctx.fn_scopes` prefixes (so `_fmt_detail::fmt_arg` inside `namespace std` resolves
+    /// to `std::_fmt_detail::fmt_arg`!), and active `using namespace` directives.
+    pub pure fn resolve_scoped_fn_qname(self, ctx CheckCtx, scopes List[Text], name Text) Text {
+        let direct = join_scopes(scopes, name)
+        if self.fn_overloads.contains_key(direct) || self.template_funcs.contains_key(direct) {
+            return direct
+        }
+        var cand_scopes = self.expand_inline_ns_candidates(scopes)
+        var plen = len(ctx.fn_scopes)
+        while plen > 0 {
+            var pref List[Text] = []
+            var pi = 0
+            while pi < plen {
+                pref.push(ctx.fn_scopes[pi])
+                pi += 1
+            }
+            var si = 0
+            while si < len(scopes) {
+                pref.push(scopes[si])
+                si += 1
+            }
+            let exp = self.expand_inline_ns_candidates(pref)
+            var ei = 0
+            while ei < len(exp) {
+                cand_scopes.push(exp[ei])
+                ei += 1
+            }
+            plen -= 1
+        }
+        var ui = 0
+        while ui < len(ctx.using_ns) {
+            var combined = ctx.using_ns[ui]
+            var si = 0
+            while si < len(scopes) {
+                combined.push(scopes[si])
+                si += 1
+            }
+            cand_scopes.push(combined)
+            ui += 1
+        }
+        var ci = 1
+        while ci < len(cand_scopes) {
+            let cand_qn = join_scopes(cand_scopes[ci], name)
+            if self.fn_overloads.contains_key(cand_qn) || self.template_funcs.contains_key(cand_qn) {
+                return cand_qn
+            }
+            ci += 1
+        }
+        direct
+    }
+
+    /// Expands a scoped identifier prefix `Alias::member` when `Alias` is a `typedef`/`using` alias
+    /// for a record (e.g., `using Sum = std::ratio_add<...>; Sum::num` -> `std::ratio_add__...::num`).
+    pub pure fn expand_scoped_typedef_prefix(inout self, scopes List[Text]) List[Text] {
+        if len(scopes) == 0 { return scopes }
+        match self.expand_local_typedef_scope_prefix(scopes) {
+            Some(lsc) => { return lsc }
+            None => {}
+        }
+        let n = len(scopes)
+        if n == 1 && self.cur_owner_rec_id.raw() >= 0 {
+            var walk_rid = self.cur_owner_rec_id.raw()
+            var wd = 0
+            while walk_rid >= 0 && walk_rid < len(self.records) && wd < 8 {
+                match self.lookup_member_typedef_with_bases(walk_rid, scopes[0], 0) {
+                    Some(mt_ty) => {
+                        let trid = self.type_of(self.strip_ref(mt_ty)).rec_id
+                        if trid >= 0 && trid < len(self.records) {
+                            let r = self.records[trid]
+                            return append_text(r.scopes, r.name)
+                        }
+                    }
+                    None => {}
+                }
+                walk_rid = self.records[walk_rid].enclosing_rec_id
+                wd += 1
+            }
+        }
+        var pref List[Text] = []
+        var i = 0
+        while i + 1 < n {
+            pref.push(scopes[i])
+            i += 1
+        }
+        match self.resolve_scoped_typedef(pref, scopes[n - 1]) {
+            Some(td_ty) => {
+                let trid = self.type_of(self.strip_ref(td_ty)).rec_id
+                if trid >= 0 && trid < len(self.records) {
+                    let r = self.records[trid]
+                    return append_text(r.scopes, r.name)
+                }
+            }
+            None => {}
+        }
+        scopes
+    }
+
+    /// Substitutes a non-type `TemplateArg` in `subst_ast_type`, expanding `PackExpand` when it
+    /// references `sm.pack_val_name` (e.g. `integer_sequence<size_t, _Ip...>`).
+    pub pure fn subst_nontype_template_arg_into(
+        inout self,
+        expr_id Int,
+        sm SubstMap,
+        inout ntargs List[front.TemplateArg]
+    ) {
+        if expr_id >= 0 && expr_id < len(self.unit.exprs)
+            && self.unit.exprs[expr_id].kind == front.ExprKind.PackExpand
+        {
+            let pat = self.unit.exprs[expr_id].a
+            if self.expr_uses_active_pack(pat, sm) {
+                var exp List[Int] = []
+                self.expand_pack_expr_into(pat, sm, exp)
+                var ei = 0
+                while ei < len(exp) {
+                    ntargs.push(front.TemplateArg { is_type = false, type_id = -1, expr_id = exp[ei] })
+                    ei += 1
+                }
+                return
+            }
+        }
+        ntargs.push(front.TemplateArg { is_type = false, type_id = -1, expr_id = self.subst_ast_expr(expr_id, sm) })
+    }
+
+    pure fn check_pack_index_expr(inout self, ctx CheckCtx, e front.ExprNode) Int {
+        let idx = self.eval_const_int(e.a, ctx.local_consts()).unwrap_or(-1)
+        match self.struct_bind_pack_tys.get(e.text_val) {
+            Some(ptys) => {
+                if self.verify_cxx26_pack_index(idx, len(ptys), e.file, e.line, e.col) && idx >= 0
+                    && idx < len(ptys)
+                {
+                    ptys[idx]
+                } else {
+                    self.ty_int
+                }
+            }
+            None => self.ty_int
+        }
+    }
+
+    pure fn size_t_sema_type(self) Int {
+        if self.opts.target.size_t_size == 8 {
+            if self.opts.target.long_size == 8 { self.ty_ulong } else { self.ty_ullong }
+        } else {
+            self.ty_uint
+        }
+    }
+
+    pure fn func_sema_type(inout self, fid Int) Int {
+        let f = self.funcs[fid]
+        var ft = SemaType.new(SemaTypeKind.Func, self.opts.target.ptr_size, self.opts.target.ptr_size, false)
+        ft.inner = f.ret_type
+        ft.param_tys = f.param_types
+        ft.is_variadic = f.is_variadic
+        self.add_type(ft)
+    }
+
+    /// Returns `1` iff an explicit specialization type argument `ast_tid` resolved genuinely to `resolved_ty`
+    /// (and `0` if an unresolved record/enum/typedef name fell back to `self.ty_int`).
+    pub pure fn spec_targ_type_resolved_ok(inout self, ast_tid Int, resolved_ty Int) Int
+        ensures result == 0 || result == 1
+    {
+        if resolved_ty != self.ty_int || ast_tid < 0 || ast_tid >= len(self.unit.types) {
+            return 1
+        }
+        let at = self.unit.types[ast_tid]
+        match at.kind {
+            front.AstTypeKind.StructRef | front.AstTypeKind.UnionRef | front.AstTypeKind.EnumRef => 0
+            front.AstTypeKind.TypedefRef => {
+                if self.resolve_local_typedef_or_member(at) >= 0 { return 1 }
+                if self.resolve_scoped_typedef(at.scopes, at.tag_name).is_some() { return 1 }
+                0
+            }
+            _ => 1
+        }
+    }
+}

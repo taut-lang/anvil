@@ -141,17 +141,27 @@ impl CheckedUnit {
                     Some(v) => { return Some(v) }
                     None => {}
                 }
+                match self.cur_local_cvals.get(e.text_val) {
+                    Some(v) => {
+                        if spec.local_constexpr_visible_to_nttp(1) == 1 {
+                            return Some(v)
+                        }
+                    }
+                    None => {}
+                }
                 match self.meta_const_env.get(e.text_val) {
                     Some(v) => { return Some(v.raw()) }
                     None => {}
                 }
-                match self.enumerator_vals.get(e.text_val) {
-                    Some(v) => { return Some(v) }
-                    None => {}
-                }
-                if self.cur_owner_rec_id.raw() >= 0 && self.cur_owner_rec_id.raw() < len(self.records) {
-                    let owr = self.records[self.cur_owner_rec_id.raw()]
+                var walk_rid = self.cur_owner_rec_id.raw()
+                var walk_d = 0
+                while walk_rid >= 0 && walk_rid < len(self.records) && walk_d < 8 {
+                    let owr = self.records[walk_rid]
                     let own_qn = join_scopes(append_text(owr.scopes, owr.name), e.text_val)
+                    match self.enumerator_vals.get(own_qn) {
+                        Some(v) => { return Some(v) }
+                        None => {}
+                    }
                     match self.global_by_name.get(own_qn) {
                         Some(gid) => {
                             let g = self.globals[gid]
@@ -161,6 +171,41 @@ impl CheckedUnit {
                         }
                         None => {}
                     }
+                    walk_rid = owr.enclosing_rec_id
+                    walk_d += 1
+                }
+                match self.enumerator_vals.get(e.text_val) {
+                    Some(v) => { return Some(v) }
+                    None => {}
+                }
+                var plen = len(self.cur_eval_scopes)
+                while plen > 0 {
+                    var pref List[Text] = []
+                    var pi = 0
+                    while pi < plen {
+                        pref.push(self.cur_eval_scopes[pi])
+                        pi += 1
+                    }
+                    let cands = self.expand_inline_ns_candidates(pref)
+                    var ci = 0
+                    while ci < len(cands) {
+                        let qn = join_scopes(cands[ci], e.text_val)
+                        match self.enumerator_vals.get(qn) {
+                            Some(v) => { return Some(v) }
+                            None => {}
+                        }
+                        match self.global_by_name.get(qn) {
+                            Some(gid) => {
+                                let g = self.globals[gid]
+                                if g.has_const_val && (g.is_const || g.is_constexpr) {
+                                    return Some(g.const_val)
+                                }
+                            }
+                            None => {}
+                        }
+                        ci += 1
+                    }
+                    plen -= 1
                 }
                 match self.global_by_name.get(e.text_val) {
                     Some(gid) => {
@@ -247,12 +292,20 @@ impl CheckedUnit {
                 Some(total_off)
             }
             front.ExprKind.SizeofType => {
+                match self.expr_meta_int.get(expr_id) {
+                    Some(cv) if spec.sizeof_sema_cached_val(0, 1) == 1 => { return Some(cv) }
+                    _ => {}
+                }
                 let tid_raw = self.resolve_ast_type(e.type_id)
                 let tid = self.strip_ref(tid_raw)
                 if self.is_vla_type(tid) { return None }
                 Some(self.type_of(tid).size)
             }
             front.ExprKind.SizeofExpr => {
+                match self.expr_meta_int.get(expr_id) {
+                    Some(cv) if spec.sizeof_sema_cached_val(0, 1) == 1 => { return Some(cv) }
+                    _ => {}
+                }
                 let tid_raw = self.infer_expr_type_quick(e.a)
                 let tid = self.strip_ref(tid_raw)
                 if self.is_vla_type(tid) { return None }
@@ -266,6 +319,9 @@ impl CheckedUnit {
                     let bname = self.unit.exprs[e.a].text_val
                     if bname == "__builtin_is_constant_evaluated" {
                         return Some(1)
+                    }
+                    if bname == "__builtin_constant_p" && len(e.args) >= 1 {
+                        return Some(if self.eval_const_int(e.args[0], local_consts).is_some() { 1 } else { 0 })
                     }
                     if bname.match(
                         "__builtin_popcount" | "__builtin_popcountl"
@@ -292,7 +348,10 @@ impl CheckedUnit {
                 }
                 match self.try_eval_meta_const_int_call(expr_id) {
                     Some(mv) => Some(mv)
-                    None => self.eval_constexpr_call(expr_id, local_consts, [], 0)
+                    None => {
+                        let cur_sc = self.cur_eval_scopes
+                        self.eval_constexpr_call(expr_id, local_consts, cur_sc, 0)
+                    }
                 }
             }
             front.ExprKind.CompoundLit if e.op == "ctor" => {
@@ -319,11 +378,21 @@ impl CheckedUnit {
                 }
             }
             front.ExprKind.AlignofType => {
-                let tid = self.resolve_ast_type(e.type_id)
+                match self.expr_meta_int.get(expr_id) {
+                    Some(cv) if spec.sizeof_sema_cached_val(0, 1) == 1 => { return Some(cv) }
+                    _ => {}
+                }
+                let raw_t = self.resolve_ast_type(e.type_id)
+                let tid = self.strip_ref(raw_t)
                 Some(self.type_of(tid).align)
             }
             front.ExprKind.AlignofExpr => {
-                let tid = self.infer_expr_type_quick(e.a)
+                match self.expr_meta_int.get(expr_id) {
+                    Some(cv) if spec.sizeof_sema_cached_val(0, 1) == 1 => { return Some(cv) }
+                    _ => {}
+                }
+                let raw_t = self.infer_expr_type_quick(e.a)
+                let tid = self.strip_ref(raw_t)
                 Some(self.type_of(tid).align)
             }
             front.ExprKind.Cast => {
@@ -583,6 +652,22 @@ impl ConstexprHeap {
         1048576 + bid * 4096
     }
 
+    pure fn alloc_vals(inout self, vals List[Int]) Int {
+        let bid = len(self.blocks)
+        self.blocks.push(vals)
+        self.freed.push(false)
+        self.is_ro.push(true)
+        1048576 + bid * 4096
+    }
+
+    pure fn block_len(self, ptr Int) Option[Int] {
+        if ptr < 1048576 { return None }
+        let rel = ptr - 1048576
+        let bid = rel / 4096
+        if bid < 0 || bid >= len(self.blocks) || self.freed[bid] { return None }
+        Some(len(self.blocks[bid]))
+    }
+
     pure fn alloc_str(inout self, s Text) Int {
         let bid = len(self.blocks)
         var arr List[Int] = []
@@ -698,8 +783,84 @@ impl CheckedUnit {
                 }
                 if fid < 0 { fid = self.find_constexpr_fn(ce.text_val, [], cur_scopes) }
             } else if ce.kind == front.ExprKind.ScopedIdent {
-                let qn = join_scopes(ce.scopes, ce.text_val)
-                if len(e.template_args) > 0 && self.template_funcs.contains_key(qn) {
+                var eff_scopes = ce.scopes
+                if len(ce.template_args) > 0 && len(ce.scopes) >= 1 {
+                    let tpl_name = ce.scopes[len(ce.scopes) - 1]
+                    var pfx_sc List[Text] = []
+                    var pi = 0
+                    while pi + 1 < len(ce.scopes) {
+                        pfx_sc.push(ce.scopes[pi])
+                        pi += 1
+                    }
+                    let eff_tpl = self.resolve_nested_tpl_name(pfx_sc, tpl_name)
+                    let prev_sc = self.cur_eval_scopes
+                    if len(cur_scopes) > 0 { self.cur_eval_scopes = cur_scopes }
+                    let ts_ty = self.instantiate_template_spec_type(eff_tpl, ce.template_args, ce.file, ce.line, ce.col)
+                    self.cur_eval_scopes = prev_sc
+                    let trid = self.type_of(ts_ty).rec_id
+                    if trid >= 0 && trid < len(self.records) {
+                        let r = self.records[trid]
+                        eff_scopes = append_text(r.scopes, r.name)
+                        match self.method_overloads.get(f"{trid}:{ce.text_val}") {
+                            Some(mlst) => {
+                                var mi = 0
+                                while mi < len(mlst) {
+                                    let mfid = mlst[mi]
+                                    if mfid >= 0 && mfid < len(self.funcs) {
+                                        let mf = self.funcs[mfid]
+                                        if len(mf.param_names) == len(e.args)
+                                            && (mf.is_constexpr || self.consteval_fns.contains(FuncId.from(mfid)))
+                                            && mf.has_body
+                                        {
+                                            fid = mfid
+                                            break
+                                        }
+                                    }
+                                    mi += 1
+                                }
+                            }
+                            None => {}
+                        }
+                    }
+                } else if len(eff_scopes) >= 1 {
+                    eff_scopes = self.expand_scoped_typedef_prefix(eff_scopes)
+                    if len(eff_scopes) >= 1 {
+                        let rlast = eff_scopes[len(eff_scopes) - 1]
+                        match self.rec_by_name.get(rlast) {
+                            Some(crid) => {
+                                match self.method_overloads.get(f"{crid}:{ce.text_val}") {
+                                    Some(mlst) => {
+                                        var mi = 0
+                                        while mi < len(mlst) {
+                                            let mfid = mlst[mi]
+                                            if mfid >= 0 && mfid < len(self.funcs) {
+                                                let mf = self.funcs[mfid]
+                                                if len(mf.param_names) == len(e.args)
+                                                    && (mf.is_constexpr || self.consteval_fns.contains(FuncId.from(mfid)))
+                                                    && mf.has_body
+                                                {
+                                                    fid = mfid
+                                                    break
+                                                }
+                                            }
+                                            mi += 1
+                                        }
+                                    }
+                                    None => {}
+                                }
+                            }
+                            None => {}
+                        }
+                    }
+                }
+                let dummy_ce_ctx = CheckCtx.new(
+                    self.ty_int,
+                    self.cur_owner_rec_id.raw(),
+                    cur_scopes,
+                    self.using_namespaces
+                )
+                let qn = self.resolve_scoped_fn_qname(dummy_ce_ctx, eff_scopes, ce.text_val)
+                if fid < 0 && len(e.template_args) > 0 && self.template_funcs.contains_key(qn) {
                     var arg_tys List[Int] = []
                     var arg_lvs List[Bool] = []
                     var arg_xvs List[Bool] = []
@@ -720,7 +881,17 @@ impl CheckedUnit {
                         e.col
                     )
                 }
-                if fid < 0 { fid = self.find_constexpr_fn(ce.text_val, ce.scopes, cur_scopes) }
+                if fid < 0 {
+                    let cands = self.expand_inline_ns_candidates(eff_scopes)
+                    var ci = 0
+                    while ci < len(cands) && fid < 0 {
+                        let cqn = join_scopes(cands[ci], ce.text_val)
+                        let f0 = self.fn_by_name.get(cqn).unwrap_or(-1)
+                        if f0 >= 0 { fid = f0 }
+                        ci += 1
+                    }
+                }
+                if fid < 0 { fid = self.find_constexpr_fn(ce.text_val, eff_scopes, cur_scopes) }
             }
         }
         if fid < 0 || fid >= len(self.funcs) { return None }
@@ -733,13 +904,54 @@ impl CheckedUnit {
         var env = collections.Map[Text, Int].new()
         var i = 0
         while i < len(e.args) {
-            let av = self.eval_const_int_depth(e.args[i], local_consts, heap, cur_scopes, depth + 1)?
+            var av = 0
+            var got_arr = false
+            let arg_eid = e.args[i]
+            if arg_eid >= 0 && arg_eid < len(self.unit.exprs) && self.unit.exprs[arg_eid].kind == front.ExprKind.Ident {
+                let anm = self.unit.exprs[arg_eid].text_val
+                match self.local_constexpr_inits.get(anm) {
+                    Some(init_eid) if init_eid >= 0 && init_eid < len(self.unit.exprs)
+                        && self.unit.exprs[init_eid].kind == front.ExprKind.InitList => {
+                        let ile = self.unit.exprs[init_eid]
+                        var vals List[Int] = []
+                        var ei2 = 0
+                        while ei2 < len(ile.init_elems) {
+                            let ev = self.eval_const_int_depth(
+                                ile.init_elems[ei2].value,
+                                local_consts,
+                                heap,
+                                cur_scopes,
+                                depth + 1
+                            )?
+                            vals.push(ev)
+                            ei2 += 1
+                        }
+                        av = heap.alloc_vals(vals)
+                        got_arr = true
+                    }
+                    _ => {}
+                }
+            }
+            if !got_arr {
+                av = self.eval_const_int_depth(arg_eid, local_consts, heap, cur_scopes, depth + 1)?
+            }
             let pty = if i < len(f.param_types) { self.type_of(f.param_types[i]) } else { self.type_of(self.ty_int) }
-            env.set(f.param_names[i], if pty.kind == SemaTypeKind.Ptr { av } else { cast_const_int(av, pty) })
+            if got_arr || pty.kind == SemaTypeKind.Ptr || pty.kind == SemaTypeKind.Ref
+                || pty.kind == SemaTypeKind.Array {
+                env.set(f.param_names[i], av)
+            } else {
+                env.set(f.param_names[i], cast_const_int(av, pty))
+            }
             i += 1
         }
         var fuel = 2048
+        let prev_ce_owner = self.cur_owner_rec_id
+        let prev_ce_sc = self.cur_eval_scopes
+        if f.owner_rec_id >= 0 { self.cur_owner_rec_id = RecordId.from(f.owner_rec_id) }
+        if len(f.scopes) > 0 { self.cur_eval_scopes = f.scopes }
         let (has_ret, ret_val) = self.eval_constexpr_stmt(f.body_stmt, env, heap, f.scopes, depth + 1, fuel)
+        self.cur_owner_rec_id = prev_ce_owner
+        self.cur_eval_scopes = prev_ce_sc
         if heap.has_exc { return None }
         if has_ret { Some(cast_const_int(ret_val, self.type_of(f.ret_type))) } else { None }
     }
@@ -913,18 +1125,53 @@ impl CheckedUnit {
                 var di = 0
                 while di < len(s.decls) && !heap.has_exc {
                     let d = s.decls[di]
-                    let v = if d.init_expr >= 0 {
-                        self.eval_const_int_depth(d.init_expr, env, heap, cur_scopes, depth).unwrap_or(0)
-                    } else {
-                        0
-                    }
-                    if heap.has_exc { return (false, 0) }
                     let dty = self.resolve_ast_type(d.type_id)
                     let dt = self.type_of(dty)
-                    if dt.kind == SemaTypeKind.Ptr {
-                        env.set(d.name, v)
+                    if dt.kind == SemaTypeKind.Array {
+                        var arr_vals List[Int] = []
+                        let n_arr = if dt.array_len > 0 && dt.array_len <= 1024 {
+                            dt.array_len
+                        } else if d.init_expr >= 0 && d.init_expr < len(self.unit.exprs)
+                            && self.unit.exprs[d.init_expr].kind == front.ExprKind.InitList
+                        {
+                            len(self.unit.exprs[d.init_expr].init_elems)
+                        } else {
+                            1
+                        }
+                        var ai2 = 0
+                        while ai2 < n_arr {
+                            arr_vals.push(0)
+                            ai2 += 1
+                        }
+                        if d.init_expr >= 0 && d.init_expr < len(self.unit.exprs)
+                            && self.unit.exprs[d.init_expr].kind == front.ExprKind.InitList
+                        {
+                            let ile = self.unit.exprs[d.init_expr]
+                            var ei2 = 0
+                            while ei2 < len(ile.init_elems) && ei2 < len(arr_vals) {
+                                arr_vals[ei2] = self.eval_const_int_depth(
+                                    ile.init_elems[ei2].value,
+                                    env,
+                                    heap,
+                                    cur_scopes,
+                                    depth
+                                ).unwrap_or(0)
+                                ei2 += 1
+                            }
+                        }
+                        env.set(d.name, heap.alloc_vals(arr_vals))
                     } else {
-                        env.set(d.name, cast_const_int(v, dt))
+                        let v = if d.init_expr >= 0 {
+                            self.eval_const_int_depth(d.init_expr, env, heap, cur_scopes, depth).unwrap_or(0)
+                        } else {
+                            0
+                        }
+                        if heap.has_exc { return (false, 0) }
+                        if dt.kind == SemaTypeKind.Ptr {
+                            env.set(d.name, v)
+                        } else {
+                            env.set(d.name, cast_const_int(v, dt))
+                        }
                     }
                     di += 1
                 }
@@ -972,6 +1219,18 @@ impl CheckedUnit {
                         let cur = env.get(nm).unwrap_or(0)
                         if ex.op == "++pre" || ex.op == "++post" { env.set(nm, cur.wrapping_add(1)) }
                         else if ex.op == "--pre" || ex.op == "--post" { env.set(nm, cur.wrapping_sub(1)) }
+                    } else if ex.kind == front.ExprKind.Unary && ex.a >= 0
+                        && self.unit.exprs[ex.a].kind == front.ExprKind.Index
+                    {
+                        let idx_e = self.unit.exprs[ex.a]
+                        let bp = self.eval_const_int_depth(idx_e.a, env, heap, cur_scopes, depth).unwrap_or(0)
+                        let iv = self.eval_const_int_depth(idx_e.b, env, heap, cur_scopes, depth).unwrap_or(0)
+                        let cur = heap.read(bp + iv).unwrap_or(0)
+                        if ex.op == "++pre" || ex.op == "++post" {
+                            discard heap.write(bp + iv, cur.wrapping_add(1))
+                        } else if ex.op == "--pre" || ex.op == "--post" {
+                            discard heap.write(bp + iv, cur.wrapping_sub(1))
+                        }
                     }
                 }
                 (false, 0)
@@ -996,6 +1255,22 @@ impl CheckedUnit {
                 }
             }
             front.StmtKind.Assume | front.StmtKind.ContractAssert => (false, 0)
+            front.StmtKind.RangeFor => {
+                let aptr = self.eval_const_int_depth(s.expr_a, env, heap, cur_scopes, depth).unwrap_or(0)
+                let alen = heap.block_len(aptr).unwrap_or(0)
+                let vnm = if len(s.decls) > 0 { s.decls[0].name } else { "" }
+                var ri = 0
+                while ri < alen && fuel > 0 && !heap.has_exc {
+                    fuel -= 1
+                    if !vnm.is_empty() {
+                        env.set(vnm, heap.read(aptr + ri).unwrap_or(0))
+                    }
+                    let (r, rv) = self.eval_constexpr_stmt(s.stmt_a, env, heap, cur_scopes, depth, fuel)
+                    if r { return (true, rv) }
+                    ri += 1
+                }
+                (false, 0)
+            }
             front.StmtKind.While => {
                 while fuel > 0 && !heap.has_exc {
                     let cv = self.eval_const_int_depth(s.expr_a, env, heap, cur_scopes, depth).unwrap_or(0)

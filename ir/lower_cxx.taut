@@ -1,6 +1,7 @@
 // ir/lower_cxx.taut — C++98–C++17 IR Lowering (Ctors/Dtors, Thunks, `new`/`delete`, Lambdas, Range-For, Structured Bindings, Virtual/Operator Calls)
 
 import std.collections
+import spec
 import layout
 import front
 import sema
@@ -278,6 +279,16 @@ impl LowerCtx {
                     self.register_local_raii(av, arg_raw_ty)
                 }
                 av
+            } else if spec.init_list_arg_materializes_slot(
+                if arg_expr >= 0 && arg_expr < len(self.cu.unit.exprs)
+                && self.cu.unit.exprs[arg_expr].kind == front.ExprKind.InitList { 1 } else { 0 },
+                if inner_ty >= 0 { 1 } else { 0 }
+            ) == 1 {
+                let sz = if inner_t.size > 0 { inner_t.size } else { 8 }
+                let al = if inner_t.align > 0 { inner_t.align } else { 8 }
+                let tmp = self.alloca(sz, al)
+                self.lower_local_init(tmp, inner_ty, arg_expr)
+                tmp
             } else {
                 let (av, aty) = self.lower_expr(arg_expr)
                 let sz = if inner_t.size > 0 { inner_t.size } else { 8 }
@@ -328,6 +339,11 @@ impl LowerCtx {
                 self.push_abi_transfer_arg(il_slot, param_ty, param_ty, tr, cargs, catys)
                 return
             }
+        }
+
+        // C++11 braced-init-list argument `{}` / `{a, b}` (including default `_Proj = {}` in `<ranges>`)
+        if self.try_lower_cxx_init_list_call_arg(arg_expr, param_ty, tr, cargs, catys) {
+            return
         }
 
         // C++ by-value aggregate parameter: implicit converting constructor (evaluated once!)
@@ -584,22 +600,51 @@ impl LowerCtx {
                         caxvs.push(self.cu.is_xvalue_expr(m_args[k]))
                         k += 1
                     }
-                    var ccands List[(Int, Int)] = []
-                    k = 0
-                    while k < len(frec.ctor_ids) {
-                        ccands.push((frec.ctor_ids[k], 0))
-                        k += 1
+                    let same_rec_1 = if len(catys) == 1
+                        && self.cu.type_of(self.cu.strip_ref(catys[0])).rec_id == ft.rec_id { 1 } else { 0 }
+                    let has_user_cm = if frec.copy_ctor_id >= 0 || frec.move_ctor_id >= 0 { 1 } else { 0 }
+                    let use_imp_cm = spec.implicit_copy_move_beats_tpl_ctor(same_rec_1, has_user_cm) == 1
+                    var ffid = -1
+                    if !use_imp_cm {
+                        var ccands List[(Int, Int)] = []
+                        k = 0
+                        while k < len(frec.ctor_ids) {
+                            ccands.push((frec.ctor_ids[k], 0))
+                            k += 1
+                        }
+                        let (rfid, _) = self.cu.resolve_overload(ccands, catys, calvs, caxvs, false)
+                        ffid = rfid
                     }
-                    let (ffid, _) = self.cu.resolve_overload(ccands, catys, calvs, caxvs, false)
                     if ffid >= 0 {
+                        self.maybe_zero_value_init_defaulted_ctor(f_addr, fl.type_id, ffid, len(m_args))
                         self.lower_call_ctor(f_addr, ffid, m_args)
                     } else if len(m_args) == 1 {
                         let (v, vt) = self.lower_expr(m_args[0])
-                        self.store_ty(f_addr, v, vt, fl.type_id)
+                        let src_rid = self.cu.type_of(self.cu.strip_ref(vt)).rec_id
+                        let same_rec = if src_rid == ft.rec_id { 1 } else { 0 }
+                        let is_der = if src_rid >= 0 && src_rid != ft.rec_id
+                            && self.cu.is_derived_from(src_rid, ft.rec_id).0 {
+                            1
+                        } else {
+                            0
+                        }
+                        if spec.agg_member_copy_compatible(same_rec, is_der) == 1 {
+                            self.store_ty(f_addr, v, vt, fl.type_id)
+                        }
                     }
                 } else if len(m_args) > 0 {
                     let (v, vt) = self.lower_expr(m_args[0])
-                    self.store_ty(f_addr, v, vt, fl.type_id)
+                    if spec.ctor_bitfield_init_uses_rmw(if fl.is_bitfield { 1 } else { 0 }) == 1 {
+                        discard self.write_bitfield(this_ptr, fl, v)
+                    } else {
+                        self.store_ty(f_addr, v, vt, fl.type_id)
+                    }
+                } else if spec.ctor_empty_mem_init_zeroes(0, len(m_args)) == 1
+                    && ft.size > 0 && !(ft.rec_id >= 0 && self.cu.is_empty_cxx_record(ft.rec_id))
+                {
+                    var ms = IrInst.new(0, IrOp.Memset, IrTy.Void)
+                    ms.a0 = f_addr; ms.a1 = self.const_i64(0); ms.int_val = ft.size
+                    discard self.emit(ms)
                 }
             } else if fl.init_expr >= 0 {
                 if !self.lower_cxx_array_construct_in_mode(f_addr, fl.type_id, fl.init_expr, 2) {
@@ -934,6 +979,11 @@ impl LowerCtx {
                                     let fty = self.cu.strip_ref(fl.type_id)
                                     self.store_ty(dst, iv, ity, fty)
                                 }
+                            } else if cap.name == "__carve_outer_this" {
+                                let outer_tp = self.lower_effective_this_ptr(-1)
+                                var sr = IrInst.new(0, IrOp.Store, IrTy.Void)
+                                sr.a0 = dst; sr.a1 = outer_tp; sr.aux = psz
+                                discard self.emit(sr)
                             } else {
                                 match self.lookup_local(cap.name) {
                                     Some(sl) => {
@@ -974,6 +1024,30 @@ impl LowerCtx {
         }
     }
 
+    pure fn lower_push_slot_as_abi_arg(
+        inout self,
+        slot_ptr Int,
+        pty Int,
+        ptr AbiTransfer,
+        inout kir_args List[Int],
+        inout kir_arg_tys List[IrTy]
+    ) {
+        if self.cu.is_ref(pty) || ptr.kind == AbiPassKind.IndirectPtr || ptr.kind == AbiPassKind.ByValStack {
+            kir_args.push(slot_ptr)
+            kir_arg_tys.push(IrTy.Ptr)
+        } else if ptr.kind == AbiPassKind.DirectRegs {
+            var k = 0
+            while k < len(ptr.parts) {
+                let part = ptr.parts[k]
+                let nbytes = if part.byte_width > 0 && part.byte_width <= 8 { part.byte_width } else { 8 }
+                let pv = self.pack_bytes_to_i64(slot_ptr, part.byte_off, nbytes)
+                kir_args.push(pv)
+                kir_arg_tys.push(part.ir_ty)
+                k += 1
+            }
+        }
+    }
+
     pub pure fn lower_cxx_range_for(inout self, stmt_id Int) {
         let s = self.cu.unit.stmts[stmt_id]
         let elem_ty = self.cu.range_for_elem_ty.get(stmt_id).unwrap_or(self.cu.ty_int)
@@ -989,11 +1063,12 @@ impl LowerCtx {
             self.lower_stmt(s.init_stmt)
         }
 
-        // Class-iterator range-for (`std::list`, `std::set`, custom `begin()/end()` iterators)
-        if begin_fid >= 0 && end_fid >= 0 && len(iter_ops) == 3 && iter_ops[0] >= 0 {
+        // Class-iterator range-for (`std::list`, `std::set`, `std::vector`, `<ranges>` views with sentinels)
+        if begin_fid >= 0 && end_fid >= 0 && len(iter_ops) >= 3 && iter_ops[0] >= 0 {
             let deref_fid = iter_ops[0]
             let inc_fid = iter_ops[1]
             let ne_fid = iter_ops[2]
+            let cmp_mode = if len(iter_ops) >= 4 { iter_ops[3] } else { 1 }
             let obj_addr = self.lower_lval_addr(s.expr_a)
             let (it_slot, _) = self.coro_call_method(begin_fid, obj_addr, [], [])
             let (end_slot, _) = self.coro_call_method(end_fid, obj_addr, [], [])
@@ -1006,18 +1081,49 @@ impl LowerCtx {
 
             self.cur_bb = cond_bb
             let ne_sf = self.cu.funcs[ne_fid]
-            var ne_args List[Int] = []
-            var ne_tys List[IrTy] = []
-            if len(ne_sf.param_types) >= 2 && self.cu.is_ref(ne_sf.param_types[1]) {
-                ne_args.push(end_slot)
-                ne_tys.push(IrTy.Ptr)
+            let ne_abi = self.fn_abis[ne_fid]
+            let lhs_slot = if cmp_mode == 3 { end_slot } else { it_slot }
+            let rhs_slot = if cmp_mode == 3 { it_slot } else { end_slot }
+            var cond_v = 0
+            if ne_sf.is_method {
+                var ne_args List[Int] = []
+                var ne_tys List[IrTy] = []
+                if len(ne_sf.param_types) >= 2 && len(ne_abi.param_trs) >= 2 {
+                    self.lower_push_slot_as_abi_arg(
+                        rhs_slot,
+                        ne_sf.param_types[1],
+                        ne_abi.param_trs[1],
+                        ne_args,
+                        ne_tys
+                    )
+                }
+                let (cv0, _) = self.coro_call_method(ne_fid, lhs_slot, ne_args, ne_tys)
+                cond_v = cv0
             } else {
-                var ld_end = IrInst.new(0, IrOp.Load, IrTy.I64)
-                ld_end.a0 = end_slot; ld_end.aux = 8
-                ne_args.push(self.emit(ld_end))
-                ne_tys.push(IrTy.I64)
+                var fargs List[Int] = []
+                var ftys List[IrTy] = []
+                if len(ne_sf.param_types) >= 1 && len(ne_abi.param_trs) >= 1 {
+                    self.lower_push_slot_as_abi_arg(lhs_slot, ne_sf.param_types[0], ne_abi.param_trs[0], fargs, ftys)
+                }
+                if len(ne_sf.param_types) >= 2 && len(ne_abi.param_trs) >= 2 {
+                    self.lower_push_slot_as_abi_arg(rhs_slot, ne_sf.param_types[1], ne_abi.param_trs[1], fargs, ftys)
+                }
+                let rvals = self.emit_call_or_invoke_vals(
+                    ne_sf.mangled_name,
+                    fargs,
+                    ftys,
+                    ne_abi.ret_tys,
+                    self.cu.type_of(ne_sf.ret_type).is_signed,
+                    ne_sf.is_noexcept
+                )
+                let (cv0, _) = self.unpack_abi_return_vals(ne_sf.ret_type, ne_abi.ret_tr, -1, rvals)
+                cond_v = cv0
             }
-            let (cond_v, _) = self.coro_call_method(ne_fid, it_slot, ne_args, ne_tys)
+            if cmp_mode == 2 || cmp_mode == 3 {
+                var inv = IrInst.new(0, IrOp.CmpEq, IrTy.I64)
+                inv.a0 = cond_v; inv.a1 = self.const_i64(0)
+                cond_v = self.emit(inv)
+            }
             self.br(cond_v, body_bb, end_bb)
 
             self.break_stack.push(end_bb)
@@ -1086,24 +1192,10 @@ impl LowerCtx {
         }
         let (begin_ptr, end_ptr) = if begin_fid >= 0 && end_fid >= 0 {
             let obj_addr = self.lower_lval_addr(s.expr_a)
-            let bf = self.cu.funcs[begin_fid]
-            let ef = self.cu.funcs[end_fid]
-            let b_p = self.emit_call_or_invoke(
-                bf.mangled_name,
-                [obj_addr],
-                [IrTy.Ptr],
-                [IrTy.Ptr],
-                false,
-                bf.is_noexcept
-            )
-            let e_p = self.emit_call_or_invoke(
-                ef.mangled_name,
-                [obj_addr],
-                [IrTy.Ptr],
-                [IrTy.Ptr],
-                false,
-                ef.is_noexcept
-            )
+            let (b_v, _) = self.coro_call_method(begin_fid, obj_addr, [], [])
+            let (e_v, _) = self.coro_call_method(end_fid, obj_addr, [], [])
+            let b_p = if self.fn_abis[begin_fid].has_sret { self.load_ty(b_v, self.cu.ty_void_ptr) } else { b_v }
+            let e_p = if self.fn_abis[end_fid].has_sret { self.load_ty(e_v, self.cu.ty_void_ptr) } else { e_v }
             (b_p, e_p)
         } else {
             let rty = self.cu.strip_ref(self.cu.expr_types[s.expr_a])
@@ -1223,9 +1315,8 @@ impl LowerCtx {
 
     /// Registers an already-constructed base/member subobject in scope 0 for `[except.ctor]` unwind cleanup.
     pub pure fn register_ctor_subobj_raii(inout self, slot Int, rec_id Int, dtor_fid Int) {
-        if !self.can_use_itanium_eh() || dtor_fid < 0 || len(self.raii_scopes) == 0 { return }
-        var ent = self.raii_scopes[0]
-        ent.push(RaiiEntry {
+        if self.eh_strategy() == 0 || dtor_fid < 0 || len(self.raii_scopes) == 0 { return }
+        let item = self.win64_attach_raii_guard(RaiiEntry {
                 addr_val = IrInstId.from(slot),
                 rec_id,
                 dtor_fid,
@@ -1235,6 +1326,8 @@ impl LowerCtx {
                 is_ctor_subobj = true,
                 is_base_subobj = false,
         })
+        var ent = self.raii_scopes[0]
+        ent.push(item)
         self.raii_scopes[0] = ent
     }
 
@@ -1265,9 +1358,7 @@ impl LowerCtx {
                     st1.a0 = gslot; st1.a1 = self.const_i64(1); st1.aux = 1
                     discard self.emit(st1)
                 }
-                let top = len(self.raii_scopes) - 1
-                var ent = self.raii_scopes[top]
-                ent.push(RaiiEntry {
+                let item = self.win64_attach_raii_guard(RaiiEntry {
                         addr_val = IrInstId.from(slot),
                         rec_id = t.rec_id,
                         dtor_fid = dfid,
@@ -1277,6 +1368,9 @@ impl LowerCtx {
                         is_ctor_subobj = false,
                         is_base_subobj = false,
                 })
+                let top = len(self.raii_scopes) - 1
+                var ent = self.raii_scopes[top]
+                ent.push(item)
                 self.raii_scopes[top] = ent
             }
         }
@@ -1297,59 +1391,5 @@ impl LowerCtx {
         }
         let args = if rhs_expr >= 0 { [lhs_expr, rhs_expr] } else { [lhs_expr] }
         self.lower_direct_fn_call(fid, -1, args)
-    }
-
-    /// Dereferences a C++ scalar reference (`T&` or `T&&`) value when coerced to a non-reference rvalue.
-    pub pure fn lower_deref_scalar_ref(inout self, val Int, src_ty Int) (Int, Int) {
-        let inner = self.cu.strip_ref(src_ty)
-        if !self.cu.is_aggregate(inner) && self.cu.type_of(inner).kind != sema.SemaTypeKind.Array {
-            (self.load_ty(val, inner), inner)
-        } else {
-            (val, inner)
-        }
-    }
-
-    /// Lowers a C++ `Cast` expression (handling `Derived* <-> Base*`, `static_cast<T&&>`, lambda -> fn-ptr).
-    pub pure fn lower_cxx_cast_expr(inout self, e front.ExprNode, ty_id Int) (Int, Int) {
-        let dt = self.cu.type_of(ty_id)
-        if dt.kind == sema.SemaTypeKind.RValueRef || dt.kind == sema.SemaTypeKind.Ref {
-            let addr = if self.cu.is_lvalue_expr(e.a) {
-                self.lower_lval_addr(e.a)
-            } else {
-                let (v, _) = self.lower_expr(e.a)
-                v
-            }
-            let inner_t = self.cu.type_of(dt.inner)
-            let arg_t = self.cu.type_of(self.cu.strip_ref(self.cu.expr_types[e.a]))
-            if inner_t.rec_id >= 0 && arg_t.rec_id >= 0 && inner_t.rec_id != arg_t.rec_id {
-                let (up_ok, _) = self.cu.is_derived_from(arg_t.rec_id, inner_t.rec_id)
-                if up_ok {
-                    return (self.lower_adjust_derived_to_base_ptr(addr, arg_t.rec_id, inner_t.rec_id, false), ty_id)
-                }
-                let (dn_ok, dn_off) = self.cu.is_derived_from(inner_t.rec_id, arg_t.rec_id)
-                if dn_ok && dn_off != 0 { return (self.ptr_add_imm(addr, 0 - dn_off), ty_id) }
-            }
-            return (addr, ty_id)
-        }
-        let (v, vt) = self.lower_expr(e.a)
-        let st = self.cu.type_of(self.cu.strip_ref(vt))
-        if dt.kind == sema.SemaTypeKind.Ptr && st.kind == sema.SemaTypeKind.Ptr {
-            let d_in = self.cu.type_of(dt.inner)
-            let s_in = self.cu.type_of(st.inner)
-            if d_in.rec_id >= 0 && s_in.rec_id >= 0 && d_in.rec_id != s_in.rec_id {
-                let (up_ok, _) = self.cu.is_derived_from(s_in.rec_id, d_in.rec_id)
-                if up_ok { return (self.lower_adjust_derived_to_base_ptr(v, s_in.rec_id, d_in.rec_id, true), ty_id) }
-                let (dn_ok, dn_off) = self.cu.is_derived_from(d_in.rec_id, s_in.rec_id)
-                if dn_ok && dn_off != 0 { return (self.adjust_nullable_ptr(v, 0 - dn_off), ty_id) }
-            }
-        }
-        if dt.kind == sema.SemaTypeKind.Ptr && self.cu.type_of(dt.inner).kind == sema.SemaTypeKind.Func
-            && st.rec_id >= 0 && st.rec_id < len(self.cu.records) && self.cu.records[st.rec_id].lambda_fn_ptr_fid >= 0
-        {
-            let fp_fid = self.cu.records[st.rec_id].lambda_fn_ptr_fid
-            let fpsym = self.cu.funcs[fp_fid].mangled_name
-            return (self.sym_addr(fpsym), ty_id)
-        }
-        (self.lower_coerce(v, vt, ty_id), ty_id)
     }
 }

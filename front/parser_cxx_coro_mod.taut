@@ -642,87 +642,6 @@ impl Parser {
     }
 
     /// Parses a C++ nested named `struct`/`class`/`union` definition inside an enclosing class body
-    /// (`struct IntGen { struct promise_type { ... }; };`), scoping it under `enclosing_tag`,
-    /// preserving outer + member template parameters, and keeping member template names class-scoped.
-    pure fn try_parse_cxx_nested_record(
-        inout self,
-        enclosing_tag Text,
-        inout rdecl DeclNode,
-        outer_tpl List[TemplateParam],
-        member_tpl List[TemplateParam]
-    ) Bool {
-        if !self.opts.is_cxx || enclosing_tag.is_empty() { return false }
-        if !(self.check(TokKind.KwStruct) || self.check(TokKind.KwClass) || self.check(TokKind.KwUnion)) {
-            return false
-        }
-        var off = self.skip_attr_lookahead(1)
-        let id_t = self.peek_at(off)
-        if id_t.kind != TokKind.Ident { return false }
-        off = self.skip_opt_angle_lookahead(self.skip_attr_lookahead(off + 1))
-        while self.is_cxx_class_prop_tok_at(off) {
-            off = self.skip_attr_lookahead(off + 1)
-        }
-        let nx_t = self.peek_at(off)
-        if nx_t.kind != TokKind.LBrace && nx_t.kind != TokKind.Colon && nx_t.kind != TokKind.Semi {
-            return false
-        }
-        if len(member_tpl) > 0 {
-            self.add_member_tpl_cls(id_t.text)
-        }
-        let start_d = len(self.unit.decls)
-        let start_t = len(self.unit.types)
-        let nested_tpl = merge_tpl_params(outer_tpl, member_tpl)
-        self.scopes.push(enclosing_tag)
-        let nested_ty = self.parse_record_spec_with_tpl(nested_tpl)
-        discard self.scopes.pop()
-        let nested_pref = f"{id_t.text}__"
-        var di = start_d
-        while di < len(self.unit.decls) {
-            var nd = self.unit.decls[di]
-            if nd.kind == DeclKind.Record && (nd.name == id_t.text || nd.name.starts_with(nested_pref)) {
-                nd.name = f"{enclosing_tag}__{nd.name}"
-                self.unit.decls[di] = nd
-            } else if nd.kind == DeclKind.Func
-                && (nd.owner_record == id_t.text || nd.owner_record.starts_with(nested_pref))
-            {
-                nd.owner_record = f"{enclosing_tag}__{nd.owner_record}"
-                self.unit.decls[di] = nd
-            }
-            di += 1
-        }
-        var ti = start_t
-        while ti < len(self.unit.types) {
-            var nt = self.unit.types[ti]
-            if (nt.kind == AstTypeKind.StructRef || nt.kind == AstTypeKind.UnionRef)
-                && (nt.tag_name == id_t.text || nt.tag_name.starts_with(nested_pref))
-            {
-                nt.tag_name = f"{enclosing_tag}__{nt.tag_name}"
-                self.unit.types[ti] = nt
-            }
-            ti += 1
-        }
-        if self.match_tok(TokKind.Semi) {
-            self.add_typedef(id_t.text)
-            self.add_member_cxx_tag(id_t.text)
-            rdecl.member_typedefs.push(MemberTypedefItem { name = id_t.text, type_id = nested_ty })
-            return true
-        }
-        let (fname, fty, _, _, _) = self.parse_declarator(nested_ty)
-        discard self.expect(TokKind.Semi, "`;` after nested struct field")
-        rdecl.fields.push(FieldItem {
-                name = fname,
-                type_id = fty,
-                is_bitfield = false,
-                bit_width_expr = -1,
-                align_expr = -1,
-                access = AccessSpec.Public,
-                is_static = false,
-                is_mutable = false,
-                init_expr = -1,
-        })
-        true
-    }
-
     /// Returns true if the token at `off` is a C++11/C++26 class property specifier (`final`,
     /// `trivially_relocatable_if_eligible`, `replaceable_if_eligible`).
     pub pure fn is_cxx_class_prop_tok_at(self, off Int) Bool {
@@ -887,7 +806,12 @@ impl Parser {
     }
 
     /// Parses `using Alias [[attr]] = Type;` or `using Base::member;` inside a class body.
-    pure fn parse_cxx_member_using(inout self, tag Text, inout rdecl DeclNode, is_tpl_member Bool) {
+    pure fn parse_cxx_member_using(
+        inout self,
+        tag Text,
+        inout rdecl DeclNode,
+        m_tpl_params List[TemplateParam]
+    ) {
         let ut = self.advance()
         if self.check(TokKind.Ident) && (self.peek_at(1).kind == TokKind.Assign
             || self.peek_at(1).kind == TokKind.LBracket
@@ -901,27 +825,58 @@ impl Parser {
                 discard self.expect(TokKind.Semi, "`;`")
                 self.add_typedef(alias)
                 self.add_member_cxx_tag(alias)
-                if is_tpl_member { self.add_member_tpl_cls(alias) }
-                rdecl.member_typedefs.push(MemberTypedefItem { name = alias, type_id = target_ty })
-                if len(self.template_param_scopes) == 0 {
-                    var td = DeclNode.empty(DeclKind.Typedef, ut.file, ut.line, ut.col)
-                    td.name = alias
-                    td.scopes = append_scope(self.scopes, tag)
-                    td.type_id = target_ty
-                    discard self.unit.add_decl(td)
+                if len(m_tpl_params) > 0 {
+                    self.add_member_tpl_cls(alias)
+                    var ad = DeclNode.empty(DeclKind.UsingAlias, ut.file, ut.line, ut.col)
+                    ad.name = alias
+                    ad.scopes = append_scope(self.scopes, tag)
+                    ad.type_id = target_ty
+                    ad.template_params = m_tpl_params
+                    ad.is_template_spec = true
+                    let ad_id = self.unit.add_decl(ad)
+                    rdecl.member_tpl_aliases.push(ad_id)
+                } else {
+                    rdecl.member_typedefs.push(MemberTypedefItem { name = alias, type_id = target_ty })
+                    if len(self.template_param_scopes) == 0 {
+                        var td = DeclNode.empty(DeclKind.Typedef, ut.file, ut.line, ut.col)
+                        td.name = alias
+                        td.scopes = append_scope(self.scopes, tag)
+                        td.type_id = target_ty
+                        discard self.unit.add_decl(td)
+                    }
                 }
                 return
             }
         }
-        // Handle `using [typename] Base::member;` member using-declarations!
+        // Handle `using [typename] Base::member;` member using-declarations (and C++11 `using Base::Base;` inherited ctors!)
         let had_typename = self.match_tok(TokKind.KwTypename)
         var last_id = ""
+        var prev_seg_id = ""
+        var saw_colon = false
+        var angle_d = 0
         while !self.check(TokKind.Semi) && !self.check(TokKind.Eof) {
-            if self.check(TokKind.Ident) {
+            let tk = self.peek().kind
+            if tk == TokKind.Lt {
+                angle_d += 1
+                discard self.advance()
+            } else if tk == TokKind.Gt {
+                if angle_d > 0 { angle_d -= 1 }
+                discard self.advance()
+            } else if tk == TokKind.Shr {
+                if angle_d >= 2 { angle_d -= 2 } else { angle_d = 0 }
+                discard self.advance()
+            } else if tk == TokKind.ColonColon && angle_d == 0 {
+                if !last_id.is_empty() { prev_seg_id = last_id }
+                saw_colon = true
+                discard self.advance()
+            } else if tk == TokKind.Ident && angle_d == 0 {
                 last_id = self.advance().text
             } else {
                 discard self.advance()
             }
+        }
+        if !had_typename && saw_colon && !last_id.is_empty() && prev_seg_id == last_id {
+            rdecl.has_inherited_ctors = true
         }
         if had_typename && !last_id.is_empty() {
             self.add_typedef(last_id)
@@ -977,6 +932,7 @@ impl Parser {
             name = pname,
             is_type = true,
             is_pack,
+            is_tpl_tpl = true,
             non_type_ty = -1,
             default_ty = def_ty,
             default_expr = -1,
@@ -1210,7 +1166,7 @@ impl Parser {
     }
 
     /// Parses C++17 explicit CTAD deduction guide `template<...> [explicit[(e)]] ClassName(params) -> RetType;`.
-    pure fn try_parse_cxx_deduction_guide(inout self) Bool {
+    pure fn try_parse_cxx_deduction_guide(inout self, tpl_params List[TemplateParam], head_req Int) Bool {
         var off = self.skip_attr_lookahead(0)
         if self.peek_at(off).kind == TokKind.KwExplicit {
             off += 1
@@ -1237,12 +1193,25 @@ impl Parser {
             self.skip_balanced_parens()
         }
         self.parse_attributes(da)
-        discard self.advance() // class name
-        let (_, _) = self.parse_param_list()
+        let cls_tok = self.advance() // class name
+        let (gparams, gvar) = self.parse_param_list()
+        var ret_tid = -1
         if self.match_tok(TokKind.Arrow) {
-            discard self.parse_type_name()
+            ret_tid = self.parse_type_name()
         }
         discard self.match_tok(TokKind.Semi)
+        if ret_tid >= 0 {
+            var gd = DeclNode.empty(DeclKind.Func, cls_tok.file, cls_tok.line, cls_tok.col)
+            gd.name = cls_tok.text
+            gd.scopes = self.scopes
+            gd.type_id = ret_tid
+            gd.params = gparams
+            gd.is_variadic = gvar
+            gd.template_params = tpl_params
+            gd.requires_expr = head_req
+            gd.is_deduction_guide = true
+            discard self.unit.add_decl(gd)
+        }
         true
     }
 

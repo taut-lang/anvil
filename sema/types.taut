@@ -102,6 +102,7 @@ pub record SemaType {
     is_volatile  Bool
     pub ref_qual front.RefQual
     pub is_atomic    Bool
+    pub is_init_list Bool
     pub inner        Int         // pointee / elem / ret type
     pub array_len    Int         // -1 if incomplete / flexible array, -2 if VLA
     pub vla_len_expr Int         // >= 0 AST ExprId for runtime VLA bound, -1 otherwise
@@ -180,13 +181,15 @@ pub record SemaRecord {
     pub move_ctor_id         Int
     friend_names         List[Text]
     static_field_gids    List[Int]
-    is_lambda            Bool
+    pub is_lambda        Bool
     pub lambda_fn_ptr_fid    Int
     decl_id              Int
     pub orig_tpl_name        Text
     pub orig_tpl_arg_is_ty   List[Bool]
     pub orig_tpl_arg_tys     List[Int]
     pub orig_tpl_arg_vals    List[Int]
+    pub enclosing_rec_id     Int
+    pub has_inherited_ctors  Bool
 }
 
 pub record SemaEnum {
@@ -210,6 +213,7 @@ pub record SemaFunc {
     pub is_method       Bool
     pub is_ctor         Bool
     pub is_dtor         Bool
+    pub is_friend       Bool
     is_const_method Bool
     pub ref_qual    front.RefQual
     pub is_virtual      Bool
@@ -224,7 +228,7 @@ pub record SemaFunc {
     access          front.AccessSpec
     pub is_static       Bool
     pub is_extern       Bool
-    is_extern_c     Bool
+    pub is_extern_c     Bool
     pub is_inline       Bool
     is_noreturn     Bool
     pub is_weak         Bool
@@ -234,6 +238,10 @@ pub record SemaFunc {
     pub is_variadic     Bool
     pub has_body        Bool
     pub ret_type        Int
+    pub ret_is_auto          Bool
+    pub ret_is_auto_ref      Bool
+    pub ret_is_decltype_auto Bool
+    pub auto_ret_deduced     Bool
     pub param_types     List[Int]
     pub param_names     List[Text]
     pub param_defaults  List[Int]
@@ -302,6 +310,7 @@ pub record SemaGlobal {
     pub has_const_val  Bool
     pub const_val      Int
     pub align_override Int
+    pub owner_rec_id   Int
 }
 
 pub record CheckedUnit {
@@ -369,6 +378,10 @@ pub record CheckedUnit {
     sfinae_failed        Bool
     // M4 C++20 semantic resolution tables (concepts, `<=>` rewrite, defaulted cmp, consteval)
     concepts               collections.Map[Text, Int]
+    concept_eval_cache     collections.Map[Text, Int]
+    concept_cache_epoch    Int
+    instantiated_aliases   collections.Map[Text, Int]
+    active_tpl_records     collections.Set[Text]
     concept_specs          collections.Map[Text, List[Int]]
     pub lazy_class_tpl_methods collections.Set[Int]
     pub odr_used_tpl_methods   collections.Set[Int]
@@ -379,7 +392,7 @@ pub record CheckedUnit {
     in_consteval_fn        Bool
     // M5 C++20 coroutines & compiler type-trait intrinsic tables
     cur_check_fid          FuncId
-    cur_owner_rec_id       RecordId
+    pub cur_owner_rec_id   RecordId
     pub coro_promise_by_fid    collections.Map[Int, Int]
     pub co_await_info          collections.Map[Int, CoAwaitSemaInfo]
     pub trait_const_vals       collections.Map[Int, Int]
@@ -396,6 +409,26 @@ pub record CheckedUnit {
     pub struct_bind_pack_tys   collections.Map[Text, List[Int]]  // pack_name -> expanded field SemaTypes
     pub struct_bind_pack_offs  collections.Map[Text, List[Int]]  // pack_name -> expanded field byte offsets
     local_constexpr_inits  collections.Map[Text, Int]        // local `constexpr` var -> init_expr ID
+    cur_local_cvals        collections.Map[Text, Int]        // active local `const`/`constexpr` integer values for NTTP eval
+    pub cur_eval_scopes    List[Text]                        // active enclosing namespace scopes during const-eval / type lookup
+    typedef_ast_map        collections.Map[Text, Int]        // lazy TemplateSpec-backed typedef/using alias -> AstType ID
+    typedef_ast_scopes     collections.Map[Text, List[Text]] // defining namespace scopes for lazy alias
+    inline_ns_paths         List[List[Text]]                  // deduplicated `inline namespace` full paths
+    inline_ns_seen          collections.Set[Text]
+    ns_alias_map            collections.Map[Text, List[Text]] // qualified namespace alias -> target scope path
+    out_of_line_tpl_methods collections.Map[Text, List[Int]]  // class template key -> out-of-line method Decl IDs
+    out_of_line_tpl_classes collections.Map[Text, List[Int]]  // outer class template key -> out-of-line nested class Decl IDs
+    member_tpl_classes      collections.Map[Text, Text]       // "{owner_rid}:{nested_name}" -> concrete template_records key
+    member_tpl_owner_rec    collections.Map[Text, Int]        // mcls_key -> enclosing outer_rid
+    member_tpl_leaf_name    collections.Map[Text, Text]       // mcls_key -> original nested leaf name (e.g. "__sentinel")
+    deduction_guides        collections.Map[Text, List[Int]]  // C++17 explicit CTAD deduction guides (qname/bare -> Decl IDs)
+    conv_op_methods         collections.Map[Int, List[Int]]   // rec_id -> `operator T()` conversion method Func IDs (O(1) lookup)
+    cur_local_tys           collections.Map[Text, Int]        // active local/param types for unevaluated `decltype(expr)`
+    cur_local_typedefs      collections.Map[Text, Int]        // active block-scoped local `using`/`typedef` aliases
+    local_td_names          List[Text]
+    local_td_has            List[Bool]
+    local_td_prev           List[Int]
+    infer_quick_depth       Int                               // recursion guard for unevaluated `decltype(call)`
     // Pre-interned canonical primitive type IDs
     pub ty_void          Int
     pub ty_bool          Int
@@ -414,6 +447,7 @@ pub record CheckedUnit {
     pub ty_double    Int
     ty_ldouble       Int
     ty_nullptr       Int
+    pub ty_init_list Int
     pub ty_void_ptr      Int
     pub ty_char_ptr      Int
     ty_char8         Int
@@ -435,6 +469,7 @@ impl SemaType {
             is_volatile = false,
             ref_qual = front.RefQual.None,
             is_atomic = false,
+            is_init_list = false,
             inner = -1,
             array_len = -1,
             vla_len_expr = -1,
@@ -468,6 +503,9 @@ impl CheckedUnit {
         let ty_double = len(types); types.push(SemaType.new(SemaTypeKind.Double, 8, 8, true))
         let ty_ldouble = len(types); types.push(SemaType.new(SemaTypeKind.LDouble, 8, 8, true))
         let ty_nullptr = len(types); types.push(SemaType.new(SemaTypeKind.NullPtr, t.ptr_size, t.ptr_size, false))
+        var il_t = SemaType.new(SemaTypeKind.Int, 4, 4, true)
+        il_t.is_init_list = true
+        let ty_init_list = len(types); types.push(il_t)
 
         var vp = SemaType.new(SemaTypeKind.Ptr, t.ptr_size, t.ptr_size, false)
         vp.inner = ty_void
@@ -571,6 +609,10 @@ impl CheckedUnit {
             in_sfinae_probe = false,
             sfinae_failed = false,
             concepts = collections.Map[Text, Int].new(),
+            concept_eval_cache = collections.Map[Text, Int].new(),
+            concept_cache_epoch = 0,
+            instantiated_aliases = collections.Map[Text, Int].new(),
+            active_tpl_records = collections.Set[Text].new(),
             concept_specs = collections.Map[Text, List[Int]].new(),
             lazy_class_tpl_methods = collections.Set[Int].new(),
             odr_used_tpl_methods = collections.Set[Int].new(),
@@ -596,6 +638,26 @@ impl CheckedUnit {
             struct_bind_pack_tys = collections.Map[Text, List[Int]].new(),
             struct_bind_pack_offs = collections.Map[Text, List[Int]].new(),
             local_constexpr_inits = collections.Map[Text, Int].new(),
+            cur_local_cvals = collections.Map[Text, Int].new(),
+            cur_eval_scopes = [],
+            typedef_ast_map = collections.Map[Text, Int].new(),
+            typedef_ast_scopes = collections.Map[Text, List[Text]].new(),
+            inline_ns_paths = [],
+            inline_ns_seen = collections.Set[Text].new(),
+            ns_alias_map = collections.Map[Text, List[Text]].new(),
+            out_of_line_tpl_methods = collections.Map[Text, List[Int]].new(),
+            out_of_line_tpl_classes = collections.Map[Text, List[Int]].new(),
+            member_tpl_classes = collections.Map[Text, Text].new(),
+            member_tpl_owner_rec = collections.Map[Text, Int].new(),
+            member_tpl_leaf_name = collections.Map[Text, Text].new(),
+            deduction_guides = collections.Map[Text, List[Int]].new(),
+            conv_op_methods = collections.Map[Int, List[Int]].new(),
+            cur_local_tys = collections.Map[Text, Int].new(),
+            cur_local_typedefs = collections.Map[Text, Int].new(),
+            local_td_names = [],
+            local_td_has = [],
+            local_td_prev = [],
+            infer_quick_depth = 0,
             ty_void,
             ty_bool,
             ty_char,
@@ -613,6 +675,7 @@ impl CheckedUnit {
             ty_double,
             ty_ldouble,
             ty_nullptr,
+            ty_init_list,
             ty_void_ptr,
             ty_char_ptr,
             ty_char8,
@@ -633,6 +696,7 @@ impl CheckedUnit {
     pub pure fn set_call_target(inout self, expr_id Int, fid Int) {
         self.call_target_fn.set(expr_id, fid)
         self.mark_func_odr_used(fid)
+        self.ensure_auto_ret_deduced(fid)
     }
 
     pub pure fn add_type(inout self, ty SemaType) Int {
@@ -1042,11 +1106,11 @@ impl CheckedUnit {
             }
             SemaTypeKind.Ref => {
                 let pt = self.type_of(t.inner)
-                abi.mangle_ref_type(self.mangle_type(t.inner), pt.is_const, false)
+                abi.mangle_ref_type(self.mangle_type(t.inner), false, pt.is_const)
             }
             SemaTypeKind.RValueRef => {
                 let pt = self.type_of(t.inner)
-                abi.mangle_ref_type(self.mangle_type(t.inner), pt.is_const, true)
+                abi.mangle_ref_type(self.mangle_type(t.inner), true, pt.is_const)
             }
             SemaTypeKind.Struct | SemaTypeKind.Union => {
                 if t.rec_id >= 0 && t.rec_id < len(self.records) {

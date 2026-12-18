@@ -84,10 +84,8 @@ impl LowerCtx {
     /// Registers a newly constructed destination subobject into the active top cleanup scope
     /// for LIFO partial-construction unwind if a subsequent base/member/element copy throws.
     pure fn register_copy_subobj_cleanup(inout self, slot Int, rec_id Int, dtor_fid Int, is_base_subobj Bool) {
-        if !self.can_use_itanium_eh() || dtor_fid < 0 || len(self.raii_scopes) == 0 { return }
-        let top = len(self.raii_scopes) - 1
-        var ent = self.raii_scopes[top]
-        ent.push(RaiiEntry {
+        if self.eh_strategy() == 0 || dtor_fid < 0 || len(self.raii_scopes) == 0 { return }
+        let item = self.win64_attach_raii_guard(RaiiEntry {
                 addr_val = IrInstId.from(slot),
                 rec_id,
                 dtor_fid,
@@ -97,6 +95,9 @@ impl LowerCtx {
                 is_ctor_subobj = false,
                 is_base_subobj,
         })
+        let top = len(self.raii_scopes) - 1
+        var ent = self.raii_scopes[top]
+        ent.push(item)
         self.raii_scopes[top] = ent
     }
 
@@ -283,6 +284,65 @@ impl LowerCtx {
         if len(self.raii_scopes) > prev_d {
             discard self.raii_scopes.pop()
         }
+    }
+
+    /// Dereferences a C++ scalar reference (`T&` or `T&&`) value when coerced to a non-reference rvalue.
+    pub pure fn lower_deref_scalar_ref(inout self, val Int, src_ty Int) (Int, Int) {
+        let inner = self.cu.strip_ref(src_ty)
+        if !self.cu.is_aggregate(inner) && self.cu.type_of(inner).kind != sema.SemaTypeKind.Array {
+            (self.load_ty(val, inner), inner)
+        } else {
+            (val, inner)
+        }
+    }
+
+    /// Lowers a C++ `Cast` expression (handling `Derived* <-> Base*`, `static_cast<T&&>`, conversion ops, lambda -> fn-ptr).
+    pub pure fn lower_cxx_cast_expr(inout self, expr_id Int, e front.ExprNode, ty_id Int) (Int, Int) {
+        let dt = self.cu.type_of(ty_id)
+        if dt.kind == sema.SemaTypeKind.RValueRef || dt.kind == sema.SemaTypeKind.Ref {
+            let addr = if self.cu.is_lvalue_expr(e.a) {
+                self.lower_lval_addr(e.a)
+            } else {
+                let (v, _) = self.lower_expr(e.a)
+                v
+            }
+            let inner_t = self.cu.type_of(dt.inner)
+            let arg_t = self.cu.type_of(self.cu.strip_ref(self.cu.expr_types[e.a]))
+            if inner_t.rec_id >= 0 && arg_t.rec_id >= 0 && inner_t.rec_id != arg_t.rec_id {
+                let (up_ok, _) = self.cu.is_derived_from(arg_t.rec_id, inner_t.rec_id)
+                if up_ok {
+                    return (self.lower_adjust_derived_to_base_ptr(addr, arg_t.rec_id, inner_t.rec_id, false), ty_id)
+                }
+                let (dn_ok, dn_off) = self.cu.is_derived_from(inner_t.rec_id, arg_t.rec_id)
+                if dn_ok && dn_off != 0 { return (self.ptr_add_imm(addr, 0 - dn_off), ty_id) }
+            }
+            return (addr, ty_id)
+        }
+        let (v, vt) = self.lower_expr(e.a)
+        let conv_fid = self.cu.call_target_fn.get(expr_id).unwrap_or(-1)
+        if conv_fid >= 0 && conv_fid < len(self.cu.funcs) {
+            let (cv, ct) = self.lower_direct_fn_call(conv_fid, v, [])
+            return (self.lower_coerce(cv, ct, ty_id), ty_id)
+        }
+        let st = self.cu.type_of(self.cu.strip_ref(vt))
+        if dt.kind == sema.SemaTypeKind.Ptr && st.kind == sema.SemaTypeKind.Ptr {
+            let d_in = self.cu.type_of(dt.inner)
+            let s_in = self.cu.type_of(st.inner)
+            if d_in.rec_id >= 0 && s_in.rec_id >= 0 && d_in.rec_id != s_in.rec_id {
+                let (up_ok, _) = self.cu.is_derived_from(s_in.rec_id, d_in.rec_id)
+                if up_ok { return (self.lower_adjust_derived_to_base_ptr(v, s_in.rec_id, d_in.rec_id, true), ty_id) }
+                let (dn_ok, dn_off) = self.cu.is_derived_from(d_in.rec_id, s_in.rec_id)
+                if dn_ok && dn_off != 0 { return (self.adjust_nullable_ptr(v, 0 - dn_off), ty_id) }
+            }
+        }
+        if dt.kind == sema.SemaTypeKind.Ptr && self.cu.type_of(dt.inner).kind == sema.SemaTypeKind.Func
+            && st.rec_id >= 0 && st.rec_id < len(self.cu.records) && self.cu.records[st.rec_id].lambda_fn_ptr_fid >= 0
+        {
+            let fp_fid = self.cu.records[st.rec_id].lambda_fn_ptr_fid
+            let fpsym = self.cu.funcs[fp_fid].mangled_name
+            return (self.sym_addr(fpsym), ty_id)
+        }
+        (self.lower_coerce(v, vt, ty_id), ty_id)
     }
 }
 

@@ -21,7 +21,7 @@ impl CheckedUnit {
     /// flattening any anonymous nested structs/unions, placing C++ base subobjects & primary `__vptr`,
     /// and registering C++ `static` data members.
     pure fn finalize_record_decl(inout self, d front.DeclNode, decl_id Int) {
-        let rid = self.ensure_record_slot(d.name, d.is_union)
+        let rid = self.ensure_scoped_record_slot(d.scopes, d.name, d.is_union)
         if len(d.scopes) > 0 && len(self.records[rid].scopes) == 0 {
             var r0 = self.records[rid]
             r0.scopes = d.scopes
@@ -29,12 +29,105 @@ impl CheckedUnit {
         }
         let prev_owner_rid = self.cur_owner_rec_id
         self.cur_owner_rec_id = RecordId.from(rid)
+        var mai = 0
+        while mai < len(d.member_tpl_aliases) {
+            let ma_id = d.member_tpl_aliases[mai]
+            if ma_id >= 0 && ma_id < len(self.unit.decls) {
+                let mad = self.unit.decls[ma_id]
+                self.template_aliases.set(f"__mtpl_{rid}__{mad.name}", ma_id)
+            }
+            mai += 1
+        }
         var pre_mti = 0
         while pre_mti < len(d.member_typedefs) {
             let mtd = d.member_typedefs[pre_mti]
             let rty = self.resolve_ast_type(mtd.type_id)
             self.member_typedefs.set(f"{rid}:{mtd.name}", rty)
             pre_mti += 1
+        }
+        // Pre-register `static constexpr` in-class fields so subsequent `using` aliases (`_Cache = _If<_UseCache, ...>`)
+        // can evaluate them during layout (ISO C++ `[class.mem]`)!
+        let pre_empty_c = collections.Map[Text, Int].new()
+        var pre_sfi = 0
+        var had_pre_static = false
+        while pre_sfi < len(d.fields) {
+            let sfl = d.fields[pre_sfi]
+            if self.opts.is_cxx
+                && spec.static_constexpr_pre_typedef_ok(if sfl.is_static { 1 } else { 0 }, if sfl.init_expr >= 0 { 1 } else { 0 }) == 1
+            {
+                let sscopes = append_text(d.scopes, d.name)
+                let sqn = join_scopes(sscopes, sfl.name)
+                if !self.global_by_name.contains_key(sqn) {
+                    var sft_id = self.resolve_ast_type(sfl.type_id)
+                    let is_auto_sfl = if sfl.type_id >= 0 && sfl.type_id < len(self.unit.types)
+                        && self.unit.types[sfl.type_id].kind == front.AstTypeKind.Auto
+                    {
+                        1
+                    } else {
+                        0
+                    }
+                    if spec.static_member_auto_deduces_init(1, is_auto_sfl, if sfl.init_expr >= 0 { 1 } else { 0 }) == 1 {
+                        let prev_psm_sc = self.cur_eval_scopes
+                        self.cur_eval_scopes = d.scopes
+                        let init_sq = self.infer_expr_type_quick(sfl.init_expr)
+                        sft_id = self.deduce_array_or_auto_type(sfl.type_id, sft_id, sfl.init_expr, init_sq)
+                        self.cur_eval_scopes = prev_psm_sc
+                    }
+                    let smangled = abi.mangle_itanium_var(sscopes, sfl.name, false)
+                    var has_scv = false
+                    var scv = 0
+                    match self.eval_const_int(sfl.init_expr, pre_empty_c) {
+                        Some(v) => {
+                            has_scv = true
+                            scv = v
+                        }
+                        None => {}
+                    }
+                    let sgid = len(self.globals)
+                    self.globals.push(SemaGlobal {
+                            decl_id = -1,
+                            name = sfl.name,
+                            mangled_name = smangled,
+                            scopes = sscopes,
+                            type_id = sft_id,
+                            is_static = false,
+                            is_extern = false,
+                            is_thread_local = false,
+                            is_weak = sfl.init_expr >= 0,
+                            is_hidden = false,
+                            is_tentative = false,
+                            section_name = "",
+                            is_const = self.type_of(sft_id).is_const,
+                            is_constexpr = self.type_of(sft_id).is_const && has_scv,
+                            init_expr = sfl.init_expr,
+                            has_const_val = has_scv,
+                            const_val = scv,
+                            align_override = 0,
+                            owner_rec_id = rid,
+                    })
+                    self.global_by_name.set(sqn, sgid)
+                    had_pre_static = true
+                }
+            }
+            pre_sfi += 1
+        }
+        if had_pre_static {
+            var re_mti = 0
+            while re_mti < len(d.member_typedefs) {
+                let mtd = d.member_typedefs[re_mti]
+                let rty = self.resolve_ast_type(mtd.type_id)
+                self.member_typedefs.set(f"{rid}:{mtd.name}", rty)
+                re_mti += 1
+            }
+        }
+        var mei = 0
+        while mei < len(d.member_enum_decls) {
+            let edid = d.member_enum_decls[mei]
+            if edid >= 0 && edid < len(self.unit.decls) {
+                let ed = self.unit.decls[edid]
+                self.finalize_enum_decl(ed)
+            }
+            mei += 1
         }
         var inputs List[layout.StructFieldInput] = []
         var raw_types List[Int] = []
@@ -54,6 +147,7 @@ impl CheckedUnit {
             access = front.AccessSpec.Public,
             is_static = false,
             is_mutable = false,
+            is_no_unique_address = false,
             init_expr = -1,
         }
 
@@ -71,7 +165,13 @@ impl CheckedUnit {
                 let bty = self.instantiate_template_spec_type(bs.name, bs.template_args, d.file, d.line, d.col)
                 brid = self.type_of(bty).rec_id
             } else {
-                brid = self.rec_by_name.get(bs.name).unwrap_or(-1)
+                brid = self.resolve_scoped_record(bs.scopes, bs.name).unwrap_or(-1)
+                if brid < 0 {
+                    match self.resolve_scoped_typedef(bs.scopes, bs.name) {
+                        Some(td_ty) => { brid = self.type_of(self.strip_ref(td_ty)).rec_id }
+                        None => {}
+                    }
+                }
             }
             if brid >= 0 && brid < len(self.records) {
                 if self.records[brid].is_final {
@@ -144,13 +244,17 @@ impl CheckedUnit {
             entry_base_acc.push(nonvirt_accs[primary_base_idx])
             entry_base_prim.push(true)
         }
+        var seen_empty_bases = collections.Set[Int].new()
         bi = 0
         while bi < len(nonvirt_rids) {
             if bi != primary_base_idx {
                 let brid = nonvirt_rids[bi]
                 let brec = self.records[brid]
                 let raw_bsz = if brec.non_vbase_size > 0 { brec.non_vbase_size } else { brec.size }
-                let bsz = if raw_bsz > 0 && raw_bsz <= layout.MAX_LAYOUT_SIZE { raw_bsz } else { 1 }
+                let bsz0 = if raw_bsz > 0 && raw_bsz <= layout.MAX_LAYOUT_SIZE { raw_bsz } else { 1 }
+                let is_ebo = self.is_empty_cxx_record(brid) && !seen_empty_bases.contains(brid)
+                if is_ebo { seen_empty_bases.insert(brid) }
+                let bsz = spec.nua_empty_field_size(1, if is_ebo { 1 } else { 0 }, bsz0)
                 let bal = layout.normalize_pow2_align(if brec.align > 0 { brec.align } else { 1 })
                 inputs.push(layout.StructFieldInput {
                         size = bsz,
@@ -177,8 +281,22 @@ impl CheckedUnit {
         var fi = 0
         while fi < len(d.fields) {
             let fl = d.fields[fi]
-            let ft_id = self.resolve_ast_type(fl.type_id)
+            var ft_id = self.resolve_ast_type(fl.type_id)
             if fl.is_static && self.opts.is_cxx {
+                let is_auto_fl = if fl.type_id >= 0 && fl.type_id < len(self.unit.types)
+                    && self.unit.types[fl.type_id].kind == front.AstTypeKind.Auto
+                {
+                    1
+                } else {
+                    0
+                }
+                if spec.static_member_auto_deduces_init(1, is_auto_fl, if fl.init_expr >= 0 { 1 } else { 0 }) == 1 {
+                    let prev_sm_sc = self.cur_eval_scopes
+                    self.cur_eval_scopes = d.scopes
+                    let init_q = self.infer_expr_type_quick(fl.init_expr)
+                    ft_id = self.deduce_array_or_auto_type(fl.type_id, ft_id, fl.init_expr, init_q)
+                    self.cur_eval_scopes = prev_sm_sc
+                }
                 let sscopes = append_text(d.scopes, d.name)
                 let qn = join_scopes(sscopes, fl.name)
                 match self.global_by_name.get(qn) {
@@ -211,7 +329,7 @@ impl CheckedUnit {
                         is_static = false,
                         is_extern = fl.init_expr < 0,
                         is_thread_local = false,
-                        is_weak = false,
+                        is_weak = fl.init_expr >= 0,
                         is_hidden = false,
                         is_tentative = false,
                         section_name = "",
@@ -221,6 +339,7 @@ impl CheckedUnit {
                         has_const_val = has_cv,
                         const_val = cv,
                         align_override = 0,
+                        owner_rec_id = rid,
                 })
                 self.global_by_name.set(qn, gid)
                 static_gids.push(gid)
@@ -229,7 +348,13 @@ impl CheckedUnit {
             }
             let ft = self.type_of(ft_id)
             let is_flex = ft.kind == SemaTypeKind.Array && ft.array_len < 0
-            let fsz = if ft.size >= 0 && ft.size <= layout.MAX_LAYOUT_SIZE { ft.size } else { 0 }
+            let raw_fsz = if ft.size >= 0 && ft.size <= layout.MAX_LAYOUT_SIZE { ft.size } else { 0 }
+            let is_nua_empty = fl.is_no_unique_address && ft.rec_id >= 0 && self.is_empty_cxx_record(ft.rec_id)
+            let fsz = spec.nua_empty_field_size(
+                if fl.is_no_unique_address { 1 } else { 0 },
+                if is_nua_empty { 1 } else { 0 },
+                raw_fsz
+            )
             let fal = layout.normalize_pow2_align(if ft.align > 0 { ft.align } else { 1 })
             var ex_al = 0
             if fl.align_expr >= 0 {
@@ -527,10 +652,17 @@ impl CheckedUnit {
                             ik += 1
                         }
                     } else {
+                        let f_off = if meta.is_no_unique_address && fo.storage_size == 0
+                            && fo.byte_offset > 0 && fo.byte_offset >= rlay.size
+                        {
+                            0
+                        } else {
+                            fo.byte_offset
+                        }
                         sfields.push(SemaField {
                                 name = fnm,
                                 type_id = ft_id,
-                                byte_offset = fo.byte_offset,
+                                byte_offset = f_off,
                                 bit_offset = fo.bit_offset,
                                 bit_width = fo.bit_width,
                                 storage_size = fo.storage_size,
@@ -573,6 +705,7 @@ impl CheckedUnit {
                 rec.hfa_lanes = hfa_lanes
                 rec.hfa_lane_bytes = hfa_lb
                 rec.friend_names = d.friend_names
+                rec.has_inherited_ctors = d.has_inherited_ctors
                 self.inherit_base_static_members(d.scopes, d.name, all_base_rids, static_gids)
                 rec.static_field_gids = static_gids
                 rec.decl_id = decl_id
@@ -660,7 +793,10 @@ impl CheckedUnit {
             en_names.push(en.name)
             en_vals.push(v)
             if !d.is_scoped_enum {
-                self.enumerator_vals.set(en.name, v)
+                let in_rec_i = if self.cur_owner_rec_id.raw() >= 0 { 1 } else { 0 }
+                if spec.class_enum_allows_bare_global(in_rec_i) == 1 {
+                    self.enumerator_vals.set(en.name, v)
+                }
                 if len(d.scopes) > 0 {
                     self.enumerator_vals.set(join_scopes(d.scopes, en.name), v)
                 }
@@ -711,5 +847,140 @@ impl CheckedUnit {
                 enumerator_vals = en_vals,
         })
         self.enum_by_name.set(d.name, eid)
+    }
+
+    /// Returns `true` iff `rec_id` is a complete, non-polymorphic empty C++ record (zero non-empty fields/bases).
+    pub pure fn is_empty_cxx_record(self, rec_id Int) Bool {
+        self.is_empty_cxx_record_rec(rec_id, 0)
+    }
+
+    pure fn is_empty_cxx_record_rec(self, rec_id Int, depth Int) Bool {
+        if rec_id < 0 || rec_id >= len(self.records) || depth > 16 { return false }
+        let rec = self.records[rec_id]
+        if !rec.is_complete || rec.is_polymorphic || len(rec.vbases) > 0 { return false }
+        var bi = 0
+        while bi < len(rec.bases) {
+            if !self.is_empty_cxx_record_rec(rec.bases[bi].base_rec_id, depth + 1) { return false }
+            bi += 1
+        }
+        var i = 0
+        while i < len(rec.fields) {
+            let f = rec.fields[i]
+            if f.storage_size > 0 || f.is_bitfield { return false }
+            i += 1
+        }
+        true
+    }
+
+    /// Type-checks constructor member initializer list arguments and triggers resolution/instantiation
+    /// of any member-template constructors on record fields & templated base classes (e.g. `__tuple_leaf<0, T>(...)`).
+    pub pure fn check_ctor_member_inits(inout self, inout ctx CheckCtx, fid Int) {
+        if fid < 0 || fid >= len(self.funcs) { return }
+        let f = self.funcs[fid]
+        var updated_inits = f.member_inits
+        var changed_names = false
+        var mi = 0
+        while mi < len(updated_inits) {
+            var minit = updated_inits[mi]
+            var catys List[Int] = []
+            var calvs List[Bool] = []
+            var caxvs List[Bool] = []
+            var aj = 0
+            while aj < len(minit.args) {
+                let ae = minit.args[aj]
+                let aty = self.check_expr(ctx, ae)
+                catys.push(aty)
+                calvs.push(self.is_lvalue_expr(ae))
+                caxvs.push(self.is_xvalue_expr(ae))
+                aj += 1
+            }
+            if f.owner_rec_id >= 0 && f.owner_rec_id < len(self.records) {
+                let fnm = self.unit.filename
+                var resolved_base = false
+                if len(minit.template_args) > 0 {
+                    let bqn = self.resolve_nested_tpl_name([], minit.name)
+                    let bty = self.instantiate_template_spec_type(bqn, minit.template_args, fnm, 1, 1)
+                    let brid = self.type_of(bty).rec_id
+                    if brid >= 0 && brid < len(self.records) {
+                        minit.name = self.records[brid].name
+                        updated_inits[mi] = minit
+                        changed_names = true
+                        discard self.resolve_ctor_overload(brid, catys, calvs, caxvs, false, fnm, 1, 1)
+                        resolved_base = true
+                    }
+                }
+                if !resolved_base {
+                    match self.find_field(f.owner_rec_id, minit.name) {
+                        Some(fl) => {
+                            let ft = self.type_of(self.strip_ref(fl.type_id))
+                            if ft.rec_id >= 0 && ft.rec_id < len(self.records) {
+                                discard self.resolve_ctor_overload(ft.rec_id, catys, calvs, caxvs, false, fnm, 1, 1)
+                            }
+                        }
+                        None => {
+                            let orec = self.records[f.owner_rec_id]
+                            var bi = 0
+                            while bi < len(orec.bases) {
+                                let brid = orec.bases[bi].base_rec_id
+                                if brid >= 0 && brid < len(self.records) && self.records[brid].name == minit.name {
+                                    discard self.resolve_ctor_overload(brid, catys, calvs, caxvs, false, fnm, 1, 1)
+                                    break
+                                }
+                                bi += 1
+                            }
+                        }
+                    }
+                }
+            }
+            mi += 1
+        }
+        if changed_names {
+            var sf_u = self.funcs[fid]
+            sf_u.member_inits = updated_inits
+            self.funcs[fid] = sf_u
+        }
+        if f.is_ctor { self.mark_implicit_subobj_ctors_used(f.owner_rec_id, updated_inits) }
+    }
+
+    /// Pass 2.6: Refreshes global integer `const`/`constexpr` initializers after vtables & specials stabilize.
+    pub pure fn refresh_cxx_const_globals(inout self, empty_c collections.Map[Text, Int]) {
+        var rgi = 0
+        while rgi < len(self.globals) {
+            var rg = self.globals[rgi]
+            if rg.decl_id >= 0 && rg.decl_id < len(self.unit.decls) {
+                let rdt = self.unit.decls[rg.decl_id].type_id
+                if rdt >= 0 && rdt < len(self.unit.types) && self.unit.types[rdt].kind == front.AstTypeKind.Array
+                    && self.unit.types[rdt].expr_id >= 0
+                {
+                    rg.type_id = self.resolve_ast_type(rdt)
+                    self.globals[rgi] = rg
+                }
+            }
+            if rg.init_expr >= 0 && self.is_integer(rg.type_id) {
+                let prev_rg_sc = self.cur_eval_scopes
+                let prev_rg_owner = self.cur_owner_rec_id
+                self.cur_eval_scopes = rg.scopes
+                if rg.owner_rec_id >= 0 {
+                    self.cur_owner_rec_id = RecordId.from(rg.owner_rec_id)
+                }
+                match self.eval_const_val(rg.init_expr, empty_c) {
+                    Some(v_raw) => {
+                        let norm = v_raw.cast_to(self.type_of(rg.type_id))
+                        rg.has_const_val = true
+                        rg.const_val = norm.int_val
+                        self.globals[rgi] = rg
+                        if rg.is_constexpr {
+                            let rqn = join_scopes(rg.scopes, rg.name)
+                            self.enumerator_vals.set(rqn, norm.int_val)
+                            if len(rg.scopes) == 0 { self.enumerator_vals.set(rg.name, norm.int_val) }
+                        }
+                    }
+                    None => {}
+                }
+                self.cur_owner_rec_id = prev_rg_owner
+                self.cur_eval_scopes = prev_rg_sc
+            }
+            rgi += 1
+        }
     }
 }

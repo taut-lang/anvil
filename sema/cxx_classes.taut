@@ -10,6 +10,7 @@
 //   - RTTI (`typeid`, `dynamic_cast`) semantic validation
 
 import std.collections
+import spec
 import layout
 import options
 import abi
@@ -70,6 +71,8 @@ impl SemaRecord {
             orig_tpl_arg_is_ty = [],
             orig_tpl_arg_tys = [],
             orig_tpl_arg_vals = [],
+            enclosing_rec_id = -1,
+            has_inherited_ctors = false,
         }
     }
 }
@@ -85,6 +88,7 @@ impl SemaFunc {
             is_method = false,
             is_ctor = false,
             is_dtor = false,
+            is_friend = false,
             is_const_method = false,
             ref_qual = front.RefQual.None,
             is_virtual = false,
@@ -109,6 +113,10 @@ impl SemaFunc {
             is_variadic = false,
             has_body = false,
             ret_type = 0,
+            ret_is_auto = false,
+            ret_is_auto_ref = false,
+            ret_is_decltype_auto = false,
+            auto_ret_deduced = false,
             param_types = [],
             param_names = [],
             param_defaults = [],
@@ -264,7 +272,8 @@ impl CheckedUnit {
 // =========================================================================
 impl CheckedUnit {
     pub pure fn register_fn_overload(inout self, key Text, fid Int) {
-        if !self.fn_by_name.contains_key(key) {
+        let is_fr = if fid >= 0 && fid < len(self.funcs) && self.funcs[fid].is_friend { 1 } else { 0 }
+        if spec.hidden_friend_visible_in_lookup(is_fr, 1) == 1 && !self.fn_by_name.contains_key(key) {
             self.fn_by_name.set(key, fid)
         }
         var lst = self.fn_overloads.get(key) ?? []
@@ -290,6 +299,11 @@ impl CheckedUnit {
         }
         lst.push(fid)
         self.method_overloads.set(key, lst)
+        if mname.starts_with("operator ") {
+            var clst = self.conv_op_methods.get(rec_id).unwrap_or([])
+            clst.push(fid)
+            self.conv_op_methods.set(rec_id, clst)
+        }
     }
 
     /// Collects method overload candidates on `rec_id` and its base classes (for inherited methods).
@@ -346,6 +360,17 @@ impl CheckedUnit {
     ///   20..22 = User-defined converting constructor (`20` value, `21` `const T&&`, `22` `const T&`)
     ///   -1     = incompatible
     pub pure fn rank_arg_conversion(self, param_ty Int, arg_ty Int, arg_is_lval Bool, arg_is_xval Bool) Int {
+        self.rank_arg_conversion_d(param_ty, arg_ty, arg_is_lval, arg_is_xval, 0)
+    }
+
+    pub pure fn rank_arg_conversion_d(
+        self,
+        param_ty Int,
+        arg_ty Int,
+        arg_is_lval Bool,
+        arg_is_xval Bool,
+        udc_depth Int
+    ) Int {
         let pt = self.type_of(param_ty)
         let raw_at_id = self.strip_ref(arg_ty)
         let at = self.type_of(raw_at_id)
@@ -379,7 +404,7 @@ impl CheckedUnit {
                 }
             }
             if inner_t.is_const {
-                let sub = self.rank_arg_conversion(pt.inner, raw_at_id, arg_is_lval, arg_is_xval)
+                let sub = self.rank_arg_conversion_d(pt.inner, raw_at_id, arg_is_lval, arg_is_xval, udc_depth)
                 if sub >= 0 { return sub + 2 }
             }
             return -1
@@ -398,7 +423,7 @@ impl CheckedUnit {
                 if ok { return if inner_t.is_const && !at.is_const { 9 } else { 8 } }
             }
             if inner_t.is_const {
-                let sub = self.rank_arg_conversion(pt.inner, raw_at_id, arg_is_lval, arg_is_xval)
+                let sub = self.rank_arg_conversion_d(pt.inner, raw_at_id, arg_is_lval, arg_is_xval, udc_depth)
                 if sub >= 0 { return sub + 1 }
             }
             return -1
@@ -459,11 +484,22 @@ impl CheckedUnit {
             return 10
         }
         if pt.rec_id >= 0 && pt.rec_id != at.rec_id {
-            if pt.rec_id < len(self.records) && self.records[pt.rec_id].orig_tpl_name == "initializer_list" {
-                return 8
+            if at.rec_id >= 0 {
+                let (is_der, _) = self.is_derived_from(at.rec_id, pt.rec_id)
+                let d_rk = spec.derived_to_base_value_rank(if is_der { 1 } else { 0 })
+                if d_rk >= 0 { return d_rk }
             }
-            return self.rank_converting_ctor_conv(pt.rec_id, raw_at_id, arg_is_lval, arg_is_xval)
+            if pt.rec_id < len(self.records) && self.records[pt.rec_id].orig_tpl_name == "initializer_list" {
+                return spec.init_list_conv_rank(if at.is_init_list { 1 } else { 0 })
+            }
+            if at.is_init_list { return 1 }
+            let d_c = if udc_depth < 0 { 0 } else if udc_depth > 4 { 4 } else { udc_depth }
+            if spec.user_defined_conv_allowed(d_c) == 1 {
+                return self.rank_converting_ctor_conv(pt.rec_id, raw_at_id, arg_is_lval, arg_is_xval)
+            }
+            return -1
         }
+        if at.is_init_list { return 1 }
         -1
     }
 
@@ -1051,6 +1087,39 @@ impl CheckedUnit {
             self.records[rid] = r4
         }
         self.finalize_cxx20_defaulted_cmp(rid)
+    }
+
+    /// Collects member function template declarations named `name` on `rec_id` or inherited from base classes.
+    /// Returns `(decl_ids, owner_rec_id)` where `owner_rec_id` is the defining class record ID (or `-1`).
+    pub pure fn collect_template_methods_with_bases(self, rec_id Int, name Text) (List[Int], Int) {
+        self.collect_template_methods_with_bases_d(rec_id, name, 0)
+    }
+
+    pure fn collect_template_methods_with_bases_d(self, rec_id Int, name Text, depth Int) (List[Int], Int) {
+        if depth > 8 || rec_id < 0 || rec_id >= len(self.records) { return ([], -1) }
+        let own_key = f"{rec_id}:{name}"
+        let own_cands = self.template_methods.get(own_key).unwrap_or([])
+        if spec.tpl_method_inherits_from_base(if len(own_cands) > 0 { 1 } else { 0 }, 0) == 1 {
+            return (own_cands, rec_id)
+        }
+        let rec = self.records[rec_id]
+        var bi = 0
+        while bi < len(rec.bases) {
+            let (bc, brid) = self.collect_template_methods_with_bases_d(rec.bases[bi].base_rec_id, name, depth + 1)
+            if spec.tpl_method_inherits_from_base(0, if len(bc) > 0 { 1 } else { 0 }) == 1 {
+                return (bc, brid)
+            }
+            bi += 1
+        }
+        var vbi = 0
+        while vbi < len(rec.vbases) {
+            let (vc, vrid) = self.collect_template_methods_with_bases_d(rec.vbases[vbi].base_rec_id, name, depth + 1)
+            if spec.tpl_method_inherits_from_base(0, if len(vc) > 0 { 1 } else { 0 }) == 1 {
+                return (vc, vrid)
+            }
+            vbi += 1
+        }
+        ([], -1)
     }
 }
 
