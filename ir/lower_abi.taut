@@ -52,87 +52,6 @@ pure fn is_aapcs64_target(tid layout.TargetId) Bool {
     tid.match(layout.TargetId.DarwinArm64 | layout.TargetId.LinuxArm64 | layout.TargetId.WindowsArm64)
 }
 
-/// Recursive C++ Itanium ABI §3.1.1 / Win64 check: a class is non-trivial for calls if it is
-/// polymorphic, has virtual bases, has a non-trivial or deleted destructor, has any user-declared
-/// non-defaulted copy/move constructor, has all copy/move constructors deleted, or has any base
-/// class or non-static data member (including array elements) that is non-trivial for calls.
-pure fn is_cxx_record_nontrivial_for_abi_rec(cu sema.CheckedUnit, rec_id Int, depth Int) Bool {
-    if !cu.opts.is_cxx || rec_id < 0 || rec_id >= len(cu.records) { return false }
-    if depth > 16 { return true }
-    let r = cu.records[rec_id]
-    if r.is_polymorphic || len(r.vbases) > 0 {
-        return true
-    }
-    if r.dtor_fn_id >= 0 && r.dtor_fn_id < len(cu.funcs) {
-        let df = cu.funcs[r.dtor_fn_id]
-        if (!df.is_defaulted && !df.is_synthesized) || df.is_deleted || df.is_virtual {
-            return true
-        }
-    }
-    var has_copy_or_move = false
-    var has_non_deleted_copy_or_move = false
-    var ci = 0
-    while ci < len(r.ctor_ids) {
-        let cfid = r.ctor_ids[ci]
-        if cfid >= 0 && cfid < len(cu.funcs) {
-            let cf = cu.funcs[cfid]
-            if len(cf.param_types) == 2 {
-                let pt1 = cu.type_of(cf.param_types[1])
-                if (pt1.kind == sema.SemaTypeKind.Ref || pt1.kind == sema.SemaTypeKind.RValueRef)
-                    && cu.type_of(pt1.inner).rec_id == rec_id
-                {
-                    has_copy_or_move = true
-                    if !cf.is_deleted {
-                        has_non_deleted_copy_or_move = true
-                        if !cf.is_defaulted {
-                            return true
-                        }
-                    }
-                }
-            }
-        }
-        ci += 1
-    }
-    if has_copy_or_move && !has_non_deleted_copy_or_move {
-        return true
-    }
-    var bi = 0
-    while bi < len(r.bases) {
-        if is_cxx_record_nontrivial_for_abi_rec(cu, r.bases[bi].base_rec_id, depth + 1) {
-            return true
-        }
-        bi += 1
-    }
-    var fi = 0
-    while fi < len(r.fields) {
-        if is_cxx_nontrivial_for_abi_rec(cu, r.fields[fi].type_id, depth + 1) {
-            return true
-        }
-        fi += 1
-    }
-    false
-}
-
-pure fn is_cxx_nontrivial_for_abi_rec(cu sema.CheckedUnit, ty_id Int, depth Int) Bool {
-    if !cu.opts.is_cxx { return false }
-    if depth > 16 { return true }
-    let t = cu.type_of(ty_id)
-    if t.kind == sema.SemaTypeKind.Array {
-        return is_cxx_nontrivial_for_abi_rec(cu, t.inner, depth + 1)
-    }
-    if (t.kind != sema.SemaTypeKind.Struct && t.kind != sema.SemaTypeKind.Union) || t.rec_id < 0
-        || t.rec_id >= len(cu.records)
-    {
-        return false
-    }
-    is_cxx_record_nontrivial_for_abi_rec(cu, t.rec_id, depth)
-}
-
-/// C++ Itanium ABI §3.1.1 / Win64: non-trivial copy/move/dtor or polymorphic/vbase classes must pass/return indirectly.
-pub pure fn is_cxx_nontrivial_for_abi(cu sema.CheckedUnit, ty_id Int) Bool {
-    is_cxx_nontrivial_for_abi_rec(cu, ty_id, 0)
-}
-
 /// SysV AMD64 eightbyte class constants: 0=NO_CLASS, 1=SSE, 2=INTEGER, 3=MEMORY
 pure fn sysv_merge_class(a Int, b Int) Int {
     if a == b { return a }
@@ -353,7 +272,7 @@ pub pure fn classify_abi_transfer(cu sema.CheckedUnit, ty_id Int, is_return Bool
 
     // Aggregate (struct, union, _Complex, _BitInt(128), C++ member-function pointer)
     let sz = t.size
-    if is_cxx_nontrivial_for_abi(cu, ty_id) {
+    if cu.is_cxx_nontrivial_for_abi(ty_id) {
         return AbiTransfer {
             kind = if is_return { AbiPassKind.SRet } else { AbiPassKind.IndirectPtr },
             byte_size = sz,
@@ -658,7 +577,7 @@ impl LowerCtx {
             }
             AbiPassKind.IndirectPtr | AbiPassKind.SRet => {
                 // C++ non-trivial-for-calls by-value param already resides in its unique caller-constructed slot `av`!
-                if tr.kind == AbiPassKind.IndirectPtr && is_cxx_nontrivial_for_abi(self.cu, pty) {
+                if tr.kind == AbiPassKind.IndirectPtr && self.cu.is_cxx_nontrivial_for_abi(pty) {
                     kir_args.push(av)
                     kir_arg_tys.push(IrTy.Ptr)
                     return
@@ -1055,7 +974,7 @@ impl LowerCtx {
                 rvals.push(ref_addr)
             } else {
                 let (sret_done, v, vt) = self.lower_cxx_ret_expr(abi.has_sret, expr_id)
-                let is_nt = is_cxx_nontrivial_for_abi(self.cu, self.cur_ret_ty)
+                let is_nt = self.cu.is_cxx_nontrivial_for_abi(self.cur_ret_ty)
                 if sret_done {
                     if abi.sret_returns_ptr && self.cur_sret_val >= 0 {
                         rvals.push(self.cur_sret_val)

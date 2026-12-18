@@ -251,110 +251,6 @@ impl CheckedUnit {
 // =========================================================================
 
 impl CheckedUnit {
-    pure fn is_trivially_copyable_type(self, tid Int) Bool {
-        let t = self.type_of(self.strip_ref(tid))
-        if self.is_integer(tid) || self.is_float(tid)
-            || t.kind.match(SemaTypeKind.Ptr | SemaTypeKind.NullPtr | SemaTypeKind.MemberPtr)
-        {
-            return true
-        }
-        if t.kind == SemaTypeKind.Array && t.inner >= 0 {
-            return self.is_trivially_copyable_type(t.inner)
-        }
-        if (t.kind == SemaTypeKind.Struct || t.kind == SemaTypeKind.Union) && t.rec_id >= 0
-            && t.rec_id < len(self.records) {
-            let r = self.records[t.rec_id]
-            if r.is_polymorphic || r.dtor_fn_id >= 0 || r.copy_ctor_id >= 0 || r.move_ctor_id >= 0 {
-                return false
-            }
-            var fi = 0
-            while fi < len(r.fields) {
-                if !self.is_trivially_copyable_type(r.fields[fi].type_id) { return false }
-                fi += 1
-            }
-            return true
-        }
-        false
-    }
-
-    /// P2786R13: Checks whether type `tid` is trivially relocatable using the formally verified
-    /// `spec.trivial_reloc_eligible(has_vbase, has_user_move, has_user_dtor, explicit_prop)` kernel!
-    pure fn is_trivially_relocatable_type(self, tid Int) Bool {
-        let t = self.type_of(self.strip_ref(tid))
-        if self.is_integer(tid) || self.is_float(tid)
-            || t.kind.match(SemaTypeKind.Ptr | SemaTypeKind.NullPtr | SemaTypeKind.MemberPtr)
-        {
-            return true
-        }
-        if t.kind == SemaTypeKind.Array && t.inner >= 0 {
-            return self.is_trivially_relocatable_type(t.inner)
-        }
-        if (t.kind == SemaTypeKind.Struct || t.kind == SemaTypeKind.Union) && t.rec_id >= 0
-            && t.rec_id < len(self.records) {
-            let r = self.records[t.rec_id]
-            let has_vb = if len(r.vbases) > 0 { 1 } else { 0 }
-            let has_um = if r.move_ctor_id >= 0 || r.copy_ctor_id >= 0 { 1 } else { 0 }
-            let has_ud = if r.dtor_fn_id >= 0 { 1 } else { 0 }
-            let exp_p = if r.decl_id >= 0 && r.decl_id < len(self.unit.decls)
-                && self.unit.decls[r.decl_id].is_trivially_reloc {
-                1
-            } else {
-                0
-            }
-            if spec.trivial_reloc_eligible(has_vb, has_um, has_ud, exp_p) == 0 {
-                return false
-            }
-            var fi = 0
-            while fi < len(r.fields) {
-                if r.fields[fi].name != "__vptr" && !self.is_trivially_relocatable_type(r.fields[fi].type_id) {
-                    return false
-                }
-                fi += 1
-            }
-            return true
-        }
-        false
-    }
-
-    /// P2786R13: Checks whether type `tid` is replaceable (`replaceable_if_eligible` / implicit eligibility).
-    pure fn is_replaceable_type(self, tid Int) Bool {
-        let t = self.type_of(self.strip_ref(tid))
-        if t.is_const { return false }
-        if self.is_integer(tid) || self.is_float(tid)
-            || t.kind.match(SemaTypeKind.Ptr | SemaTypeKind.NullPtr | SemaTypeKind.MemberPtr)
-        {
-            return true
-        }
-        if t.kind == SemaTypeKind.Array && t.inner >= 0 {
-            return self.is_replaceable_type(t.inner)
-        }
-        if (t.kind == SemaTypeKind.Struct || t.kind == SemaTypeKind.Union) && t.rec_id >= 0
-            && t.rec_id < len(self.records) {
-            let r = self.records[t.rec_id]
-            let has_vb = if len(r.vbases) > 0 { 1 } else { 0 }
-            let has_um = if r.move_ctor_id >= 0 || r.copy_ctor_id >= 0 { 1 } else { 0 }
-            let has_ud = if r.dtor_fn_id >= 0 { 1 } else { 0 }
-            let exp_p = if r.decl_id >= 0 && r.decl_id < len(self.unit.decls)
-                && self.unit.decls[r.decl_id].is_replaceable {
-                1
-            } else {
-                0
-            }
-            if spec.trivial_reloc_eligible(has_vb, has_um, has_ud, exp_p) == 0 {
-                return false
-            }
-            var fi = 0
-            while fi < len(r.fields) {
-                if r.fields[fi].name != "__vptr" && !self.is_replaceable_type(r.fields[fi].type_id) {
-                    return false
-                }
-                fi += 1
-            }
-            return true
-        }
-        false
-    }
-
     /// Resolves Clang/GCC/LLVM `libc++` type-transforming compiler builtins (`__remove_reference_t`, `__decay`, etc.).
     pub pure fn resolve_cxx_type_transform(inout self, op Text, inner_ty Int) Int {
         let t = self.type_of(inner_ty)
@@ -409,15 +305,7 @@ impl CheckedUnit {
             "__remove_extent" | "__remove_extent_t" => {
                 if t.kind == SemaTypeKind.Array && t.inner >= 0 { t.inner } else { inner_ty }
             }
-            "__remove_all_extents" | "__remove_all_extents_t" => {
-                var cur = inner_ty
-                var depth = 0
-                while depth < 16 && self.type_of(cur).kind == SemaTypeKind.Array && self.type_of(cur).inner >= 0 {
-                    cur = self.type_of(cur).inner
-                    depth += 1
-                }
-                cur
-            }
+            "__remove_all_extents" | "__remove_all_extents_t" => self.unwrap_array_elem_type(inner_ty)
             "__underlying_type" => {
                 if t.kind == SemaTypeKind.Enum {
                     if t.size == 1 { if t.is_signed { self.ty_schar } else { self.ty_uchar } }
@@ -544,22 +432,21 @@ impl CheckedUnit {
                 }
             }
             "__is_assignable" | "__is_trivially_assignable" | "__is_nothrow_assignable" => {
-                n >= 2 && !t0.is_const && t0.kind != SemaTypeKind.Void
-                    && (self.types_equal_unqual(self.strip_ref(t0_id), self.strip_ref(r_tys[1]))
-                    || self.rank_arg_conversion(self.strip_ref(t0_id), r_tys[1], false, false) >= 0)
+                n >= 2 && self.check_assignable_trait(
+                    t0_id,
+                    r_tys[1],
+                    e.op == "__is_nothrow_assignable",
+                    e.op == "__is_trivially_assignable"
+                )
             }
-            "__is_trivially_copyable" | "__is_trivial" | "__is_pod" => self.is_trivially_copyable_type(t0_id)
+            "__is_trivially_copyable" => self.is_trivially_copyable_type(t0_id)
+            "__is_trivial" => self.is_trivial_type(t0_id)
+            "__is_pod" => self.is_pod_type(t0_id)
             "__is_trivially_relocatable" => self.is_trivially_relocatable_type(t0_id)
             "__is_replaceable" => self.is_replaceable_type(t0_id)
-            "__is_trivially_destructible" => {
-                if t0.rec_id >= 0 && t0.rec_id < len(self.records) {
-                    self.records[t0.rec_id].dtor_fn_id < 0
-                } else {
-                    t0.kind != SemaTypeKind.Void
-                }
-            }
-            "__is_destructible" | "__is_nothrow_destructible" => t0.kind != SemaTypeKind.Void
-                && t0.kind != SemaTypeKind.Func
+            "__is_trivially_destructible" => self.is_trivially_destructible_type(t0_id)
+            "__is_destructible" => self.is_destructible_type(t0_id, false)
+            "__is_nothrow_destructible" => self.is_destructible_type(t0_id, true)
             "__is_enum" => t0.kind == SemaTypeKind.Enum
             "__is_class" => t0.kind == SemaTypeKind.Struct
             "__is_union" => t0.kind == SemaTypeKind.Union
@@ -578,10 +465,7 @@ impl CheckedUnit {
                     true
                 }
             }
-            "__has_virtual_destructor" => {
-                t0.rec_id >= 0 && t0.rec_id < len(self.records) && self.records[t0.rec_id].dtor_fn_id >= 0
-                    && self.funcs[self.records[t0.rec_id].dtor_fn_id].is_virtual
-            }
+            "__has_virtual_destructor" => self.has_virtual_destructor_type(t0_id)
             "__is_aggregate" => {
                 t0.kind == SemaTypeKind.Array
                     || (t0.rec_id >= 0 && t0.rec_id < len(self.records)

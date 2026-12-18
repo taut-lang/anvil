@@ -22,6 +22,7 @@ record RaiiEntry {
 }
 
 record RaiiArrayMeta {
+    elem_rec_id Int // element record ID (guards against EBO base + array field sharing offset 0!)
     total_count Int // static total element count across all array dims
     elem_size   Int // byte stride of innermost element type
     count_slot  Int // >= 0: stack slot holding runtime count of constructed elems (for partial unwind!)
@@ -151,7 +152,10 @@ impl LowerCtx {
     }
 
     /// Emits the destructor for a single `RaiiEntry`, honoring conditional `guard_slot` and array loops.
-    pure fn emit_single_raii_entry_dtor(inout self, ent RaiiEntry) {
+    /// Emits a single RAII entry's destructor call (or reverse array dtor loop), looking up array
+    /// cleanup metadata by `meta_key` so Win64 SJLJ unwind blocks (which reload `ent.addr_val`
+    /// into a fresh SSA value from an entry-block spill slot) still resolve `raii_array_meta`!
+    pure fn emit_single_raii_entry_dtor_at(inout self, ent RaiiEntry, meta_key Int) {
         if ent.dtor_fid < 0 || ent.dtor_fid >= len(self.cu.funcs) { return }
         let df = self.cu.funcs[ent.dtor_fid]
         var skip_bb = -1
@@ -167,32 +171,41 @@ impl LowerCtx {
             clr_g.a0 = ent.guard_slot; clr_g.a1 = self.const_i64(0); clr_g.aux = 1
             discard self.emit(clr_g)
         }
-        match self.raii_array_meta.get(ent.addr_val.raw()) {
+        var handled_arr = false
+        match self.raii_array_meta.get(meta_key) {
             Some(am) => {
-                let cnt_v = if am.count_slot >= 0 {
-                    var ldc = IrInst.new(0, IrOp.Load, IrTy.I64)
-                    ldc.a0 = am.count_slot; ldc.aux = 8
-                    self.emit(ldc)
-                } else {
-                    self.const_i64(am.total_count)
+                if am.elem_rec_id == ent.rec_id {
+                    handled_arr = true
+                    let cnt_v = if am.count_slot >= 0 {
+                        var ldc = IrInst.new(0, IrOp.Load, IrTy.I64)
+                        ldc.a0 = am.count_slot; ldc.aux = 8
+                        self.emit(ldc)
+                    } else {
+                        self.const_i64(am.total_count)
+                    }
+                    self.emit_cxx_array_dtor_loop(ent.addr_val.raw(), df.mangled_name, am.elem_size, cnt_v)
                 }
-                self.emit_cxx_array_dtor_loop(ent.addr_val.raw(), df.mangled_name, am.elem_size, cnt_v)
             }
-            None => {
-                let use_d2 = ent.is_base_subobj && ent.rec_id >= 0 && ent.rec_id < len(self.cu.records)
-                    && len(self.cu.records[ent.rec_id].vbases) > 0
-                var dc = IrInst.new(0, IrOp.Call, IrTy.Void)
-                dc.sym_name = if use_d2 { f"{df.mangled_name}__D2" } else { df.mangled_name }
-                dc.args = [ent.addr_val.raw()]
-                dc.arg_tys = [IrTy.Ptr]
-                dc.ret_tys = []
-                discard self.emit(dc)
-            }
+            None => {}
+        }
+        if !handled_arr {
+            let use_d2 = ent.is_base_subobj && ent.rec_id >= 0 && ent.rec_id < len(self.cu.records)
+                && len(self.cu.records[ent.rec_id].vbases) > 0
+            var dc = IrInst.new(0, IrOp.Call, IrTy.Void)
+            dc.sym_name = if use_d2 { f"{df.mangled_name}__D2" } else { df.mangled_name }
+            dc.args = [ent.addr_val.raw()]
+            dc.arg_tys = [IrTy.Ptr]
+            dc.ret_tys = []
+            discard self.emit(dc)
         }
         if skip_bb >= 0 {
             self.jmp(skip_bb)
             self.cur_bb = skip_bb
         }
+    }
+
+    pure fn emit_single_raii_entry_dtor(inout self, ent RaiiEntry) {
+        self.emit_single_raii_entry_dtor_at(ent, ent.addr_val.raw())
     }
 
     /// Emits LIFO RAII destructors for entries `min_idx ..< len(entries)` within `lc.raii_scopes[scope_idx]` (P1-09).
@@ -699,24 +712,12 @@ impl LowerCtx {
 }
 
 /// Unwraps a fixed-size C++ object array type (1D or multidimensional, e.g. `X[2][3]`) into
-/// `(total_elements, innermost_elem_ty, elem_byte_size)` when the element class has a ctor or dtor.
+/// `(total_elements, innermost_elem_ty, elem_byte_size)` when the element class has a ctor or runtime dtor,
+/// delegating array unwrapping and dtor eligibility to `sema`'s single authority (`unwrap_cxx_array_dims`).
 pub pure fn unwrap_cxx_object_array(cu sema.CheckedUnit, ty_id Int) (Int, Int, Int) {
     if !cu.opts.is_cxx { return (0, -1, 0) }
-    var cur = ty_id
-    var total = 1
-    var saw_arr = false
-    var depth = 0
-    while depth < 16 {
-        let t = cu.type_of(cur)
-        if t.kind != sema.SemaTypeKind.Array || t.vla_len_expr >= 0 || t.array_len <= 0 {
-            break
-        }
-        saw_arr = true
-        total = total * t.array_len
-        cur = t.inner
-        depth += 1
-    }
-    if !saw_arr || total <= 0 { return (0, -1, 0) }
+    let (is_arr, total, cur) = cu.unwrap_cxx_array_dims(ty_id)
+    if !is_arr || total <= 0 { return (0, -1, 0) }
     let et = cu.type_of(cur)
     if (et.kind != sema.SemaTypeKind.Struct && et.kind != sema.SemaTypeKind.Union)
         || et.rec_id < 0 || et.rec_id >= len(cu.records)
@@ -724,24 +725,15 @@ pub pure fn unwrap_cxx_object_array(cu sema.CheckedUnit, ty_id Int) (Int, Int, I
         return (0, -1, 0)
     }
     let rec = cu.records[et.rec_id]
-    if len(rec.ctor_ids) == 0 && rec.dtor_fn_id < 0 {
+    if len(rec.ctor_ids) == 0 && !cu.record_needs_dtor_call(et.rec_id) {
         return (0, -1, 0)
     }
     (total, cur, if et.size > 0 { et.size } else { 1 })
 }
 
 pure fn count_array_leaf_elems(cu sema.CheckedUnit, ty_id Int) Int {
-    var cur = ty_id
-    var total = 1
-    var d = 0
-    while d < 16 {
-        let t = cu.type_of(cur)
-        if t.kind != sema.SemaTypeKind.Array || t.vla_len_expr >= 0 || t.array_len <= 0 { break }
-        total = total * t.array_len
-        cur = t.inner
-        d += 1
-    }
-    total
+    let (_, total, _) = cu.unwrap_cxx_array_dims(ty_id)
+    if total > 0 { total } else { 1 }
 }
 
 pure fn find_default_ctor_fid(cu sema.CheckedUnit, rec_id Int) Int {
@@ -1014,7 +1006,7 @@ impl LowerCtx {
         let et = self.cu.type_of(elem_ty)
         let rec = self.cu.records[et.rec_id]
         let def_ctor = find_default_ctor_fid(self.cu, et.rec_id)
-        let has_dtor = rec.dtor_fn_id >= 0
+        let has_dtor = self.cu.record_needs_dtor_call(et.rec_id)
 
         var count_slot = -1
         if raii_mode > 0 && has_dtor {
@@ -1024,7 +1016,7 @@ impl LowerCtx {
             discard self.emit(st0)
             self.raii_array_meta.set(
                 base_addr,
-                RaiiArrayMeta { total_count = total, elem_size = elem_sz, count_slot }
+                RaiiArrayMeta { elem_rec_id = et.rec_id, total_count = total, elem_size = elem_sz, count_slot }
             )
             if raii_mode == 2 {
                 self.register_ctor_subobj_raii(base_addr, et.rec_id, rec.dtor_fn_id)
@@ -1071,7 +1063,7 @@ impl LowerCtx {
         let et = self.cu.type_of(elem_ty)
         let rec = self.cu.records[et.rec_id]
         let def_ctor = find_default_ctor_fid(self.cu, et.rec_id)
-        let has_dtor = rec.dtor_fn_id >= 0
+        let has_dtor = self.cu.record_needs_dtor_call(et.rec_id)
 
         var count_slot = -1
         if raii_mode > 0 && has_dtor {
@@ -1081,7 +1073,7 @@ impl LowerCtx {
             discard self.emit(st0)
             self.raii_array_meta.set(
                 base_addr,
-                RaiiArrayMeta { total_count = total, elem_size = elem_sz, count_slot }
+                RaiiArrayMeta { elem_rec_id = et.rec_id, total_count = total, elem_size = elem_sz, count_slot }
             )
             if raii_mode == 2 {
                 self.register_ctor_subobj_raii(base_addr, et.rec_id, rec.dtor_fn_id)
@@ -1172,10 +1164,9 @@ impl LowerCtx {
         } else {
             self.load_extern_sym(ti_sym)
         }
-        let dtor_ptr = if tt.rec_id >= 0 && tt.rec_id < len(self.cu.records)
-            && self.cu.records[tt.rec_id].dtor_fn_id >= 0 {
-            let dfid = self.cu.records[tt.rec_id].dtor_fn_id
-            let dsym = self.cu.funcs[dfid].mangled_name
+        let dt = self.cu.resolve_cxx_dtor_target(thrown_ty)
+        let dtor_ptr = if dt.dtor_fid >= 0 {
+            let dsym = self.cu.funcs[dt.dtor_fid].mangled_name
             self.global_addr(dsym)
         } else {
             self.const_i64(0)

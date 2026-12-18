@@ -186,7 +186,7 @@ impl LowerCtx {
                 while i < len(s.decls) {
                     let d = s.decls[i]
                     let ty = self.cu.local_var_types.get(f"{sid}:{i}").unwrap_or(-1)
-                    if ty >= 0 && self.win64_type_has_dtor(ty) { return true }
+                    if ty >= 0 && self.cu.resolve_cxx_dtor_target(self.cu.strip_ref(ty)).dtor_fid >= 0 { return true }
                     if d.init_expr >= 0 && self.win64_expr_has_raii(d.init_expr, 0) { return true }
                     i += 1
                 }
@@ -225,7 +225,9 @@ impl LowerCtx {
 
     pure fn win64_expr_has_raii(self, eid Int, depth Int) Bool {
         if depth > 48 || eid < 0 || eid >= len(self.cu.unit.exprs) { return false }
-        if eid < len(self.cu.expr_types) && self.win64_type_has_dtor(self.cu.expr_types[eid]) {
+        if eid < len(self.cu.expr_types)
+            && self.cu.resolve_cxx_dtor_target(self.cu.strip_ref(self.cu.expr_types[eid])).dtor_fid >= 0
+        {
             return true
         }
         let e = self.cu.unit.exprs[eid]
@@ -243,43 +245,32 @@ impl LowerCtx {
         false
     }
 
-    pure fn win64_type_has_dtor(self, ty_id Int) Bool {
-        var cur = self.cu.strip_ref(ty_id)
-        var d = 0
-        while d < 8 {
-            let t = self.cu.type_of(cur)
-            if t.kind == sema.SemaTypeKind.Array {
-                cur = t.inner
-                d += 1
-            } else if t.rec_id >= 0 && t.rec_id < len(self.cu.records) {
-                return self.cu.records[t.rec_id].dtor_fn_id >= 0
-            } else {
-                return false
-            }
-        }
-        false
-    }
-
     pure fn win64_fn_has_raii(self, sf sema.SemaFunc) Bool {
         if sf.is_dtor { return false }
         var pi = 0
         while pi < len(sf.param_types) {
-            if self.win64_type_has_dtor(sf.param_types[pi]) { return true }
+            if self.cu.resolve_cxx_dtor_target(self.cu.strip_ref(sf.param_types[pi])).dtor_fid >= 0 { return true }
             pi += 1
         }
         if sf.is_ctor && sf.owner_rec_id >= 0 && sf.owner_rec_id < len(self.cu.records) {
             let r = self.cu.records[sf.owner_rec_id]
             var bi = 0
             while bi < len(r.bases) {
-                let brid = r.bases[bi].base_rec_id
-                if brid >= 0 && brid < len(self.cu.records) && self.cu.records[brid].dtor_fn_id >= 0 {
+                if self.cu.record_needs_dtor_call(r.bases[bi].base_rec_id) {
                     return true
                 }
                 bi += 1
             }
+            var vbi = 0
+            while vbi < len(r.vbases) {
+                if self.cu.record_needs_dtor_call(r.vbases[vbi].base_rec_id) {
+                    return true
+                }
+                vbi += 1
+            }
             var fi = 0
             while fi < len(r.fields) {
-                if self.win64_type_has_dtor(r.fields[fi].type_id) { return true }
+                if self.cu.resolve_cxx_dtor_target(r.fields[fi].type_id).dtor_fid >= 0 { return true }
                 fi += 1
             }
         }
@@ -369,11 +360,12 @@ impl LowerCtx {
     }
 
     pure fn emit_win64_guarded_raii_dtor(inout self, slot Win64RaiiSlot) {
+        let orig_meta_key = slot.entry.addr_val.raw()
         var r = slot.entry
         var ld_p = IrInst.new(0, IrOp.Load, IrTy.I64)
         ld_p.a0 = slot.ptr_slot; ld_p.aux = 8
         r.addr_val = IrInstId.from(self.emit(ld_p))
-        self.emit_single_raii_entry_dtor(r)
+        self.emit_single_raii_entry_dtor_at(r, orig_meta_key)
     }
 
     /// Populates the function-level Win64 unwind landing block with reverse LIFO guarded dtors
@@ -527,11 +519,9 @@ impl LowerCtx {
         }
 
         let ti_ptr = self.win64_typeinfo_ptr(thrown_ty)
-        let dtor_ptr = if tt.rec_id >= 0 && tt.rec_id < len(self.cu.records)
-            && self.cu.records[tt.rec_id].dtor_fn_id >= 0
-        {
-            let dfid = self.cu.records[tt.rec_id].dtor_fn_id
-            let dsym = self.cu.funcs[dfid].mangled_name
+        let dt = self.cu.resolve_cxx_dtor_target(thrown_ty)
+        let dtor_ptr = if dt.dtor_fid >= 0 {
+            let dsym = self.cu.funcs[dt.dtor_fid].mangled_name
             self.global_addr(dsym)
         } else {
             self.const_i64(0)

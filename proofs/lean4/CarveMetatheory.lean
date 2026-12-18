@@ -1232,6 +1232,100 @@ theorem win64_addr_thunk_strong_only (isWin isStatic isWeak isCommon : Bool) :
       (isWin = true ∧ isStatic = false ∧ isWeak = false ∧ isCommon = false) := by
   cases isWin <;> cases isStatic <;> cases isWeak <;> cases isCommon <;> simp [win64AddrThunkEmitInTu]
 
+-- ============================================================================
+-- 22. Single-Authority C++ Triviality, ABI §3.1.1 & Destructor Cleanup Kernels
+-- ============================================================================
+
+def cxxRecordTriviallyDestructible (userDtor virtDtor delDtor subobjNtDtor : Bool) : Bool :=
+  !userDtor && !virtDtor && !delDtor && !subobjNtDtor
+
+theorem cxx_record_trivially_destructible_iff (userDtor virtDtor delDtor subobjNtDtor : Bool) :
+    cxxRecordTriviallyDestructible userDtor virtDtor delDtor subobjNtDtor = true ↔
+      (userDtor = false ∧ virtDtor = false ∧ delDtor = false ∧ subobjNtDtor = false) := by
+  cases userDtor <;> cases virtDtor <;> cases delDtor <;> cases subobjNtDtor <;>
+    simp [cxxRecordTriviallyDestructible]
+
+def cxxRecordNeedsDtorCall (hasDtorFn delDtor isTrivDtor : Bool) : Bool :=
+  hasDtorFn && !delDtor && !isTrivDtor
+
+theorem cxx_record_needs_dtor_call_iff (hasDtorFn delDtor isTrivDtor : Bool) :
+    cxxRecordNeedsDtorCall hasDtorFn delDtor isTrivDtor = true ↔
+      (hasDtorFn = true ∧ delDtor = false ∧ isTrivDtor = false) := by
+  cases hasDtorFn <;> cases delDtor <;> cases isTrivDtor <;> simp [cxxRecordNeedsDtorCall]
+
+theorem cxx_trivially_destructible_implies_no_dtor_call
+    (hasDtorFn userDtor virtDtor delDtor subobjNtDtor : Bool)
+    (htd : cxxRecordTriviallyDestructible userDtor virtDtor delDtor subobjNtDtor = true) :
+    cxxRecordNeedsDtorCall hasDtorFn delDtor
+      (cxxRecordTriviallyDestructible userDtor virtDtor delDtor subobjNtDtor) = false := by
+  simp [htd, cxxRecordNeedsDtorCall]
+
+def cxxArrayNeedsCookie (isArrayOp elemNeedsDtor : Bool) : Bool :=
+  isArrayOp && elemNeedsDtor
+
+theorem cxx_array_needs_cookie_iff (isArrayOp elemNeedsDtor : Bool) :
+    cxxArrayNeedsCookie isArrayOp elemNeedsDtor = true ↔
+      (isArrayOp = true ∧ elemNeedsDtor = true) := by
+  cases isArrayOp <;> cases elemNeedsDtor <;> simp [cxxArrayNeedsCookie]
+
+def cxxHasEligibleCopyMoveCtor
+    (declCopy declMove nonDelCopy nonDelMove declMoveAssign : Bool) : Bool :=
+  nonDelCopy || nonDelMove || (!declCopy && !declMove && !declMoveAssign)
+
+theorem cxx_has_eligible_copy_move_ctor_iff
+    (declCopy declMove nonDelCopy nonDelMove declMoveAssign : Bool) :
+    cxxHasEligibleCopyMoveCtor declCopy declMove nonDelCopy nonDelMove declMoveAssign = true ↔
+      (nonDelCopy = true ∨ nonDelMove = true ∨
+        (declCopy = false ∧ declMove = false ∧ declMoveAssign = false)) := by
+  cases declCopy <;> cases declMove <;> cases nonDelCopy <;> cases nonDelMove <;>
+    cases declMoveAssign <;> simp [cxxHasEligibleCopyMoveCtor]
+
+def cxxHasEligibleCopyMoveAssign
+    (declCopyA declMoveA nonDelCopyA nonDelMoveA declMoveCtor refOrConstField : Bool) : Bool :=
+  nonDelCopyA || nonDelMoveA || (!declCopyA && !declMoveA && !declMoveCtor && !refOrConstField)
+
+theorem cxx_has_eligible_copy_move_assign_iff
+    (declCopyA declMoveA nonDelCopyA nonDelMoveA declMoveCtor refOrConstField : Bool) :
+    cxxHasEligibleCopyMoveAssign declCopyA declMoveA nonDelCopyA nonDelMoveA declMoveCtor refOrConstField = true ↔
+      (nonDelCopyA = true ∨ nonDelMoveA = true ∨
+        (declCopyA = false ∧ declMoveA = false ∧ declMoveCtor = false ∧ refOrConstField = false)) := by
+  cases declCopyA <;> cases declMoveA <;> cases nonDelCopyA <;> cases nonDelMoveA <;>
+    cases declMoveCtor <;> cases refOrConstField <;> simp [cxxHasEligibleCopyMoveAssign]
+
+def cxxRecordNontrivialForAbi
+    (isPoly hasVbase dtorNt userCmCtor eligCmCtor subobjNtAbi : Bool) : Bool :=
+  isPoly || hasVbase || dtorNt || userCmCtor || !eligCmCtor || subobjNtAbi
+
+theorem cxx_record_nontrivial_for_abi_iff
+    (isPoly hasVbase dtorNt userCmCtor eligCmCtor subobjNtAbi : Bool) :
+    cxxRecordNontrivialForAbi isPoly hasVbase dtorNt userCmCtor eligCmCtor subobjNtAbi = true ↔
+      (isPoly = true ∨ hasVbase = true ∨ dtorNt = true ∨ userCmCtor = true ∨
+        eligCmCtor = false ∨ subobjNtAbi = true) := by
+  cases isPoly <;> cases hasVbase <;> cases dtorNt <;> cases userCmCtor <;>
+    cases eligCmCtor <;> cases subobjNtAbi <;> simp [cxxRecordNontrivialForAbi]
+
+def cxxRecordTriviallyCopyable
+    (isPoly hasVbase dtorTriv userCmCtor userCmAssign eligOp subobjTc : Bool) : Bool :=
+  !isPoly && !hasVbase && dtorTriv && !userCmCtor && !userCmAssign && eligOp && subobjTc
+
+theorem cxx_record_trivially_copyable_iff
+    (isPoly hasVbase dtorTriv userCmCtor userCmAssign eligOp subobjTc : Bool) :
+    cxxRecordTriviallyCopyable isPoly hasVbase dtorTriv userCmCtor userCmAssign eligOp subobjTc = true ↔
+      (isPoly = false ∧ hasVbase = false ∧ dtorTriv = true ∧ userCmCtor = false ∧
+        userCmAssign = false ∧ eligOp = true ∧ subobjTc = true) := by
+  cases isPoly <;> cases hasVbase <;> cases dtorTriv <;> cases userCmCtor <;>
+    cases userCmAssign <;> cases eligOp <;> cases subobjTc <;> simp [cxxRecordTriviallyCopyable]
+
+theorem cxx_trivially_copyable_with_ctor_implies_abi_trivial
+    (isPoly hasVbase dtorTriv userCmCtor userCmAssign eligOp subobjTc eligCmCtor subobjNtAbi : Bool)
+    (htc : cxxRecordTriviallyCopyable isPoly hasVbase dtorTriv userCmCtor userCmAssign eligOp subobjTc = true)
+    (hctor : eligCmCtor = true)
+    (hsub : subobjNtAbi = false) :
+    cxxRecordNontrivialForAbi isPoly hasVbase (!dtorTriv) userCmCtor eligCmCtor subobjNtAbi = false := by
+  cases isPoly <;> cases hasVbase <;> cases dtorTriv <;> cases userCmCtor <;>
+    cases userCmAssign <;> cases eligOp <;> cases subobjTc <;>
+    simp [cxxRecordTriviallyCopyable, cxxRecordNontrivialForAbi, hctor, hsub] at htc ⊢
+
 -- Print axioms for machine-auditable zero-`sorry` / zero-custom-axiom verification!
 #print axioms std_c_monotonic_line_comments
 #print axioms std_c_monotonic_mixed_decls
@@ -1334,5 +1428,14 @@ theorem win64_addr_thunk_strong_only (isWin isStatic isWeak isCommon : Bool) :
 #print axioms tpl_alias_cache_sound_nondep
 #print axioms explicit_spec_arg_matches_fail_closed
 #print axioms win64_addr_thunk_strong_only
+#print axioms cxx_record_trivially_destructible_iff
+#print axioms cxx_record_needs_dtor_call_iff
+#print axioms cxx_trivially_destructible_implies_no_dtor_call
+#print axioms cxx_array_needs_cookie_iff
+#print axioms cxx_has_eligible_copy_move_ctor_iff
+#print axioms cxx_has_eligible_copy_move_assign_iff
+#print axioms cxx_record_nontrivial_for_abi_iff
+#print axioms cxx_record_trivially_copyable_iff
+#print axioms cxx_trivially_copyable_with_ctor_implies_abi_trivial
 
 end CarveMetatheory

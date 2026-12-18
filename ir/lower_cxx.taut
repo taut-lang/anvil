@@ -347,7 +347,7 @@ impl LowerCtx {
         }
 
         // C++ by-value aggregate parameter: implicit converting constructor (evaluated once!)
-        let is_nt_param = is_cxx_nontrivial_for_abi(self.cu, param_ty)
+        let is_nt_param = self.cu.is_cxx_nontrivial_for_abi(param_ty)
         let val_conv_ctor = find_cxx_converting_ctor(self.cu, param_ty, arg_expr)
         if val_conv_ctor >= 0 {
             let tsz = if pt.size > 0 { pt.size } else { 8 }
@@ -558,6 +558,7 @@ impl LowerCtx {
                 mi += 1
             }
             let ft = self.cu.type_of(fl.type_id)
+            var array_raii_done = false
             if found_mi >= 0 {
                 let m_args = sf.member_inits[found_mi].args
                 if (ft.kind == sema.SemaTypeKind.Ref || ft.kind == sema.SemaTypeKind.RValueRef) && len(m_args) > 0 {
@@ -566,7 +567,9 @@ impl LowerCtx {
                     sr.a0 = f_addr; sr.a1 = r_addr; sr.aux = psz
                     discard self.emit(sr)
                 } else if ft.kind == sema.SemaTypeKind.Array {
-                    if !self.lower_cxx_array_construct_from_args(f_addr, fl.type_id, m_args, 2) {
+                    if self.lower_cxx_array_construct_from_args(f_addr, fl.type_id, m_args, 2) {
+                        array_raii_done = true
+                    } else {
                         if ft.size > 0 {
                             var ms = IrInst.new(0, IrOp.Memset, IrTy.Void)
                             ms.a0 = f_addr; ms.a1 = self.const_i64(0); ms.int_val = ft.size
@@ -647,11 +650,14 @@ impl LowerCtx {
                     discard self.emit(ms)
                 }
             } else if fl.init_expr >= 0 {
-                if !self.lower_cxx_array_construct_in_mode(f_addr, fl.type_id, fl.init_expr, 2) {
+                if self.lower_cxx_array_construct_in_mode(f_addr, fl.type_id, fl.init_expr, 2) {
+                    array_raii_done = true
+                } else {
                     self.lower_local_init(f_addr, fl.type_id, fl.init_expr)
                 }
             } else if self.lower_cxx_array_construct_in_mode(f_addr, fl.type_id, -1, 2) {
                 // Class member array of C++ objects default-constructed with ctor scope-0 partial unwind (`P0-12`)!
+                array_raii_done = true
             } else if ft.rec_id >= 0 && ft.rec_id < len(self.cu.records)
                 && len(self.cu.records[ft.rec_id].ctor_ids) > 0 {
                 let frec = self.cu.records[ft.rec_id]
@@ -666,12 +672,21 @@ impl LowerCtx {
                     self.lower_call_ctor(f_addr, ffid, [])
                 }
             }
-            if (ft.kind == sema.SemaTypeKind.Struct || ft.kind == sema.SemaTypeKind.Union)
-                && ft.rec_id >= 0 && ft.rec_id < len(self.cu.records)
-            {
-                let fdfid = self.cu.records[ft.rec_id].dtor_fn_id
-                if fdfid >= 0 {
-                    self.register_ctor_subobj_raii(f_addr, ft.rec_id, fdfid)
+            if !array_raii_done {
+                let dt = self.cu.resolve_cxx_dtor_target(fl.type_id)
+                if dt.dtor_fid >= 0 {
+                    if dt.is_array && !self.raii_array_meta.contains_key(f_addr) {
+                        self.raii_array_meta.set(
+                            f_addr,
+                            RaiiArrayMeta {
+                                elem_rec_id = dt.rec_id,
+                                total_count = dt.elem_count,
+                                elem_size = dt.elem_size,
+                                count_slot = -1,
+                            }
+                        )
+                    }
+                    self.register_ctor_subobj_raii(f_addr, dt.rec_id, dt.dtor_fid)
                 }
             }
             fi += 1
@@ -753,7 +768,7 @@ impl LowerCtx {
         let et = self.cu.type_of(elem_ty)
         let esz = if et.size > 0 { et.size } else { 1 }
         let ctor_fid = self.cu.expr_new_ctor.get(expr_id).unwrap_or(-1)
-        let has_dtor = et.rec_id >= 0 && et.rec_id < len(self.cu.records) && self.cu.records[et.rec_id].dtor_fn_id >= 0
+        let dt = self.cu.resolve_cxx_dtor_target(elem_ty)
 
         // Placement new: `new (buf) T(args)`
         if e.b >= 0 {
@@ -776,7 +791,7 @@ impl LowerCtx {
             var mul = IrInst.new(0, IrOp.Mul, IrTy.I64)
             mul.a0 = n_val; mul.a1 = esz_v
             let data_bytes = self.emit(mul)
-            let need_cookie = has_dtor
+            let need_cookie = spec.cxx_array_needs_cookie(1, if dt.dtor_fid >= 0 { 1 } else { 0 }) == 1
             let alloc_bytes = if need_cookie {
                 self.ptr_add_imm(data_bytes, 8)
             } else {
@@ -789,8 +804,15 @@ impl LowerCtx {
             mc.ret_tys = [IrTy.Ptr]
             let raw_ptr = self.emit(mc)
             let base_ptr = if need_cookie {
+                let cookie_n = if dt.is_array && dt.elem_count > 1 {
+                    var cmul = IrInst.new(0, IrOp.Mul, IrTy.I64)
+                    cmul.a0 = n_val; cmul.a1 = self.const_i64(dt.elem_count)
+                    self.emit(cmul)
+                } else {
+                    n_val
+                }
                 var st_n = IrInst.new(0, IrOp.Store, IrTy.Void)
-                st_n.a0 = raw_ptr; st_n.a1 = n_val; st_n.aux = 8
+                st_n.a0 = raw_ptr; st_n.a1 = cookie_n; st_n.aux = 8
                 discard self.emit(st_n)
                 self.ptr_add_imm(raw_ptr, 8)
             } else {
@@ -857,7 +879,13 @@ impl LowerCtx {
         let elem_ty = if pt.kind == sema.SemaTypeKind.Ptr && pt.inner >= 0 { pt.inner } else { self.cu.ty_int }
         let et = self.cu.type_of(elem_ty)
         let esz = if et.size > 0 { et.size } else { 1 }
-        let dtor_fid = self.cu.expr_del_dtor.get(expr_id).unwrap_or(-1)
+        let dt = self.cu.resolve_cxx_dtor_target(elem_ty)
+        let dtor_fid = self.cu.expr_del_dtor.get(expr_id).unwrap_or(dt.dtor_fid)
+        let dtor_stride = if dt.is_array { dt.elem_size } else { esz }
+        let need_cookie = spec.cxx_array_needs_cookie(
+            if e.is_array_op { 1 } else { 0 },
+            if dtor_fid >= 0 { 1 } else { 0 }
+        ) == 1
         let psz = self.cu.opts.target.ptr_size
 
         self.ensure_eh_extern("free", [IrTy.Ptr], [])
@@ -870,7 +898,7 @@ impl LowerCtx {
         self.br(ne_v, del_bb, done_bb)
 
         self.cur_bb = del_bb
-        if e.is_array_op && dtor_fid >= 0 {
+        if need_cookie {
             // Read 8B count cookie at `ptr - 8`, destroy elements in reverse order, free `ptr - 8`!
             let raw_ptr = self.ptr_add_imm(ptr, -8)
             var ldn = IrInst.new(0, IrOp.Load, IrTy.I64); ldn.a0 = raw_ptr; ldn.aux = 8
@@ -893,7 +921,7 @@ impl LowerCtx {
             self.br(cmp_v, body_bb, free_bb)
 
             self.cur_bb = body_bb
-            var mo = IrInst.new(0, IrOp.Mul, IrTy.I64); mo.a0 = iv; mo.a1 = self.const_i64(esz)
+            var mo = IrInst.new(0, IrOp.Mul, IrTy.I64); mo.a0 = iv; mo.a1 = self.const_i64(dtor_stride)
             var pa = IrInst.new(0, IrOp.PtrAdd, IrTy.I64); pa.a0 = ptr; pa.a1 = self.emit(mo)
             let df = self.cu.funcs[dtor_fid]
             var dc = IrInst.new(0, IrOp.Call, IrTy.Void)
@@ -1331,49 +1359,55 @@ impl LowerCtx {
         self.raii_scopes[0] = ent
     }
 
-    /// Registers a local object slot for deterministic LIFO RAII destruction if its class has a destructor.
+    /// Registers a local object (or 1D/multidimensional fixed-size object array `Obj[2][3]`) slot
+    /// for deterministic LIFO RAII destruction using `sema`'s single-authority `resolve_cxx_dtor_target`.
     /// Inside conditional branches (`&&`/`||`/`?:`), attaches a loop-safe conditional bool guard initialized
     /// to 0 before the outermost branch and set to 1 here, keeping the temporary alive until full-expression end!
     pub pure fn register_local_raii(inout self, slot Int, ty_id Int) {
         if !self.cu.opts.is_cxx || len(self.raii_scopes) == 0 || self.is_live_raii_slot(slot) { return }
-        let t = self.cu.type_of(ty_id)
-        if (t.kind == sema.SemaTypeKind.Struct || t.kind == sema.SemaTypeKind.Union)
-            && t.rec_id >= 0 && t.rec_id < len(self.cu.records)
-        {
-            let dfid = self.cu.records[t.rec_id].dtor_fn_id
-            if dfid >= 0 {
-                var gslot = -1
-                if self.in_call_temp_scope && len(self.cond_pre_bbs) > 0 {
-                    let init_bb = self.cond_pre_bbs[0]
-                    var al = IrInst.new(0, IrOp.Alloca, IrTy.I64)
-                    al.int_val = 1; al.aux = 1
-                    gslot = self.emit_before_term(init_bb, al)
-                    var zc = IrInst.new(0, IrOp.ConstInt, IrTy.I64)
-                    zc.int_val = 0
-                    let zv = self.emit_before_term(init_bb, zc)
-                    var st0 = IrInst.new(0, IrOp.Store, IrTy.Void)
-                    st0.a0 = gslot; st0.a1 = zv; st0.aux = 1
-                    discard self.emit_before_term(init_bb, st0)
-                    var st1 = IrInst.new(0, IrOp.Store, IrTy.Void)
-                    st1.a0 = gslot; st1.a1 = self.const_i64(1); st1.aux = 1
-                    discard self.emit(st1)
+        let dt = self.cu.resolve_cxx_dtor_target(ty_id)
+        if dt.dtor_fid < 0 { return }
+        if dt.is_array && !self.raii_array_meta.contains_key(slot) {
+            self.raii_array_meta.set(
+                slot,
+                RaiiArrayMeta {
+                    elem_rec_id = dt.rec_id,
+                    total_count = dt.elem_count,
+                    elem_size = dt.elem_size,
+                    count_slot = -1,
                 }
-                let item = self.win64_attach_raii_guard(RaiiEntry {
-                        addr_val = IrInstId.from(slot),
-                        rec_id = t.rec_id,
-                        dtor_fid = dfid,
-                        is_virtual = false,
-                        coro_flag_off = NO_CORO_OFF,
-                        guard_slot = gslot,
-                        is_ctor_subobj = false,
-                        is_base_subobj = false,
-                })
-                let top = len(self.raii_scopes) - 1
-                var ent = self.raii_scopes[top]
-                ent.push(item)
-                self.raii_scopes[top] = ent
-            }
+            )
         }
+        var gslot = -1
+        if self.in_call_temp_scope && len(self.cond_pre_bbs) > 0 {
+            let init_bb = self.cond_pre_bbs[0]
+            var al = IrInst.new(0, IrOp.Alloca, IrTy.I64)
+            al.int_val = 1; al.aux = 1
+            gslot = self.emit_before_term(init_bb, al)
+            var zc = IrInst.new(0, IrOp.ConstInt, IrTy.I64)
+            zc.int_val = 0
+            let zv = self.emit_before_term(init_bb, zc)
+            var st0 = IrInst.new(0, IrOp.Store, IrTy.Void)
+            st0.a0 = gslot; st0.a1 = zv; st0.aux = 1
+            discard self.emit_before_term(init_bb, st0)
+            var st1 = IrInst.new(0, IrOp.Store, IrTy.Void)
+            st1.a0 = gslot; st1.a1 = self.const_i64(1); st1.aux = 1
+            discard self.emit(st1)
+        }
+        let item = self.win64_attach_raii_guard(RaiiEntry {
+                addr_val = IrInstId.from(slot),
+                rec_id = dt.rec_id,
+                dtor_fid = dt.dtor_fid,
+                is_virtual = false,
+                coro_flag_off = NO_CORO_OFF,
+                guard_slot = gslot,
+                is_ctor_subobj = false,
+                is_base_subobj = false,
+        })
+        let top = len(self.raii_scopes) - 1
+        var ent = self.raii_scopes[top]
+        ent.push(item)
+        self.raii_scopes[top] = ent
     }
 
     /// Lowers a C++ overloaded operator expression (`+`, `-`, `==`, `[]`, `=`, `+=`, unary) resolved in `call_target_fn`.
