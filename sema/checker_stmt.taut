@@ -1,6 +1,7 @@
 // sema/checker_stmt.taut — Statement, VLA, Switch Range & Local Declaration Checking
 
 import std.collections
+import spec
 import layout
 import options
 import front
@@ -86,6 +87,9 @@ impl CheckedUnit {
         if raw_ast_ty >= 0 && raw_ast_ty < len(self.unit.types) && init_expr >= 0 {
             let rat = self.unit.types[raw_ast_ty]
             if rat.kind == front.AstTypeKind.Auto {
+                if rat.tag_name == "decltype(auto)" {
+                    return init_ty
+                }
                 return self.decay_type(self.strip_ref(init_ty))
             }
             if (rat.kind == front.AstTypeKind.Ref || rat.kind == front.AstTypeKind.RValueRef)
@@ -177,11 +181,13 @@ impl CheckedUnit {
             front.StmtKind.Block => {
                 ctx.push()
                 let saved_uns_len = len(ctx.using_ns)
+                let saved_td_mark = len(self.local_td_names)
                 var i = 0
                 while i < len(s.stmts) {
                     self.check_stmt(ctx, s.stmts[i])
                     i += 1
                 }
+                self.restore_local_typedefs(saved_td_mark)
                 while len(ctx.using_ns) > saved_uns_len {
                     discard ctx.using_ns.pop()
                 }
@@ -197,6 +203,14 @@ impl CheckedUnit {
                 var di = 0
                 while di < len(s.decls) {
                     let d = s.decls[di]
+                    if d.is_typedef {
+                        if spec.local_typedef_stays_in_block(1) == 1 && !d.name.is_empty() {
+                            let td_ty = self.resolve_ast_type(d.type_id)
+                            self.push_local_typedef(d.name, td_ty)
+                        }
+                        di += 1
+                        continue
+                    }
                     // Resolve `decltype(expr)` in local scope so local variables are visible!
                     var vty = if d.type_id >= 0 && d.type_id < len(self.unit.types)
                         && self.unit.types[d.type_id].kind == front.AstTypeKind.DecltypeExpr
@@ -276,7 +290,9 @@ impl CheckedUnit {
                                 f"cannot declare variable `{d.name}` of abstract class `{rec.name}`",
                             )
                         }
-                        if len(rec.ctor_ids) > 0 {
+                        if len(rec.ctor_ids) > 0 || self.template_methods.contains_key(f"{vt_fin.rec_id}:<ctor>")
+                            || rec.has_inherited_ctors
+                        {
                             var catys List[Int] = []
                             var calvs List[Bool] = []
                             var caxvs List[Bool] = []
@@ -302,10 +318,17 @@ impl CheckedUnit {
                                         caxvs.push(self.is_xvalue_expr(ev))
                                         k += 1
                                     }
-                                } else if ie.kind == front.ExprKind.CompoundLit && ie.op == "ctor"
-                                    && self.type_of(self.strip_ref(init_ty)).rec_id == vt_fin.rec_id
+                                } else if (ie.kind == front.ExprKind.CompoundLit && ie.op == "ctor"
+                                    && self.type_of(self.strip_ref(init_ty)).rec_id == vt_fin.rec_id)
+                                    || spec.cxx17_copy_elision_applies(
+                                    if self.opts.std_year < 1998 { 1998 } else if self.opts.std_year > 2030 { 2030 } else { self.opts.std_year },
+                                    if self.is_ref(init_ty) { 1 } else { 0 },
+                                    if self.is_lvalue_expr(d.init_expr) { 1 } else { 0 },
+                                    if self.is_xvalue_expr(d.init_expr) { 1 } else { 0 },
+                                    if self.type_of(self.strip_ref(init_ty)).rec_id == vt_fin.rec_id { 1 } else { 0 }
+                                ) == 1
                                 {
-                                    // Copy elision: `T x = T(args);` — CompoundLit already invokes ctor!
+                                    // C++17 guaranteed copy elision (`T x = prvalue_of_T;`): no copy/move ctor invoked!
                                     try_ctor = false
                                 } else {
                                     catys.push(init_ty)
@@ -314,13 +337,16 @@ impl CheckedUnit {
                                 }
                             }
                             if try_ctor {
-                                var ccands List[(Int, Int)] = []
-                                var k = 0
-                                while k < len(rec.ctor_ids) {
-                                    ccands.push((rec.ctor_ids[k], 0))
-                                    k += 1
-                                }
-                                let (cfid, _) = self.resolve_overload(ccands, catys, calvs, caxvs, false)
+                                let cfid = self.resolve_ctor_overload(
+                                    vt_fin.rec_id,
+                                    catys,
+                                    calvs,
+                                    caxvs,
+                                    false,
+                                    s.file,
+                                    s.line,
+                                    s.col
+                                )
                                 if cfid >= 0 {
                                     if self.funcs[cfid].is_deleted {
                                         self.diags.error(
@@ -354,6 +380,7 @@ impl CheckedUnit {
                             Some(v) => {
                                 has_cv = true
                                 cv = v
+                                self.cur_local_cvals.set(d.name, v)
                                 if d.is_constexpr && !self.is_aggregate(vty) {
                                     self.expr_meta_int.set(d.init_expr, v)
                                 }
@@ -384,6 +411,7 @@ impl CheckedUnit {
                             )
                         }
                     }
+                    if !def_name.is_empty() { self.cur_local_tys.set(def_name, vty) }
                     ctx.define(def_name, LocalVarInfo {
                             type_id = vty,
                             is_const = d.is_const || d.is_constexpr,
@@ -434,23 +462,80 @@ impl CheckedUnit {
                     begin_fid = bf
                     end_fid = ef
                     if bf >= 0 {
+                        self.ensure_auto_ret_deduced(bf)
+                        if ef >= 0 { self.ensure_auto_ret_deduced(ef) }
                         let b_ret_ty = self.funcs[bf].ret_type
                         let b_ret = self.type_of(b_ret_ty)
                         if b_ret.kind == SemaTypeKind.Ptr && b_ret.inner >= 0 {
                             elem_ty = b_ret.inner
                         } else if b_ret.rec_id >= 0 {
+                            let e_ret_ty = if ef >= 0 { self.funcs[ef].ret_type } else { b_ret_ty }
                             let dcands = self.collect_method_candidates(b_ret.rec_id, "operator*")
                             let icands = self.collect_method_candidates(b_ret.rec_id, "operator++")
-                            let ncands = self.collect_method_candidates(b_ret.rec_id, "operator!=")
                             let (df, _) = self.resolve_overload(dcands, [], [], [], b_ret.is_const)
                             let (incf, _) = self.resolve_overload(icands, [], [], [], false)
-                            let (nef, _) = self.resolve_overload(ncands, [b_ret_ty], [true], [false], b_ret.is_const)
+                            if df >= 0 { self.ensure_auto_ret_deduced(df) }
+                            if incf >= 0 { self.ensure_auto_ret_deduced(incf) }
+                            var ne_fid = -1
+                            let (ne0, _) = self.resolve_operator_overload(
+                                "operator!=", b_ret_ty, e_ret_ty, true, true, false, false
+                            )
+                            if ne0 >= 0 {
+                                ne_fid = ne0
+                            } else {
+                                let (ne1, _) = self.try_resolve_template_binary_op(
+                                    "operator!=", b_ret_ty, e_ret_ty, true, true, false, s.file, s.line, s.col
+                                )
+                                ne_fid = ne1
+                            }
+                            var eq_fid = -1
+                            var rev_eq_fid = -1
+                            if ne_fid < 0 && self.opts.cxx_spaceship {
+                                let (eq0, _) = self.resolve_operator_overload(
+                                    "operator==", b_ret_ty, e_ret_ty, true, true, false, false
+                                )
+                                if eq0 >= 0 {
+                                    eq_fid = eq0
+                                } else {
+                                    let (eq1, _) = self.try_resolve_template_binary_op(
+                                        "operator==", b_ret_ty, e_ret_ty, true, true, false, s.file, s.line, s.col
+                                    )
+                                    eq_fid = eq1
+                                }
+                                if eq_fid < 0 {
+                                    let (req0, _) = self.resolve_operator_overload(
+                                        "operator==", e_ret_ty, b_ret_ty, true, true, false, false
+                                    )
+                                    if req0 >= 0 {
+                                        rev_eq_fid = req0
+                                    } else {
+                                        let (req1, _) = self.try_resolve_template_binary_op(
+                                            "operator==", e_ret_ty, b_ret_ty, true, true, false, s.file, s.line, s.col
+                                        )
+                                        rev_eq_fid = req1
+                                    }
+                                }
+                            }
+                            let cmp_mode = spec.range_for_iter_cmp_mode(
+                                if ne_fid >= 0 { 1 } else { 0 },
+                                if eq_fid >= 0 { 1 } else { 0 },
+                                if rev_eq_fid >= 0 { 1 } else { 0 }
+                            )
+                            let nef = if cmp_mode == 1 {
+                                ne_fid
+                            } else if cmp_mode == 2 {
+                                eq_fid
+                            } else if cmp_mode == 3 {
+                                rev_eq_fid
+                            } else {
+                                -1
+                            }
                             if df >= 0 && incf >= 0 && nef >= 0 {
                                 elem_ty = self.strip_ref(self.funcs[df].ret_type)
                                 self.mark_func_odr_used(df)
                                 self.mark_func_odr_used(incf)
                                 self.mark_func_odr_used(nef)
-                                self.range_for_iter_ops.set(stmt_id, [df, incf, nef])
+                                self.range_for_iter_ops.set(stmt_id, [df, incf, nef, cmp_mode])
                             }
                         }
                     }
@@ -638,16 +723,62 @@ impl CheckedUnit {
                 if s.expr_a >= 0 {
                     let re = self.unit.exprs[s.expr_a]
                     if re.kind == front.ExprKind.InitList {
+                        var r_catys List[Int] = []
+                        var r_calvs List[Bool] = []
+                        var r_caxvs List[Bool] = []
                         var ii = 0
                         while ii < len(re.init_elems) {
-                            discard self.check_expr(ctx, re.init_elems[ii].value)
+                            let ev = re.init_elems[ii].value
+                            let ety = self.check_expr(ctx, ev)
+                            r_catys.push(ety)
+                            r_calvs.push(self.is_lvalue_expr(ev))
+                            r_caxvs.push(self.is_xvalue_expr(ev))
                             ii += 1
                         }
                         self.expr_types[s.expr_a] = ctx.cur_ret_ty
+                        let ret_rt = self.type_of(self.strip_ref(ctx.cur_ret_ty))
+                        if self.opts.is_cxx && ret_rt.rec_id >= 0 && ret_rt.rec_id < len(self.records) {
+                            let cfid = self.resolve_ctor_overload(
+                                ret_rt.rec_id,
+                                r_catys,
+                                r_calvs,
+                                r_caxvs,
+                                false,
+                                s.file,
+                                s.line,
+                                s.col
+                            )
+                            if cfid >= 0 {
+                                self.expr_ctor_target.set(s.expr_a, cfid)
+                            }
+                        }
                     } else {
                         let rty = self.check_expr(ctx, s.expr_a)
                         if ctx.deduced_ret_ty < 0 {
                             ctx.deduced_ret_ty = self.strip_ref(rty)
+                            ctx.deduced_ret_raw_ty = rty
+                        }
+                        if self.opts.is_cxx && ctx.cur_ret_ty >= 0 {
+                            let ret_t = self.type_of(ctx.cur_ret_ty)
+                            let not_ref = if ret_t.kind != SemaTypeKind.Ref
+                                && ret_t.kind != SemaTypeKind.RValueRef { 1 } else { 0 }
+                            let has_ret_rec = if ret_t.rec_id >= 0 && ret_t.rec_id < len(self.records) { 1 } else { 0 }
+                            let src_rid = self.type_of(self.strip_ref(rty)).rec_id
+                            let same_or_der = if has_ret_rec == 1 && src_rid >= 0
+                                && (src_rid == ret_t.rec_id || self.is_derived_from(src_rid, ret_t.rec_id).0)
+                            { 1 } else { 0 }
+                            if spec.call_arg_conv_ctor_odr_used(has_ret_rec, not_ref, same_or_der) == 1 {
+                                discard self.resolve_ctor_overload(
+                                    ret_t.rec_id,
+                                    [rty],
+                                    [self.is_lvalue_expr(s.expr_a)],
+                                    [self.is_xvalue_expr(s.expr_a)],
+                                    false,
+                                    s.file,
+                                    s.line,
+                                    s.col
+                                )
+                            }
                         }
                     }
                 }
@@ -746,6 +877,34 @@ impl CheckedUnit {
                     self.check_stmt(ctx, s.stmt_b)
                     ctx.pop(self)
                 }
+            }
+        }
+    }
+
+    pub pure fn push_local_typedef(inout self, name Text, tid Int) {
+        self.local_td_names.push(name)
+        match self.cur_local_typedefs.get(name) {
+            Some(prev) => {
+                self.local_td_has.push(true)
+                self.local_td_prev.push(prev)
+            }
+            None => {
+                self.local_td_has.push(false)
+                self.local_td_prev.push(-1)
+            }
+        }
+        self.cur_local_typedefs.set(name, tid)
+    }
+
+    pub pure fn restore_local_typedefs(inout self, mark Int) {
+        while len(self.local_td_names) > mark {
+            let nm = self.local_td_names.pop().unwrap_or("")
+            let hp = self.local_td_has.pop().unwrap_or(false)
+            let pv = self.local_td_prev.pop().unwrap_or(-1)
+            if hp {
+                self.cur_local_typedefs.set(nm, pv)
+            } else {
+                discard self.cur_local_typedefs.remove(nm)
             }
         }
     }

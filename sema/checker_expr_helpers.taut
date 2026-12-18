@@ -1,6 +1,7 @@
 // sema/checker_expr_helpers.taut — Quick Expression Type Inference & Candidate Lookup Helpers
 
 import std.collections
+import spec
 import layout
 import options
 import abi
@@ -83,17 +84,24 @@ impl CheckedUnit {
             front.ExprKind.StrLit => self.str_lit_sema_type(e.text_val, e.int_suf)
             front.ExprKind.BoolLit => if self.opts.bool_keyword { self.ty_bool } else { self.ty_int }
             front.ExprKind.NullPtr => self.ty_nullptr
-            front.ExprKind.Cast | front.ExprKind.DynamicCast => self.resolve_ast_type(e.type_id)
+            front.ExprKind.Cast | front.ExprKind.DynamicCast => {
+                if self.in_sfinae_probe {
+                    discard self.infer_expr_type_quick(e.a)
+                }
+                self.resolve_ast_type(e.type_id)
+            }
+            front.ExprKind.Comma => {
+                if self.in_sfinae_probe {
+                    discard self.infer_expr_type_quick(e.a)
+                }
+                self.infer_expr_type_quick(e.b)
+            }
             front.ExprKind.NewExpr => {
                 let nty = self.resolve_ast_type(e.type_id)
                 self.make_ptr(nty)
             }
             front.ExprKind.NoexceptExpr => self.ty_bool
             front.ExprKind.SizeofPack => self.size_t_sema_type()
-            front.ExprKind.CompoundLit => {
-                let ct = self.resolve_ast_type(e.type_id)
-                self.deduce_array_or_auto_type(e.type_id, ct, e.a, self.ty_int)
-            }
             front.ExprKind.AddrOfLabel => self.ty_void_ptr
             front.ExprKind.Offsetof | front.ExprKind.SizeofType | front.ExprKind.SizeofExpr
                 | front.ExprKind.AlignofType | front.ExprKind.AlignofExpr => {
@@ -103,14 +111,15 @@ impl CheckedUnit {
                     self.ty_uint
                 }
             }
-            front.ExprKind.Ident => {
-                match self.global_by_name.get(e.text_val) {
+            front.ExprKind.Ident => self.infer_quick_ident_ty(expr_id, e.text_val)
+            front.ExprKind.ScopedIdent => {
+                match self.resolve_scoped_global_id(e.scopes, e.text_val) {
                     Some(gid) => self.globals[gid].type_id
-                    None => self.expr_types[expr_id]
+                    None => if expr_id < len(self.expr_types) { self.expr_types[expr_id] } else { self.ty_int }
                 }
             }
             front.ExprKind.Member => {
-                let cur_t = self.expr_types[expr_id]
+                let cur_t = if expr_id < len(self.expr_types) { self.expr_types[expr_id] } else { -1 }
                 if cur_t >= 0 && cur_t != self.ty_int { return cur_t }
                 let base_raw = self.infer_expr_type_quick(e.a)
                 let base = self.strip_ref(base_raw)
@@ -141,12 +150,27 @@ impl CheckedUnit {
             front.ExprKind.Binary => {
                 let lt = self.infer_expr_type_quick(e.a)
                 let rt = self.infer_expr_type_quick(e.b)
+                if self.opts.is_cxx && (e.op == ".*" || e.op == "->*") {
+                    let mty = self.infer_quick_memptr_deref_ty(e.op, lt, rt)
+                    if mty >= 0 { return mty }
+                }
                 if e.op.match("==" | "!=" | "<" | "<=" | ">" | ">=" | "&&" | "||") {
                     if self.opts.is_cxx { self.ty_bool } else { self.ty_int }
                 } else if e.op == "<<" || e.op == ">>" {
                     self.promote_integer(lt)
+                } else if e.op == "-" && self.is_pointer_like(lt) && self.is_pointer_like(rt) {
+                    let pd_sz = spec.ptr_diff_result_bytes(if self.opts.target.size_t_size == 8 { 8 } else { 4 })
+                    if pd_sz == 8 {
+                        if self.opts.target.long_size == 8 { self.ty_long } else { self.ty_llong }
+                    } else {
+                        self.ty_int
+                    }
                 } else if self.is_pointer_like(lt) {
-                    self.decay_type(lt)
+                    let dl = self.decay_type(lt)
+                    self.unqual_sema_type(dl)
+                } else if e.op == "+" && self.is_pointer_like(rt) {
+                    let dr = self.decay_type(rt)
+                    self.unqual_sema_type(dr)
                 } else {
                     self.usual_arith_conv(lt, rt)
                 }
@@ -163,9 +187,23 @@ impl CheckedUnit {
                     let sub_addr = self.infer_expr_type_quick(e.a)
                     self.make_ptr(sub_addr)
                 } else if e.op == "*" {
-                    let sub_deref = self.infer_expr_type_quick(e.a)
+                    let raw_deref = self.infer_expr_type_quick(e.a)
+                    let sub_deref = self.strip_ref(raw_deref)
                     let it = self.type_of(sub_deref)
-                    if it.inner >= 0 { it.inner } else { self.ty_int }
+                    if self.opts.is_cxx && it.rec_id >= 0 {
+                        let (op_fid, _) = self.resolve_operator_overload(
+                            "operator*", sub_deref, self.ty_int, true, false, false, true
+                        )
+                        if spec.quick_deref_uses_rec_op(1, if op_fid >= 0 { 1 } else { 0 }) == 1 {
+                            self.ensure_auto_ret_deduced(op_fid)
+                            return self.funcs[op_fid].ret_type
+                        }
+                    }
+                    if (it.kind == SemaTypeKind.Ptr || it.kind == SemaTypeKind.Array) && it.inner >= 0 {
+                        if self.opts.is_cxx { self.make_ref(it.inner, false) } else { it.inner }
+                    } else {
+                        self.ty_int
+                    }
                 } else if e.op == "!" {
                     if self.opts.is_cxx { self.ty_bool } else { self.ty_int }
                 } else if e.op == "__real__" || e.op == "__imag__" {
@@ -183,19 +221,358 @@ impl CheckedUnit {
                     if self.is_float(sub) || self.is_complex(sub) { sub } else { self.promote_integer(sub) }
                 }
             }
+            front.ExprKind.Call => {
+                if e.a >= 0 && e.a < len(self.unit.exprs) {
+                    let ce = self.unit.exprs[e.a]
+                    if (ce.kind == front.ExprKind.Ident || ce.kind == front.ExprKind.ScopedIdent)
+                        && (ce.text_val == "declval" || ce.text_val == "forward")
+                        && len(e.template_args) == 1 && e.template_args[0].is_type
+                    {
+                        let dt = self.resolve_ast_type(e.template_args[0].type_id)
+                        return self.make_ref(dt, true)
+                    }
+                    if (ce.kind == front.ExprKind.Ident || ce.kind == front.ExprKind.ScopedIdent)
+                        && ce.text_val == "move" && len(e.args) == 1
+                    {
+                        let mt = self.infer_expr_type_quick(e.args[0])
+                        return self.make_ref(self.strip_ref(mt), true)
+                    }
+                    if self.infer_quick_depth < 24 && ce.kind == front.ExprKind.Member {
+                        let base_raw = self.infer_expr_type_quick(ce.a)
+                        let base_t = self.type_of(self.strip_ref(base_raw))
+                        let rec_t = if ce.op == "->" && base_t.kind == SemaTypeKind.Ptr {
+                            self.type_of(base_t.inner)
+                        } else {
+                            base_t
+                        }
+                        if rec_t.rec_id >= 0 {
+                            let m_ret = self.infer_quick_member_or_cpo_call(
+                                rec_t.rec_id,
+                                ce.text_val,
+                                rec_t.is_const,
+                                e.template_args,
+                                e.args,
+                                e.file,
+                                e.line,
+                                e.col
+                            )
+                            if m_ret >= 0 { return m_ret }
+                            if self.in_sfinae_probe { self.sfinae_failed = true }
+                        } else if self.in_sfinae_probe {
+                            self.sfinae_failed = true
+                        }
+                    }
+                    if self.infer_quick_depth < 24
+                        && ce.kind == front.ExprKind.ScopedIdent && len(ce.scopes) >= 1
+                    {
+                        var sc_eff = ce.scopes
+                        if len(ce.template_args) > 0 {
+                            let tnm = self.resolve_nested_tpl_name(
+                                if len(ce.scopes) > 1 { ce.scopes[0..(len(ce.scopes) - 1)] } else { [] },
+                                ce.scopes[len(ce.scopes) - 1]
+                            )
+                            let ts_ty = self.instantiate_template_spec_type(
+                                tnm,
+                                ce.template_args,
+                                ce.file,
+                                ce.line,
+                                ce.col
+                            )
+                            let trid = self.type_of(ts_ty).rec_id
+                            if trid >= 0 && trid < len(self.records) {
+                                sc_eff = append_text(self.records[trid].scopes, self.records[trid].name)
+                            }
+                        } else {
+                            sc_eff = self.expand_scoped_typedef_prefix(sc_eff)
+                        }
+                        if len(sc_eff) >= 1 {
+                            match self.resolve_record_from_scope_path(sc_eff) {
+                                Some(rrid) => {
+                                    let sm_ret = self.infer_quick_member_or_cpo_call(
+                                        rrid,
+                                        ce.text_val,
+                                        false,
+                                        e.template_args,
+                                        e.args,
+                                        e.file,
+                                        e.line,
+                                        e.col
+                                    )
+                                    if sm_ret >= 0 { return sm_ret }
+                                    if self.in_sfinae_probe { self.sfinae_failed = true }
+                                }
+                                None => {}
+                            }
+                        }
+                    }
+                    if self.infer_quick_depth < 24
+                        && (ce.kind == front.ExprKind.Ident || ce.kind == front.ExprKind.ScopedIdent)
+                    {
+                        if spec.quick_unqual_call_checks_owner_rec(
+                            if ce.kind == front.ExprKind.Ident { 1 } else { 0 },
+                            if self.cur_owner_rec_id.raw() >= 0 { 1 } else { 0 }
+                        ) == 1 {
+                            let om_ret = self.infer_quick_member_or_cpo_call(
+                                self.cur_owner_rec_id.raw(),
+                                ce.text_val,
+                                false,
+                                e.template_args,
+                                e.args,
+                                e.file,
+                                e.line,
+                                e.col
+                            )
+                            if om_ret >= 0 { return om_ret }
+                        }
+                        let cal_ty = self.infer_expr_type_quick(e.a)
+                        let cal_st = self.type_of(self.strip_ref(cal_ty))
+                        if cal_st.rec_id >= 0 {
+                            let cpo_ret = self.infer_quick_member_or_cpo_call(
+                                cal_st.rec_id,
+                                "operator()",
+                                cal_st.is_const,
+                                e.template_args,
+                                e.args,
+                                e.file,
+                                e.line,
+                                e.col
+                            )
+                            if cpo_ret >= 0 { return cpo_ret }
+                        }
+                        let free_ret = self.infer_quick_free_fn_call(
+                            ce.scopes,
+                            ce.text_val,
+                            e.template_args,
+                            e.args,
+                            e.file,
+                            e.line,
+                            e.col
+                        )
+                        if free_ret >= 0 { return free_ret }
+                        if cal_st.kind != SemaTypeKind.Func
+                            && !(cal_st.kind == SemaTypeKind.Ptr && self.type_of(cal_st.inner).kind == SemaTypeKind.Func)
+                            && spec.unresolved_call_fails_sfinae(0, if self.in_sfinae_probe { 1 } else { 0 }) == 1
+                        {
+                            self.sfinae_failed = true
+                        }
+                    }
+                    if ce.kind != front.ExprKind.Ident && ce.kind != front.ExprKind.ScopedIdent {
+                        let raw_cal = self.infer_expr_type_quick(e.a)
+                        let cal_t = self.type_of(self.strip_ref(raw_cal))
+                        if spec.quick_expr_functor_call_ok(
+                            if cal_t.rec_id >= 0 { 1 } else { 0 },
+                            if self.infer_quick_depth < 24 { 1 } else { 0 }
+                        ) == 1 {
+                            let f_ret = self.infer_quick_member_or_cpo_call(
+                                cal_t.rec_id,
+                                "operator()",
+                                cal_t.is_const,
+                                e.template_args,
+                                e.args,
+                                e.file,
+                                e.line,
+                                e.col
+                            )
+                            if f_ret >= 0 { return f_ret }
+                            if self.in_sfinae_probe { self.sfinae_failed = true }
+                        }
+                        if cal_t.kind == SemaTypeKind.Func && cal_t.inner >= 0 {
+                            return cal_t.inner
+                        }
+                        if cal_t.kind == SemaTypeKind.Ptr && cal_t.inner >= 0 {
+                            let pt = self.type_of(cal_t.inner)
+                            if pt.kind == SemaTypeKind.Func && pt.inner >= 0 {
+                                return pt.inner
+                            }
+                        }
+                    }
+                }
+                match self.call_target_fn.get(expr_id) {
+                    Some(fid) if fid >= 0 && fid < len(self.funcs) => {
+                        self.ensure_auto_ret_deduced(fid)
+                        self.funcs[fid].ret_type
+                    }
+                    _ => if expr_id < len(self.expr_types) { self.expr_types[expr_id] } else { self.ty_int }
+                }
+            }
+            front.ExprKind.CompoundLit => {
+                if self.opts.is_cxx && self.infer_quick_depth < 24 && e.type_id >= 0
+                    && e.type_id < len(self.unit.types) {
+                    let at = self.unit.types[e.type_id]
+                    let is_member_or_injected = len(at.scopes) == 0 && self.cur_owner_rec_id.raw() >= 0
+                        && (self.records[self.cur_owner_rec_id.raw()].orig_tpl_name == at.tag_name
+                        || self.lookup_member_typedef_in_chain(self.cur_owner_rec_id.raw(), at.tag_name).is_some())
+                    let is_local_td = len(at.scopes) == 0 && self.cur_local_typedefs.contains_key(at.tag_name)
+                    let has_ctor_args = e.a >= 0 && e.a < len(self.unit.exprs)
+                        && (self.unit.exprs[e.a].kind != front.ExprKind.InitList
+                        || len(self.unit.exprs[e.a].init_elems) > 0)
+                    let is_ctad_lit = !is_member_or_injected && !is_local_td && has_ctor_args
+                        && (at.is_ctad
+                        || (at.kind == front.AstTypeKind.TypedefRef && len(at.template_args) == 0
+                            && (self.template_records.contains_key(at.tag_name)
+                                || self.template_records.contains_key(self.resolve_nested_tpl_name(at.scopes, at.tag_name)))))
+                    if spec.quick_compound_lit_uses_ctad(if is_ctad_lit { 1 } else { 0 }) == 1 {
+                        self.infer_quick_depth += 1
+                        var q_tys List[Int] = []
+                        var q_lvs List[Bool] = []
+                        var q_xvs List[Bool] = []
+                        if e.a >= 0 && e.a < len(self.unit.exprs) {
+                            let ie = self.unit.exprs[e.a]
+                            if ie.kind == front.ExprKind.InitList {
+                                var k = 0
+                                while k < len(ie.init_elems) {
+                                    let ev = ie.init_elems[k].value
+                                    let et = self.infer_expr_type_quick(ev)
+                                    let etk = self.type_of(et).kind
+                                    q_tys.push(self.strip_ref(et))
+                                    q_lvs.push(etk == SemaTypeKind.Ref || self.is_lvalue_expr(ev))
+                                    q_xvs.push(etk == SemaTypeKind.RValueRef || self.is_xvalue_expr(ev))
+                                    k += 1
+                                }
+                            } else {
+                                let et = self.infer_expr_type_quick(e.a)
+                                let etk = self.type_of(et).kind
+                                q_tys.push(self.strip_ref(et))
+                                q_lvs.push(etk == SemaTypeKind.Ref || self.is_lvalue_expr(e.a))
+                                q_xvs.push(etk == SemaTypeKind.RValueRef || self.is_xvalue_expr(e.a))
+                            }
+                        }
+                        let ctad_res = self.deduce_ctad_record_type_from_args(e.type_id, q_tys, q_lvs, q_xvs)
+                        self.infer_quick_depth -= 1
+                        return ctad_res
+                    }
+                    let ct = self.resolve_ast_type(e.type_id)
+                    return self.deduce_array_or_auto_type(e.type_id, ct, e.a, self.ty_int)
+                }
+                if e.type_id >= 0 {
+                    let ct = self.resolve_ast_type(e.type_id)
+                    self.deduce_array_or_auto_type(e.type_id, ct, e.a, self.ty_int)
+                } else {
+                    self.ty_int
+                }
+            }
             front.ExprKind.Cond => {
                 let tt = if e.b >= 0 { self.infer_expr_type_quick(e.b) } else { self.infer_expr_type_quick(e.a) }
                 let ft = self.infer_expr_type_quick(e.c)
-                if self.is_pointer_like(tt) {
-                    self.decay_type(tt)
-                } else if self.is_pointer_like(ft) {
-                    self.decay_type(ft)
+                let t_st = self.type_of(tt)
+                let f_st = self.type_of(ft)
+                let t_raw = self.strip_ref(tt)
+                let f_raw = self.strip_ref(ft)
+                if self.types_equal_unqual(t_raw, f_raw) {
+                    let merged_base = if self.type_of(t_raw).is_const || self.type_of(f_raw).is_const {
+                        var cb = self.type_of(t_raw)
+                        cb.is_const = true
+                        self.add_type(cb)
+                    } else {
+                        t_raw
+                    }
+                    if t_st.kind == SemaTypeKind.Ref && f_st.kind == SemaTypeKind.Ref {
+                        return self.make_ref(merged_base, false)
+                    }
+                    if t_st.kind == SemaTypeKind.RValueRef && f_st.kind == SemaTypeKind.RValueRef {
+                        return self.make_ref(merged_base, true)
+                    }
+                    if self.type_of(merged_base).rec_id >= 0 {
+                        return merged_base
+                    }
+                }
+                if self.is_pointer_like(t_raw) {
+                    self.decay_type(t_raw)
+                } else if self.is_pointer_like(f_raw) {
+                    self.decay_type(f_raw)
                 } else {
-                    self.usual_arith_conv(tt, ft)
+                    self.usual_arith_conv(t_raw, f_raw)
                 }
             }
-            _ => self.expr_types[expr_id]
+            _ => if expr_id < len(self.expr_types) { self.expr_types[expr_id] } else { self.ty_int }
         }
+    }
+
+    /// Resolves a scoped/inline-namespace global variable ID (e.g. `ranges::iter_move`, `ranges::begin`).
+    pure fn resolve_scoped_global_id(self, scopes List[Text], name Text) Option[Int] {
+        if len(scopes) > 0 {
+            let cands = self.expand_inline_ns_candidates(scopes)
+            var ci = 0
+            while ci < len(cands) {
+                match self.global_by_name.get(join_scopes(cands[ci], name)) {
+                    Some(gid) => { return Some(gid) }
+                    None => {}
+                }
+                ci += 1
+            }
+            var plen = len(self.cur_eval_scopes)
+            while plen > 0 {
+                var full List[Text] = []
+                var pi = 0
+                while pi < plen {
+                    full.push(self.cur_eval_scopes[pi])
+                    pi += 1
+                }
+                pi = 0
+                while pi < len(scopes) {
+                    full.push(scopes[pi])
+                    pi += 1
+                }
+                let ecands = self.expand_inline_ns_candidates(full)
+                var ei = 0
+                while ei < len(ecands) {
+                    match self.global_by_name.get(join_scopes(ecands[ei], name)) {
+                        Some(gid) => { return Some(gid) }
+                        None => {}
+                    }
+                    ei += 1
+                }
+                plen -= 1
+            }
+        }
+        None
+    }
+
+    /// Resolves the return type of a member call (`__t.begin()`) or CPO functor call (`ranges::iter_move(x)`)
+    /// inside an unevaluated `decltype(...)` operand with strict recursion depth bounding.
+    pure fn infer_quick_member_or_cpo_call(
+        inout self,
+        rec_id Int,
+        mname Text,
+        is_const_obj Bool,
+        targs List[front.TemplateArg],
+        args List[Int],
+        file Text,
+        line Int,
+        col Int
+    ) Int {
+        self.infer_quick_depth += 1
+        var atys List[Int] = []
+        var alvs List[Bool] = []
+        var axvs List[Bool] = []
+        var ai = 0
+        while ai < len(args) {
+            let at = self.infer_expr_type_quick(args[ai])
+            let ast = self.type_of(at)
+            atys.push(at)
+            alvs.push(ast.kind == SemaTypeKind.Ref || self.is_lvalue_expr(args[ai]))
+            axvs.push(ast.kind == SemaTypeKind.RValueRef || self.is_xvalue_expr(args[ai]))
+            ai += 1
+        }
+        var fid = -1
+        var best_sc = 999999
+        let mcands = self.collect_method_candidates(rec_id, mname)
+        if len(mcands) > 0 {
+            let (bfid, _, bsc) = self.resolve_overload_with_score(mcands, atys, alvs, axvs, is_const_obj)
+            fid = bfid
+            best_sc = bsc
+        }
+        let (tm_cands, tm_owner) = self.collect_template_methods_with_bases(rec_id, mname)
+        if len(tm_cands) > 0 && (fid < 0 || best_sc > 0) {
+            let tfid = self.instantiate_func_template(tm_cands, tm_owner, targs, atys, alvs, axvs, file, line, col)
+            if tfid >= 0 { fid = tfid }
+        }
+        self.infer_quick_depth -= 1
+        if fid >= 0 && fid < len(self.funcs) {
+            self.ensure_auto_ret_deduced(fid)
+            return self.funcs[fid].ret_type
+        }
+        -1
     }
 
     pure fn int_lit_type(self, e front.ExprNode) Int {
@@ -307,6 +684,7 @@ impl CheckedUnit {
             front.ExprKind.Cast | front.ExprKind.DynamicCast => self.type_of(self.expr_types[eid]).kind == SemaTypeKind.Ref
             front.ExprKind.Cond => self.is_lvalue_expr(e.b) && self.is_lvalue_expr(e.c)
             front.ExprKind.Comma => self.opts.is_cxx && self.is_lvalue_expr(e.b)
+            front.ExprKind.Assign => self.opts.is_cxx
             _ => false
         }
     }
@@ -314,6 +692,7 @@ impl CheckedUnit {
     pub pure fn is_xvalue_expr(self, eid Int) Bool {
         if eid < 0 || eid >= len(self.unit.exprs) { return false }
         if self.expr_is_xvalue.get(eid).unwrap_or(false) { return true }
+        if eid >= len(self.expr_types) { return false }
         self.type_of(self.expr_types[eid]).kind == SemaTypeKind.RValueRef
     }
 
@@ -337,17 +716,26 @@ impl CheckedUnit {
                 None => {}
             }
         }
-        // 2. Implicit `this->method(...)` inside class methods
+        // 2. Implicit `this->method(...)` inside class methods (or lambdas capturing outer `this`)
         if ctx.cur_rec_id >= 0 {
-            let mcands = self.collect_method_candidates(ctx.cur_rec_id, name)
-            var mi = 0
-            while mi < len(mcands) {
-                let (mfid, madj) = mcands[mi]
-                if !seen.contains(mfid) {
-                    seen.insert(mfid)
-                    out.push((mfid, madj))
+            let eff_rid = self.effective_this_rec_id(ctx.cur_rec_id)
+            var search_rids List[Int] = [ctx.cur_rec_id]
+            if eff_rid >= 0 && eff_rid != ctx.cur_rec_id {
+                search_rids.push(eff_rid)
+            }
+            var sri = 0
+            while sri < len(search_rids) {
+                let mcands = self.collect_method_candidates(search_rids[sri], name)
+                var mi = 0
+                while mi < len(mcands) {
+                    let (mfid, madj) = mcands[mi]
+                    if !seen.contains(mfid) {
+                        seen.insert(mfid)
+                        out.push((mfid, madj))
+                    }
+                    mi += 1
                 }
-                mi += 1
+                sri += 1
             }
         }
         // 3. Global scope
@@ -435,5 +823,561 @@ impl CheckedUnit {
             ui += 1
         }
         out
+    }
+
+    /// Strips top-level `const`/`volatile` qualifiers from a prvalue non-class type (`[basic.lval]/6`).
+    pub pure fn unqual_sema_type(inout self, tid Int) Int {
+        let t = self.type_of(tid)
+        if spec.prvalue_ptr_arith_cv_cleared(1, if t.is_const { 1 } else { 0 }, if t.is_volatile { 1 } else { 0 }) == 0
+            && (t.is_const || t.is_volatile)
+        {
+            var nt = t
+            nt.is_const = false
+            nt.is_volatile = false
+            return self.add_type(nt)
+        }
+        tid
+    }
+
+    /// Returns the enclosing class record ID when inside a lambda that captured outer `this`, else `cur_rec_id`.
+    pub pure fn effective_this_rec_id(self, cur_rec_id Int) Int {
+        if cur_rec_id >= 0 && cur_rec_id < len(self.records) {
+            let r = self.records[cur_rec_id]
+            if r.is_lambda && r.enclosing_rec_id >= 0 && r.enclosing_rec_id < len(self.records) {
+                return r.enclosing_rec_id
+            }
+        }
+        cur_rec_id
+    }
+
+    /// Resolves implicit member field or static member inside a method (or lambda capturing outer `this`).
+    pub pure fn lookup_implicit_member_ty(self, cur_rec_id Int, name Text) Int {
+        if cur_rec_id < 0 || cur_rec_id >= len(self.records) { return -1 }
+        match self.find_field(cur_rec_id, name) {
+            Some(f) => { return self.strip_ref(f.type_id) }
+            None => {}
+        }
+        let eff_rid = self.effective_this_rec_id(cur_rec_id)
+        if eff_rid >= 0 && eff_rid != cur_rec_id {
+            match self.find_field(eff_rid, name) {
+                Some(f) => { return self.strip_ref(f.type_id) }
+                None => {}
+            }
+        }
+        let sr = self.records[eff_rid]
+        let sqn = join_scopes(append_text(sr.scopes, sr.name), name)
+        match self.global_by_name.get(sqn) {
+            Some(gid) => self.strip_ref(self.globals[gid].type_id)
+            None => -1
+        }
+    }
+
+    /// Instantiates an implicit member function template on `cur_rec_id` or its enclosing class (for lambdas).
+    pub pure fn try_instantiate_implicit_tpl_method(
+        inout self,
+        cur_rec_id Int,
+        name Text,
+        targs List[front.TemplateArg],
+        arg_tys List[Int],
+        arg_lvals List[Bool],
+        arg_xvals List[Bool],
+        file Text,
+        line Int,
+        col Int
+    ) Int {
+        if cur_rec_id < 0 { return -1 }
+        let eff_rid = self.effective_this_rec_id(cur_rec_id)
+        var rids List[Int] = [cur_rec_id]
+        if eff_rid >= 0 && eff_rid != cur_rec_id { rids.push(eff_rid) }
+        var ri = 0
+        while ri < len(rids) {
+            let tm_key = f"{rids[ri]}:{name}"
+            if self.template_methods.contains_key(tm_key) {
+                let tfid = self.instantiate_func_template(
+                    self.template_methods.get(tm_key).unwrap_or([]),
+                    rids[ri],
+                    targs,
+                    arg_tys,
+                    arg_lvals,
+                    arg_xvals,
+                    file,
+                    line,
+                    col
+                )
+                if tfid >= 0 { return tfid }
+            }
+            ri += 1
+        }
+        -1
+    }
+
+    /// Resolves a `CompoundLit` target type, prioritizing enclosing class member typedefs over CTAD
+    /// (so `iterator(data())` inside `std::array` uses member `using iterator = _Tp*`, NOT `std::iterator<>`).
+    pub pure fn resolve_compound_lit_type(inout self, inout ctx CheckCtx, type_id Int, init_expr Int) Int {
+        if self.opts.is_cxx && type_id >= 0 && type_id < len(self.unit.types) {
+            let at = self.unit.types[type_id]
+            if len(at.scopes) == 0 && len(at.template_args) == 0
+                && (at.is_ctad || at.kind == front.AstTypeKind.TypedefRef)
+                && ctx.cur_rec_id >= 0
+            {
+                let eff_rid = self.effective_this_rec_id(ctx.cur_rec_id)
+                match self.lookup_member_typedef_in_chain(eff_rid, at.tag_name) {
+                    Some(mty) => { return mty }
+                    None => {}
+                }
+            }
+            if at.is_ctad
+                || (at.kind == front.AstTypeKind.TypedefRef
+                && len(at.template_args) == 0
+                && self.template_records.contains_key(at.tag_name))
+            {
+                return self.deduce_ctad_record_type(ctx, type_id, init_expr)
+            }
+        }
+        self.resolve_ast_type(type_id)
+    }
+
+    /// Resolves a free function or free function template call inside an unevaluated `decltype(...)` operand
+    /// (e.g. `decltype(std::__to_address(__p))`, `decltype(std::to_address(__p))`).
+    pure fn infer_quick_free_fn_call(
+        inout self,
+        scopes List[Text],
+        name Text,
+        targs List[front.TemplateArg],
+        args List[Int],
+        file Text,
+        line Int,
+        col Int
+    ) Int {
+        self.infer_quick_depth += 1
+        var atys List[Int] = []
+        var alvs List[Bool] = []
+        var axvs List[Bool] = []
+        var ai = 0
+        while ai < len(args) {
+            let at = self.infer_expr_type_quick(args[ai])
+            let ast = self.type_of(at)
+            atys.push(at)
+            alvs.push(ast.kind == SemaTypeKind.Ref || self.is_lvalue_expr(args[ai]))
+            axvs.push(ast.kind == SemaTypeKind.RValueRef || self.is_xvalue_expr(args[ai]))
+            ai += 1
+        }
+        let dummy_ctx = CheckCtx.new(
+            self.ty_int,
+            self.cur_owner_rec_id.raw(),
+            self.cur_eval_scopes,
+            self.using_namespaces
+        )
+        let qn = if len(scopes) > 0 {
+            self.resolve_scoped_fn_qname(dummy_ctx, scopes, name)
+        } else {
+            self.resolve_scoped_fn_qname(dummy_ctx, self.cur_eval_scopes, name)
+        }
+        var fid = -1
+        var best_sc = 999999
+        if len(targs) > 0 && self.template_funcs.contains_key(qn) {
+            fid = self.instantiate_func_template(
+                self.template_funcs.get(qn).unwrap_or([]),
+                -1,
+                targs,
+                atys,
+                alvs,
+                axvs,
+                file,
+                line,
+                col
+            )
+        }
+        if fid < 0 {
+            match self.fn_overloads.get(qn) {
+                Some(flst) => {
+                    var scands List[(Int, Int)] = []
+                    var si = 0
+                    while si < len(flst) {
+                        scands.push((flst[si], 0))
+                        si += 1
+                    }
+                    let (bfid, _, bsc) = self.resolve_overload_with_score(scands, atys, alvs, axvs, false)
+                    fid = bfid
+                    best_sc = bsc
+                }
+                None => {}
+            }
+        }
+        if self.template_funcs.contains_key(qn) && (fid < 0 || (len(targs) == 0 && best_sc > 0)) {
+            let tfid = self.instantiate_func_template(
+                self.template_funcs.get(qn).unwrap_or([]),
+                -1,
+                targs,
+                atys,
+                alvs,
+                axvs,
+                file,
+                line,
+                col
+            )
+            if tfid >= 0 { fid = tfid }
+        }
+        if fid < 0 && len(scopes) == 0 {
+            var adl_tpls List[Int] = []
+            self.append_adl_tpl_fns(name, atys, adl_tpls)
+            if len(adl_tpls) > 0 {
+                fid = self.instantiate_func_template(adl_tpls, -1, targs, atys, alvs, axvs, file, line, col)
+            }
+        }
+        self.infer_quick_depth -= 1
+        if fid >= 0 && fid < len(self.funcs) {
+            self.ensure_auto_ret_deduced(fid)
+            return self.funcs[fid].ret_type
+        }
+        -1
+    }
+
+    /// Disambiguates parenthesized `ns::name(args...)` parsed as `CompoundLit(TypedefRef, InitList("ctor"))`
+    /// when `ns::name` is NOT a type in `ns` (e.g. `std::__copy(...)` vs `__specialized_algorithms::__copy`),
+    /// rewriting the AST node in-place to `ExprKind.Call` per ISO C++ `[basic.lookup.qual]`.
+    pub pure fn try_disambig_compound_lit_as_call(inout self, ctx CheckCtx, expr_id Int) Bool {
+        if !self.opts.is_cxx || expr_id < 0 || expr_id >= len(self.unit.exprs) { return false }
+        let e = self.unit.exprs[expr_id]
+        if e.kind != front.ExprKind.CompoundLit || e.op != "ctor" || e.a < 0 || e.a >= len(self.unit.exprs) {
+            return false
+        }
+        let il = self.unit.exprs[e.a]
+        if il.kind != front.ExprKind.InitList || il.op != "ctor" { return false }
+        if e.type_id < 0 || e.type_id >= len(self.unit.types) { return false }
+        let at = self.unit.types[e.type_id]
+        if !(at.kind == front.AstTypeKind.TypedefRef || (at.kind == front.AstTypeKind.TemplateSpec && at.is_ctad)) {
+            return false
+        }
+        if len(at.template_args) > 0 || len(at.scopes) == 0 { return false }
+        let has_rec = self.resolve_scoped_record_exact(at.scopes, at.tag_name).is_some()
+        let has_td = !has_rec && self.resolve_scoped_typedef(at.scopes, at.tag_name).is_some()
+        let qn = self.resolve_scoped_fn_qname(ctx, at.scopes, at.tag_name)
+        let has_fn = self.fn_overloads.contains_key(qn) || self.template_funcs.contains_key(qn)
+        if spec.scoped_paren_disambig_is_call(
+            if has_rec || has_td { 1 } else { 0 },
+            if has_fn { 1 } else { 0 }
+        ) == 1 {
+            var se = front.ExprNode.empty(front.ExprKind.ScopedIdent, e.file, e.line, e.col)
+            se.scopes = at.scopes
+            se.text_val = at.tag_name
+            let callee_id = self.unit.add_expr(se)
+            var call_args List[Int] = []
+            var k = 0
+            while k < len(il.init_elems) {
+                call_args.push(il.init_elems[k].value)
+                k += 1
+            }
+            var ne = e
+            ne.kind = front.ExprKind.Call
+            ne.op = ""
+            ne.type_id = -1
+            ne.a = callee_id
+            ne.args = call_args
+            self.unit.exprs[expr_id] = ne
+            self.sync_expr_arrays()
+            return true
+        }
+        false
+    }
+
+    /// Resolves a record strictly within `scopes` (expanding inline namespaces and enclosing scopes),
+    /// NEVER falling back to an unrelated bare record in another namespace when `len(scopes) > 0`!
+    pub pure fn resolve_scoped_record_exact(self, scopes List[Text], name Text) Option[Int] {
+        if len(scopes) == 0 {
+            return self.resolve_scoped_record(scopes, name)
+        }
+        let cands = self.expand_inline_ns_candidates(scopes)
+        var ci = 0
+        while ci < len(cands) {
+            match self.rec_by_name.get(join_scopes(cands[ci], name)) {
+                Some(rid) => {
+                    if spec.scoped_exact_record_no_bare_fallback(1, 1) == 1 { return Some(rid) }
+                }
+                None => {}
+            }
+            ci += 1
+        }
+        var plen = len(self.cur_eval_scopes)
+        while plen > 0 {
+            var full List[Text] = []
+            var pi = 0
+            while pi < plen {
+                full.push(self.cur_eval_scopes[pi])
+                pi += 1
+            }
+            pi = 0
+            while pi < len(scopes) {
+                full.push(scopes[pi])
+                pi += 1
+            }
+            let ecands = self.expand_inline_ns_candidates(full)
+            var ei = 0
+            while ei < len(ecands) {
+                match self.rec_by_name.get(join_scopes(ecands[ei], name)) {
+                    Some(rid) => {
+                        if spec.scoped_exact_record_no_bare_fallback(1, 1) == 1 { return Some(rid) }
+                    }
+                    None => {}
+                }
+                ei += 1
+            }
+            plen -= 1
+        }
+        if spec.scoped_exact_record_no_bare_fallback(1, 0) == 0 {
+            return None
+        }
+        None
+    }
+
+    /// Resolves `AstTypeKind.TemplateSpec` without early-returning past `resolve_ast_type`'s cv-qualifier suffix.
+    pub pure fn resolve_template_spec_ast_type(inout self, at front.AstType) Int {
+        let fname = self.unit.filename
+        if at.is_ctad && len(at.scopes) > 0 && len(at.template_args) == 0 {
+            match self.resolve_scoped_record_exact(at.scopes, at.tag_name) {
+                Some(srid) => { return self.make_record_sema_type(srid) }
+                None => {}
+            }
+            match self.resolve_scoped_typedef(at.scopes, at.tag_name) {
+                Some(std_ty) => { return std_ty }
+                None => {}
+            }
+        }
+        if len(at.scopes) == 0 && self.cur_owner_rec_id.raw() >= 0 {
+            if at.is_ctad {
+                match self.lookup_member_typedef_in_chain(self.cur_owner_rec_id.raw(), at.tag_name) {
+                    Some(mtid) => { return mtid }
+                    None => {}
+                }
+            }
+            match self.lookup_member_tpl_alias_with_bases(self.cur_owner_rec_id.raw(), at.tag_name, 0) {
+                Some(mak) => { return self.instantiate_template_spec_type(mak, at.template_args, fname, 1, 1) }
+                None => {}
+            }
+            match self.lookup_member_tpl_class_in_chain(self.cur_owner_rec_id.raw(), at.tag_name) {
+                Some(mck) => { return self.instantiate_template_spec_type(mck, at.template_args, fname, 1, 1) }
+                None => {}
+            }
+        }
+        let tname = self.resolve_nested_tpl_name(at.scopes, at.tag_name)
+        self.instantiate_template_spec_type(tname, at.template_args, fname, 1, 1)
+    }
+
+    /// Caches sema-resolved non-VLA `sizeof`/`alignof` value while function-local `using` typedefs & locals are in scope.
+    pub pure fn cache_sizeof_alignof_const(inout self, expr_id Int, raw_ty Int, is_alignof Bool) {
+        let tid = self.strip_ref(raw_ty)
+        let is_vla = if !is_alignof && self.is_vla_type(tid) { 1 } else { 0 }
+        if spec.sizeof_sema_cached_val(is_vla, 1) == 1 {
+            let st = self.type_of(tid)
+            let v = if is_alignof { st.align } else { st.size }
+            if v > 0 {
+                self.expr_meta_int.set(expr_id, v)
+            }
+        }
+    }
+
+    /// Resolves a user-defined conversion operator (`operator T()`) for `static_cast<Target>(src_obj)`
+    /// (e.g. `basic_string::operator __self_view()` in `libc++` `<string>`).
+    pub pure fn try_resolve_cast_conv_op(inout self, expr_id Int, src_ty Int, target_ty Int) {
+        if !self.opts.is_cxx { return }
+        let dt = self.type_of(target_ty)
+        let is_ref_t = if dt.kind == SemaTypeKind.Ref || dt.kind == SemaTypeKind.RValueRef { 1 } else { 0 }
+        let st = self.type_of(self.strip_ref(src_ty))
+        if is_ref_t == 1 || st.rec_id < 0 || st.rec_id >= len(self.records) { return }
+        if dt.rec_id >= 0 && dt.rec_id == st.rec_id { return }
+        let conv_list = self.conv_op_methods.get(st.rec_id).unwrap_or([])
+        if len(conv_list) == 0 { return }
+        var best_fid = -1
+        var best_exact_const = false
+        var ci = 0
+        while ci < len(conv_list) {
+            let fi = conv_list[ci]
+            let mf = self.funcs[fi]
+            if len(mf.param_types) == 1 {
+                let rty = self.strip_ref(mf.ret_type)
+                if self.types_equal_unqual(rty, target_ty) {
+                    let exact_c = mf.is_const_method == st.is_const
+                    if best_fid < 0 || (exact_c && !best_exact_const) {
+                        best_fid = fi
+                        best_exact_const = exact_c
+                    }
+                }
+            }
+            ci += 1
+        }
+        if spec.conv_op_cast_resolves(if best_fid >= 0 { 1 } else { 0 }, is_ref_t) == 1 {
+            self.set_call_target(expr_id, best_fid)
+        }
+    }
+
+    /// Resolves a block-local `using Alias = T;` / `typedef T Alias;` or a member typedef accessed through it (`It::value_type`).
+    pub pure fn resolve_local_typedef_or_member(self, at front.AstType) Int {
+        if len(at.scopes) == 0 {
+            match self.cur_local_typedefs.get(at.tag_name) {
+                Some(ltid) => { return ltid }
+                None => {}
+            }
+        } else if len(at.scopes) == 1 {
+            match self.cur_local_typedefs.get(at.scopes[0]) {
+                Some(ltid) => {
+                    let lt = self.type_of(self.strip_ref(ltid))
+                    if lt.rec_id >= 0 {
+                        match self.lookup_member_typedef_with_bases(lt.rec_id, at.tag_name, 0) {
+                            Some(mtid) => { return mtid }
+                            None => {}
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
+        -1
+    }
+
+    /// Resolves a function's return type AFTER parameters are resolved, binding named parameters into
+    /// `cur_local_tys` and setting `cur_eval_scopes` per ISO C++11 `[dcl.fct]/8` (`-> decltype(expr_using_params)`).
+    pub pure fn resolve_fn_ret_ty_with_params(
+        inout self,
+        ret_ast_id Int,
+        pnames List[Text],
+        ptys List[Int],
+        eff_scopes List[Text]
+    ) Int {
+        let prev_sc = self.cur_eval_scopes
+        if len(eff_scopes) > 0 { self.cur_eval_scopes = eff_scopes }
+        let has_p = if len(pnames) > 0 { 1 } else { 0 }
+        let use_params = spec.trailing_ret_sees_params(has_p) == 1
+        var saved_names List[Text] = []
+        var saved_has List[Bool] = []
+        var saved_vals List[Int] = []
+        if use_params {
+            var i = 0
+            while i < len(pnames) && i < len(ptys) {
+                let pn = pnames[i]
+                if !pn.is_empty() {
+                    saved_names.push(pn)
+                    match self.cur_local_tys.get(pn) {
+                        Some(old_t) => {
+                            saved_has.push(true)
+                            saved_vals.push(old_t)
+                        }
+                        None => {
+                            saved_has.push(false)
+                            saved_vals.push(-1)
+                        }
+                    }
+                    self.cur_local_tys.set(pn, ptys[i])
+                }
+                i += 1
+            }
+        }
+        let ret_ty = self.resolve_ast_type(ret_ast_id)
+        var ri = len(saved_names) - 1
+        while ri >= 0 {
+            if saved_has[ri] {
+                self.cur_local_tys.set(saved_names[ri], saved_vals[ri])
+            } else {
+                discard self.cur_local_tys.remove(saved_names[ri])
+            }
+            ri -= 1
+        }
+        self.cur_eval_scopes = prev_sc
+        ret_ty
+    }
+
+    /// Marks `sf.ret_is_auto` / `sf.ret_is_auto_ref` if the declared return `AstType` is `auto` or `auto&`/`auto&&`.
+    pub pure fn mark_func_auto_ret(self, inout sf SemaFunc, ret_ast_id Int) {
+        if ret_ast_id < 0 || ret_ast_id >= len(self.unit.types) { return }
+        let at = self.unit.types[ret_ast_id]
+        if at.kind == front.AstTypeKind.Auto {
+            sf.ret_is_auto = true
+            sf.ret_is_auto_ref = false
+            sf.ret_is_decltype_auto = at.tag_name == "decltype(auto)"
+        } else if (at.kind == front.AstTypeKind.Ref || at.kind == front.AstTypeKind.RValueRef)
+            && at.inner >= 0 && at.inner < len(self.unit.types)
+            && self.unit.types[at.inner].kind == front.AstTypeKind.Auto
+        {
+            sf.ret_is_auto = true
+            sf.ret_is_auto_ref = true
+        }
+    }
+
+    /// ISO C++14 `[dcl.spec.auto]/2`: deduces the concrete return type of an `auto`-returning
+    /// function or lazy class-template method on first use before any caller inspects `ret_type`.
+    pub pure fn ensure_auto_ret_deduced(inout self, fid Int) {
+        if fid < 0 || fid >= len(self.funcs) { return }
+        let sf0 = self.funcs[fid]
+        let need = spec.auto_ret_needs_deduction(
+            if sf0.ret_is_auto { 1 } else { 0 },
+            if sf0.auto_ret_deduced { 1 } else { 0 },
+            if sf0.has_body && sf0.body_stmt >= 0 && sf0.name != "declval" { 1 } else { 0 }
+        )
+        if need == 0 { return }
+        var sf_mark = sf0
+        sf_mark.auto_ret_deduced = true
+        self.funcs[fid] = sf_mark
+        let prev_orid = self.cur_owner_rec_id
+        let prev_sc = self.cur_eval_scopes
+        let prev_ltys = self.cur_local_tys
+        let prev_lcvals = self.cur_local_cvals
+        let prev_lcinits = self.local_constexpr_inits
+        let prev_ltds = self.cur_local_typedefs
+        let prev_probe = self.in_sfinae_probe
+        let prev_fail = self.sfinae_failed
+        self.cur_local_tys = collections.Map[Text, Int].new()
+        self.cur_local_cvals = collections.Map[Text, Int].new()
+        self.local_constexpr_inits = collections.Map[Text, Int].new()
+        self.cur_local_typedefs = collections.Map[Text, Int].new()
+        self.in_sfinae_probe = false
+        self.sfinae_failed = false
+        if sf0.owner_rec_id >= 0 { self.cur_owner_rec_id = RecordId.from(sf0.owner_rec_id) }
+        if len(sf0.scopes) > 0 { self.cur_eval_scopes = sf0.scopes }
+        var fctx = CheckCtx.new(sf0.ret_type, sf0.owner_rec_id, sf0.scopes, self.using_namespaces)
+        fctx.push()
+        var j = 0
+        while j < len(sf0.param_names) && j < len(sf0.param_types) {
+            let pn = sf0.param_names[j]
+            if !pn.is_empty() {
+                self.cur_local_tys.set(pn, sf0.param_types[j])
+                fctx.define(pn, LocalVarInfo {
+                        type_id = sf0.param_types[j],
+                        is_const = false,
+                        has_cval = false,
+                        cval = 0,
+                        used = true,
+                        name = pn,
+                        file = self.unit.filename,
+                        line = 1,
+                        col = 1,
+                })
+            }
+            j += 1
+        }
+        self.check_stmt(fctx, sf0.body_stmt)
+        fctx.pop(self)
+        self.cur_owner_rec_id = prev_orid
+        self.cur_eval_scopes = prev_sc
+        self.cur_local_tys = prev_ltys
+        self.cur_local_cvals = prev_lcvals
+        self.local_constexpr_inits = prev_lcinits
+        self.cur_local_typedefs = prev_ltds
+        self.in_sfinae_probe = prev_probe
+        self.sfinae_failed = prev_fail
+        if fctx.deduced_ret_ty >= 0 {
+            let rmode = spec.decltype_auto_ret_mode(
+                if sf0.ret_is_decltype_auto { 1 } else { 0 },
+                if sf0.ret_is_auto_ref { 1 } else { 0 }
+            )
+            let new_ret = if rmode == 2 && fctx.deduced_ret_raw_ty >= 0 {
+                fctx.deduced_ret_raw_ty
+            } else if rmode == 1 {
+                self.make_ref(fctx.deduced_ret_ty, false)
+            } else {
+                fctx.deduced_ret_ty
+            }
+            var sf2 = self.funcs[fid]
+            sf2.ret_type = new_ret
+            self.funcs[fid] = sf2
+        }
     }
 }

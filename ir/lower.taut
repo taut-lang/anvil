@@ -66,6 +66,7 @@ record LowerCtx {
     cur_bb             Int
     cur_sret_val       Int
     cur_va_ptr         Int
+    cur_param1_slot    Int
     cur_ret_ty         Int
     cur_rec_id         Int
     cur_fn_scopes      List[Text]
@@ -94,6 +95,7 @@ record LowerCtx {
     cond_pre_bbs       List[Int]       // stack of pre-branch BBs for conditional temporary destruction guards
     eh_frames          List[EhTryFrame]
     in_catch_depth     Int
+    win64_eh           Win64EhFnState
     defined_syms         collections.Set[Text]
     defined_globs_synced Int
     defined_mod_fns_sync Int
@@ -416,6 +418,10 @@ impl LowerCtx {
                 var di = 0
                 while di < len(s.decls) {
                     let d = s.decls[di]
+                    if d.is_typedef {
+                        di += 1
+                        continue
+                    }
                     let vty = self.cu.local_var_types.get(f"{stmt_id}:{di}").unwrap_or(self.cu.ty_int)
                     let vt = self.cu.type_of(vty)
                     if vt.kind == sema.SemaTypeKind.Func {
@@ -827,7 +833,9 @@ impl LowerCtx {
             front.StmtKind.Break => {
                 if len(self.break_stack) > 0 {
                     if len(self.break_scope_depths) > 0 {
-                        self.emit_raii_dtors_down_to(self.break_scope_depths[len(self.break_scope_depths) - 1])
+                        let bd = self.break_scope_depths[len(self.break_scope_depths) - 1]
+                        self.emit_raii_dtors_down_to(bd)
+                        self.win64_eh_pop_try_frames_above(bd)
                     }
                     self.jmp(self.break_stack[len(self.break_stack) - 1])
                     self.cur_bb = self.cur_f.add_block()
@@ -836,7 +844,9 @@ impl LowerCtx {
             front.StmtKind.Continue => {
                 if len(self.cont_stack) > 0 {
                     if len(self.cont_scope_depths) > 0 {
-                        self.emit_raii_dtors_down_to(self.cont_scope_depths[len(self.cont_scope_depths) - 1])
+                        let cd = self.cont_scope_depths[len(self.cont_scope_depths) - 1]
+                        self.emit_raii_dtors_down_to(cd)
+                        self.win64_eh_pop_try_frames_above(cd)
                     }
                     self.jmp(self.cont_stack[len(self.cont_stack) - 1])
                     self.cur_bb = self.cur_f.add_block()
@@ -848,6 +858,7 @@ impl LowerCtx {
                         let target_d = self.label_depths.get(s.label_name).unwrap_or(0)
                         if target_d < len(self.raii_scopes) {
                             self.emit_raii_dtors_down_to(target_d)
+                            self.win64_eh_pop_try_frames_above(target_d)
                         }
                         // P1-09: backward goto into same/enclosing block destroys objects declared after label!
                         match self.label_raii_counts.get(s.label_name) {
@@ -954,6 +965,7 @@ pub pure fn lower_unit(cu sema.CheckedUnit, emit_data_reloc Bool) IrModule {
         cur_bb = 0,
         cur_sret_val = -1,
         cur_va_ptr = -1,
+        cur_param1_slot = -1,
         cur_ret_ty = cu.ty_void,
         cur_rec_id = -1,
         cur_fn_scopes = [],
@@ -982,6 +994,7 @@ pub pure fn lower_unit(cu sema.CheckedUnit, emit_data_reloc Bool) IrModule {
         cond_pre_bbs = [],
         eh_frames = [],
         in_catch_depth = 0,
+        win64_eh = Win64EhFnState.empty(),
         defined_syms = collections.Set[Text].new(),
         defined_globs_synced = 0,
         defined_mod_fns_sync = 0,
@@ -1083,8 +1096,14 @@ pub pure fn lower_unit(cu sema.CheckedUnit, emit_data_reloc Bool) IrModule {
                 section_name = g.section_name,
                 relocs,
         })
-        // On Windows, emit `@__carve_addr_<g>()` accessor for every non-static global so other `.obj`s can import it!
-        if lc.cu.opts.target.is_windows && !g.is_static && !g.is_weak && !is_common {
+        // On Windows, emit `@__carve_addr_<g>()` accessor ONLY for strong external non-common globals!
+        // Weak & common globals are resolved by `resolve_windows_multitu_weak` (zero duplicate strong thunks!).
+        if spec.win64_addr_thunk_emit_in_tu(
+            if lc.cu.opts.target.is_windows { 1 } else { 0 },
+            if g.is_static { 1 } else { 0 },
+            if g.is_weak { 1 } else { 0 },
+            if is_common { 1 } else { 0 }
+        ) == 1 {
             var gf = IrFunc.new_def(f"__carve_addr_{g.mangled_name}", [], [IrTy.Ptr])
             var sa = IrInst.new(0, IrOp.SymAddr, IrTy.I64)
             sa.sym_name = g.mangled_name
@@ -1142,24 +1161,33 @@ pub pure fn lower_unit(cu sema.CheckedUnit, emit_data_reloc Bool) IrModule {
         let single_tu_exe = len(lc.cu.opts.input_files) <= 1
             && lc.cu.opts.stop_stage == options.PipelineStop.LinkExe
             && !lc.cu.opts.shared_lib
-        let hdr_inline = sf.is_inline && !sf.is_static && sf.mangled_name != "main"
+        let is_lambda_fn = sf.mangled_name.contains("__carve_lambda_")
+        let is_tpl_mem_fn = lc.cu.opts.is_cxx && sf.owner_rec_id >= 0
+            && sf.owner_rec_id < len(lc.cu.records)
+            && !lc.cu.records[sf.owner_rec_id].orig_tpl_name.is_empty()
+        let hdr_inline = (sf.is_inline || is_tpl_mem_fn) && !sf.is_static && sf.mangled_name != "main"
         let c_extern_inline = !lc.cu.opts.is_cxx && sf.is_inline && sf.is_extern && sf.mangled_name != "main"
         lc.cur_f.is_local = force_local_sret || !abi.internal_va_sym.is_empty() || sf.is_static || c_extern_inline
-            || (hdr_inline && (lc.cu.opts.target.is_windows || single_tu_exe))
-        lc.cur_f.is_weak = !force_local_sret && abi.internal_va_sym.is_empty() && (sf.is_weak
+            || is_lambda_fn || (hdr_inline && (lc.cu.opts.target.is_windows || single_tu_exe))
+        lc.cur_f.is_weak = !force_local_sret && abi.internal_va_sym.is_empty() && !is_lambda_fn && (sf.is_weak
             || (hdr_inline && !c_extern_inline && !lc.cu.opts.target.is_windows && !single_tu_exe))
         lc.cur_f.is_hidden = !sf.is_static && sf.mangled_name != "main"
             && (sf.is_hidden || lc.cu.opts.visibility == options.Visibility.Hidden)
         lc.cur_f.is_stdcall = sf.is_stdcall
+        lc.cur_f.is_cxx_inline = lc.cu.opts.is_cxx && sf.is_inline && !sf.is_weak && !sf.is_virtual
+            && !sf.is_extern_c && sf.mangled_name != "main"
         lc.cur_f.section_name = sf.section_name
         if lc.cur_f.is_weak { lc.mod.has_weak = true }
         if !sf.section_name.is_empty() { lc.mod.has_custom_section = true }
         lc.cur_bb = 0
         lc.cur_sret_val = -1
         lc.cur_va_ptr = -1
+        lc.cur_param1_slot = -1
         lc.cur_ret_ty = sf.ret_type
         lc.cur_rec_id = sf.owner_rec_id
         lc.cur_fn_scopes = sf.scopes
+        lc.cu.cur_owner_rec_id = if sf.owner_rec_id >= 0 { sema.RecordId.from(sf.owner_rec_id) } else { sema.NO_RECORD }
+        lc.cu.cur_eval_scopes = sf.scopes
         lc.local_scopes = []
         lc.vla_scopes = []
         lc.vla_dim_vals = collections.Map[Int, Int].new()
@@ -1265,6 +1293,9 @@ pub pure fn lower_unit(cu sema.CheckedUnit, emit_data_reloc Bool) IrModule {
                 }
             }
 
+            if pi == 1 {
+                lc.cur_param1_slot = slot
+            }
             if !pname.is_empty() {
                 lc.define_local(pname, LocalSlot {
                         addr_val = slot,
@@ -1278,8 +1309,11 @@ pub pure fn lower_unit(cu sema.CheckedUnit, emit_data_reloc Bool) IrModule {
             pi += 1
         }
 
+        lc.win64_eh_fn_prologue(sf)
         if sf.is_ctor {
-            lc.lower_cxx_ctor_prologue(sf)
+            if !lc.try_lower_defaulted_copy_move_ctor(sf) {
+                lc.lower_cxx_ctor_prologue(sf)
+            }
         }
         lc.lower_cxx26_entry_pre_contracts(sf)
         let saved_uns = len(lc.cu.using_namespaces)
@@ -1289,7 +1323,7 @@ pub pure fn lower_unit(cu sema.CheckedUnit, emit_data_reloc Bool) IrModule {
         } else {
             match lc.cu.default_cmp_methods.get(fi) {
                 Some(cm) => lc.lower_cxx20_defaulted_cmp_body(sf, cm)
-                None => {}
+                None => lc.try_lower_defaulted_copy_move_assign(sf)
             }
         }
         while len(lc.cu.using_namespaces) > saved_uns { discard lc.cu.using_namespaces.pop() }
@@ -1299,6 +1333,7 @@ pub pure fn lower_unit(cu sema.CheckedUnit, emit_data_reloc Bool) IrModule {
             lc.lower_return_stmt(-1)
         }
         lc.pop_scope()
+        lc.win64_eh_fn_epilogue()
         lc.cur_f.patch_fn_eh_selectors()
         lc.mod.funcs.push(lc.cur_f)
         if sf.is_ctor || sf.is_dtor {
@@ -1336,5 +1371,7 @@ pub pure fn lower_unit(cu sema.CheckedUnit, emit_data_reloc Bool) IrModule {
         }
     }
 
+    lc.emit_win64_eh_runtime_helpers()
+    lc.prune_unreachable_cxx_inlines()
     lc.mod
 }

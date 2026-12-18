@@ -1,0 +1,277 @@
+// tests/unit_libcxx_win64_eh.taut — Unit & Negative Regression Tests for
+// Upstream `libc++` ISO C++20 Semantics, Multi-TU Linkage, and Win64 SJLJ C++ EH.
+//
+// Exercises:
+//   1. All 15 `@verify.checkfree` kernels in `spec/carve_cxx20_spec.taut`.
+//   2. Windows x86_64 C++ EH (`--target=x86_64-pc-windows-msvc`):
+//      - `SYM_RETURNS_TWICE` `_setjmp(buf, NULL)` + `longjmp` + `@__carve_win64_eh_match`
+//        + `@__carve_win64_eh_unwind` + guarded RAII unwinding + rethrow (`throw;`),
+//        with ZERO Unix Itanium EH (`__gxx_personality_v0`, `__cxa_*`, `landingpad`) symbols.
+//      - Negative control: `-fno-exceptions` rejects `try`/`throw` with `E_CXX_NO_EXCEPTIONS`.
+//   3. ISO C++ regressions uncovered by unmodified upstream LLVM `libc++`:
+//      - `[class.friend]/7`: hidden friends excluded from qualified lookup, visible to ADL.
+//      - `[dcl.fct]/2`: trailing-return-type SFINAE probes bind parameter names.
+//      - Itanium ABI `[5.1.5]`: cv-qualified non-ref template args (`<int>` vs `<const int>`).
+//      - `[basic.def.odr]/10`: unreachable C++ `inline` functions pruned before codegen.
+//      - `[dcl.init]/8.1`: value-initialized defaulted union member (`: u()`) zero-initialized.
+
+import spec
+import layout
+import options
+import ir
+import backend.kova
+
+fn run_libcxx_and_win64_eh_checks() {
+    // 1. Formally verified C++20 / `libc++` / Win64 EH spec kernels (`spec/carve_cxx20_spec.taut`)
+    assert spec.concept_cache_epoch_valid(2, 2) == 1
+    assert spec.concept_cache_epoch_valid(1, 2) == 0
+
+    assert spec.assign_conv_ctor_odr_used(1, 1, 0, 0) == 1
+    assert spec.assign_conv_ctor_odr_used(1, 1, 1, 0) == 0
+    assert spec.assign_conv_ctor_odr_used(1, 1, 0, 1) == 0
+    assert spec.assign_conv_ctor_odr_used(0, 1, 0, 0) == 0
+
+    assert spec.inherited_ctor_walks_base(1, 1) == 1
+    assert spec.inherited_ctor_walks_base(1, 0) == 0
+    assert spec.inherited_ctor_walks_base(0, 2) == 0
+
+    assert spec.base_mem_init_subst_tp(0, 1) == 1
+    assert spec.base_mem_init_subst_tp(1, 1) == 0
+    assert spec.base_mem_init_subst_tp(0, 0) == 0
+
+    assert spec.tpl_arg_cv_mangle_mode(0, 0, 0) == 0
+    assert spec.tpl_arg_cv_mangle_mode(0, 1, 0) == 1
+    assert spec.tpl_arg_cv_mangle_mode(0, 0, 1) == 2
+    assert spec.tpl_arg_cv_mangle_mode(0, 1, 1) == 3
+    assert spec.tpl_arg_cv_mangle_mode(1, 1, 1) == 0
+
+    assert spec.call_arg_conv_ctor_odr_used(1, 1, 0) == 1
+    assert spec.call_arg_conv_ctor_odr_used(1, 1, 1) == 0
+    assert spec.call_arg_conv_ctor_odr_used(1, 0, 0) == 0
+
+    assert spec.is_constructible_probes_tpl_ctor(0, 0, 1) == 1
+    assert spec.is_constructible_probes_tpl_ctor(1, 0, 1) == 0
+    assert spec.is_constructible_probes_tpl_ctor(0, 1, 1) == 0
+    assert spec.is_constructible_probes_tpl_ctor(0, 0, 0) == 0
+
+    assert spec.hidden_friend_visible_in_lookup(1, 1) == 0
+    assert spec.hidden_friend_visible_in_lookup(1, 0) == 1
+    assert spec.hidden_friend_visible_in_lookup(0, 1) == 1
+    assert spec.hidden_friend_visible_in_lookup(0, 0) == 1
+
+    assert spec.sfinae_ret_probe_binds_params(1, 1) == 1
+    assert spec.sfinae_ret_probe_binds_params(1, 0) == 0
+    assert spec.sfinae_ret_probe_binds_params(0, 2) == 0
+
+    assert spec.tpl_alias_cache_hit_valid(1, 0) == 1
+    assert spec.tpl_alias_cache_hit_valid(1, 1) == 0
+    assert spec.tpl_alias_cache_hit_valid(0, 0) == 0
+
+    assert spec.tpl_partial_spec_cycle_guard(1) == 1
+    assert spec.tpl_partial_spec_cycle_guard(0) == 0
+
+    assert spec.inline_fn_must_emit(0, 0) == 1
+    assert spec.inline_fn_must_emit(1, 1) == 1
+    assert spec.inline_fn_must_emit(1, 0) == 0
+
+    assert spec.cxx_eh_lowering_strategy(0, 1, 1) == 0
+    assert spec.cxx_eh_lowering_strategy(1, 0, 1) == 0
+    assert spec.cxx_eh_lowering_strategy(1, 1, 0) == 1
+    assert spec.cxx_eh_lowering_strategy(1, 1, 1) == 2
+
+    assert spec.win64_eh_catch_matches(1, 0) == 1
+    assert spec.win64_eh_catch_matches(0, 1) == 1
+    assert spec.win64_eh_catch_matches(0, 0) == 0
+
+    assert spec.win64_eh_needs_fn_cleanup_frame(2, 1, 1) == 1
+    assert spec.win64_eh_needs_fn_cleanup_frame(1, 1, 1) == 0
+    assert spec.win64_eh_needs_fn_cleanup_frame(2, 0, 1) == 0
+    assert spec.win64_eh_needs_fn_cleanup_frame(2, 1, 0) == 0
+
+    // 2. Win64 x86_64 C++ EH (`SYM_RETURNS_TWICE` `_setjmp` + `longjmp` + portable RTTI + RAII unwind)
+    let cxx_win = options.LangOptions.for_std(
+        options.LangStd.Cxx20,
+        layout.TargetSpec.for_target(layout.TargetId.WindowsAmd64),
+    )
+    let win_eh_src = "struct BaseErr { int code; BaseErr(int c) : code(c) {} virtual ~BaseErr() {} };\n"
+        ++ "struct DerivedErr : BaseErr { int sub; DerivedErr(int c, int s) : BaseErr(c), sub(s) {} };\n"
+        ++ "static int g_dtors = 0;\n"
+        ++ "struct Guard { int id; Guard(int i) : id(i) {} ~Guard() { g_dtors += id; } };\n"
+        ++ "int middle(int x) {\n"
+        ++ "    Guard g(7);\n"
+        ++ "    if (x < 0) throw DerivedErr(40, 2);\n"
+        ++ "    return x;\n"
+        ++ "}\n"
+        ++ "int outer(int x) {\n"
+        ++ "    try { return middle(x); }\n"
+        ++ "    catch (const BaseErr& e) { if (e.code == 40) throw; return -1; }\n"
+        ++ "}\n"
+        ++ "int main() {\n"
+        ++ "    try { return outer(-1); }\n"
+        ++ "    catch (const DerivedErr& d) { return d.code + d.sub + g_dtors; }\n"
+        ++ "    catch (...) { return 99; }\n"
+        ++ "}\n"
+    let (win_mod, win_diags) = lower_unit_for_test("win_eh.cpp", win_eh_src, cxx_win, false)
+    assert !win_diags.has_errors()
+    assert win_mod.uses_cxx_eh
+    let win_kir = kova.emit_kir_module(win_mod)
+    assert win_kir.contains("returns_twice extern fn @_setjmp")
+    assert win_kir.contains("extern fn @longjmp")
+    assert win_kir.contains("fn @__carve_win64_eh_unwind")
+    assert win_kir.contains("fn @__carve_win64_eh_match")
+    assert win_kir.contains("@__carve_win64_eh_state")
+    assert win_kir.contains("call.i32 @_setjmp(")
+    assert win_kir.contains("call.void @longjmp(")
+    assert !win_kir.contains("@__gxx_personality_v0")
+    assert !win_kir.contains("@__cxa_throw")
+    assert !win_kir.contains("@__cxa_begin_catch")
+    assert !win_kir.contains("landingpad")
+    assert !win_kir.contains("__cxxabiv1")
+
+    // 3. Negative control: Win64 `-fno-exceptions` rejects `try`/`throw` cleanly with `E_CXX_NO_EXCEPTIONS`
+    let cxx_win_noexc = must_opts("carve++", ["-std=c++20", "--target=x86_64-pc-windows-msvc", "-fno-exceptions", "noexc.cpp"])
+    let (_, noexc_diags) = lower_unit_for_test(
+        "noexc.cpp",
+        "int main() { try { throw 1; } catch (int x) { return x; } }\n",
+        cxx_win_noexc,
+        false,
+    )
+    assert noexc_diags.has_code("E_CXX_NO_EXCEPTIONS")
+
+    // 4. Regression: ISO C++ `[class.friend]/7` hidden friend excluded from qualified lookup, visible in ADL
+    let cxx_mac = options.LangOptions.for_std(
+        options.LangStd.Cxx20,
+        layout.TargetSpec.for_target(layout.TargetId.DarwinArm64),
+    )
+    let hf_src = "namespace ns {\n"
+        ++ "  struct Cpo { int operator()(int x) const { return x + 10; } };\n"
+        ++ "  inline constexpr Cpo iter_move{};\n"
+        ++ "  struct Box {\n"
+        ++ "    int v;\n"
+        ++ "    friend int iter_move(const Box& b) { return b.v + 100; }\n"
+        ++ "    friend int adl_only(const Box& b) { return b.v * 2; }\n"
+        ++ "  };\n"
+        ++ "}\n"
+        ++ "int main() {\n"
+        ++ "  ns::Box b{5};\n"
+        ++ "  return ns::iter_move(3) + adl_only(b);\n"
+        ++ "}\n"
+    let (_, hf_diags) = lower_unit_for_test("hf.cpp", hf_src, cxx_mac, false)
+    assert !hf_diags.has_errors()
+
+    // 5. Regression: `[dcl.fct]/2` trailing-return-type parameter scope + ABI `[5.1.5]` cv-arg mangling
+    let cv_src = "template<class T> struct Wrap { T* p; T* raw() const { return p; } };\n"
+        ++ "template<class P> auto get_raw(const P& p) -> decltype(p.raw()) { return p.raw(); }\n"
+        ++ "template<class T> int tag_cv(T* p) { return p ? 1 : 0; }\n"
+        ++ "int main() {\n"
+        ++ "  int x = 1; const int cx = 2;\n"
+        ++ "  Wrap<int> wi{&x}; Wrap<const int> wci{&cx};\n"
+        ++ "  return tag_cv<int>(get_raw(wi)) + tag_cv<const int>(get_raw(wci));\n"
+        ++ "}\n"
+    let (cv_mod, cv_diags) = lower_unit_for_test("cv_sfinae.cpp", cv_src, cxx_mac, false)
+    assert !cv_diags.has_errors()
+    var tag_cv_defs = 0
+    var fi = 0
+    while fi < len(cv_mod.funcs) {
+        if cv_mod.funcs[fi].name.contains("tag_cv") {
+            tag_cv_defs += 1
+        }
+        fi += 1
+    }
+    assert tag_cv_defs == 2
+
+    // 6. Regression: `[basic.def.odr]/10` unreachable C++ `inline` pruning & `[dcl.init]/8.1` defaulted union zero-init
+    let inline_src = "inline int never_called_inline(int x) { return x * 99; }\n"
+        ++ "inline int used_inline(int x) { return x + 1; }\n"
+        ++ "int always_emitted_non_inline(int x) { return x + 2; }\n"
+        ++ "struct Rep { union U { long long a; unsigned char b; U() = default; } u; Rep() : u() {} };\n"
+        ++ "int main() { Rep r; return used_inline((int)r.u.b); }\n"
+    let (in_mod, in_diags) = lower_unit_for_test("inline_prune.cpp", inline_src, cxx_mac, false)
+    assert !in_diags.has_errors()
+    var has_unused = false
+    var has_used = false
+    var has_non_inline = false
+    var ii = 0
+    while ii < len(in_mod.funcs) {
+        let fnm = in_mod.funcs[ii].name
+        if fnm.contains("never_called_inline") { has_unused = true }
+        if fnm.contains("used_inline") { has_used = true }
+        if fnm.contains("always_emitted_non_inline") { has_non_inline = true }
+        ii += 1
+    }
+    assert !has_unused
+    assert has_used
+    assert has_non_inline
+
+    // 7. Regression: `[temp.expl.spec]` unresolved forward-declared record NEVER falsely matches `int`
+    assert spec.explicit_spec_arg_matches(1, 1) == 1
+    assert spec.explicit_spec_arg_matches(0, 1) == 0
+    assert spec.explicit_spec_arg_matches(1, 0) == 0
+    let expl_src = "template<class T> struct Alloc { int allocate() { return 42; } };\n"
+        ++ "int use_int() { Alloc<int> a; return a.allocate(); }\n"
+        ++ "struct ForwardOnlyDummy;\n"
+        ++ "template<> struct Alloc<ForwardOnlyDummy> {};\n"
+        ++ "int main() { return use_int(); }\n"
+    let (_, expl_diags) = lower_unit_for_test("expl_spec.cpp", expl_src, cxx_mac, false)
+    assert !expl_diags.has_errors()
+
+    // 8. Regression: explicit 0-arg member-initializer `: ext_()` marks lazy class-template ctor ODR-used
+    let zinit_src = "template<int N> struct Ext { int v; Ext() : v(N) {} };\n"
+        ++ "template<class E> struct Span { E ext_; Span() : ext_() {} };\n"
+        ++ "int main() { Span<Ext<64>> s; return s.ext_.v; }\n"
+    let (zi_mod, zi_diags) = lower_unit_for_test("zero_minit.cpp", zinit_src, cxx_mac, false)
+    assert !zi_diags.has_errors()
+    var has_ext_ctor = false
+    var zi = 0
+    while zi < len(zi_mod.funcs) {
+        if zi_mod.funcs[zi].name.contains("Ext__") && zi_mod.funcs[zi].name.contains("C1Ev") {
+            has_ext_ctor = true
+        }
+        zi += 1
+    }
+    assert has_ext_ctor
+
+    // 9. Regression: Win64 EH constructor with RAII member subobject preserves SSA dominance across `bb0 -> setjmp -> unwind`
+    let win_ctor_src = "struct Inner { int x; Inner() : x(1) {} ~Inner() { x = 0; } };\n"
+        ++ "struct Outer { Inner a; Inner b; Outer() : a(), b() { throw 7; } };\n"
+        ++ "int main() { try { Outer o; return o.a.x; } catch (int e) { return e; } }\n"
+    let (wc_mod, wc_diags) = lower_unit_for_test("win_ctor_eh.cpp", win_ctor_src, cxx_win, false)
+    assert !wc_diags.has_errors()
+    assert wc_mod.uses_cxx_eh
+    let wc_kir = kova.emit_kir_module(wc_mod)
+    assert wc_kir.contains("returns_twice extern fn @_setjmp")
+    assert wc_kir.contains("fn @__carve_win64_eh_unwind")
+
+    // 10. Regression: `[dcl.constexpr]/9` `static constexpr T value = v;` + nested class member owner resolution
+    let ce_nest_src = "template<typename T, T v> struct IC { static constexpr T value = v; };\n"
+        ++ "struct OuterN { struct InnerN { int cur = 0; void set(int v) { cur = v; } }; };\n"
+        ++ "int main() { static_assert(IC<bool, true>::value); OuterN::InnerN x; x.set(3); return x.cur; }\n"
+    let (_, cn_diags) = lower_unit_for_test("ce_nest.cpp", ce_nest_src, cxx_mac, false)
+    assert !cn_diags.has_errors()
+
+    // 11. Regression: Win64 PE-COFF `@__carve_addr_<g>()` thunk emitted ONLY for strong non-common globals
+    assert spec.win64_addr_thunk_emit_in_tu(1, 0, 0, 0) == 1
+    assert spec.win64_addr_thunk_emit_in_tu(1, 0, 1, 0) == 0
+    assert spec.win64_addr_thunk_emit_in_tu(1, 1, 0, 0) == 0
+    assert spec.win64_addr_thunk_emit_in_tu(1, 0, 0, 1) == 0
+    assert spec.win64_addr_thunk_emit_in_tu(0, 0, 0, 0) == 0
+    let c_win_gnu = must_opts("carve", ["-std=gnu17", "-fcommon", "--target=x86_64-pc-windows-msvc", "tu.c"])
+    let (wb_mod, wb_d) = lower_unit_for_test(
+        "tu_weak.c",
+        "int __attribute__((weak)) overridable_val = -1;\n",
+        c_win_gnu,
+        false,
+    )
+    assert !wb_d.has_errors()
+    let wb_kir = kova.emit_kir_module(wb_mod)
+    assert !wb_kir.contains("fn @__carve_addr_overridable_val(")
+    let (wc_mod2, wc_d2) = lower_unit_for_test(
+        "tu_strong.c",
+        "int overridable_val = 999;\n",
+        c_win_gnu,
+        false,
+    )
+    assert !wc_d2.has_errors()
+    let wc_kir2 = kova.emit_kir_module(wc_mod2)
+    assert wc_kir2.contains("fn @__carve_addr_overridable_val(")
+}

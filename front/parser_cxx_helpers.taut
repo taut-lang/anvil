@@ -8,6 +8,7 @@
 //   - `typename Qualified::Type(...)` / `{...}` functional-style cast expressions
 
 import std.collections
+import spec
 
 impl Parser {
     /// Checks if current position starts with `[::] ns1::ns2::Type` naming a known C++ type.
@@ -129,9 +130,9 @@ impl Parser {
                     }
                 }
             }
-            discard self.match_tok(TokKind.Ellipsis)
+            let is_pack = self.match_tok(TokKind.Ellipsis)
             if !bname.is_empty() {
-                bases.push(BaseSpec { name = bname, scopes = scs, template_args = targs, access = acc, is_virtual = is_virt })
+                bases.push(BaseSpec { name = bname, scopes = scs, template_args = targs, access = acc, is_virtual = is_virt, is_pack })
             }
             if !self.match_tok(TokKind.Comma) { break }
         }
@@ -810,37 +811,103 @@ impl Parser {
 
     pure fn looks_like_cxx_temp_ctor_after_type(self, after_off Int) Bool {
         var off = after_off
-        if self.peek_at(off).kind == TokKind.Lt {
-            var depth = 0
-            var parens = 0
-            while off < 256 {
-                let tk = self.peek_at(off).kind
-                if tk.match(TokKind.Eof | TokKind.Semi | TokKind.LBrace | TokKind.RBrace) {
-                    return false
-                }
-                if tk == TokKind.LParen || tk == TokKind.LBracket {
-                    parens += 1
-                } else if tk == TokKind.RParen || tk == TokKind.RBracket {
-                    if parens == 0 { return false }
-                    parens -= 1
-                } else if parens == 0 && tk == TokKind.Lt {
-                    depth += 1
-                } else if parens == 0 && tk == TokKind.Gt {
-                    depth -= 1
-                    if depth == 0 {
-                        off += 1
-                        break
+        var seg_guard = 0
+        while seg_guard < 16 {
+            seg_guard += 1
+            if self.peek_at(off).kind == TokKind.Lt {
+                var depth = 0
+                var parens = 0
+                while off < 256 {
+                    let tk = self.peek_at(off).kind
+                    if tk.match(TokKind.Eof | TokKind.Semi | TokKind.LBrace | TokKind.RBrace) {
+                        return false
                     }
-                } else if parens == 0 && tk == TokKind.Shr {
-                    if depth < 2 { return false }
-                    depth -= 2
-                    if depth == 0 {
-                        off += 1
-                        break
+                    if tk == TokKind.LParen || tk == TokKind.LBracket {
+                        parens += 1
+                    } else if tk == TokKind.RParen || tk == TokKind.RBracket {
+                        if parens == 0 { return false }
+                        parens -= 1
+                    } else if parens == 0 && tk == TokKind.Lt {
+                        depth += 1
+                    } else if parens == 0 && tk == TokKind.Gt {
+                        depth -= 1
+                        if depth == 0 {
+                            off += 1
+                            break
+                        }
+                    } else if parens == 0 && tk == TokKind.Shr {
+                        if depth < 2 { return false }
+                        depth -= 2
+                        if depth == 0 {
+                            off += 1
+                            break
+                        }
                     }
+                    off += 1
                 }
+            }
+            if self.peek_at(off).kind != TokKind.ColonColon {
+                break
+            }
+            off += 1
+            if self.peek_at(off).kind == TokKind.Star {
+                return false // member pointer declarator `Cls<T>::*mp`
+            }
+            if self.peek_at(off).kind == TokKind.KwTemplate {
                 off += 1
             }
+            if self.peek_at(off).kind != TokKind.Ident {
+                return false
+            }
+            let mem_nm = self.peek_at(off).text
+            let mem_is_td = if self.is_typedef_name(mem_nm) { 1 } else { 0 }
+            off += 1
+            // Skip optional template args on qualified member (`Cls<T>::fn<U>(...)`)
+            var after_mem = off
+            if self.peek_at(after_mem).kind == TokKind.Lt {
+                var mdepth = 0
+                var mparens = 0
+                while after_mem < 256 {
+                    let mtk = self.peek_at(after_mem).kind
+                    if mtk.match(TokKind.Eof | TokKind.Semi | TokKind.LBrace | TokKind.RBrace) {
+                        break
+                    }
+                    if mtk == TokKind.LParen || mtk == TokKind.LBracket {
+                        mparens += 1
+                    } else if mtk == TokKind.RParen || mtk == TokKind.RBracket {
+                        if mparens == 0 { break }
+                        mparens -= 1
+                    } else if mparens == 0 && mtk == TokKind.Lt {
+                        mdepth += 1
+                    } else if mparens == 0 && mtk == TokKind.Gt {
+                        mdepth -= 1
+                        if mdepth == 0 {
+                            after_mem += 1
+                            break
+                        }
+                    } else if mparens == 0 && mtk == TokKind.Shr {
+                        if mdepth < 2 { break }
+                        mdepth -= 2
+                        if mdepth == 0 {
+                            after_mem += 1
+                            break
+                        }
+                    }
+                    after_mem += 1
+                }
+            }
+            let after_k = self.peek_at(after_mem).kind
+            let inn_k = if after_k == TokKind.LParen { self.peek_at(after_mem + 1).kind } else { TokKind.Eof }
+            let inn_pr = if inn_k.match(TokKind.Star | TokKind.Amp | TokKind.AmpAmp) { 1 } else { 0 }
+            if spec.qualified_member_call_is_expr(
+                1,
+                mem_is_td,
+                if after_k == TokKind.LParen { 1 } else { 0 },
+                inn_pr
+            ) == 1 {
+                return true // static member function call `_IterOps<_AlgPolicy>::__iter_move(__last)`
+            }
+            off = after_mem
         }
         let nx = self.peek_at(off).kind
         if nx == TokKind.LBrace {
@@ -923,6 +990,7 @@ impl Parser {
                 is_constinit = false,
                 is_unused = false,
                 is_indeterminate = false,
+                is_typedef = false,
                 align_expr = -1,
             }
         ]
@@ -992,5 +1060,185 @@ impl Parser {
         s.bind_pack_idx = pack_idx
         s.expr_a = init_e
         self.unit.add_stmt(s)
+    }
+
+    /// Builds a `TemplateSpec` AST type `qtag<outer_tpl...>` when `outer_tpl` has no parameter packs.
+    pure fn make_outer_tpl_spec_type(inout self, qtag Text, outer_tpl List[TemplateParam], ref_tok Token) Option[Int] {
+        if len(outer_tpl) == 0 { return None }
+        var oi = 0
+        while oi < len(outer_tpl) {
+            if outer_tpl[oi].is_pack { return None }
+            oi += 1
+        }
+        var spec_ty = AstType.simple(AstTypeKind.TemplateSpec)
+        spec_ty.tag_name = qtag
+        var targs List[TemplateArg] = []
+        oi = 0
+        while oi < len(outer_tpl) {
+            let otp = outer_tpl[oi]
+            if otp.is_type {
+                var tpr = AstType.simple(AstTypeKind.TemplateParamRef)
+                tpr.tag_name = otp.name
+                targs.push(TemplateArg { is_type = true, type_id = self.unit.add_type(tpr), expr_id = -1 })
+            } else {
+                var id_e = ExprNode.empty(ExprKind.Ident, ref_tok.file, ref_tok.line, ref_tok.col)
+                id_e.text_val = otp.name
+                targs.push(TemplateArg { is_type = false, type_id = -1, expr_id = self.unit.add_expr(id_e) })
+            }
+            oi += 1
+        }
+        spec_ty.template_args = targs
+        Some(self.unit.add_type(spec_ty))
+    }
+
+    /// Parses a named nested struct/class/union inside a C++ class/class-template, scoping it under `enclosing_tag`
+    /// and wrapping non-template nested records inside class templates with `TemplateSpec(Outer__Inner<outer_tpl...>)`.
+    pub pure fn try_parse_cxx_nested_record(
+        inout self,
+        enclosing_tag Text,
+        inout rdecl DeclNode,
+        outer_tpl List[TemplateParam],
+        member_tpl List[TemplateParam]
+    ) Bool {
+        if !self.opts.is_cxx || enclosing_tag.is_empty() { return false }
+        if !(self.check(TokKind.KwStruct) || self.check(TokKind.KwClass) || self.check(TokKind.KwUnion)) {
+            return false
+        }
+        var off = self.skip_attr_lookahead(1)
+        let id_t = self.peek_at(off)
+        if id_t.kind != TokKind.Ident { return false }
+        off = self.skip_opt_angle_lookahead(self.skip_attr_lookahead(off + 1))
+        while self.is_cxx_class_prop_tok_at(off) {
+            off = self.skip_attr_lookahead(off + 1)
+        }
+        let nx_t = self.peek_at(off)
+        if nx_t.kind != TokKind.LBrace && nx_t.kind != TokKind.Colon && nx_t.kind != TokKind.Semi {
+            return false
+        }
+        if len(member_tpl) > 0 { self.add_member_tpl_cls(id_t.text) }
+        let start_d = len(self.unit.decls)
+        let start_t = len(self.unit.types)
+        let nested_tpl = merge_tpl_params(outer_tpl, member_tpl)
+        self.scopes.push(enclosing_tag)
+        let nested_ty = self.parse_record_spec_with_tpl(nested_tpl)
+        discard self.scopes.pop()
+        let nested_pref = f"{id_t.text}__"
+        var di = start_d
+        while di < len(self.unit.decls) {
+            var nd = self.unit.decls[di]
+            if nd.kind == DeclKind.Record && (nd.name == id_t.text || nd.name.starts_with(nested_pref)) {
+                nd.name = f"{enclosing_tag}__{nd.name}"
+                self.unit.decls[di] = nd
+            } else if nd.kind == DeclKind.Func
+                && (nd.owner_record == id_t.text || nd.owner_record.starts_with(nested_pref))
+            {
+                nd.owner_record = f"{enclosing_tag}__{nd.owner_record}"
+                self.unit.decls[di] = nd
+            }
+            di += 1
+        }
+        var ti = start_t
+        while ti < len(self.unit.types) {
+            var nt = self.unit.types[ti]
+            if (nt.kind == AstTypeKind.StructRef || nt.kind == AstTypeKind.UnionRef || nt.kind == AstTypeKind.TemplateSpec)
+                && (nt.tag_name == id_t.text || nt.tag_name.starts_with(nested_pref))
+            {
+                nt.tag_name = f"{enclosing_tag}__{nt.tag_name}"
+                self.unit.types[ti] = nt
+            }
+            ti += 1
+        }
+        let eff_nested_ty = if len(member_tpl) == 0 {
+            self.make_outer_tpl_spec_type(f"{enclosing_tag}__{id_t.text}", outer_tpl, id_t).unwrap_or(nested_ty)
+        } else {
+            nested_ty
+        }
+        if self.match_tok(TokKind.Semi) {
+            self.add_typedef(id_t.text)
+            self.add_member_cxx_tag(id_t.text)
+            rdecl.member_typedefs.push(MemberTypedefItem { name = id_t.text, type_id = eff_nested_ty })
+            return true
+        }
+        let (fname, fty, _, _, _) = self.parse_declarator(eff_nested_ty)
+        discard self.expect(TokKind.Semi, "`;` after nested struct field")
+        rdecl.fields.push(FieldItem {
+                name = fname,
+                type_id = fty,
+                is_bitfield = false,
+                bit_width_expr = -1,
+                align_expr = -1,
+                access = AccessSpec.Public,
+                is_static = false,
+                is_mutable = false,
+                is_no_unique_address = false,
+                init_expr = -1,
+        })
+        true
+    }
+
+    /// Parses an anonymous nested `struct`/`union` inside a class template (`struct __packed__ { size_type x : 1; };`),
+    /// propagating `outer_tpl` so dependent bitfields/field types instantiate cleanly per template specialization.
+    pub pure fn try_parse_cxx_nested_anon_record(
+        inout self,
+        enclosing_tag Text,
+        inout rdecl DeclNode,
+        outer_tpl List[TemplateParam]
+    ) Bool {
+        if len(outer_tpl) == 0 { return false }
+        if !(self.check(TokKind.KwStruct) || self.check(TokKind.KwClass) || self.check(TokKind.KwUnion)) {
+            return false
+        }
+        var off = self.skip_attr_lookahead(1)
+        if self.peek_at(off).kind != TokKind.LBrace { return false }
+        let kw = self.peek()
+        let start_d = len(self.unit.decls)
+        self.scopes.push(enclosing_tag)
+        let nested_ty = self.parse_record_spec_with_tpl(outer_tpl)
+        discard self.scopes.pop()
+        let raw_tag = self.unit.types[nested_ty].tag_name
+        let qtag = f"{enclosing_tag}__{raw_tag}"
+        var di = start_d
+        while di < len(self.unit.decls) {
+            var nd = self.unit.decls[di]
+            if nd.kind == DeclKind.Record && nd.name == raw_tag {
+                nd.name = qtag
+                self.unit.decls[di] = nd
+            } else if nd.kind == DeclKind.Func && nd.owner_record == raw_tag {
+                nd.owner_record = qtag
+                self.unit.decls[di] = nd
+            }
+            di += 1
+        }
+        let eff_ty = self.make_outer_tpl_spec_type(qtag, outer_tpl, kw).unwrap_or(nested_ty)
+        if self.match_tok(TokKind.Semi) {
+            rdecl.fields.push(FieldItem {
+                    name = "",
+                    type_id = eff_ty,
+                    is_bitfield = false,
+                    bit_width_expr = -1,
+                    align_expr = -1,
+                    access = AccessSpec.Public,
+                    is_static = false,
+                    is_mutable = false,
+                    is_no_unique_address = false,
+                    init_expr = -1,
+            })
+            return true
+        }
+        let (fname, fty, _, _, _) = self.parse_declarator(eff_ty)
+        discard self.expect(TokKind.Semi, "`;` after nested anon struct field")
+        rdecl.fields.push(FieldItem {
+                name = fname,
+                type_id = fty,
+                is_bitfield = false,
+                bit_width_expr = -1,
+                align_expr = -1,
+                access = AccessSpec.Public,
+                is_static = false,
+                is_mutable = false,
+                is_no_unique_address = false,
+                init_expr = -1,
+        })
+        true
     }
 }

@@ -41,7 +41,8 @@ record CheckCtx {
     cur_rec_id      Int   // >= 0 inside a C++ member method
     fn_scopes       List[Text]
     using_ns        List[List[Text]]
-    deduced_ret_ty  Int
+    deduced_ret_ty     Int
+    deduced_ret_raw_ty Int
 }
 
 impl CheckCtx {
@@ -65,6 +66,7 @@ impl CheckCtx {
             fn_scopes,
             using_ns,
             deduced_ret_ty = -1,
+            deduced_ret_raw_ty = -1,
         }
     }
 
@@ -184,12 +186,18 @@ impl CheckCtx {
 }
 
 impl CheckedUnit {
-    /// Resolves a possibly-nested class/alias template name against explicit scopes or enclosing record.
+    /// Resolves a possibly-nested class/alias template name against explicit scopes (expanding inline
+    /// namespaces & namespace aliases) or enclosing record.
     pure fn resolve_nested_tpl_name(self, scopes List[Text], name Text) Text {
         if len(scopes) > 0 {
-            let qfull = join_scopes(scopes, name)
-            if self.template_records.contains_key(qfull) || self.template_aliases.contains_key(qfull) {
-                return qfull
+            let cands = self.expand_inline_ns_candidates(scopes)
+            var ci = 0
+            while ci < len(cands) {
+                let qfull = join_scopes(cands[ci], name)
+                if self.template_records.contains_key(qfull) || self.template_aliases.contains_key(qfull) {
+                    return qfull
+                }
+                ci += 1
             }
             let cand = f"{scopes[len(scopes) - 1]}__{name}"
             if self.template_records.contains_key(cand) || self.template_aliases.contains_key(cand) {
@@ -258,11 +266,7 @@ impl CheckedUnit {
                 let inner = self.resolve_ast_type(at.inner)
                 self.make_ref(inner, true)
             }
-            front.AstTypeKind.TemplateSpec => {
-                let fname = self.unit.filename
-                let tname = self.resolve_nested_tpl_name(at.scopes, at.tag_name)
-                self.instantiate_template_spec_type(tname, at.template_args, fname, 1, 1)
-            }
+            front.AstTypeKind.TemplateSpec => self.resolve_template_spec_ast_type(at)
             front.AstTypeKind.DecltypeExpr => {
                 self.infer_expr_type_quick(at.expr_id)
             }
@@ -275,7 +279,7 @@ impl CheckedUnit {
             }
             front.AstTypeKind.MemberPtr => {
                 let inner = self.resolve_ast_type(at.inner)
-                let rid = self.rec_by_name.get(at.tag_name).unwrap_or(-1)
+                let rid = self.resolve_scoped_record(at.scopes, at.tag_name).unwrap_or(self.rec_by_name.get(at.tag_name).unwrap_or(-1))
                 self.make_member_ptr(rid, inner)
             }
             front.AstTypeKind.DependentMemberType => {
@@ -284,6 +288,7 @@ impl CheckedUnit {
                 // level with that level's own declared defaults!
                 var chain_names List[Text] = [at.tag_name]
                 var chain_targs List[List[front.TemplateArg]] = [at.template_args]
+                var dep_res = -1
                 var walk_id = at.inner
                 var walk_d = 0
                 while walk_d < 64 && walk_id >= 0 && walk_id < len(self.unit.types) {
@@ -311,36 +316,81 @@ impl CheckedUnit {
                             }
                             let combined = self.build_padded_nested_tpl_args(seg_names, seg_args)
                             let fname = self.unit.filename
-                            return self.instantiate_template_spec_type(nested_rec, combined, fname, 1, 1)
+                            var prev_enc_orid = self.cur_owner_rec_id
+                            var set_enc_orid = false
+                            if len(chain_names) == 1 && (prev_enc_orid.raw() < 0
+                                || !nested_rec.starts_with(f"{self.records[prev_enc_orid.raw()].orig_tpl_name}__"))
+                            {
+                                let enc_ty = self.resolve_ast_type(walk_id)
+                                let enc_rid = self.type_of(self.strip_ref(enc_ty)).rec_id
+                                if enc_rid >= 0 {
+                                    self.cur_owner_rec_id = RecordId.from(enc_rid)
+                                    set_enc_orid = true
+                                }
+                            }
+                            dep_res = self.instantiate_template_spec_type(nested_rec, combined, fname, 1, 1)
+                            if set_enc_orid { self.cur_owner_rec_id = prev_enc_orid }
                         }
                         break
                     } else {
                         break
                     }
                 }
-                let base_ty = self.resolve_ast_type(at.inner)
-                let bt = self.type_of(self.strip_ref(base_ty))
-                if bt.rec_id >= 0 {
-                    match self.member_typedefs.get(f"{bt.rec_id}:{at.tag_name}") {
-                        Some(tid) => tid
-                        None => {
-                            let nested_rec_nm = f"{self.records[bt.rec_id].name}__{at.tag_name}"
-                            match self.rec_by_name.get(nested_rec_nm) {
-                                Some(nrid) => self.make_record_sema_type(nrid)
+                if dep_res >= 0 {
+                    dep_res
+                } else {
+                    let base_ty = self.resolve_ast_type(at.inner)
+                    let bt = self.type_of(self.strip_ref(base_ty))
+                    if bt.rec_id >= 0 {
+                        var m_res = -1
+                        if len(at.template_args) > 0 {
+                            match self.lookup_member_tpl_alias_with_bases(bt.rec_id, at.tag_name, 0) {
+                                Some(mak) => {
+                                    let mfn = self.unit.filename
+                                    m_res = self.instantiate_template_spec_type(mak, at.template_args, mfn, 1, 1)
+                                }
                                 None => {
-                                    if self.in_sfinae_probe {
-                                        self.sfinae_failed = true
+                                    match self.member_tpl_classes.get(f"{bt.rec_id}:{at.tag_name}") {
+                                        Some(mck) => {
+                                            let mfn2 = self.unit.filename
+                                            m_res = self.instantiate_template_spec_type(
+                                                mck,
+                                                at.template_args,
+                                                mfn2,
+                                                1,
+                                                1
+                                            )
+                                        }
+                                        None => {}
                                     }
-                                    self.ty_int
                                 }
                             }
                         }
+                        if m_res >= 0 {
+                            m_res
+                        } else {
+                            match self.lookup_member_typedef_with_bases(bt.rec_id, at.tag_name, 0) {
+                                Some(tid) => tid
+                                None => {
+                                    let nested_rec_nm = f"{self.records[bt.rec_id].name}__{at.tag_name}"
+                                    match self.rec_by_name.get(nested_rec_nm) {
+                                        Some(nrid) => self.make_record_sema_type(nrid)
+                                        None => {
+                                            if self.in_sfinae_probe {
+                                                self.sfinae_failed = true
+                                            }
+                                            self.ty_int
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        if self.in_sfinae_probe {
+                            self.sfinae_failed = true
+                        }
+                        self.ty_int
                     }
-                } else {
-                    if self.in_sfinae_probe {
-                        self.sfinae_failed = true
-                    }
-                    self.ty_int
                 }
             }
             front.AstTypeKind.Array => {
@@ -401,7 +451,10 @@ impl CheckedUnit {
             }
             front.AstTypeKind.StructRef | front.AstTypeKind.UnionRef => {
                 let is_u = at.kind == front.AstTypeKind.UnionRef
-                let rid = self.ensure_record_slot(at.tag_name, is_u)
+                let rid = match self.resolve_scoped_record(at.scopes, at.tag_name) {
+                    Some(r0) => r0
+                    None => self.ensure_scoped_record_slot(at.scopes, at.tag_name, is_u)
+                }
                 let r = self.records[rid]
                 var rt = SemaType.new(
                     if is_u { SemaTypeKind.Union } else { SemaTypeKind.Struct },
@@ -424,15 +477,15 @@ impl CheckedUnit {
                 }
             }
             front.AstTypeKind.TypedefRef => {
-                var resolved_td = -1
-                if len(at.scopes) > 0 {
+                var resolved_td = self.resolve_local_typedef_or_member(at)
+                if resolved_td < 0 && len(at.scopes) > 0 {
                     let last_sc = at.scopes[len(at.scopes) - 1]
                     match self.rec_by_name.get(f"{last_sc}__{at.tag_name}") {
                         Some(nrid) => { resolved_td = self.make_record_sema_type(nrid) }
                         None => {
-                            match self.rec_by_name.get(last_sc) {
+                            match self.resolve_record_from_scope_path(at.scopes) {
                                 Some(orid) => {
-                                    match self.member_typedefs.get(f"{orid}:{at.tag_name}") {
+                                    match self.lookup_member_typedef_with_bases(orid, at.tag_name, 0) {
                                         Some(mtid) => { resolved_td = mtid }
                                         None => {}
                                     }
@@ -444,34 +497,19 @@ impl CheckedUnit {
                 }
                 let owner_rid = self.cur_owner_rec_id.raw()
                 if resolved_td < 0 && owner_rid >= 0 {
-                    match self.member_typedefs.get(f"{owner_rid}:{at.tag_name}") {
+                    match self.lookup_member_typedef_in_chain(owner_rid, at.tag_name) {
                         Some(mtid) => { resolved_td = mtid }
-                        None => {
-                            let cur_rn = self.records[owner_rid].name
-                            if cur_rn == at.tag_name || cur_rn.ends_with(f"__{at.tag_name}") {
-                                resolved_td = self.make_record_sema_type(owner_rid)
-                            }
-                        }
+                        None => {}
                     }
                 }
                 if resolved_td >= 0 {
                     resolved_td
                 } else {
-                    match self.typedef_map.get(at.tag_name) {
+                    match self.resolve_scoped_typedef(at.scopes, at.tag_name) {
                         Some(tid) => tid
                         None => {
-                            match self.rec_by_name.get(at.tag_name) {
-                                Some(rid) => {
-                                    let r = self.records[rid]
-                                    var rt = SemaType.new(
-                                        if r.is_union { SemaTypeKind.Union } else { SemaTypeKind.Struct },
-                                        r.size,
-                                        r.align,
-                                        false,
-                                    )
-                                    rt.rec_id = rid
-                                    self.add_type(rt)
-                                }
+                            match self.resolve_scoped_record(at.scopes, at.tag_name) {
+                                Some(rid) => self.make_record_sema_type(rid)
                                 None => match self.enum_by_name.get(at.tag_name) {
                                     Some(eid) => {
                                         let en = self.enums[eid]
@@ -508,8 +546,11 @@ impl CheckedUnit {
             }
         }
 
-        if (at.is_const && !self.type_of(res_id).is_const)
-            || (at.is_volatile && !self.type_of(res_id).is_volatile)
+        let need_cv = spec.resolve_ast_type_preserves_cv(
+            if at.is_const && !self.type_of(res_id).is_const { 1 } else { 0 },
+            if at.is_volatile && !self.type_of(res_id).is_volatile { 1 } else { 0 }
+        ) == 1
+        if need_cv
             || (at.is_atomic && !self.type_of(res_id).is_atomic)
             || (at.align_override > self.type_of(res_id).align)
         {
@@ -928,12 +969,28 @@ impl CheckedUnit {
     pub pure fn register_func_decl(inout self, d front.DeclNode, di Int) {
         // C++23 P0847R7: desugar `this auto&& self` member functions into template methods
         if self.try_desugar_explicit_this_method(d, di) { return }
+        if d.is_deduction_guide {
+            let gqn = join_scopes(d.scopes, d.name)
+            var gl = self.deduction_guides.get(gqn).unwrap_or([])
+            gl.push(di)
+            self.deduction_guides.set(gqn, gl)
+            if gqn != d.name {
+                var gb = self.deduction_guides.get(d.name).unwrap_or([])
+                gb.push(di)
+                self.deduction_guides.set(d.name, gb)
+            }
+            return
+        }
         // Store template functions & specializations in template tables (instantiated on demand!)
         if len(d.template_params) > 0 || d.is_template_spec {
             if (d.is_method || d.is_static) && !d.owner_record.is_empty() {
-                // Skip template-class methods (they are instantiated with their owning class template!)
-                if self.template_records.contains_key(d.owner_record) { return }
-                let orid = self.ensure_record_slot(d.owner_record, false)
+                // Skip template-class methods (they are instantiated with their owning class template!).
+                // Use namespace-qualified record key so a non-template CPO `ns::__fn::operator()` is never
+                // shadowed by an unrelated class template named `__fn` in another namespace!
+                let owner_ns = self.owner_ns_scopes(d.scopes, d.owner_record)
+                let owner_qkey = if len(owner_ns) > 0 { join_scopes(owner_ns, d.owner_record) } else { d.owner_record }
+                if self.template_records.contains_key(owner_qkey) { return }
+                let orid = self.ensure_scoped_record_slot(owner_ns, d.owner_record, false)
                 let mkey = f"{orid}:{d.name}"
                 var lst = self.template_methods.get(mkey).unwrap_or([])
                 var is_static_mem = d.is_static
@@ -982,12 +1039,11 @@ impl CheckedUnit {
 
         var owner_rid = -1
         var eff_scopes = d.scopes
-        if (d.is_method || d.is_static) && !d.owner_record.is_empty() {
+        if (d.is_method || d.is_static || d.is_friend) && !d.owner_record.is_empty() {
             owner_rid = self.resolve_func_owner_record(d, eff_scopes)
         }
         let prev_owner_rid = self.cur_owner_rec_id
         if owner_rid >= 0 { self.cur_owner_rec_id = RecordId.from(owner_rid) }
-        let ret_ty = self.resolve_ast_type(d.type_id)
         var ptys List[Int] = []
         var pnames List[Text] = []
         var pdefs List[Int] = []
@@ -1015,6 +1071,7 @@ impl CheckedUnit {
             }
             pi += 1
         }
+        let ret_ty = self.resolve_fn_ret_ty_with_params(d.type_id, pnames, ptys, eff_scopes)
 
         let qn = join_scopes(eff_scopes, d.name)
         let mangled = if self.opts.is_cxx && !d.is_extern_c {
@@ -1065,6 +1122,7 @@ impl CheckedUnit {
                 }
                 ef.member_inits = d.member_inits
                 ef.is_defaulted = d.is_defaulted
+                if !d.is_friend { ef.is_friend = false }
                 ef.is_deleted = d.is_deleted
                 ef.has_explicit_this = d.has_explicit_this
                 if !d.delete_reason.is_empty() { ef.delete_reason = d.delete_reason }
@@ -1082,6 +1140,7 @@ impl CheckedUnit {
                 if !d.section_name.is_empty() { ef.section_name = d.section_name }
                 if d.is_extern { ef.is_extern = true }
             }
+            self.mark_func_auto_ret(ef, d.type_id)
             self.funcs[existing] = ef
         }
         if existing >= 0 && !d.is_method {
@@ -1093,6 +1152,7 @@ impl CheckedUnit {
             sf.is_method = d.is_method
             sf.is_ctor = d.is_ctor
             sf.is_dtor = d.is_dtor
+            sf.is_friend = d.is_friend
             sf.is_const_method = d.is_const_meth
             sf.ref_qual = d.ref_qual
             sf.is_virtual = d.is_virtual || d.is_pure_virtual
@@ -1124,6 +1184,7 @@ impl CheckedUnit {
             sf.param_defaults = pdefs
             sf.member_inits = d.member_inits
             sf.body_stmt = d.body_stmt
+            self.mark_func_auto_ret(sf, d.type_id)
 
             let fid = len(self.funcs)
             self.funcs.push(sf)
@@ -1174,71 +1235,18 @@ pub pure fn check_unit(
     var cu = CheckedUnit.new(unit, opts, initial_diags)
     let empty_c = collections.Map[Text, Int].new()
 
-    // Pass 1: Types (records, template records, enums, typedefs, using directives) in declaration order
-    var di = 0
-    while di < len(cu.unit.decls) {
-        let d = cu.unit.decls[di]
-        match d.kind {
-            front.DeclKind.Record => {
-                if len(d.template_params) > 0 || d.is_template_spec {
-                    var lst = cu.template_records.get(d.name).unwrap_or([])
-                    lst.push(di)
-                    cu.template_records.set(d.name, lst)
-                } else {
-                    cu.finalize_record_decl(d, di)
-                }
-            }
-            front.DeclKind.Enum => if !d.is_template_spec { cu.finalize_enum_decl(d) }
-            front.DeclKind.Typedef => {
-                let tid = cu.resolve_ast_type(d.type_id)
-                cu.typedef_map.set(d.name, tid)
-            }
-            front.DeclKind.UsingAlias => {
-                if len(d.template_params) > 0 {
-                    if len(d.scopes) > 0 {
-                        cu.template_aliases.set(join_scopes(d.scopes, d.name), di)
-                        cu.template_aliases.set(f"{d.scopes[len(d.scopes) - 1]}__{d.name}", di)
-                    }
-                    // Never allow a sub-namespace alias (e.g. `std::pmr::basic_string`) to shadow a primary class template `std::basic_string`!
-                    if !cu.template_records.contains_key(d.name) {
-                        cu.template_aliases.set(d.name, di)
-                    }
-                } else {
-                    let tid = cu.resolve_ast_type(d.type_id)
-                    cu.typedef_map.set(d.name, tid)
-                }
-            }
-            front.DeclKind.UsingDir => {
-                if d.name.is_empty() {
-                    cu.using_namespaces.push(d.using_ns)
-                }
-            }
-            front.DeclKind.Concept => cu.register_concept_decl(d, di)
-            front.DeclKind.UsingEnum => cu.apply_using_enum_global(d)
-            front.DeclKind.GlobalVar => {
-                if d.is_constexpr && d.init_expr >= 0 {
-                    match cu.eval_const_int(d.init_expr, empty_c) {
-                        Some(v) => {
-                            let qn = join_scopes(d.scopes, d.name)
-                            cu.enumerator_vals.set(qn, v)
-                            if len(d.scopes) == 0 { cu.enumerator_vals.set(d.name, v) }
-                        }
-                        None => {}
-                    }
-                }
-            }
-            _ => {}
-        }
-        di += 1
-    }
+    // Pass 1: Two-phase type, template, inline-namespace & namespace-alias registration
+    cu.run_pass1_types()
 
     // Pass 2: Globals, functions, C++ methods & top-level `static_assert`
     let initial_decl_count = len(cu.unit.decls)
-    di = 0
+    var di = 0
     while di < initial_decl_count {
         let d = cu.unit.decls[di]
         match d.kind {
             front.DeclKind.GlobalVar => {
+                let prev_gsc = cu.cur_eval_scopes
+                cu.cur_eval_scopes = d.scopes
                 var gty = if d.type_id >= 0 && d.type_id < len(cu.unit.types) && cu.unit.types[d.type_id].is_ctad {
                     var tmp_ctx = CheckCtx.new(cu.ty_int, -1, [], [])
                     tmp_ctx.push()
@@ -1272,7 +1280,12 @@ pub pure fn check_unit(
                         None => {}
                     }
                 }
+                cu.cur_eval_scopes = prev_gsc
                 let qn = join_scopes(d.scopes, d.name)
+                if d.is_constexpr && has_cv {
+                    cu.enumerator_vals.set(qn, cv)
+                    if len(d.scopes) == 0 { cu.enumerator_vals.set(d.name, cv) }
+                }
                 let mangled = if opts.is_cxx && !d.is_extern_c {
                     abi.mangle_itanium_var(d.scopes, d.name, false)
                 } else {
@@ -1294,7 +1307,7 @@ pub pure fn check_unit(
                             eg.type_id = gty
                         }
                     }
-                    if d.is_weak { eg.is_weak = true }
+                    if d.is_weak || d.is_inline { eg.is_weak = true }
                     if d.is_hidden { eg.is_hidden = true }
                     if d.is_thread_local { eg.is_thread_local = true }
                     if !d.section_name.is_empty() { eg.section_name = d.section_name }
@@ -1322,6 +1335,7 @@ pub pure fn check_unit(
                             has_const_val = has_cv,
                             const_val = cv,
                             align_override = al_ov,
+                            owner_rec_id = -1,
                     })
                     cu.global_by_name.set(qn, gid)
                     if len(d.scopes) == 0 {
@@ -1346,36 +1360,7 @@ pub pure fn check_unit(
         // Pass 2.6: Refresh global integer `const`/`constexpr` initializers AFTER vtable/abstract-ness
         // and implicit special members are finalized (so e.g. `const bool can = __is_constructible(D, D&&)`
         // never observes stale pre-vtable `rec.is_abstract == false`!).
-        var rgi = 0
-        while rgi < len(cu.globals) {
-            var rg = cu.globals[rgi]
-            if rg.decl_id >= 0 && rg.decl_id < len(cu.unit.decls) {
-                let rdt = cu.unit.decls[rg.decl_id].type_id
-                if rdt >= 0 && rdt < len(cu.unit.types) && cu.unit.types[rdt].kind == front.AstTypeKind.Array
-                    && cu.unit.types[rdt].expr_id >= 0
-                {
-                    rg.type_id = cu.resolve_ast_type(rdt)
-                    cu.globals[rgi] = rg
-                }
-            }
-            if rg.init_expr >= 0 && cu.is_integer(rg.type_id) {
-                match cu.eval_const_val(rg.init_expr, empty_c) {
-                    Some(v_raw) => {
-                        let norm = v_raw.cast_to(cu.type_of(rg.type_id))
-                        rg.has_const_val = true
-                        rg.const_val = norm.int_val
-                        cu.globals[rgi] = rg
-                        if rg.is_constexpr {
-                            let rqn = join_scopes(rg.scopes, rg.name)
-                            cu.enumerator_vals.set(rqn, norm.int_val)
-                            if len(rg.scopes) == 0 { cu.enumerator_vals.set(rg.name, norm.int_val) }
-                        }
-                    }
-                    None => {}
-                }
-            }
-            rgi += 1
-        }
+        cu.refresh_cxx_const_globals(empty_c)
     }
 
     // Pass 2.75: Top-level `static_assert` (runs AFTER constexpr functions & vtables are registered!)
@@ -1406,7 +1391,9 @@ pub pure fn check_unit(
     }
 
     // Pass 3: Check global initializers, default member initializers & function bodies
-    // (Loop dynamically picks up lazily instantiated template functions & methods!)
+    // Advance concept-eval cache epoch so incomplete Pass-2 probes cannot poison Pass-3!
+    cu.concept_cache_epoch = 1
+    cu.concept_eval_cache = collections.Map[Text, Int].new()
     var gi = 0
     while gi < len(cu.globals) {
         let g = cu.globals[gi]

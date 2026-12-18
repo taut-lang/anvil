@@ -1,6 +1,8 @@
 // ir/lower_cxx20.taut — ISO C++20 IR Lowering (Three-Way Comparison `<=>`, Defaulted Memberwise
 //                       `operator<=>` & `operator==`, and Operator Rewriting)
 
+import std.collections
+import spec
 import layout
 import front
 import sema
@@ -240,10 +242,34 @@ impl LowerCtx {
         if rid < 0 || rid >= len(self.cu.records) { return }
         let is_sp = cmp_mode == 1
 
-        // Load `this` (param 0) and `other` (param 1 — may be `const Self&` pointer or by-value struct slot)
-        let lhs_addr = match self.lookup_local("this") {
-            Some(ts) => self.load_ty(ts.addr_val, ts.type_id)
-            None => self.const_i64(0)
+        // Load LHS (`this` for member, param 0 for friend `operator==`/`<=>`) and RHS (`param 1`)!
+        let lhs_slot_idx = spec.friend_default_cmp_lhs_slot(if sf.is_method { 1 } else { 0 })
+        var lhs_addr = self.const_i64(0)
+        if lhs_slot_idx < 0 {
+            lhs_addr = match self.lookup_local("this") {
+                Some(ts) => self.load_ty(ts.addr_val, ts.type_id)
+                None => self.const_i64(0)
+            }
+        } else if len(sf.param_names) >= 1 {
+            let p0_nm = sf.param_names[0]
+            let p0_ty = sf.param_types[0]
+            if !p0_nm.is_empty() {
+                match self.lookup_local(p0_nm) {
+                    Some(ls) => {
+                        lhs_addr = if self.cu.is_ref(p0_ty) {
+                            self.load_ty(ls.addr_val, ls.type_id)
+                        } else {
+                            ls.addr_val
+                        }
+                    }
+                    None => {}
+                }
+            } else {
+                let pslot0 = self.fn_abis[self.cur_fn_idx].param_slot_starts[0].raw()
+                var p0 = IrInst.new(0, IrOp.Param, IrTy.I64)
+                p0.int_val = pslot0
+                lhs_addr = self.emit(p0)
+            }
         }
         var rhs_addr = self.const_i64(0)
         if len(sf.param_names) >= 2 {
@@ -303,8 +329,18 @@ impl LowerCtx {
         rw_mode Int
     ) (Int, Int) {
         if rw_mode == 4 {
-            let (lv_raw, lt_raw) = self.lower_expr(e.a)
-            let (rv_raw, rt_raw) = self.lower_expr(e.b)
+            let (lv0, lt0) = self.lower_expr(e.a)
+            let (rv0, rt0) = self.lower_expr(e.b)
+            let (lv_raw, lt_raw) = if spec.binary_ref_operand_needs_load(if self.cu.is_ref(lt0) { 1 } else { 0 }) == 1 {
+                self.lower_deref_scalar_ref(lv0, lt0)
+            } else {
+                (lv0, lt0)
+            }
+            let (rv_raw, rt_raw) = if spec.binary_ref_operand_needs_load(if self.cu.is_ref(rt0) { 1 } else { 0 }) == 1 {
+                self.lower_deref_scalar_ref(rv0, rt0)
+            } else {
+                (rv0, rt0)
+            }
             let lt = self.cu.decay_type(lt_raw)
             let rt = self.cu.decay_type(rt_raw)
             let common = self.cu.usual_arith_conv(lt, rt)
@@ -315,10 +351,19 @@ impl LowerCtx {
         }
 
         let op_fid = self.cu.call_target_fn.get(expr_id).unwrap_or(-1)
-        let (raw_res, res_ty) = self.lower_cxx_operator_expr(expr_id, op_fid, e.a, e.b)
+        let (raw_res, res_ty) = if rw_mode == 5 || rw_mode == 6 {
+            self.lower_cxx_operator_expr(expr_id, op_fid, e.b, e.a)
+        } else {
+            self.lower_cxx_operator_expr(expr_id, op_fid, e.a, e.b)
+        }
 
-        if rw_mode == 1 {
-            // `a != b` -> `!(a == b)`
+        if rw_mode == 5 {
+            // Reversed `a == b` -> `(b == a)`
+            return (raw_res, self.cu.ty_bool)
+        }
+
+        if rw_mode == 1 || rw_mode == 6 {
+            // `a != b` -> `!(a == b)` (mode 1) or `!(b == a)` (mode 6)
             var c = IrInst.new(0, IrOp.CmpEq, IrTy.I64)
             c.a0 = raw_res
             c.a1 = self.const_i64(0)
@@ -340,5 +385,281 @@ impl LowerCtx {
         cmp.a0 = ord_v
         cmp.a1 = self.const_i64(0)
         (self.emit(cmp), self.cu.ty_bool)
+    }
+
+    /// Lowers an explicitly `= default` (or synthesized) copy/move constructor (`[class.copy.ctor]/15`).
+    /// Returns `true` if handled (suppressing the default-constructor prologue).
+    pub pure fn try_lower_defaulted_copy_move_ctor(inout self, sf sema.SemaFunc) Bool {
+        let is_def = if sf.is_defaulted || sf.is_synthesized { 1 } else { 0 }
+        let has_b = if sf.body_stmt >= 0 { 1 } else { 0 }
+        if !sf.is_ctor || len(sf.param_types) != 2 || sf.owner_rec_id < 0 || sf.owner_rec_id >= len(self.cu.records) {
+            return false
+        }
+        let p1 = self.cu.type_of(sf.param_types[1])
+        let is_ref_self = (p1.kind == sema.SemaTypeKind.Ref || p1.kind == sema.SemaTypeKind.RValueRef)
+            && self.cu.type_of(p1.inner).rec_id == sf.owner_rec_id
+        if spec.defaulted_copy_move_emits_body(is_def, has_b, if is_ref_self { 1 } else { 0 }) == 0 {
+            return false
+        }
+        let is_move = p1.kind == sema.SemaTypeKind.RValueRef
+        let this_ptr = match self.lookup_local("this") {
+            Some(ts) => self.load_ty(ts.addr_val, ts.type_id)
+            None => { return false }
+        }
+        if self.cur_param1_slot < 0 { return false }
+        let src_ptr = self.load_ty(self.cur_param1_slot, sf.param_types[1])
+        let rec = self.cu.records[sf.owner_rec_id]
+        if rec.is_union {
+            if rec.size > 0 {
+                var mc = IrInst.new(0, IrOp.Memcpy, IrTy.Void)
+                mc.a0 = this_ptr; mc.a1 = src_ptr; mc.int_val = rec.size
+                discard self.emit(mc)
+            }
+            return true
+        }
+        var bi = 0
+        while bi < len(rec.bases) {
+            let b = rec.bases[bi]
+            if b.base_rec_id >= 0 && b.base_rec_id < len(self.cu.records) {
+                let brec = self.cu.records[b.base_rec_id]
+                let dst_b = if b.byte_offset != 0 { self.ptr_add_imm(this_ptr, b.byte_offset) } else { this_ptr }
+                let src_b = if b.byte_offset != 0 { self.ptr_add_imm(src_ptr, b.byte_offset) } else { src_ptr }
+                self.emit_copy_or_move_subobj(dst_b, src_b, b.base_rec_id, is_move)
+            }
+            bi += 1
+        }
+        var fi = 0
+        while fi < len(rec.fields) {
+            let fl = rec.fields[fi]
+            let ft = self.cu.type_of(fl.type_id)
+            let dst_f = if fl.byte_offset != 0 { self.ptr_add_imm(this_ptr, fl.byte_offset) } else { this_ptr }
+            let src_f = if fl.byte_offset != 0 { self.ptr_add_imm(src_ptr, fl.byte_offset) } else { src_ptr }
+            if ft.rec_id >= 0 {
+                self.emit_copy_or_move_subobj(dst_f, src_f, ft.rec_id, is_move)
+            } else if ft.size > 0 {
+                var mc = IrInst.new(0, IrOp.Memcpy, IrTy.Void)
+                mc.a0 = dst_f; mc.a1 = src_f; mc.int_val = ft.size
+                discard self.emit(mc)
+            }
+            fi += 1
+        }
+        true
+    }
+
+    pure fn emit_copy_or_move_subobj(inout self, dst_ptr Int, src_ptr Int, rec_id Int, is_move Bool) {
+        if rec_id < 0 || rec_id >= len(self.cu.records) { return }
+        if self.cu.is_empty_cxx_record(rec_id) { return }
+        let rec = self.cu.records[rec_id]
+        let cfid = if is_move && rec.move_ctor_id >= 0 && !self.cu.funcs[rec.move_ctor_id].is_deleted {
+            rec.move_ctor_id
+        } else if rec.copy_ctor_id >= 0 && !self.cu.funcs[rec.copy_ctor_id].is_deleted {
+            rec.copy_ctor_id
+        } else {
+            -1
+        }
+        if cfid >= 0 && cfid < len(self.cu.funcs) {
+            let cf = self.cu.funcs[cfid]
+            let is_noex = cf.is_noexcept
+            discard self.emit_call_or_invoke_vals(
+                cf.mangled_name,
+                [dst_ptr, src_ptr],
+                [IrTy.Ptr, IrTy.Ptr],
+                [],
+                false,
+                is_noex
+            )
+        } else if rec.size > 0 {
+            var mc = IrInst.new(0, IrOp.Memcpy, IrTy.Void)
+            mc.a0 = dst_ptr; mc.a1 = src_ptr; mc.int_val = rec.size
+            discard self.emit(mc)
+        }
+    }
+
+    /// Lowers an explicitly `= default` copy/move assignment operator (`[class.copy.assign]/12`).
+    pub pure fn try_lower_defaulted_copy_move_assign(inout self, sf sema.SemaFunc) {
+        let is_def = if sf.is_defaulted || sf.is_synthesized { 1 } else { 0 }
+        let has_b = if sf.body_stmt >= 0 { 1 } else { 0 }
+        if sf.name != "operator=" || len(sf.param_types) != 2 || sf.owner_rec_id < 0
+            || sf.owner_rec_id >= len(self.cu.records) {
+            return
+        }
+        let p1 = self.cu.type_of(sf.param_types[1])
+        let is_ref_self = (p1.kind == sema.SemaTypeKind.Ref || p1.kind == sema.SemaTypeKind.RValueRef)
+            && self.cu.type_of(p1.inner).rec_id == sf.owner_rec_id
+        if spec.defaulted_copy_move_emits_body(is_def, has_b, if is_ref_self { 1 } else { 0 }) == 0 {
+            return
+        }
+        let this_ptr = match self.lookup_local("this") {
+            Some(ts) => self.load_ty(ts.addr_val, ts.type_id)
+            None => { return }
+        }
+        if self.cur_param1_slot < 0 { return }
+        let src_ptr = self.load_ty(self.cur_param1_slot, sf.param_types[1])
+        let rec = self.cu.records[sf.owner_rec_id]
+        if rec.size > 0 && !self.cu.is_empty_cxx_record(sf.owner_rec_id) {
+            var mc = IrInst.new(0, IrOp.Memcpy, IrTy.Void)
+            mc.a0 = this_ptr; mc.a1 = src_ptr; mc.int_val = rec.size
+            discard self.emit(mc)
+        }
+        var ret = IrInst.new(0, IrOp.Ret, IrTy.Void)
+        ret.args = [this_ptr]
+        discard self.emit(ret)
+    }
+
+    /// Materializes a C++11 braced-init-list argument `{}` / `{a, b}` (including default args
+    /// like `_Proj = {}`) into a stack slot of `param_ty` so aggregate/empty-struct parameters
+    /// never receive a null pointer `0`.
+    pub pure fn try_lower_cxx_init_list_call_arg(
+        inout self,
+        arg_expr Int,
+        param_ty Int,
+        tr AbiTransfer,
+        inout cargs List[Int],
+        inout catys List[IrTy]
+    ) Bool {
+        let is_il = if arg_expr >= 0 && arg_expr < len(self.cu.unit.exprs)
+            && self.cu.unit.exprs[arg_expr].kind == front.ExprKind.InitList { 1 } else { 0 }
+        let has_pty = if param_ty >= 0 { 1 } else { 0 }
+        if spec.init_list_arg_materializes_slot(is_il, has_pty) == 0 {
+            return false
+        }
+        let pt = self.cu.type_of(param_ty)
+        let sz = if pt.size > 0 { pt.size } else { 8 }
+        let al = if pt.align > 0 { pt.align } else { 8 }
+        let tmp = self.alloca(sz, al)
+        let val_conv_ctor = find_cxx_converting_ctor(self.cu, param_ty, arg_expr)
+        if val_conv_ctor >= 0 {
+            self.emit_cxx_converting_ctor(tmp, param_ty, val_conv_ctor, arg_expr)
+        } else {
+            self.lower_local_init(tmp, param_ty, arg_expr)
+        }
+        let is_nt_param = is_cxx_nontrivial_for_abi(self.cu, param_ty)
+        if is_nt_param && !self.cu.opts.target.is_windows && self.in_call_temp_scope {
+            self.register_local_raii(tmp, param_ty)
+        }
+        if self.cu.is_aggregate(param_ty) {
+            self.push_abi_transfer_arg(tmp, param_ty, param_ty, tr, cargs, catys)
+        } else {
+            let sv = self.load_ty(tmp, param_ty)
+            self.push_abi_transfer_arg(sv, param_ty, param_ty, tr, cargs, catys)
+        }
+        true
+    }
+
+    /// Lowers single-element same-record direct/copy initialization (`Item __t(std::move(__x));`)
+    /// via whole-object `Memcpy` rather than field-0 aggregate narrowing.
+    pub pure fn try_lower_single_rec_init_list(inout self, slot Int, ty_id Int, e front.ExprNode) Bool {
+        let t = self.cu.type_of(ty_id)
+        if !t.kind.match(sema.SemaTypeKind.Struct | sema.SemaTypeKind.Union) || t.rec_id < 0 {
+            return false
+        }
+        let is_single = if len(e.init_elems) == 1 && len(e.init_elems[0].desigs) == 0 { 1 } else { 0 }
+        if is_single == 0 { return false }
+        let el_e = e.init_elems[0].value
+        if el_e < 0 || el_e >= len(self.cu.expr_types) { return false }
+        let src_raw = self.cu.strip_ref(self.cu.expr_types[el_e])
+        let st = self.cu.type_of(src_raw)
+        let same_r = if st.rec_id == t.rec_id { 1 } else { 0 }
+        if spec.single_elem_init_list_copy_rec(same_r, is_single) == 0 { return false }
+        let (sv, _) = self.lower_expr(el_e)
+        if t.size > 0
+            && spec.empty_cxx_record_init_skips_zero(if self.cu.is_empty_cxx_record(t.rec_id) { 1 } else { 0 }) == 0 {
+            var mc = IrInst.new(0, IrOp.Memcpy, IrTy.Void)
+            mc.a0 = slot; mc.a1 = sv; mc.int_val = t.size
+            discard self.emit(mc)
+        }
+        true
+    }
+
+    /// ISO C++ `[dcl.init]/8.1` value-initialization zero-fill: when value-initializing a record/union
+    /// with 0 arguments (`T()`, `T{}`, `: member()`) whose default constructor is non-user-provided
+    /// (`= default` or synthesized, e.g. `std::basic_string::__rep() = default`), zero-fill storage first!
+    pub pure fn maybe_zero_value_init_defaulted_ctor(
+        inout self,
+        dst_addr Int,
+        ty_id Int,
+        ctor_fid Int,
+        n_args Int
+    ) {
+        let cf_is_def = if ctor_fid >= 0 && ctor_fid < len(self.cu.funcs)
+            && (self.cu.funcs[ctor_fid].is_defaulted || self.cu.funcs[ctor_fid].is_synthesized) { 1 } else { 0 }
+        let cargs_n = if n_args == 0 { 0 } else { 1 }
+        let t = self.cu.type_of(ty_id)
+        if spec.value_init_defaulted_ctor_zeroes(cf_is_def, cargs_n) == 1
+            && t.size > 0 && !(t.rec_id >= 0 && self.cu.is_empty_cxx_record(t.rec_id))
+        {
+            var ms = IrInst.new(0, IrOp.Memset, IrTy.Void)
+            ms.a0 = dst_addr; ms.a1 = self.const_i64(0); ms.int_val = t.size
+            discard self.emit(ms)
+        }
+    }
+
+    /// ISO C++ `[basic.def.odr]/10` + `[dcl.inline]/6`: prunes unreachable C++ `inline` functions
+    /// from `self.mod.funcs` via BFS from all non-inline functions and global/vtable relocations so
+    /// separate `-c` object files never emit uncalled system-header inline wrappers.
+    pub pure fn prune_unreachable_cxx_inlines(inout self) {
+        if !self.cu.opts.is_cxx { return }
+        var fn_by_nm = collections.Map[Text, Int].new()
+        var work List[Text] = []
+        var reach = collections.Set[Text].new()
+        var fi = 0
+        while fi < len(self.mod.funcs) {
+            let f = self.mod.funcs[fi]
+            fn_by_nm.set(f.name, fi)
+            if !f.is_cxx_inline {
+                if !reach.contains(f.name) {
+                    reach.insert(f.name)
+                    work.push(f.name)
+                }
+            }
+            fi += 1
+        }
+        var gi = 0
+        while gi < len(self.mod.globals) {
+            let g = self.mod.globals[gi]
+            var ri = 0
+            while ri < len(g.relocs) {
+                let rsym = g.relocs[ri].sym_name
+                if !rsym.is_empty() && !reach.contains(rsym) {
+                    reach.insert(rsym)
+                    work.push(rsym)
+                }
+                ri += 1
+            }
+            gi += 1
+        }
+        var wi = 0
+        while wi < len(work) {
+            let cur_nm = work[wi]
+            wi += 1
+            match fn_by_nm.get(cur_nm) {
+                Some(idx) => {
+                    let f = self.mod.funcs[idx]
+                    var ii = 0
+                    while ii < len(f.insts) {
+                        let sn = f.insts[ii].sym_name
+                        if !sn.is_empty() && fn_by_nm.contains_key(sn) && !reach.contains(sn) {
+                            reach.insert(sn)
+                            work.push(sn)
+                        }
+                        ii += 1
+                    }
+                }
+                None => {}
+            }
+        }
+        var kept List[IrFunc] = []
+        fi = 0
+        while fi < len(self.mod.funcs) {
+            let f = self.mod.funcs[fi]
+            if spec.inline_fn_must_emit(
+                if f.is_cxx_inline { 1 } else { 0 },
+                if reach.contains(f.name) { 1 } else { 0 }
+            ) == 1 {
+                kept.push(f)
+            }
+            fi += 1
+        }
+        self.mod.funcs = kept
     }
 }

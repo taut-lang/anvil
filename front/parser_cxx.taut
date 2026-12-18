@@ -12,6 +12,7 @@
 //   - Statements: multi-clause `try`/`catch`, range-based `for`, `if constexpr`, structured bindings
 
 import std.collections
+import spec
 import options
 
 // =========================================================================
@@ -196,6 +197,7 @@ impl Parser {
                         name = pname,
                         is_type = true,
                         is_pack,
+                        is_tpl_tpl = false,
                         non_type_ty = -1,
                         default_ty = def_ty,
                         default_expr = -1,
@@ -206,10 +208,12 @@ impl Parser {
             } else if self.looks_like_constrained_tparam() {
                 params.push(self.parse_constrained_tparam())
             } else {
-                // Non-type template parameter: `int N = 4` (or C++20 structural class NTTP `Cfg C`)
+                // Non-type template parameter: `int N = 4`, `Cfg C`, or pack `size_t... _Ip` / `_Tp...`
                 let nt_tok = self.peek()
                 let dspec = self.parse_decl_spec()
+                var is_nttp_pack = self.match_tok(TokKind.Ellipsis)
                 let (pname, pty, _, _, _) = self.parse_declarator(dspec.base_type)
+                if self.match_tok(TokKind.Ellipsis) { is_nttp_pack = true }
                 let ntt = self.unit.types[pty]
                 if self.opts.is_cxx && self.opts.std_year < 2020
                     && (ntt.kind == AstTypeKind.StructRef || ntt.kind == AstTypeKind.UnionRef
@@ -230,7 +234,8 @@ impl Parser {
                 params.push(TemplateParam {
                         name = pname,
                         is_type = false,
-                        is_pack = false,
+                        is_pack = is_nttp_pack,
+                        is_tpl_tpl = false,
                         non_type_ty = pty,
                         default_ty = -1,
                         default_expr = def_e,
@@ -286,6 +291,7 @@ impl Parser {
             }
             if !parsed_type && self.opts.is_cxx && len(self.member_owner_scopes) > 0
                 && self.check(TokKind.Ident) && self.peek_at(1).kind == TokKind.Lt
+                && !self.looks_like_tpl_value_expr() && !self.looks_like_concept_id_arg()
             {
                 let saved_pos = self.pos
                 let saved_diag = self.diags.snapshot()
@@ -513,14 +519,16 @@ impl Parser {
         if !self.match_tok(TokKind.Colon) { return inits }
         while !self.check(TokKind.LBrace) && !self.check(TokKind.Semi) && !self.check(TokKind.Eof) {
             var mname = ""
+            var mtargs List[TemplateArg] = []
             while self.check(TokKind.Ident) {
                 mname = self.advance().text
                 if self.check(TokKind.Lt) && self.looks_like_template_call_args() {
-                    discard self.parse_template_arg_list()
+                    mtargs = self.parse_template_arg_list()
                 }
                 if !self.match_tok(TokKind.ColonColon) { break }
             }
             var args List[Int] = []
+            var is_mi_pack = false
             let has_paren = self.match_tok(TokKind.LParen)
             let has_brace = !has_paren && self.match_tok(TokKind.LBrace)
             if has_paren || has_brace {
@@ -537,12 +545,15 @@ impl Parser {
                     if !self.match_tok(TokKind.Comma) { break }
                 }
                 discard self.expect(close_k, "closing delimiter in member initializer")
-                if self.opts.is_cxx { discard self.match_tok(TokKind.Ellipsis) }
+                if self.opts.is_cxx && self.match_tok(TokKind.Ellipsis) { is_mi_pack = true }
             }
             inits.push(MemberInit {
                     name = mname,
+                    template_args = mtargs,
                     args,
                     is_base_or_del = mname == tag || self.cxx_tags.contains(mname),
+                    is_pack = is_mi_pack,
+                    pack_elem_idx = -1,
             })
             if !self.match_tok(TokKind.Comma) { break }
         }
@@ -599,8 +610,17 @@ impl Parser {
         if !self.match_tok(TokKind.LBrace) {
             // Forward declaration `struct S;` or `template<typename T = ...> struct Box;`
             self.merge_or_save_fwd_tpl_defaults(tag, false, rdecl.template_params)
+            let ntp_c = if len(rdecl.template_params) > 64 { 64 } else { len(rdecl.template_params) }
+            if spec.fwd_primary_tpl_register_ok(
+                ntp_c,
+                if rdecl.is_template_spec { 1 } else { 0 },
+                if !tag.is_empty() { 1 } else { 0 }
+            ) == 1 {
+                discard self.unit.add_decl(rdecl)
+            }
             return -1
         }
+        rdecl.has_body = true
         self.merge_or_save_fwd_tpl_defaults(tag, true, rdecl.template_params)
 
         if !tag.is_empty() {
@@ -633,7 +653,7 @@ impl Parser {
 
             // C++ `using Alias [[attr]] = Type;` inside class
             if self.opts.is_cxx && self.check(TokKind.KwUsing) {
-                self.parse_cxx_member_using(tag, rdecl, false)
+                self.parse_cxx_member_using(tag, rdecl, [])
                 continue
             }
 
@@ -661,7 +681,7 @@ impl Parser {
                 }
                 // Member template `using` alias: `template<class U> using _Select [[attr]] = ...;`
                 if self.check(TokKind.KwUsing) {
-                    self.parse_cxx_member_using(tag, rdecl, true)
+                    self.parse_cxx_member_using(tag, rdecl, m_tpl_params)
                     self.pop_tpl_scope()
                     continue
                 }
@@ -759,23 +779,64 @@ impl Parser {
                     self.parse_attributes(o_attrs)
                 }
                 let ot = self.peek()
+                let op_start = self.pos
                 let op_name = self.parse_cxx_operator_name()
+                let op_end = self.pos
+                var conv_tid = -1
+                if op_name.starts_with("operator ") && op_end.raw() > op_start.raw() + 1 {
+                    let diag_n = len(self.diags.items)
+                    self.pos = TokPos.from(op_start.raw() + 1)
+                    let cds = self.parse_decl_spec()
+                    var cty = cds.base_type
+                    while self.pos.raw() < op_end.raw() {
+                        if self.match_tok(TokKind.Star) {
+                            var pt = AstType.simple(AstTypeKind.Ptr)
+                            pt.inner = cty
+                            while self.pos.raw() < op_end.raw()
+                                && (self.check(TokKind.KwConst) || self.check(TokKind.KwVolatile)) {
+                                if self.match_tok(TokKind.KwConst) { pt.is_const = true }
+                                else if self.match_tok(TokKind.KwVolatile) { pt.is_volatile = true }
+                            }
+                            cty = self.unit.add_type(pt)
+                        } else if self.match_tok(TokKind.Amp) {
+                            var rt = AstType.simple(AstTypeKind.Ref)
+                            rt.inner = cty
+                            cty = self.unit.add_type(rt)
+                        } else if self.match_tok(TokKind.AmpAmp) {
+                            var rt = AstType.simple(AstTypeKind.RValueRef)
+                            rt.inner = cty
+                            cty = self.unit.add_type(rt)
+                        } else if self.match_tok(TokKind.KwConst) || self.match_tok(TokKind.KwVolatile) {
+                            // trailing qualifier already handled or ignored
+                        } else {
+                            break
+                        }
+                    }
+                    if self.pos == op_end && len(self.diags.items) == diag_n {
+                        conv_tid = cty
+                    }
+                    self.pos = op_end
+                }
                 let (oparams, ovar) = self.parse_param_list()
                 var md = DeclNode.empty(DeclKind.Func, ot.file, ot.line, ot.col)
                 md.name = op_name
                 md.owner_record = tag
                 md.scopes = append_scope(self.scopes, tag)
-                let ret_k = match op_name {
-                    "operator bool" => AstTypeKind.Bool
-                    "operator double" => AstTypeKind.Double
-                    "operator float" => AstTypeKind.Float
-                    "operator long" => AstTypeKind.Long
-                    "operator long long" => AstTypeKind.LLong
-                    "operator unsigned" => AstTypeKind.UInt
-                    "operator char" => AstTypeKind.Char
-                    _ => AstTypeKind.Int
+                if conv_tid >= 0 {
+                    md.type_id = conv_tid
+                } else {
+                    let ret_k = match op_name {
+                        "operator bool" => AstTypeKind.Bool
+                        "operator double" => AstTypeKind.Double
+                        "operator float" => AstTypeKind.Float
+                        "operator long" => AstTypeKind.Long
+                        "operator long long" => AstTypeKind.LLong
+                        "operator unsigned" => AstTypeKind.UInt
+                        "operator char" => AstTypeKind.Char
+                        _ => AstTypeKind.Int
+                    }
+                    md.type_id = self.unit.add_type(AstType.simple(ret_k))
                 }
-                md.type_id = self.unit.add_type(AstType.simple(ret_k))
                 md.params = oparams
                 md.is_variadic = ovar
                 md.is_method = true
@@ -790,14 +851,16 @@ impl Parser {
                 continue
             }
 
-            // C++ nested named struct/class/union definition (`struct promise_type { ... };`)
-            if self.try_parse_cxx_nested_record(tag, rdecl, tpl_params, m_tpl_params) {
+            // C++ nested named or anonymous struct/class/union definition (`struct promise_type { ... };`)
+            if self.try_parse_cxx_nested_record(tag, rdecl, tpl_params, m_tpl_params)
+                || self.try_parse_cxx_nested_anon_record(tag, rdecl, tpl_params)
+            {
                 if has_m_tpl { self.pop_tpl_scope() }
                 continue
             }
 
             let dspec = self.parse_decl_spec()
-            // Anonymous struct/union member: `struct { int a; };`
+            // Anonymous struct/union member OR class-body `enum { ... };` declaration
             if self.match_tok(TokKind.Semi) {
                 if self.opts.is_cxx && dspec.is_inline && self.opts.std_year < 2017 {
                     self.diags.error(
@@ -808,17 +871,32 @@ impl Parser {
                         "`inline` variables require C++17 (`-std=c++17`)"
                     )
                 }
-                rdecl.fields.push(FieldItem {
-                        name = "",
-                        type_id = dspec.base_type,
-                        is_bitfield = false,
-                        bit_width_expr = -1,
-                        align_expr = dspec.align_expr,
-                        access = cur_access,
-                        is_static = dspec.is_static,
-                        is_mutable = dspec.is_mutable,
-                        init_expr = -1,
-                })
+                let is_class_enum = dspec.base_type >= 0 && dspec.base_type < len(self.unit.types)
+                    && self.unit.types[dspec.base_type].kind == AstTypeKind.EnumRef
+                    && self.unit.types[dspec.base_type].decl_id >= 0
+                if is_class_enum {
+                    let edid = self.unit.types[dspec.base_type].decl_id
+                    if edid >= 0 && edid < len(self.unit.decls) {
+                        var ed = self.unit.decls[edid]
+                        ed.scopes = append_scope(self.scopes, tag)
+                        if len(tpl_params) > 0 { ed.is_template_spec = true }
+                        self.unit.decls[edid] = ed
+                        rdecl.member_enum_decls.push(edid)
+                    }
+                } else {
+                    rdecl.fields.push(FieldItem {
+                            name = "",
+                            type_id = dspec.base_type,
+                            is_bitfield = false,
+                            bit_width_expr = -1,
+                            align_expr = dspec.align_expr,
+                            access = cur_access,
+                            is_static = dspec.is_static,
+                            is_mutable = dspec.is_mutable,
+                            is_no_unique_address = dspec.attrs.is_no_unique_address,
+                            init_expr = -1,
+                    })
+                }
                 if has_m_tpl { self.pop_tpl_scope() }
                 continue
             }
@@ -830,11 +908,6 @@ impl Parser {
                 self.add_typedef(tname)
                 self.add_member_cxx_tag(tname)
                 rdecl.member_typedefs.push(MemberTypedefItem { name = tname, type_id = tty })
-                var td = DeclNode.empty(DeclKind.Typedef, kw.file, kw.line, kw.col)
-                td.name = tname
-                td.scopes = append_scope(self.scopes, tag)
-                td.type_id = tty
-                discard self.unit.add_decl(td)
                 if has_m_tpl { self.pop_tpl_scope() }
                 continue
             }
@@ -911,15 +984,25 @@ impl Parser {
                         "`inline` variables require C++17 (`-std=c++17`)"
                     )
                 }
+                var field_ty = ftype
+                if self.opts.is_cxx && dspec.is_constexpr && dspec.is_static
+                    && field_ty >= 0 && field_ty < len(self.unit.types) && !self.unit.types[field_ty].is_const
+                {
+                    // ISO C++ `[dcl.constexpr]/9`: `constexpr` adds top-level `const` to the declared object (after declarator!).
+                    var cty_ce = self.unit.types[field_ty]
+                    cty_ce.is_const = true
+                    field_ty = self.unit.add_type(cty_ce)
+                }
                 rdecl.fields.push(FieldItem {
                         name = fname,
-                        type_id = ftype,
+                        type_id = field_ty,
                         is_bitfield = is_bf,
                         bit_width_expr = bf_w,
                         align_expr = dspec.align_expr,
                         access = cur_access,
                         is_static = dspec.is_static,
                         is_mutable = dspec.is_mutable,
+                        is_no_unique_address = dspec.attrs.is_no_unique_address,
                         init_expr = f_init,
                 })
                 if !self.match_tok(TokKind.Comma) {
@@ -1128,7 +1211,7 @@ impl Parser {
         }
 
         // C++17 CTAD explicit deduction guide: `template<...> [explicit] Cls(params) -> Cls<...>;`
-        if self.opts.is_cxx && self.try_parse_cxx_deduction_guide() {
+        if self.opts.is_cxx && self.try_parse_cxx_deduction_guide(tparams, head_req) {
             var pk = 0
             while pk < tpl_scopes_pushed {
                 self.pop_tpl_scope()

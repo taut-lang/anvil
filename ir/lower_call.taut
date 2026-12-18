@@ -34,6 +34,21 @@ impl LowerCtx {
             Some(mr) => { return mr }
             None => {}
         }
+        // Complete-class functional-style temporary construction (`__destroy_vector(*this)`) resolved by sema
+        let direct_ctor_fid = self.cu.expr_ctor_target.get(expr_id).unwrap_or(-1)
+        if direct_ctor_fid >= 0 && self.cu.is_aggregate(ty_id) {
+            let ct = self.cu.type_of(ty_id)
+            let slot = if elided_dst >= 0 {
+                elided_dst
+            } else {
+                self.alloca(if ct.size > 0 { ct.size } else { 8 }, if ct.align > 0 { ct.align } else { 8 })
+            }
+            self.lower_call_ctor(slot, direct_ctor_fid, e.args)
+            if elided_dst < 0 && self.in_call_temp_scope && self.cu.opts.is_cxx {
+                self.register_local_raii(slot, ty_id)
+            }
+            return (slot, ty_id)
+        }
         // Check C11 `_Atomic` & GNU/Clang `__builtin_*` compiler intrinsics first!
         if e.a >= 0 && e.a < len(self.cu.unit.exprs) {
             let ce0 = self.cu.unit.exprs[e.a]
@@ -98,10 +113,7 @@ impl LowerCtx {
                         this_ptr = pv
                     }
                 } else {
-                    match self.lookup_local("this") {
-                        Some(ts) => { this_ptr = self.load_ty(ts.addr_val, ts.type_id) }
-                        None => {}
-                    }
+                    this_ptr = self.lower_effective_this_ptr(sf.owner_rec_id)
                 }
                 let this_adj = match self.cu.expr_call_this_adj.get(expr_id) {
                     Some(a) => a.raw()
@@ -309,6 +321,37 @@ impl LowerCtx {
                     // Normalized `%L[fFeEgGaA]` -> `%[fFeEgGaA]` for 64-bit `long double` ABI on 128-bit libc targets.
                 } else {
                     self.lower_pass_single_arg_tr(aexpr, pty, pa, ptr, kir_args, kir_arg_tys)
+                }
+            } else if ptr.kind == AbiPassKind.IndirectPtr || ptr.kind == AbiPassKind.ByValStack {
+                let zsz = if ptr.byte_size > 0 { ptr.byte_size } else { 8 }
+                let zslot = self.alloca(zsz, 8)
+                var ms = IrInst.new(0, IrOp.Memset, IrTy.Void)
+                ms.a0 = zslot; ms.a1 = self.const_i64(0); ms.int_val = zsz
+                discard self.emit(ms)
+                kir_args.push(zslot)
+                kir_arg_tys.push(IrTy.Ptr)
+            } else if ptr.kind == AbiPassKind.DirectRegs && len(ptr.parts) > 0 {
+                var pki = 0
+                while pki < len(ptr.parts) {
+                    let pt_ir = ptr.parts[pki].ir_ty
+                    if pt_ir == IrTy.Ptr {
+                        let it = self.cu.type_of(self.cu.strip_ref(pty))
+                        let zsz = if it.size > 0 { it.size } else { 8 }
+                        let zal = if it.align > 0 { it.align } else { 8 }
+                        let zslot = self.alloca(zsz, zal)
+                        var ms = IrInst.new(0, IrOp.Memset, IrTy.Void)
+                        ms.a0 = zslot; ms.a1 = self.const_i64(0); ms.int_val = zsz
+                        discard self.emit(ms)
+                        kir_args.push(zslot)
+                        kir_arg_tys.push(IrTy.Ptr)
+                    } else if pt_ir == IrTy.F64 || pt_ir == IrTy.F32 {
+                        kir_args.push(self.const_f64(0))
+                        kir_arg_tys.push(pt_ir)
+                    } else {
+                        kir_args.push(self.const_i64(0))
+                        kir_arg_tys.push(pt_ir)
+                    }
+                    pki += 1
                 }
             } else {
                 kir_args.push(self.const_i64(0))

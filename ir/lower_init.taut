@@ -1,6 +1,7 @@
 // ir/lower_init.taut — Global & Local Aggregate/Designated Initializer Lowering
 
 import std.collections
+import spec
 import layout
 import options
 import front
@@ -959,7 +960,23 @@ impl LowerCtx {
         let t = self.cu.type_of(ty_id)
         let e = self.cu.unit.exprs[init_expr]
 
-        // C++ direct constructor call `Point p(3, 4);`
+        // C++ direct or braced constructor call (`Point p(3, 4);` or `return {*this, it};`)
+        let il_ctor_fid = self.cu.expr_ctor_target.get(init_expr).unwrap_or(-1)
+        if spec.braced_init_uses_sema_ctor(
+            if e.kind == front.ExprKind.InitList { 1 } else { 0 },
+            if il_ctor_fid >= 0 { 1 } else { 0 }
+        ) == 1 {
+            var cargs List[Int] = []
+            var ci = 0
+            while ci < len(e.init_elems) {
+                cargs.push(e.init_elems[ci].value)
+                ci += 1
+            }
+            self.maybe_zero_value_init_defaulted_ctor(slot, ty_id, il_ctor_fid, len(cargs))
+            self.lower_call_ctor(slot, il_ctor_fid, cargs)
+            return
+        }
+        if e.kind == front.ExprKind.InitList && self.try_lower_single_rec_init_list(slot, ty_id, e) { return }
         if e.kind == front.ExprKind.InitList && e.op == "ctor" && t.rec_id >= 0 {
             let rec = self.cu.records[t.rec_id]
             if rec.ctor_fn_id >= 0 {
@@ -987,6 +1004,7 @@ impl LowerCtx {
                     cargs.push(il.init_elems[k].value)
                     k += 1
                 }
+                self.maybe_zero_value_init_defaulted_ctor(slot, ty_id, cfid, len(cargs))
                 self.lower_call_ctor(slot, cfid, cargs)
             } else {
                 self.lower_local_init(slot, ty_id, e.a)
@@ -1057,8 +1075,10 @@ impl LowerCtx {
         }
 
         if e.kind == front.ExprKind.InitList {
-            // Zero-fill entire aggregate / array first (ISO C 6.7.9p21!)
-            if t.size > 0 {
+            // Zero-fill entire aggregate / array first (ISO C 6.7.9p21!), skipping empty C++ records
+            // so `[[no_unique_address]]` fields sharing offset 0 never clobber overlapping members!
+            let is_empty_rec = if t.rec_id >= 0 && self.cu.is_empty_cxx_record(t.rec_id) { 1 } else { 0 }
+            if t.size > 0 && spec.empty_cxx_record_init_skips_zero(is_empty_rec) == 0 {
                 let zero = self.const_i64(0)
                 var ms = IrInst.new(0, IrOp.Memset, IrTy.Void)
                 ms.a0 = slot; ms.a1 = zero; ms.int_val = t.size

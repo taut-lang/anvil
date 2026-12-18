@@ -1106,6 +1106,132 @@ theorem basic_charset_cxx26_monotone (b : Nat) (isCxx26 : Bool)
   cases isCxx26 <;> simp [basicCharsetCxx26Ok] at h ⊢
   omega
 
+-- ============================================================================
+-- 18. Upstream libc++ C++20 Semantics, Multi-TU Linkage & Win64 SJLJ C++ EH
+-- ============================================================================
+
+def cxxEhStrategy (isCxx cxxExc isWin : Bool) : Nat :=
+  if !isCxx || !cxxExc then 0 else if !isWin then 1 else 2
+
+theorem cxx_eh_strategy_partition (isCxx cxxExc isWin : Bool) :
+    cxxEhStrategy isCxx cxxExc isWin ≤ 2 ∧
+    (cxxEhStrategy isCxx cxxExc isWin = 1 ↔ (isCxx = true ∧ cxxExc = true ∧ isWin = false)) ∧
+    (cxxEhStrategy isCxx cxxExc isWin = 2 ↔ (isCxx = true ∧ cxxExc = true ∧ isWin = true)) := by
+  cases isCxx <;> cases cxxExc <;> cases isWin <;> simp [cxxEhStrategy]
+
+theorem cxx_eh_disabled_never_unwinds (isWin : Bool) :
+    cxxEhStrategy false true isWin = 0 ∧ cxxEhStrategy true false isWin = 0 := by
+  cases isWin <;> simp [cxxEhStrategy]
+
+def win64EhCatchMatches (isCatchAll matchNonzero : Bool) : Bool :=
+  isCatchAll || matchNonzero
+
+theorem win64_eh_catch_matches_iff (isCatchAll matchNonzero : Bool) :
+    win64EhCatchMatches isCatchAll matchNonzero = true ↔
+      (isCatchAll = true ∨ matchNonzero = true) := by
+  cases isCatchAll <;> cases matchNonzero <;> simp [win64EhCatchMatches]
+
+def win64EhFnCleanupFrame (strat : Nat) (tuUsesEh hasRaii : Bool) : Bool :=
+  decide (strat = 2) && tuUsesEh && hasRaii
+
+theorem win64_eh_fn_cleanup_frame_iff (strat : Nat) (tuUsesEh hasRaii : Bool) :
+    win64EhFnCleanupFrame strat tuUsesEh hasRaii = true ↔
+      (strat = 2 ∧ tuUsesEh = true ∧ hasRaii = true) := by
+  cases tuUsesEh <;> cases hasRaii <;> simp [win64EhFnCleanupFrame]
+
+/-- Clear-on-destroy 1-byte construction guard semantics: `(dtorCalls, nextFlag)`. -/
+def guardedDtorStep (flag : Bool) : Nat × Bool :=
+  if flag then (1, false) else (0, false)
+
+theorem win64_guard_flag_idempotent (flag : Bool) :
+    let (c1, f1) := guardedDtorStep flag
+    let (c2, f2) := guardedDtorStep f1
+    c1 ≤ 1 ∧ c2 = 0 ∧ f2 = false := by
+  cases flag <;> simp [guardedDtorStep]
+
+def hiddenFriendVisible (isFriend isQualified : Bool) : Bool :=
+  !(isFriend && isQualified)
+
+theorem hidden_friend_qualified_invisible (isFriend isQualified : Bool) :
+    hiddenFriendVisible true true = false ∧
+    hiddenFriendVisible isFriend false = true ∧
+    hiddenFriendVisible false isQualified = true := by
+  cases isFriend <;> cases isQualified <;> simp [hiddenFriendVisible]
+
+def tplArgCvMode (isRef isConst isVol : Bool) : Nat :=
+  if isRef then 0
+  else if isConst && isVol then 3
+  else if isConst then 1
+  else if isVol then 2
+  else 0
+
+theorem tpl_arg_cv_mangle_injective_const (isVol : Bool) :
+    tplArgCvMode false true isVol ≠ tplArgCvMode false false isVol := by
+  cases isVol <;> simp [tplArgCvMode]
+
+theorem tpl_arg_cv_mangle_ref_strips_top (isConst isVol : Bool) :
+    tplArgCvMode true isConst isVol = 0 := by
+  cases isConst <;> cases isVol <;> simp [tplArgCvMode]
+
+def udcAllowed (depth : Nat) : Bool := decide (depth = 0)
+
+theorem user_defined_conv_depth_bounded (depth : Nat) :
+    udcAllowed depth = true ↔ depth = 0 := by
+  simp [udcAllowed]
+
+def reversedEqRewriteMode (isEq isNe hasRevEq : Bool) : Nat :=
+  if !hasRevEq then 0 else if isEq then 5 else if isNe then 6 else 0
+
+theorem cxx20_reversed_eq_rewrite_sound (isEq isNe : Bool) :
+    reversedEqRewriteMode isEq isNe false = 0 ∧
+    reversedEqRewriteMode true false true = 5 ∧
+    reversedEqRewriteMode false true true = 6 := by
+  cases isEq <;> cases isNe <;> simp [reversedEqRewriteMode]
+
+def valueInitDefaultedZeroes (isDefaulted : Bool) (nArgs : Nat) : Bool :=
+  isDefaulted && decide (nArgs = 0)
+
+theorem value_init_defaulted_ctor_zeroes_iff (isDefaulted : Bool) (nArgs : Nat) :
+    valueInitDefaultedZeroes isDefaulted nArgs = true ↔ (isDefaulted = true ∧ nArgs = 0) := by
+  cases isDefaulted <;> simp [valueInitDefaultedZeroes]
+
+def inlineFnMustEmit (isCxxInline isReachable : Bool) : Bool :=
+  !isCxxInline || isReachable
+
+theorem inline_fn_must_emit_odr_iff (isCxxInline isReachable : Bool) :
+    inlineFnMustEmit isCxxInline isReachable = true ↔ (isCxxInline = false ∨ isReachable = true) := by
+  cases isCxxInline <;> cases isReachable <;> simp [inlineFnMustEmit]
+
+def conceptCacheEpochValid (cachedEpoch curEpoch : Nat) : Bool :=
+  decide (cachedEpoch = curEpoch)
+
+theorem concept_cache_epoch_reflexive_and_strict (e1 e2 : Nat) :
+    conceptCacheEpochValid e1 e1 = true ∧
+    (conceptCacheEpochValid e1 e2 = true ↔ e1 = e2) := by
+  simp [conceptCacheEpochValid]
+
+def tplAliasCacheHitValid (hasCached hasDepArg : Bool) : Bool :=
+  hasCached && !hasDepArg
+
+theorem tpl_alias_cache_sound_nondep (hasCached hasDepArg : Bool) :
+    tplAliasCacheHitValid hasCached hasDepArg = true ↔ (hasCached = true ∧ hasDepArg = false) := by
+  cases hasCached <;> cases hasDepArg <;> simp [tplAliasCacheHitValid]
+
+def explicitSpecArgMatches (argResolvedOk codeEq : Bool) : Bool :=
+  argResolvedOk && codeEq
+
+theorem explicit_spec_arg_matches_fail_closed (argResolvedOk codeEq : Bool) :
+    explicitSpecArgMatches argResolvedOk codeEq = true ↔ (argResolvedOk = true ∧ codeEq = true) := by
+  cases argResolvedOk <;> cases codeEq <;> simp [explicitSpecArgMatches]
+
+def win64AddrThunkEmitInTu (isWin isStatic isWeak isCommon : Bool) : Bool :=
+  isWin && !isStatic && !isWeak && !isCommon
+
+theorem win64_addr_thunk_strong_only (isWin isStatic isWeak isCommon : Bool) :
+    win64AddrThunkEmitInTu isWin isStatic isWeak isCommon = true ↔
+      (isWin = true ∧ isStatic = false ∧ isWeak = false ∧ isCommon = false) := by
+  cases isWin <;> cases isStatic <;> cases isWeak <;> cases isCommon <;> simp [win64AddrThunkEmitInTu]
+
 -- Print axioms for machine-auditable zero-`sorry` / zero-custom-axiom verification!
 #print axioms std_c_monotonic_line_comments
 #print axioms std_c_monotonic_mixed_decls
@@ -1192,5 +1318,21 @@ theorem basic_charset_cxx26_monotone (b : Nat) (isCxx26 : Bool)
 #print axioms inplace_vector_push_preserves_cap
 #print axioms hive_slot_accessible_iff
 #print axioms basic_charset_cxx26_monotone
+#print axioms cxx_eh_strategy_partition
+#print axioms cxx_eh_disabled_never_unwinds
+#print axioms win64_eh_catch_matches_iff
+#print axioms win64_eh_fn_cleanup_frame_iff
+#print axioms win64_guard_flag_idempotent
+#print axioms hidden_friend_qualified_invisible
+#print axioms tpl_arg_cv_mangle_injective_const
+#print axioms tpl_arg_cv_mangle_ref_strips_top
+#print axioms user_defined_conv_depth_bounded
+#print axioms cxx20_reversed_eq_rewrite_sound
+#print axioms value_init_defaulted_ctor_zeroes_iff
+#print axioms inline_fn_must_emit_odr_iff
+#print axioms concept_cache_epoch_reflexive_and_strict
+#print axioms tpl_alias_cache_sound_nondep
+#print axioms explicit_spec_arg_matches_fail_closed
+#print axioms win64_addr_thunk_strong_only
 
 end CarveMetatheory

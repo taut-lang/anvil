@@ -531,28 +531,8 @@ impl CheckedUnit {
                             cp_memo,
                             const_memo
                         )
-                    } else if len(rec.ctor_ids) == 0 {
-                        false
                     } else {
-                        var ccands List[(Int, Int)] = []
-                        var k = 0
-                        while k < len(rec.ctor_ids) {
-                            ccands.push((rec.ctor_ids[k], 0))
-                            k += 1
-                        }
-                        var atys List[Int] = []
-                        var alvs List[Bool] = []
-                        var axvs List[Bool] = []
-                        k = 1
-                        while k < n {
-                            atys.push(r_tys[k])
-                            alvs.push(self.type_of(r_tys[k]).kind == SemaTypeKind.Ref)
-                            axvs.push(self.type_of(r_tys[k]).kind == SemaTypeKind.RValueRef)
-                            k += 1
-                        }
-                        let (cfid, _) = self.resolve_overload(ccands, atys, alvs, axvs, false)
-                        cfid >= 0 && !self.funcs[cfid].is_deleted && self.funcs[cfid].ctor_is_accessible(false)
-                            && !req_trivial && (!req_nothrow || self.callee_and_default_args_nothrow(cfid, n - 1, 0))
+                        self.check_record_args_constructible(t0.rec_id, r_tys, req_nothrow, req_trivial)
                     }
                 } else if n == 1 {
                     true
@@ -643,39 +623,553 @@ impl CheckedUnit {
         iv
     }
 
-    /// Expands `base_scopes` (e.g. `["std"]` or `["std", "endian"]`) with any matching inline child
-    /// namespaces (`["std", "__1"]` -> `["std", "__1", "endian"]`) registered in `cu.using_namespaces`
-    /// (supporting `libc++` `inline namespace __1` transparent lookup at any nesting level!).
+    /// Registers a deduplicated `inline namespace` full path (e.g. `["std", "__1"]`, `["std", "__1", "ranges", "__cpo"]`).
+    pub pure fn register_inline_ns(inout self, full_ns List[Text]) {
+        if len(full_ns) < 2 { return }
+        let key = join_scopes(full_ns, "")
+        if !self.inline_ns_seen.contains(key) {
+            self.inline_ns_seen.insert(key)
+            self.inline_ns_paths.push(full_ns)
+        }
+    }
+
+    /// Registers a C++ namespace alias (`namespace views = ranges::views;` -> `"std::__1::views"` -> `["std", "__1", "ranges", "views"]`).
+    pub pure fn register_ns_alias(inout self, d front.DeclNode) {
+        if d.name.is_empty() || len(d.using_ns) == 0 { return }
+        var target List[Text] = []
+        if !d.is_extern {
+            var si = 0
+            while si < len(d.scopes) {
+                target.push(d.scopes[si])
+                si += 1
+            }
+        }
+        var ti = 0
+        while ti < len(d.using_ns) {
+            target.push(d.using_ns[ti])
+            ti += 1
+        }
+        let qk = join_scopes(d.scopes, d.name)
+        self.ns_alias_map.set(qk, target)
+    }
+
+    /// Expands `base_scopes` via fixed-point BFS over both `inline namespace` splices (verified by
+    /// `spec.inline_ns_splice_ok`) and scoped C++ namespace aliases (`namespace views = ranges::views;`).
     pub pure fn expand_inline_ns_candidates(self, base_scopes List[Text]) List[List[Text]] {
         var out List[List[Text]] = [base_scopes]
         if len(base_scopes) == 0 { return out }
-        var ui = 0
-        while ui < len(self.using_namespaces) {
-            let u = self.using_namespaces[ui]
-            if len(u) >= 2 && u[0] == base_scopes[0] {
-                // Find longest prefix of `u` matching `base_scopes` (at least 1 segment)
-                var plen = 1
-                while plen < len(u) && plen < len(base_scopes) && u[plen] == base_scopes[plen] {
-                    plen += 1
+        var seen = collections.Set[Text].new()
+        seen.insert(join_scopes(base_scopes, ""))
+        var qi = 0
+        while qi < len(out) && len(out) < 32 {
+            let cur = out[qi]
+            let clen = len(cur)
+            // 1. Expand scoped namespace aliases matching any prefix `cur[0..k]`
+            var k = 1
+            while k <= clen && len(out) < 32 {
+                var pref List[Text] = []
+                var pi = 0
+                while pi + 1 < k {
+                    pref.push(cur[pi])
+                    pi += 1
                 }
-                if plen < len(u) {
-                    var cand List[Text] = []
-                    var k = 0
-                    while k < len(u) {
-                        cand.push(u[k])
-                        k += 1
+                let qk = join_scopes(pref, cur[k - 1])
+                match self.ns_alias_map.get(qk) {
+                    Some(tgt) => {
+                        var cand List[Text] = []
+                        var ti = 0
+                        while ti < len(tgt) {
+                            cand.push(tgt[ti])
+                            ti += 1
+                        }
+                        var ri = k
+                        while ri < clen {
+                            cand.push(cur[ri])
+                            ri += 1
+                        }
+                        let ck = join_scopes(cand, "")
+                        if !seen.contains(ck) {
+                            seen.insert(ck)
+                            out.push(cand)
+                        }
                     }
-                    k = plen
-                    while k < len(base_scopes) {
-                        cand.push(base_scopes[k])
-                        k += 1
-                    }
-                    out.push(cand)
+                    None => {}
                 }
+                k += 1
             }
-            ui += 1
+            // 2. Splice matching `inline namespace` children whose full parent prefix matches `cur`
+            var ui = 0
+            while ui < len(self.inline_ns_paths) && len(out) < 32 {
+                let u = self.inline_ns_paths[ui]
+                let ulen = len(u)
+                if ulen >= 2 && ulen <= 64 && clen >= 1 && clen <= 64 {
+                    let parent_len = ulen - 1
+                    var matched = 0
+                    while matched < parent_len && matched < clen && u[matched] == cur[matched] {
+                        matched += 1
+                    }
+                    let already = clen >= ulen && cur[parent_len] == u[parent_len]
+                    if !already && spec.inline_ns_splice_ok(ulen, clen, matched) == 1 {
+                        var cand List[Text] = []
+                        var ci = 0
+                        while ci < ulen {
+                            cand.push(u[ci])
+                            ci += 1
+                        }
+                        ci = parent_len
+                        while ci < clen {
+                            cand.push(cur[ci])
+                            ci += 1
+                        }
+                        let ck = join_scopes(cand, "")
+                        if !seen.contains(ck) {
+                            seen.insert(ck)
+                            out.push(cand)
+                        }
+                    }
+                }
+                ui += 1
+            }
+            qi += 1
         }
         out
+    }
+
+    /// Returns true if `AstType` contains a `TemplateSpec` or `DependentMemberType` (eligible for lazy `[temp.inst]/1` alias resolution).
+    pure fn ast_type_has_tpl_spec(self, ast_tid Int, depth Int) Bool {
+        if depth > 12 || ast_tid < 0 || ast_tid >= len(self.unit.types) { return false }
+        let at = self.unit.types[ast_tid]
+        if at.kind.match(front.AstTypeKind.TemplateSpec | front.AstTypeKind.DependentMemberType) {
+            return true
+        }
+        if at.inner >= 0 {
+            return self.ast_type_has_tpl_spec(at.inner, depth + 1)
+        }
+        false
+    }
+
+    /// Registers a non-template `typedef` or `using Alias = Type;` in Pass 1b with namespace scoping
+    /// and lazy `[temp.inst]/1` deferral for template-specialization aliases (e.g. `using string = basic_string<char>;`).
+    pub pure fn register_typedef_or_alias(inout self, d front.DeclNode) {
+        let qn = join_scopes(d.scopes, d.name)
+        let prev_sc = self.cur_eval_scopes
+        self.cur_eval_scopes = d.scopes
+        if self.ast_type_has_tpl_spec(d.type_id, 0) {
+            self.typedef_ast_map.set(qn, d.type_id)
+            self.typedef_ast_scopes.set(qn, d.scopes)
+            if len(d.scopes) == 0
+                || (!self.typedef_map.contains_key(d.name) && !self.typedef_ast_map.contains_key(d.name)) {
+                self.typedef_ast_map.set(d.name, d.type_id)
+                self.typedef_ast_scopes.set(d.name, d.scopes)
+            }
+        } else {
+            let tid = self.resolve_ast_type(d.type_id)
+            self.typedef_map.set(qn, tid)
+            if len(d.scopes) == 0 || !self.typedef_map.contains_key(d.name) {
+                self.typedef_map.set(d.name, tid)
+            }
+        }
+        self.cur_eval_scopes = prev_sc
+    }
+
+    /// Resolves a cached or lazily-deferred typedef/using-alias by exact key `key`.
+    pure fn resolve_typedef_by_key(inout self, key Text) Option[Int] {
+        match self.typedef_map.get(key) {
+            Some(tid) => { return Some(tid) }
+            None => {}
+        }
+        match self.typedef_ast_map.get(key) {
+            Some(ast_tid) => {
+                let def_sc = self.typedef_ast_scopes.get(key).unwrap_or([])
+                self.typedef_map.set(key, self.ty_int)
+                let prev_sc = self.cur_eval_scopes
+                self.cur_eval_scopes = def_sc
+                let tid = self.resolve_ast_type(ast_tid)
+                self.cur_eval_scopes = prev_sc
+                self.typedef_map.set(key, tid)
+                Some(tid)
+            }
+            None => None
+        }
+    }
+
+    /// Resolves a scoped or unqualified `TypedefRef` across inline namespaces, namespace aliases, and `cur_eval_scopes`.
+    pub pure fn resolve_scoped_typedef(inout self, scopes List[Text], tag_name Text) Option[Int] {
+        if len(scopes) > 0 {
+            let cands = self.expand_inline_ns_candidates(scopes)
+            var ci = 0
+            while ci < len(cands) {
+                match self.resolve_typedef_by_key(join_scopes(cands[ci], tag_name)) {
+                    Some(tid) => { return Some(tid) }
+                    None => {}
+                }
+                ci += 1
+            }
+            // Also try prefixing relative `scopes` with enclosing `cur_eval_scopes`
+            var plen = len(self.cur_eval_scopes)
+            while plen > 0 {
+                var full List[Text] = []
+                var pi = 0
+                while pi < plen {
+                    full.push(self.cur_eval_scopes[pi])
+                    pi += 1
+                }
+                pi = 0
+                while pi < len(scopes) {
+                    full.push(scopes[pi])
+                    pi += 1
+                }
+                let ecands = self.expand_inline_ns_candidates(full)
+                var ei = 0
+                while ei < len(ecands) {
+                    match self.resolve_typedef_by_key(join_scopes(ecands[ei], tag_name)) {
+                        Some(tid) => { return Some(tid) }
+                        None => {}
+                    }
+                    ei += 1
+                }
+                plen -= 1
+            }
+        } else {
+            var plen = len(self.cur_eval_scopes)
+            while plen > 0 {
+                var pref List[Text] = []
+                var pi = 0
+                while pi < plen {
+                    pref.push(self.cur_eval_scopes[pi])
+                    pi += 1
+                }
+                let ecands = self.expand_inline_ns_candidates(pref)
+                var ei = 0
+                while ei < len(ecands) {
+                    match self.resolve_typedef_by_key(join_scopes(ecands[ei], tag_name)) {
+                        Some(tid) => { return Some(tid) }
+                        None => {}
+                    }
+                    ei += 1
+                }
+                plen -= 1
+            }
+        }
+        self.resolve_typedef_by_key(tag_name)
+    }
+
+    /// Searches `rid` and all its direct/virtual base classes recursively for member typedef `name`.
+    pub pure fn lookup_member_typedef_with_bases(self, rid Int, name Text, depth Int) Option[Int] {
+        if rid < 0 || rid >= len(self.records) || depth > 8 { return None }
+        match self.member_typedefs.get(f"{rid}:{name}") {
+            Some(mtid) => { return Some(mtid) }
+            None => {}
+        }
+        let r = self.records[rid]
+        var bi = 0
+        while bi < len(r.bases) {
+            match self.lookup_member_typedef_with_bases(r.bases[bi].base_rec_id, name, depth + 1) {
+                Some(mtid) => { return Some(mtid) }
+                None => {}
+            }
+            bi += 1
+        }
+        var vi = 0
+        while vi < len(r.vbases) {
+            match self.lookup_member_typedef_with_bases(r.vbases[vi].base_rec_id, name, depth + 1) {
+                Some(mtid) => { return Some(mtid) }
+                None => {}
+            }
+            vi += 1
+        }
+        None
+    }
+
+    /// Walks `rec_id` and its base classes (up to depth 12) for a class-owned member template alias (`__mtpl_{rid}__{name}`).
+    pub pure fn lookup_member_tpl_alias_with_bases(self, rec_id Int, name Text, depth Int) Option[Text] {
+        if rec_id < 0 || rec_id >= len(self.records) || depth > 12 { return None }
+        let key = f"__mtpl_{rec_id}__{name}"
+        if self.template_aliases.contains_key(key) {
+            return Some(key)
+        }
+        let r = self.records[rec_id]
+        var bi = 0
+        while bi < len(r.bases) {
+            match self.lookup_member_tpl_alias_with_bases(r.bases[bi].base_rec_id, name, depth + 1) {
+                Some(ak) => { return Some(ak) }
+                None => {}
+            }
+            bi += 1
+        }
+        var vi = 0
+        while vi < len(r.vbases) {
+            match self.lookup_member_tpl_alias_with_bases(r.vbases[vi].base_rec_id, name, depth + 1) {
+                Some(ak) => { return Some(ak) }
+                None => {}
+            }
+            vi += 1
+        }
+        None
+    }
+
+    /// Strips a trailing class name from `scopes` to obtain the enclosing namespace scope of `owner`.
+    pub pure fn owner_ns_scopes(self, scopes List[Text], owner Text) List[Text] {
+        let n = len(scopes)
+        if n > 0 && (scopes[n - 1] == owner || owner.ends_with(f"__{scopes[n - 1]}")) {
+            var out List[Text] = []
+            var i = 0
+            while i + 1 < n {
+                out.push(scopes[i])
+                i += 1
+            }
+            return out
+        }
+        scopes
+    }
+
+    /// Allocates or reuses a namespace-scoped `SemaRecord` slot keyed by `join_scopes(scopes, name)`
+    /// so identically-named structs in distinct namespaces (e.g. `ranges::__swap::__fn` vs `ranges::__iter_swap::__fn`)
+    /// never collide!
+    pub pure fn ensure_scoped_record_slot(inout self, scopes List[Text], name Text, is_union Bool) Int {
+        let qkey = if len(scopes) > 0 { join_scopes(scopes, name) } else { name }
+        match self.rec_by_name.get(qkey) {
+            Some(id) => id
+            None => {
+                let id = len(self.records)
+                var rec = SemaRecord.empty(name, is_union, false)
+                rec.scopes = scopes
+                self.records.push(rec)
+                self.rec_by_name.set(qkey, id)
+                if len(scopes) == 0 || !self.rec_by_name.contains_key(name) {
+                    self.rec_by_name.set(name, id)
+                }
+                id
+            }
+        }
+    }
+
+    /// Resolves a scoped or unqualified record name across inline namespaces, namespace aliases,
+    /// `cur_eval_scopes`, and `using namespace` directives before falling back to bare `name`.
+    pub pure fn resolve_scoped_record(self, scopes List[Text], name Text) Option[Int] {
+        if len(scopes) > 0 {
+            let cands = self.expand_inline_ns_candidates(scopes)
+            var ci = 0
+            while ci < len(cands) {
+                match self.rec_by_name.get(join_scopes(cands[ci], name)) {
+                    Some(rid) => { return Some(rid) }
+                    None => {}
+                }
+                ci += 1
+            }
+            var plen = len(self.cur_eval_scopes)
+            while plen > 0 {
+                var full List[Text] = []
+                var pi = 0
+                while pi < plen {
+                    full.push(self.cur_eval_scopes[pi])
+                    pi += 1
+                }
+                pi = 0
+                while pi < len(scopes) {
+                    full.push(scopes[pi])
+                    pi += 1
+                }
+                let ecands = self.expand_inline_ns_candidates(full)
+                var ei = 0
+                while ei < len(ecands) {
+                    match self.rec_by_name.get(join_scopes(ecands[ei], name)) {
+                        Some(rid) => { return Some(rid) }
+                        None => {}
+                    }
+                    ei += 1
+                }
+                plen -= 1
+            }
+        } else {
+            var plen = len(self.cur_eval_scopes)
+            while plen > 0 {
+                var pref List[Text] = []
+                var pi = 0
+                while pi < plen {
+                    pref.push(self.cur_eval_scopes[pi])
+                    pi += 1
+                }
+                let ecands = self.expand_inline_ns_candidates(pref)
+                var ei = 0
+                while ei < len(ecands) {
+                    match self.rec_by_name.get(join_scopes(ecands[ei], name)) {
+                        Some(rid) => { return Some(rid) }
+                        None => {}
+                    }
+                    ei += 1
+                }
+                plen -= 1
+            }
+            var ui = 0
+            while ui < len(self.using_namespaces) {
+                let ucands = self.expand_inline_ns_candidates(self.using_namespaces[ui])
+                var ci = 0
+                while ci < len(ucands) {
+                    match self.rec_by_name.get(join_scopes(ucands[ci], name)) {
+                        Some(rid) => { return Some(rid) }
+                        None => {}
+                    }
+                    ci += 1
+                }
+                ui += 1
+            }
+        }
+        self.rec_by_name.get(name)
+    }
+
+    /// Resolves the last segment of `full_scopes` as a namespace-scoped record (`full_scopes[0..n-1]::full_scopes[n-1]`).
+    pub pure fn resolve_record_from_scope_path(self, full_scopes List[Text]) Option[Int] {
+        let n = len(full_scopes)
+        if n == 0 { return None }
+        let leaf = full_scopes[n - 1]
+        var ns List[Text] = []
+        var i = 0
+        while i + 1 < n {
+            ns.push(full_scopes[i])
+            i += 1
+        }
+        self.resolve_scoped_record(ns, leaf)
+    }
+
+    /// Walks `owner_rid` and its enclosing class chain (`enclosing_rec_id`) for member typedefs & injected-class-names.
+    pub pure fn lookup_member_typedef_in_chain(inout self, owner_rid Int, name Text) Option[Int] {
+        var rid = owner_rid
+        var depth = 0
+        while rid >= 0 && rid < len(self.records) && depth < 8 {
+            match self.lookup_member_typedef_with_bases(rid, name, 0) {
+                Some(mtid) => { return Some(mtid) }
+                None => {}
+            }
+            let r = self.records[rid]
+            if r.name == name || r.orig_tpl_name == name || r.name.ends_with(f"__{name}") {
+                return Some(self.make_record_sema_type(rid))
+            }
+            rid = r.enclosing_rec_id
+            depth += 1
+        }
+        None
+    }
+
+    /// Pass 1: Two-phase type & namespace registration:
+    ///   - 1a: all class templates (qualified + bare), inline namespaces, namespace aliases & concepts
+    ///   - 1a': all template aliases (after all class templates so sub-namespace aliases like `pmr::basic_string` never shadow `std::basic_string`!)
+    ///   - 1b: declaration-order concrete records, enums, scoped/lazy typedefs & constexpr globals
+    pub pure fn run_pass1_types(inout self) {
+        let empty_c = collections.Map[Text, Int].new()
+        var in_class_mids = collections.Set[Int].new()
+        let n_init = len(self.unit.decls)
+        var di = 0
+        while di < n_init {
+            let d = self.unit.decls[di]
+            match d.kind {
+                front.DeclKind.Record => {
+                    var mki = 0
+                    while mki < len(d.method_decls) {
+                        in_class_mids.insert(d.method_decls[mki])
+                        mki += 1
+                    }
+                    if len(d.template_params) > 0 || d.is_template_spec {
+                        self.register_template_record_decl(d, di)
+                    } else if self.opts.is_cxx && !d.name.is_empty() {
+                        discard self.ensure_scoped_record_slot(d.scopes, d.name, d.is_union)
+                    }
+                }
+                front.DeclKind.UsingDir => {
+                    if d.name.is_empty() {
+                        self.using_namespaces.push(d.using_ns)
+                        if d.is_inline {
+                            self.register_inline_ns(d.using_ns)
+                        }
+                    }
+                }
+                front.DeclKind.NsAlias => self.register_ns_alias(d)
+                front.DeclKind.Concept => self.register_concept_decl(d, di)
+                front.DeclKind.Func => {
+                    if len(d.template_params) > 0 && !d.owner_record.is_empty() && d.has_body
+                        && !in_class_mids.contains(di)
+                    {
+                        var parent_sc List[Text] = []
+                        var psi = 0
+                        while psi + 1 < len(d.scopes) {
+                            parent_sc.push(d.scopes[psi])
+                            psi += 1
+                        }
+                        if len(parent_sc) > 0 {
+                            let oqn = join_scopes(parent_sc, d.owner_record)
+                            var ql = self.out_of_line_tpl_methods.get(oqn).unwrap_or([])
+                            ql.push(di)
+                            self.out_of_line_tpl_methods.set(oqn, ql)
+                        }
+                        var bl = self.out_of_line_tpl_methods.get(d.owner_record).unwrap_or([])
+                        bl.push(di)
+                        self.out_of_line_tpl_methods.set(d.owner_record, bl)
+                    }
+                }
+                _ => {}
+            }
+            di += 1
+        }
+        di = 0
+        while di < n_init {
+            let d = self.unit.decls[di]
+            if d.kind == front.DeclKind.UsingAlias && len(d.template_params) > 0 && !d.is_template_spec {
+                if len(d.scopes) > 0 {
+                    self.template_aliases.set(join_scopes(d.scopes, d.name), di)
+                    self.template_aliases.set(f"{d.scopes[len(d.scopes) - 1]}__{d.name}", di)
+                }
+                if !self.template_records.contains_key(d.name) {
+                    self.template_aliases.set(d.name, di)
+                }
+            }
+            di += 1
+        }
+        di = 0
+        while di < n_init {
+            let d = self.unit.decls[di]
+            match d.kind {
+                front.DeclKind.Record => {
+                    if len(d.template_params) == 0 && !d.is_template_spec {
+                        let prev_sc = self.cur_eval_scopes
+                        self.cur_eval_scopes = d.scopes
+                        self.finalize_record_decl(d, di)
+                        self.cur_eval_scopes = prev_sc
+                    }
+                }
+                front.DeclKind.Enum => {
+                    if !d.is_template_spec {
+                        let prev_sc = self.cur_eval_scopes
+                        self.cur_eval_scopes = d.scopes
+                        self.finalize_enum_decl(d)
+                        self.cur_eval_scopes = prev_sc
+                    }
+                }
+                front.DeclKind.Typedef => self.register_typedef_or_alias(d)
+                front.DeclKind.UsingAlias => {
+                    if len(d.template_params) == 0 {
+                        self.register_typedef_or_alias(d)
+                    }
+                }
+                front.DeclKind.UsingEnum => self.apply_using_enum_global(d)
+                front.DeclKind.GlobalVar => {
+                    if d.is_constexpr && d.init_expr >= 0 {
+                        let prev_sc = self.cur_eval_scopes
+                        self.cur_eval_scopes = d.scopes
+                        match self.eval_const_int(d.init_expr, empty_c) {
+                            Some(v) => {
+                                let qn = join_scopes(d.scopes, d.name)
+                                self.enumerator_vals.set(qn, v)
+                                if len(d.scopes) == 0 { self.enumerator_vals.set(d.name, v) }
+                            }
+                            None => {}
+                        }
+                        self.cur_eval_scopes = prev_sc
+                    }
+                }
+                _ => {}
+            }
+            di += 1
+        }
     }
 
     /// Applies a namespace-scope `using [::] [ns::]* sym;` declaration (e.g. `using ::printf;` in `<cstdio>`).
@@ -735,7 +1229,14 @@ impl CheckedUnit {
                 }
                 checked.insert(fi)
                 progress = true
+                if self.funcs[fi].ret_is_auto && !self.funcs[fi].auto_ret_deduced {
+                    self.ensure_auto_ret_deduced(fi)
+                }
                 let f = self.funcs[fi]
+                if f.auto_ret_deduced {
+                    fi += 1
+                    continue
+                }
                 if f.has_body && !f.is_synthesized && f.name != "declval"
                     && (f.body_stmt >= 0 || len(f.member_inits) > 0) {
                     var ctx = CheckCtx.new(f.ret_type, f.owner_rec_id, f.scopes, self.using_namespaces)
@@ -758,16 +1259,34 @@ impl CheckedUnit {
                         }
                         pi += 1
                     }
-                    // Type-check constructor member initializer list expressions
-                    var mi = 0
-                    while mi < len(f.member_inits) {
-                        var aj = 0
-                        while aj < len(f.member_inits[mi].args) {
-                            discard self.check_expr(ctx, f.member_inits[mi].args[aj])
-                            aj += 1
+                    let prev_m_owner = self.cur_owner_rec_id
+                    let prev_m_sc = self.cur_eval_scopes
+                    let prev_m_ltys = self.cur_local_tys
+                    let prev_m_lcvals = self.cur_local_cvals
+                    let prev_m_lcinits = self.local_constexpr_inits
+                    self.cur_local_tys = collections.Map[Text, Int].new()
+                    self.cur_local_cvals = collections.Map[Text, Int].new()
+                    self.local_constexpr_inits = collections.Map[Text, Int].new()
+                    var lpi = 0
+                    while lpi < len(f.param_names) {
+                        if !f.param_names[lpi].is_empty() {
+                            self.cur_local_tys.set(f.param_names[lpi], f.param_types[lpi])
                         }
-                        mi += 1
+                        lpi += 1
                     }
+                    if f.owner_rec_id >= 0 { self.cur_owner_rec_id = RecordId.from(f.owner_rec_id) }
+                    if len(f.scopes) > 0 { self.cur_eval_scopes = f.scopes }
+                    // Type-check parameter default argument expressions (ISO C++ [dcl.fct.default])
+                    var pdi = 0
+                    while pdi < len(f.param_defaults) {
+                        let def_e = f.param_defaults[pdi]
+                        if def_e >= 0 && def_e < len(self.unit.exprs) {
+                            discard self.check_expr(ctx, def_e)
+                        }
+                        pdi += 1
+                    }
+                    // Type-check constructor member initializer list expressions & resolve field/base template ctors
+                    self.check_ctor_member_inits(ctx, fi)
                     // Check in-class default member initializers when checking a constructor
                     if f.is_ctor && f.owner_rec_id >= 0 && f.owner_rec_id < len(self.records) {
                         let rfs = self.records[f.owner_rec_id].fields
@@ -781,7 +1300,6 @@ impl CheckedUnit {
                     }
                     if f.body_stmt >= 0 {
                         self.cur_check_fid = FuncId.from(fi)
-                        self.cur_owner_rec_id = RecordId.from(f.owner_rec_id)
                         if len(f.contracts) > 0 {
                             self.check_cxx26_fn_contracts(ctx, f.contracts, f.ret_type)
                         }
@@ -790,9 +1308,40 @@ impl CheckedUnit {
                         self.check_stmt(ctx, f.body_stmt)
                         self.in_consteval_fn = false
                         self.cur_check_fid = NO_FUNC
-                        self.cur_owner_rec_id = NO_RECORD
                     }
+                    self.cur_owner_rec_id = prev_m_owner
+                    self.cur_eval_scopes = prev_m_sc
+                    self.cur_local_tys = prev_m_ltys
+                    self.cur_local_cvals = prev_m_lcvals
+                    self.local_constexpr_inits = prev_m_lcinits
                     ctx.pop(self)
+                } else if len(f.param_defaults) > 0 {
+                    var has_any_def = false
+                    var pdi = 0
+                    while pdi < len(f.param_defaults) {
+                        if f.param_defaults[pdi] >= 0 {
+                            has_any_def = true
+                            break
+                        }
+                        pdi += 1
+                    }
+                    if has_any_def {
+                        var dctx = CheckCtx.new(f.ret_type, f.owner_rec_id, f.scopes, self.using_namespaces)
+                        let prev_do = self.cur_owner_rec_id
+                        let prev_ds = self.cur_eval_scopes
+                        if f.owner_rec_id >= 0 { self.cur_owner_rec_id = RecordId.from(f.owner_rec_id) }
+                        if len(f.scopes) > 0 { self.cur_eval_scopes = f.scopes }
+                        pdi = 0
+                        while pdi < len(f.param_defaults) {
+                            let def_e = f.param_defaults[pdi]
+                            if def_e >= 0 && def_e < len(self.unit.exprs) {
+                                discard self.check_expr(dctx, def_e)
+                            }
+                            pdi += 1
+                        }
+                        self.cur_owner_rec_id = prev_do
+                        self.cur_eval_scopes = prev_ds
+                    }
                 }
                 fi += 1
             }
@@ -827,9 +1376,10 @@ impl CheckedUnit {
                 | "__carve_coro_done" | "__builtin_add_overflow"
                 | "__builtin_sub_overflow" | "__builtin_mul_overflow"
                 | "__builtin_is_constant_evaluated" => self.ty_bool
+            "__builtin_constant_p" => self.ty_int
             "__builtin_strlen" => self.ty_ulong
             "__builtin_addressof" => if len(args) > 0 { self.make_ptr(self.strip_ref(self.expr_types[args[0]])) } else { self.ty_void_ptr }
-            "__builtin_expect" | "__builtin_launder" => {
+            "__builtin_expect" | "__builtin_launder" | "__builtin_assume_aligned" => {
                 if len(args) > 0 { self.expr_types[args[0]] } else { self.ty_long }
             }
             "__builtin_clz" | "__builtin_clzl" | "__builtin_clzll" | "__builtin_clzg"

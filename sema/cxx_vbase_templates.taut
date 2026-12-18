@@ -5,6 +5,7 @@
 //   4. SFINAE Function Template Probing, Forwarding-Ref Deduction & ADL
 
 import std.collections
+import spec
 import abi
 import front
 
@@ -169,12 +170,14 @@ impl CheckedUnit {
 // 3. Class Template Partial Specialization Pattern Matching & Ordering
 // =========================================================================
 record PartialSpecMatchState {
-    tp_names      collections.Set[Text]
-    val_tp_names  collections.Set[Text]
-    pack_tp_names collections.Set[Text]
-    deduced_tys   collections.Map[Text, Int]
-    deduced_vals  collections.Map[Text, Int]
-    deduced_packs collections.Map[Text, List[Int]]
+    tp_names          collections.Set[Text]
+    val_tp_names      collections.Set[Text]
+    pack_tp_names     collections.Set[Text]
+    pack_val_tp_names collections.Set[Text]
+    deduced_tys       collections.Map[Text, Int]
+    deduced_vals      collections.Map[Text, Int]
+    deduced_packs     collections.Map[Text, List[Int]]
+    deduced_val_packs collections.Map[Text, List[Int]]
 }
 
 impl CheckedUnit {
@@ -198,8 +201,9 @@ impl CheckedUnit {
             return (false, 0)
         }
 
-        // Template type parameter `T`
-        if pat.kind.match(front.AstTypeKind.TemplateParamRef | front.AstTypeKind.TypedefRef)
+        // Template type parameter `T` (including CTAD-shaped bare template parameter)
+        if (pat.kind.match(front.AstTypeKind.TemplateParamRef | front.AstTypeKind.TypedefRef)
+            || (pat.kind == front.AstTypeKind.TemplateSpec && pat.is_ctad))
             && st.tp_names.contains(pat.tag_name)
         {
             var bind_ty = arg_sema_id
@@ -320,13 +324,30 @@ impl CheckedUnit {
                             let pty = self.unit.types[pta.type_id]
                             if pty.kind == front.AstTypeKind.PackExpansion && tk + 1 == n_pat {
                                 var pk_name = ""
+                                var vpk_name = ""
                                 if pty.inner >= 0 && pty.inner < len(self.unit.types) {
                                     let in_t = self.unit.types[pty.inner]
-                                    if in_t.kind.match(
-                                        front.AstTypeKind.TemplateParamRef | front.AstTypeKind.TypedefRef
-                                    ) && st.pack_tp_names.contains(in_t.tag_name) {
-                                        pk_name = in_t.tag_name
+                                    if in_t.kind.match(front.AstTypeKind.TemplateParamRef | front.AstTypeKind.TypedefRef) {
+                                        if st.pack_tp_names.contains(in_t.tag_name) {
+                                            pk_name = in_t.tag_name
+                                        } else if spec.val_pack_in_type_arg_ok(1, if st.pack_val_tp_names.contains(in_t.tag_name) { 1 } else { 0 }) == 1 {
+                                            vpk_name = in_t.tag_name
+                                        }
                                     }
+                                }
+                                if !vpk_name.is_empty() {
+                                    var vrest List[Int] = []
+                                    while ak < n_arg {
+                                        if arec.orig_tpl_arg_is_ty[ak] {
+                                            matched_all = false
+                                            break
+                                        }
+                                        vrest.push(arec.orig_tpl_arg_vals[ak])
+                                        ak += 1
+                                    }
+                                    if !matched_all { break }
+                                    st.deduced_val_packs.set(vpk_name, vrest)
+                                    return (true, sub_sc + 5)
                                 }
                                 if pk_name.is_empty() {
                                     matched_all = false
@@ -345,6 +366,34 @@ impl CheckedUnit {
                                 st.deduced_packs.set(pk_name, rest)
                                 return (true, sub_sc + 5)
                             }
+                        } else if !pta.is_type && tk + 1 == n_pat && pta.expr_id >= 0
+                            && pta.expr_id < len(self.unit.exprs)
+                            && self.unit.exprs[pta.expr_id].kind == front.ExprKind.PackExpand
+                        {
+                            let pe_in = self.unit.exprs[pta.expr_id].a
+                            var vpk_name = ""
+                            if pe_in >= 0 && pe_in < len(self.unit.exprs)
+                                && self.unit.exprs[pe_in].kind == front.ExprKind.Ident
+                                && st.pack_val_tp_names.contains(self.unit.exprs[pe_in].text_val)
+                            {
+                                vpk_name = self.unit.exprs[pe_in].text_val
+                            }
+                            if vpk_name.is_empty() {
+                                matched_all = false
+                                break
+                            }
+                            var vrest List[Int] = []
+                            while ak < n_arg {
+                                if arec.orig_tpl_arg_is_ty[ak] {
+                                    matched_all = false
+                                    break
+                                }
+                                vrest.push(arec.orig_tpl_arg_vals[ak])
+                                ak += 1
+                            }
+                            if !matched_all { break }
+                            st.deduced_val_packs.set(vpk_name, vrest)
+                            return (true, sub_sc + 5)
                         }
                         if ak >= n_arg {
                             matched_all = false
@@ -438,31 +487,41 @@ impl CheckedUnit {
     }
 
     /// Attempts to match a class template partial specialization `cand` against concrete arguments.
-    /// Returns `(matched, specificity_score, subst_map)`.
+    /// Supports template-template params, top-level pack expansions, and two-pass SFINAE alias patterns (`__void_t<_Op<_Args...>>`).
+    /// Returns `(matched, pat_score, constraint_spec, subst_map)` per ISO C++20 `[temp.class.order]`.
     pub pure fn match_class_partial_spec(
         inout self,
         cand front.DeclNode,
         arg_is_ty List[Bool],
         arg_sema_tys List[Int],
-        arg_vals List[Int]
-    ) (Bool, Int, SubstMap) {
+        arg_vals List[Int],
+        arg_ttp_asts List[Int]
+    ) (Bool, Int, Int, SubstMap) {
         var sm = SubstMap.empty()
-        if len(cand.spec_targs) == 0 || len(cand.spec_targs) > len(arg_is_ty) || len(cand.template_params) == 0 {
-            return (false, 0, sm)
+        if len(cand.spec_targs) == 0 || len(cand.spec_targs) > len(arg_is_ty) + 1 || len(cand.template_params) == 0 {
+            return (false, 0, 0, sm)
         }
         var pst = PartialSpecMatchState {
             tp_names = collections.Set[Text].new(),
             val_tp_names = collections.Set[Text].new(),
             pack_tp_names = collections.Set[Text].new(),
+            pack_val_tp_names = collections.Set[Text].new(),
             deduced_tys = collections.Map[Text, Int].new(),
             deduced_vals = collections.Map[Text, Int].new(),
             deduced_packs = collections.Map[Text, List[Int]].new(),
+            deduced_val_packs = collections.Map[Text, List[Int]].new(),
         }
+        var ttp_tp_names = collections.Set[Text].new()
+        var deduced_ttps = collections.Map[Text, Int].new()
         var ti = 0
         while ti < len(cand.template_params) {
             let tp = cand.template_params[ti]
             if tp.is_type && tp.is_pack {
                 pst.pack_tp_names.insert(tp.name)
+            } else if !tp.is_type && tp.is_pack {
+                pst.pack_val_tp_names.insert(tp.name)
+            } else if tp.is_type && tp.is_tpl_tpl {
+                ttp_tp_names.insert(tp.name)
             } else if tp.is_type {
                 pst.tp_names.insert(tp.name)
             } else {
@@ -472,22 +531,119 @@ impl CheckedUnit {
         }
 
         let empty_c = collections.Map[Text, Int].new()
+        let prev_ps_sc = self.cur_eval_scopes
+        if len(cand.scopes) > 0 { self.cur_eval_scopes = cand.scopes }
         var total_score = 0
+        var deferred_ks List[Int] = []
         var k = 0
         while k < len(cand.spec_targs) {
             let st = cand.spec_targs[k]
+            // Trailing top-level pack expansion `_Args...` (consumes `k..len(arg_is_ty)`, including empty pack!)
+            if st.is_type && k + 1 == len(cand.spec_targs)
+                && st.type_id >= 0 && st.type_id < len(self.unit.types)
+                && self.unit.types[st.type_id].kind == front.AstTypeKind.PackExpansion
+            {
+                let p_in = self.unit.types[st.type_id].inner
+                var pk_name = ""
+                if p_in >= 0 && p_in < len(self.unit.types) {
+                    let pt_in = self.unit.types[p_in]
+                    if pt_in.kind.match(front.AstTypeKind.TemplateParamRef | front.AstTypeKind.TypedefRef)
+                        && pst.pack_tp_names.contains(pt_in.tag_name)
+                    {
+                        pk_name = pt_in.tag_name
+                    }
+                }
+                if pk_name.is_empty() {
+                    self.cur_eval_scopes = prev_ps_sc
+                    return (false, 0, 0, sm)
+                }
+                var rest List[Int] = []
+                var ak = k
+                while ak < len(arg_is_ty) {
+                    if !arg_is_ty[ak] {
+                        self.cur_eval_scopes = prev_ps_sc
+                        return (false, 0, 0, sm)
+                    }
+                    rest.push(arg_sema_tys[ak])
+                    ak += 1
+                }
+                pst.deduced_packs.set(pk_name, rest)
+                total_score += 1
+                break
+            }
+            if k >= len(arg_is_ty) {
+                self.cur_eval_scopes = prev_ps_sc
+                return (false, 0, 0, sm)
+            }
             if arg_is_ty[k] {
-                if !st.is_type { return (false, 0, sm) }
-                let (ok, sc) = self.match_type_pattern(st.type_id, arg_sema_tys[k], pst)
-                if !ok { return (false, 0, sm) }
-                total_score += sc
+                if !st.is_type {
+                    self.cur_eval_scopes = prev_ps_sc
+                    return (false, 0, 0, sm)
+                }
+                // Template-template parameter match (`_Op` against `arg_ttp_asts[k]`)
+                if st.type_id >= 0 && st.type_id < len(self.unit.types) {
+                    let st_ty = self.unit.types[st.type_id]
+                    if (st_ty.kind.match(front.AstTypeKind.TemplateParamRef | front.AstTypeKind.TypedefRef)
+                        || (st_ty.kind == front.AstTypeKind.TemplateSpec && st_ty.is_ctad))
+                        && ttp_tp_names.contains(st_ty.tag_name)
+                    {
+                        if k < len(arg_ttp_asts) && arg_ttp_asts[k] >= 0 {
+                            deduced_ttps.set(st_ty.tag_name, arg_ttp_asts[k])
+                            total_score += 1
+                            k += 1
+                            continue
+                        }
+                        self.cur_eval_scopes = prev_ps_sc
+                        return (false, 0, 0, sm)
+                    }
+                    // Non-deduced SFINAE alias / decltype pattern (`__void_t<_Op<_Args...>>`, `decltype((void)expr)`) -> Pass B!
+                    if st_ty.kind == front.AstTypeKind.DecltypeExpr {
+                        deferred_ks.push(k)
+                        k += 1
+                        continue
+                    }
+                    var match_pat_tid = st.type_id
+                    if st_ty.kind == front.AstTypeKind.TemplateSpec {
+                        let tqn = self.resolve_nested_tpl_name(st_ty.scopes, st_ty.tag_name)
+                        if self.template_aliases.contains_key(tqn)
+                            || self.template_aliases.contains_key(st_ty.tag_name) {
+                            let exp_pat = self.try_expand_alias_in_spec_pattern(st_ty)
+                            if exp_pat >= 0 {
+                                match_pat_tid = exp_pat
+                            } else {
+                                deferred_ks.push(k)
+                                k += 1
+                                continue
+                            }
+                        }
+                    }
+                    let (ok, sc) = self.match_type_pattern(match_pat_tid, arg_sema_tys[k], pst)
+                    if !ok {
+                        self.cur_eval_scopes = prev_ps_sc
+                        return (false, 0, 0, sm)
+                    }
+                    total_score += sc
+                } else {
+                    let (ok, sc) = self.match_type_pattern(st.type_id, arg_sema_tys[k], pst)
+                    if !ok {
+                        self.cur_eval_scopes = prev_ps_sc
+                        return (false, 0, 0, sm)
+                    }
+                    total_score += sc
+                }
             } else {
-                if st.is_type { return (false, 0, sm) }
+                if st.is_type {
+                    self.cur_eval_scopes = prev_ps_sc
+                    return (false, 0, 0, sm)
+                }
                 let pe = self.unit.exprs[st.expr_id]
                 if pe.kind == front.ExprKind.Ident && pst.val_tp_names.contains(pe.text_val) {
                     match pst.deduced_vals.get(pe.text_val) {
                         Some(prev_v) => {
-                            if prev_v != arg_vals[k] { return (false, 0, sm) }
+                            if prev_v != arg_vals[k] {
+                                self.cur_eval_scopes = prev_ps_sc
+                                return (false, 0, 0, sm)
+                            }
                             total_score += 12
                         }
                         None => {
@@ -498,14 +654,18 @@ impl CheckedUnit {
                 } else {
                     match self.eval_const_int(st.expr_id, empty_c) {
                         Some(cv) if cv == arg_vals[k] => { total_score += 20 }
-                        _ => { return (false, 0, sm) }
+                        _ => {
+                            self.cur_eval_scopes = prev_ps_sc
+                            return (false, 0, 0, sm)
+                        }
                     }
                 }
             }
             k += 1
         }
+        self.cur_eval_scopes = prev_ps_sc
 
-        // Populate `sm` from deduced type, non-type value, and pack bindings!
+        // Populate `sm` from deduced type, template-template, non-type value, and pack bindings!
         ti = 0
         while ti < len(cand.template_params) {
             let tp = cand.template_params[ti]
@@ -521,7 +681,12 @@ impl CheckedUnit {
                         }
                         sm.pack_ast_tys = pk_asts
                     }
-                    None => { return (false, 0, sm) }
+                    None => { return (false, 0, 0, sm) }
+                }
+            } else if tp.is_type && tp.is_tpl_tpl {
+                match deduced_ttps.get(tp.name) {
+                    Some(ttp_ast) => { sm.ttp_map.set(tp.name, ttp_ast) }
+                    None => { return (false, 0, 0, sm) }
                 }
             } else if tp.is_type {
                 match pst.deduced_tys.get(tp.name) {
@@ -533,9 +698,17 @@ impl CheckedUnit {
                             let dst = self.resolve_ast_type(tp.default_ty)
                             sm.type_map.set(tp.name, self.sema_type_to_ast_type(dst))
                         } else {
-                            return (false, 0, sm)
+                            return (false, 0, 0, sm)
                         }
                     }
+                }
+            } else if !tp.is_type && tp.is_pack {
+                match pst.deduced_val_packs.get(tp.name) {
+                    Some(vrest) => {
+                        sm.pack_val_name = tp.name
+                        sm.pack_vals = vrest
+                    }
+                    None => { return (false, 0, 0, sm) }
                 }
             } else {
                 match pst.deduced_vals.get(tp.name) {
@@ -544,17 +717,52 @@ impl CheckedUnit {
                         if tp.default_expr >= 0 {
                             sm.val_map.set(tp.name, self.eval_const_int(tp.default_expr, empty_c).unwrap_or(0))
                         } else {
-                            return (false, 0, sm)
+                            return (false, 0, 0, sm)
                         }
                     }
                 }
             }
             ti += 1
         }
-        // Check C++20 concept / requires constraints on class partial specialization!
+        // Pass B: Verify deferred SFINAE alias patterns (`__void_t<_Op<_Args...>>`, `enable_if_t<...>`)
+        if len(deferred_ks) > 0 {
+            let prev_db_sc = self.cur_eval_scopes
+            let prev_db_pr = self.in_sfinae_probe
+            let prev_db_fl = self.sfinae_failed
+            if len(cand.scopes) > 0 { self.cur_eval_scopes = cand.scopes }
+            self.in_sfinae_probe = true
+            self.sfinae_failed = false
+            var di2 = 0
+            while di2 < len(deferred_ks) {
+                let dk = deferred_ks[di2]
+                let sub_pat = self.subst_ast_type(cand.spec_targs[dk].type_id, sm)
+                let conc_pat = self.resolve_ast_type(sub_pat)
+                if self.sfinae_failed || !self.types_equal_unqual(conc_pat, arg_sema_tys[dk]) {
+                    self.in_sfinae_probe = prev_db_pr
+                    self.sfinae_failed = prev_db_fl
+                    self.cur_eval_scopes = prev_db_sc
+                    return (false, 0, 0, sm)
+                }
+                total_score += 20
+                di2 += 1
+            }
+            self.in_sfinae_probe = prev_db_pr
+            self.sfinae_failed = prev_db_fl
+            self.cur_eval_scopes = prev_db_sc
+        }
+        // Check C++20 concept / requires constraints on class partial specialization under SFINAE + cand.scopes!
+        let prev_cp_sc = self.cur_eval_scopes
+        let prev_cp_pr = self.in_sfinae_probe
+        let prev_cp_fl = self.sfinae_failed
+        if len(cand.scopes) > 0 { self.cur_eval_scopes = cand.scopes }
+        self.in_sfinae_probe = true
+        self.sfinae_failed = false
         let (csat, cspec) = self.check_template_constraints(cand, sm)
-        if !csat { return (false, 0, sm) }
-        (true, total_score + cspec * 15, sm)
+        self.in_sfinae_probe = prev_cp_pr
+        self.sfinae_failed = prev_cp_fl
+        self.cur_eval_scopes = prev_cp_sc
+        if !csat { return (false, 0, 0, sm) }
+        (true, total_score, cspec, sm)
     }
 }
 
@@ -584,7 +792,23 @@ impl CheckedUnit {
             let ct = self.type_of(cur)
             var scs List[Text] = []
             if ct.rec_id >= 0 && ct.rec_id < len(self.records) {
-                scs = self.records[ct.rec_id].scopes
+                let r_adl = self.records[ct.rec_id]
+                scs = r_adl.scopes
+                var bi_adl = 0
+                while bi_adl < len(r_adl.bases) {
+                    let brid = r_adl.bases[bi_adl].base_rec_id
+                    if brid >= 0 && brid < len(self.records) {
+                        let bscs = self.records[brid].scopes
+                        if len(bscs) > 0 {
+                            let bkey = join_scopes(bscs, "")
+                            if !seen.contains(bkey) {
+                                seen.insert(bkey)
+                                out.push(bscs)
+                            }
+                        }
+                    }
+                    bi_adl += 1
+                }
             } else if ct.enum_id >= 0 && ct.enum_id < len(self.enums) {
                 scs = self.enums[ct.enum_id].scopes
             }
@@ -662,12 +886,42 @@ impl CheckedUnit {
         arg_is_lval Bool,
         arg_is_xval Bool,
         tp_names collections.Set[Text],
-        inout deduced collections.Map[Text, Int]
+        val_tp_names collections.Set[Text],
+        inout deduced collections.Map[Text, Int],
+        inout deduced_vals collections.Map[Text, Int]
+    ) {
+        self.deduce_type_param_fwd_inner(
+            param_ast_id,
+            arg_sema_id,
+            arg_is_lval,
+            arg_is_xval,
+            true,
+            tp_names,
+            val_tp_names,
+            deduced,
+            deduced_vals
+        )
+    }
+
+    pure fn deduce_type_param_fwd_inner(
+        inout self,
+        param_ast_id Int,
+        arg_sema_id Int,
+        arg_is_lval Bool,
+        arg_is_xval Bool,
+        allow_by_val_decay Bool,
+        tp_names collections.Set[Text],
+        val_tp_names collections.Set[Text],
+        inout deduced collections.Map[Text, Int],
+        inout deduced_vals collections.Map[Text, Int]
     ) {
         if param_ast_id < 0 || param_ast_id >= len(self.unit.types) { return }
         let pat = self.unit.types[param_ast_id]
         let raw_arg = self.strip_ref(arg_sema_id)
         let arg_t = self.type_of(raw_arg)
+        if spec.init_list_is_nondeduced(if arg_t.is_init_list { 1 } else { 0 }) == 1 {
+            return
+        }
 
         // Forwarding reference `T&&` (unqualified template type parameter directly under `&&`)
         if pat.kind == front.AstTypeKind.RValueRef && pat.inner >= 0 && pat.inner < len(self.unit.types) {
@@ -692,41 +946,137 @@ impl CheckedUnit {
         {
             if !deduced.contains_key(pat.tag_name) {
                 var dty = raw_arg
-                if pat.is_const && arg_t.is_const {
-                    var unq = arg_t
-                    unq.is_const = false
-                    dty = self.add_type(unq)
+                let is_arr_or_fn = arg_t.kind == SemaTypeKind.Array || arg_t.kind == SemaTypeKind.Func
+                if spec.by_value_tpl_deduct_decays(
+                    if allow_by_val_decay { 0 } else { 1 },
+                    if is_arr_or_fn { 1 } else { 0 }
+                ) == 1 {
+                    dty = self.decay_type(raw_arg)
+                }
+                if allow_by_val_decay || (pat.is_const && arg_t.is_const) {
+                    dty = self.unqual_sema_type(dty)
                 }
                 deduced.set(pat.tag_name, dty)
             }
             return
         }
         if (pat.kind == front.AstTypeKind.Ref || pat.kind == front.AstTypeKind.RValueRef) && pat.inner >= 0 {
-            self.deduce_type_param_fwd(pat.inner, raw_arg, arg_is_lval, arg_is_xval, tp_names, deduced)
+            self.deduce_type_param_fwd_inner(
+                pat.inner,
+                raw_arg,
+                arg_is_lval,
+                arg_is_xval,
+                false,
+                tp_names,
+                val_tp_names,
+                deduced,
+                deduced_vals
+            )
+            return
+        }
+        if pat.kind == front.AstTypeKind.Array && arg_t.kind == SemaTypeKind.Array {
+            if pat.expr_id >= 0 && pat.expr_id < len(self.unit.exprs) && arg_t.array_len >= 0 {
+                let le = self.unit.exprs[pat.expr_id]
+                if le.kind == front.ExprKind.Ident && val_tp_names.contains(le.text_val)
+                    && !deduced_vals.contains_key(le.text_val)
+                {
+                    deduced_vals.set(le.text_val, arg_t.array_len)
+                }
+            }
+            if pat.inner >= 0 && arg_t.inner >= 0 {
+                self.deduce_type_param_fwd_inner(
+                    pat.inner,
+                    arg_t.inner,
+                    false,
+                    false,
+                    false,
+                    tp_names,
+                    val_tp_names,
+                    deduced,
+                    deduced_vals
+                )
+            }
             return
         }
         if pat.kind == front.AstTypeKind.Ptr && pat.inner >= 0 && arg_t.kind == SemaTypeKind.Ptr && arg_t.inner >= 0 {
-            self.deduce_type_param_fwd(pat.inner, arg_t.inner, arg_is_lval, arg_is_xval, tp_names, deduced)
+            self.deduce_type_param_fwd_inner(
+                pat.inner,
+                arg_t.inner,
+                arg_is_lval,
+                arg_is_xval,
+                false,
+                tp_names,
+                val_tp_names,
+                deduced,
+                deduced_vals
+            )
             return
         }
         if pat.kind == front.AstTypeKind.Ptr && pat.inner >= 0 && arg_t.kind == SemaTypeKind.Array && arg_t.inner >= 0 {
-            self.deduce_type_param_fwd(pat.inner, arg_t.inner, arg_is_lval, arg_is_xval, tp_names, deduced)
+            self.deduce_type_param_fwd_inner(
+                pat.inner,
+                arg_t.inner,
+                arg_is_lval,
+                arg_is_xval,
+                false,
+                tp_names,
+                val_tp_names,
+                deduced,
+                deduced_vals
+            )
+            return
+        }
+        if pat.kind == front.AstTypeKind.MemberPtr && arg_t.kind == SemaTypeKind.MemberPtr {
+            if pat.inner >= 0 && arg_t.inner >= 0 {
+                self.deduce_type_param_fwd_inner(
+                    pat.inner,
+                    arg_t.inner,
+                    false,
+                    false,
+                    false,
+                    tp_names,
+                    val_tp_names,
+                    deduced,
+                    deduced_vals
+                )
+            }
+            if !pat.tag_name.is_empty() && tp_names.contains(pat.tag_name) && !deduced.contains_key(pat.tag_name)
+                && arg_t.rec_id >= 0 && arg_t.rec_id < len(self.records)
+            {
+                deduced.set(pat.tag_name, self.make_record_sema_type(arg_t.rec_id))
+            }
             return
         }
         if pat.kind == front.AstTypeKind.TemplateSpec && arg_t.rec_id >= 0 && arg_t.rec_id < len(self.records) {
-            let arec = self.records[arg_t.rec_id]
-            if arec.orig_tpl_name == pat.tag_name && len(pat.template_args) == len(arec.orig_tpl_arg_tys) {
+            let match_rid = self.find_matching_base_tpl_rec_id(arg_t.rec_id, pat.tag_name, len(pat.template_args), 0)
+            let is_same = if match_rid == arg_t.rec_id { 1 } else { 0 }
+            let is_base = if match_rid >= 0 && match_rid != arg_t.rec_id { 1 } else { 0 }
+            if spec.derived_to_base_tpl_deduct_ok(is_same, is_base) == 1 && match_rid >= 0 {
+                let arec = self.records[match_rid]
                 var tk = 0
-                while tk < len(pat.template_args) {
+                while tk < len(pat.template_args) && tk < len(arec.orig_tpl_arg_tys) {
                     if pat.template_args[tk].is_type {
-                        self.deduce_type_param_fwd(
+                        self.deduce_type_param_fwd_inner(
                             pat.template_args[tk].type_id,
                             arec.orig_tpl_arg_tys[tk],
                             false,
                             false,
+                            false,
                             tp_names,
-                            deduced
+                            val_tp_names,
+                            deduced,
+                            deduced_vals
                         )
+                    } else if tk < len(arec.orig_tpl_arg_vals) {
+                        let pe_id = pat.template_args[tk].expr_id
+                        if pe_id >= 0 && pe_id < len(self.unit.exprs) {
+                            let pe = self.unit.exprs[pe_id]
+                            if pe.kind == front.ExprKind.Ident && val_tp_names.contains(pe.text_val)
+                                && !deduced_vals.contains_key(pe.text_val)
+                            {
+                                deduced_vals.set(pe.text_val, arec.orig_tpl_arg_vals[tk])
+                            }
+                        }
                     }
                     tk += 1
                 }
@@ -748,8 +1098,8 @@ impl CheckedUnit {
         arg_lvals List[Bool],
         arg_xvals List[Bool]
     ) (Bool, Int, SubstMap, List[Text]) {
-        var sm = SubstMap.empty()
-        var key_codes List[Text] = []
+        var sm = SubstMap.empty(); var key_codes List[Text] = []
+        if self.template_depth.raw() >= MAX_TEMPLATE_DEPTH { return (false, 999999, sm, key_codes) }
         var has_pack = false
         var fixed_params = 0
         var min_req_params = 0
@@ -767,24 +1117,37 @@ impl CheckedUnit {
         if (!has_pack && (n_args < min_req_params || n_args > fixed_params)) || (has_pack && n_args < min_req_params) {
             return (false, 999999, sm, key_codes)
         }
+        self.template_depth = TemplateDepth.from(self.template_depth.raw() + 1)
 
         var tp_names = collections.Set[Text].new()
+        var val_tp_names = collections.Set[Text].new()
+        var pack_tp_name = ""
         var tpi = 0
         while tpi < len(prim.template_params) {
             let tp = prim.template_params[tpi]
-            if tp.is_type && !tp.is_pack && !tp.name.is_empty() {
+            if tp.is_type && tp.is_pack && !tp.name.is_empty() {
+                pack_tp_name = tp.name
+            } else if tp.is_type && !tp.is_pack && !tp.name.is_empty() {
                 tp_names.insert(tp.name)
+            } else if !tp.is_type && !tp.is_pack && !tp.name.is_empty() {
+                val_tp_names.insert(tp.name)
             }
             tpi += 1
         }
 
         let prev_probe = self.in_sfinae_probe
         let prev_fail = self.sfinae_failed
+        let prev_ev_sc = self.cur_eval_scopes
+        let prev_pr_orid = self.cur_owner_rec_id
+        let fr_orid = self.friend_tpl_owner_rec_id(prim)
+        if fr_orid >= 0 { self.cur_owner_rec_id = RecordId.from(fr_orid) }
+        if len(prim.scopes) > 0 { self.cur_eval_scopes = prim.scopes }
         self.in_sfinae_probe = true
         self.sfinae_failed = false
 
         // 1. Bind explicit template arguments first (including explicit variadic type packs!)
         var deduced_tys = collections.Map[Text, Int].new()
+        var deduced_vals = collections.Map[Text, Int].new()
         var nttp_codes = collections.Map[Text, Text].new()
         var pack_sema_tys List[Int] = []
         let empty_c = collections.Map[Text, Int].new()
@@ -807,18 +1170,50 @@ impl CheckedUnit {
             } else if !tp.is_type && !explicit_targs[ei].is_type {
                 let (kc, _, _) = self.bind_nontype_template_arg(tp, explicit_targs[ei].expr_id, empty_c, sm)
                 if !tp.name.is_empty() { nttp_codes.set(tp.name, kc) }
+            } else {
+                self.sfinae_failed = true
+                break
             }
             ei += 1
         }
 
-        // 2. Deduce remaining template params from concrete call args (with forwarding refs!)
+        // 2. Deduce remaining template params (types & array/class-spec NTTPs!) from concrete call args
         pi = 0
         while pi < len(prim.params) {
             let pr = prim.params[pi]
             if pr.is_pack {
-                var ai = pi
+                var is_fwd_pack = false
+                if pr.type_id >= 0 && pr.type_id < len(self.unit.types) {
+                    let pt0 = self.unit.types[pr.type_id]
+                    let inner_id = if pt0.kind == front.AstTypeKind.PackExpansion { pt0.inner } else { pr.type_id }
+                    if inner_id >= 0 && inner_id < len(self.unit.types)
+                        && self.unit.types[inner_id].kind == front.AstTypeKind.RValueRef
+                    {
+                        let rv_in = self.unit.types[inner_id].inner
+                        if rv_in >= 0 && rv_in < len(self.unit.types) {
+                            let bt = self.unit.types[rv_in]
+                            if (bt.kind == front.AstTypeKind.TemplateParamRef || bt.kind == front.AstTypeKind.TypedefRef)
+                                && !bt.is_const
+                            {
+                                is_fwd_pack = true
+                            }
+                        }
+                    }
+                }
+                var ai = pi + len(pack_sema_tys)
                 while ai < len(arg_tys) {
-                    pack_sema_tys.push(self.strip_ref(arg_tys[ai]))
+                    let raw_a = self.strip_ref(arg_tys[ai])
+                    let lv = if ai < len(arg_lvals) { arg_lvals[ai] } else { false }
+                    let xv = if ai < len(arg_xvals) { arg_xvals[ai] } else { false }
+                    if spec.fwd_ref_pack_deduce_lref(
+                        if is_fwd_pack { 1 } else { 0 },
+                        if lv { 1 } else { 0 },
+                        if xv { 1 } else { 0 }
+                    ) == 1 {
+                        pack_sema_tys.push(self.make_ref(raw_a, false))
+                    } else {
+                        pack_sema_tys.push(raw_a)
+                    }
                     ai += 1
                 }
                 break
@@ -826,7 +1221,17 @@ impl CheckedUnit {
             if pi < len(arg_tys) {
                 let lv = if pi < len(arg_lvals) { arg_lvals[pi] } else { false }
                 let xv = if pi < len(arg_xvals) { arg_xvals[pi] } else { false }
-                self.deduce_type_param_fwd(pr.type_id, arg_tys[pi], lv, xv, tp_names, deduced_tys)
+                self.deduce_type_param_fwd(
+                    pr.type_id,
+                    arg_tys[pi],
+                    lv,
+                    xv,
+                    tp_names,
+                    val_tp_names,
+                    deduced_tys,
+                    deduced_vals
+                )
+                self.deduce_tpl_spec_type_pack(pr.type_id, arg_tys[pi], pack_tp_name, pack_sema_tys)
             }
             pi += 1
         }
@@ -841,7 +1246,7 @@ impl CheckedUnit {
                 var k = 0
                 while k < len(pack_sema_tys) {
                     pk_asts.push(self.sema_type_to_ast_type(pack_sema_tys[k]))
-                    key_codes.push(self.mangle_type(pack_sema_tys[k]))
+                    key_codes.push(self.mangle_tpl_type_arg(pack_sema_tys[k]))
                     k += 1
                 }
                 sm.pack_ast_tys = pk_asts
@@ -860,7 +1265,7 @@ impl CheckedUnit {
                 if self.sfinae_failed { break }
                 if !tp.name.is_empty() {
                     sm.type_map.set(tp.name, self.sema_type_to_ast_type(st))
-                    key_codes.push(self.mangle_type(st))
+                    key_codes.push(self.mangle_tpl_type_arg(st))
                 }
             } else {
                 if tp.non_type_ty >= 0 {
@@ -872,7 +1277,9 @@ impl CheckedUnit {
                     key_codes.push(nttp_codes.get(tp.name).unwrap_or("Li0E"))
                 } else {
                     var cv = 0
-                    if !tp.name.is_empty() && sm.val_map.contains_key(tp.name) {
+                    if !tp.name.is_empty() && deduced_vals.contains_key(tp.name) {
+                        cv = deduced_vals.get(tp.name).unwrap_or(0)
+                    } else if !tp.name.is_empty() && sm.val_map.contains_key(tp.name) {
                         cv = sm.val_map.get(tp.name).unwrap_or(0)
                     } else if tp.default_expr >= 0 {
                         let sub_e = self.subst_ast_expr(tp.default_expr, sm)
@@ -901,15 +1308,10 @@ impl CheckedUnit {
             }
         }
 
-        // 4. Probe return type (SFINAE `typename std::enable_if<...>::type fn(...)`) & parameter types!
+        // 4. Probe parameter types & return type (binding param names for trailing `-> decltype(...)` SFINAE!)
         var score = (if has_pack { 100 + (n_args - fixed_params) * 5 } else { 0 }) - concept_bonus
-        if !self.sfinae_failed {
-            let sub_ret = self.subst_ast_type(prim.type_id, sm)
-            if sub_ret >= 0 && sub_ret < len(self.unit.types)
-                && self.unit.types[sub_ret].kind != front.AstTypeKind.Auto {
-                discard self.resolve_ast_type(sub_ret)
-            }
-        }
+        var p_names List[Text] = []
+        var p_tys List[Int] = []
         if !self.sfinae_failed {
             pi = 0
             while pi < len(prim.params) && pi < len(arg_tys) {
@@ -917,6 +1319,7 @@ impl CheckedUnit {
                 let sub_pt = self.subst_ast_type(prim.params[pi].type_id, sm)
                 let conc_pt = self.resolve_ast_type(sub_pt)
                 if self.sfinae_failed { break }
+                p_names.push(prim.params[pi].name); p_tys.push(conc_pt)
                 let lv = if pi < len(arg_lvals) { arg_lvals[pi] } else { false }
                 let xv = if pi < len(arg_xvals) { arg_xvals[pi] } else { false }
                 let r = self.rank_arg_conversion(conc_pt, arg_tys[pi], lv, xv)
@@ -928,10 +1331,16 @@ impl CheckedUnit {
                 pi += 1
             }
         }
+        if !self.sfinae_failed {
+            self.probe_tpl_ret_ty_with_params(prim.type_id, sm, p_names, p_tys, prim.scopes)
+        }
 
         let ok = !self.sfinae_failed
+        self.cur_eval_scopes = prev_ev_sc
+        self.cur_owner_rec_id = prev_pr_orid
         self.in_sfinae_probe = prev_probe
         self.sfinae_failed = prev_fail
+        self.template_depth = TemplateDepth.from(self.template_depth.raw() - 1)
         (ok, score, sm, key_codes)
     }
 
@@ -991,132 +1400,5 @@ impl CheckedUnit {
             fi += 1
         }
         false
-    }
-
-    pure fn class_needs_implicit_ctor(self, rid Int) Bool {
-        let r = self.records[rid]
-        if r.is_polymorphic { return true }
-        var bi = 0
-        while bi < len(r.bases) {
-            let brid = r.bases[bi].base_rec_id
-            if brid >= 0 && brid < len(self.records) && len(self.records[brid].ctor_ids) > 0 {
-                return true
-            }
-            bi += 1
-        }
-        var vi = 0
-        while vi < len(r.vbases) {
-            let vbrid = r.vbases[vi].base_rec_id
-            if vbrid >= 0 && vbrid < len(self.records) && len(self.records[vbrid].ctor_ids) > 0 {
-                return true
-            }
-            vi += 1
-        }
-        var fi = 0
-        while fi < len(r.fields) {
-            let f = r.fields[fi]
-            if f.owner_rec_id == rid {
-                if f.init_expr >= 0 { return true }
-                let ft = self.type_of(self.unwrap_array_elem_type(f.type_id))
-                if ft.rec_id >= 0 && ft.rec_id < len(self.records) && len(self.records[ft.rec_id].ctor_ids) > 0 {
-                    return true
-                }
-            }
-            fi += 1
-        }
-        false
-    }
-
-    /// Resolves a qualified function call `scopes::name` across direct scopes, inline namespaces,
-    /// enclosing `ctx.fn_scopes` prefixes (so `_fmt_detail::fmt_arg` inside `namespace std` resolves
-    /// to `std::_fmt_detail::fmt_arg`!), and active `using namespace` directives.
-    pub pure fn resolve_scoped_fn_qname(self, ctx CheckCtx, scopes List[Text], name Text) Text {
-        let direct = join_scopes(scopes, name)
-        if self.fn_overloads.contains_key(direct) || self.template_funcs.contains_key(direct) {
-            return direct
-        }
-        var cand_scopes = self.expand_inline_ns_candidates(scopes)
-        var plen = len(ctx.fn_scopes)
-        while plen > 0 {
-            var pref List[Text] = []
-            var pi = 0
-            while pi < plen {
-                pref.push(ctx.fn_scopes[pi])
-                pi += 1
-            }
-            var si = 0
-            while si < len(scopes) {
-                pref.push(scopes[si])
-                si += 1
-            }
-            let exp = self.expand_inline_ns_candidates(pref)
-            var ei = 0
-            while ei < len(exp) {
-                cand_scopes.push(exp[ei])
-                ei += 1
-            }
-            plen -= 1
-        }
-        var ui = 0
-        while ui < len(ctx.using_ns) {
-            var combined = ctx.using_ns[ui]
-            var si = 0
-            while si < len(scopes) {
-                combined.push(scopes[si])
-                si += 1
-            }
-            cand_scopes.push(combined)
-            ui += 1
-        }
-        var ci = 1
-        while ci < len(cand_scopes) {
-            let cand_qn = join_scopes(cand_scopes[ci], name)
-            if self.fn_overloads.contains_key(cand_qn) || self.template_funcs.contains_key(cand_qn) {
-                return cand_qn
-            }
-            ci += 1
-        }
-        direct
-    }
-
-    /// Expands a scoped identifier prefix `Alias::member` when `Alias` is a `typedef`/`using` alias
-    /// for a record (e.g., `using Sum = std::ratio_add<...>; Sum::num` -> `std::ratio_add__...::num`).
-    pub pure fn expand_scoped_typedef_prefix(self, scopes List[Text]) List[Text] {
-        if len(scopes) == 0 { return scopes }
-        let n = len(scopes)
-        if n == 1 && self.cur_owner_rec_id.raw() >= 0 {
-            match self.member_typedefs.get(f"{self.cur_owner_rec_id.raw()}:{scopes[0]}") {
-                Some(mt_ty) => {
-                    let trid = self.type_of(self.strip_ref(mt_ty)).rec_id
-                    if trid >= 0 && trid < len(self.records) {
-                        let r = self.records[trid]
-                        return append_text(r.scopes, r.name)
-                    }
-                }
-                None => {}
-            }
-        }
-        var pref List[Text] = []
-        var i = 0
-        while i + 1 < n {
-            pref.push(scopes[i])
-            i += 1
-        }
-        let key = join_scopes(pref, scopes[n - 1])
-        let td_opt = match self.typedef_map.get(key) {
-            Some(t) => Some(t)
-            None => self.typedef_map.get(scopes[n - 1])
-        }
-        match td_opt {
-            Some(td_ty) => {
-                let trid = self.type_of(self.strip_ref(td_ty)).rec_id
-                if trid >= 0 && trid < len(self.records) {
-                    let r = self.records[trid]
-                    return append_text(r.scopes, r.name)
-                }
-            }
-            None => {}
-        }
-        scopes
     }
 }

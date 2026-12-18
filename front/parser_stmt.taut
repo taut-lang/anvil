@@ -2,6 +2,7 @@
 
 import std.collections
 import options
+import spec
 
 // =========================================================================
 // Statement Parser
@@ -97,10 +98,24 @@ impl Parser {
                     let target_ty = self.parse_type_name()
                     discard self.expect(TokKind.Semi, "`;` after using alias")
                     self.add_typedef(alias)
-                    var td = DeclNode.empty(DeclKind.Typedef, ut.file, ut.line, ut.col)
-                    td.name = alias
-                    td.type_id = target_ty
-                    discard self.unit.add_decl(td)
+                    if spec.local_typedef_stays_in_block(1) == 1 {
+                        var vd = StmtNode.empty(StmtKind.VarDecl, ut.file, ut.line, ut.col)
+                        vd.decls = [LocalVarItem {
+                                name = alias,
+                                type_id = target_ty,
+                                init_expr = -1,
+                                is_static = false,
+                                is_thread_local = false,
+                                is_const = false,
+                                is_constexpr = false,
+                                is_constinit = false,
+                                is_unused = true,
+                                is_indeterminate = false,
+                                is_typedef = true,
+                                align_expr = -1,
+                        }]
+                        stmts.push(self.unit.add_stmt(vd))
+                    }
                     continue
                 }
                 while !self.check(TokKind.Semi) && !self.check(TokKind.Eof) { discard self.advance() }
@@ -177,10 +192,22 @@ impl Parser {
             self.parse_attributes(d_attrs)
             if dspec.is_typedef {
                 self.add_typedef(vname)
-                var td = DeclNode.empty(DeclKind.Typedef, st_tok.file, st_tok.line, st_tok.col)
-                td.name = vname
-                td.type_id = vty
-                discard self.unit.add_decl(td)
+                if spec.local_typedef_stays_in_block(1) == 1 {
+                    items.push(LocalVarItem {
+                            name = vname,
+                            type_id = vty,
+                            init_expr = -1,
+                            is_static = false,
+                            is_thread_local = false,
+                            is_const = false,
+                            is_constexpr = false,
+                            is_constinit = false,
+                            is_unused = true,
+                            is_indeterminate = false,
+                            is_typedef = true,
+                            align_expr = -1,
+                    })
+                }
             } else {
                 var init_e = -1
                 if self.match_tok(TokKind.Assign) {
@@ -224,6 +251,7 @@ impl Parser {
                         is_constinit = dspec.is_constinit,
                         is_unused = d_attrs.is_unused,
                         is_indeterminate = d_attrs.is_indeterminate,
+                        is_typedef = false,
                         align_expr = al_e,
                 })
             }
@@ -284,6 +312,7 @@ impl Parser {
                     // C++23 P2360R0: `if [constexpr] (using Alias = Type; cond)`
                     self.push_scope()
                     let ut = self.advance()
+                    var td_stmt_id = -1
                     if self.check(TokKind.Ident) {
                         let alias = self.advance().text
                         var ua = AttrInfo.new()
@@ -291,10 +320,24 @@ impl Parser {
                         if self.match_tok(TokKind.Assign) {
                             let target_ty = self.parse_type_name()
                             self.add_typedef(alias)
-                            var td = DeclNode.empty(DeclKind.Typedef, ut.file, ut.line, ut.col)
-                            td.name = alias
-                            td.type_id = target_ty
-                            discard self.unit.add_decl(td)
+                            if spec.local_typedef_stays_in_block(1) == 1 {
+                                var vd = StmtNode.empty(StmtKind.VarDecl, ut.file, ut.line, ut.col)
+                                vd.decls = [LocalVarItem {
+                                        name = alias,
+                                        type_id = target_ty,
+                                        init_expr = -1,
+                                        is_static = false,
+                                        is_thread_local = false,
+                                        is_const = false,
+                                        is_constexpr = false,
+                                        is_constinit = false,
+                                        is_unused = true,
+                                        is_indeterminate = false,
+                                        is_typedef = true,
+                                        align_expr = -1,
+                                }]
+                                td_stmt_id = self.unit.add_stmt(vd)
+                            }
                         }
                     }
                     discard self.expect(TokKind.Semi, "`;` after `using` in `if`")
@@ -315,7 +358,13 @@ impl Parser {
                     ifs.expr_a = cond
                     ifs.stmt_a = th
                     ifs.stmt_b = el
-                    return self.unit.add_stmt(ifs)
+                    let ifs_id = self.unit.add_stmt(ifs)
+                    if td_stmt_id >= 0 {
+                        var blk = StmtNode.empty(StmtKind.Block, t.file, t.line, t.col)
+                        blk.stmts = [td_stmt_id, ifs_id]
+                        return self.unit.add_stmt(blk)
+                    }
+                    return ifs_id
                 }
                 if self.opts.is_cxx && !is_ce && self.is_type_starter() && !self.looks_like_cxx_expr_stmt_not_decl() {
                     // C++ condition-declaration: `if (Type x = expr) { ... } else { ... }`
@@ -355,6 +404,7 @@ impl Parser {
                             is_constinit = dspec.is_constinit,
                             is_unused = dspec.attrs.is_unused,
                             is_indeterminate = dspec.attrs.is_indeterminate,
+                            is_typedef = false,
                             align_expr = dspec.align_expr,
                     }]
                     let vd_id = self.unit.add_stmt(vd)
@@ -408,6 +458,7 @@ impl Parser {
                             is_constinit = dspec.is_constinit,
                             is_unused = dspec.attrs.is_unused,
                             is_indeterminate = dspec.attrs.is_indeterminate,
+                            is_typedef = false,
                             align_expr = dspec.align_expr,
                     }]
                     let vd_id = self.unit.add_stmt(vd)
@@ -693,13 +744,22 @@ impl Parser {
             if !is_inl_ns && self.check(TokKind.Ident) && self.peek_at(1).kind == TokKind.Assign {
                 let alias = self.advance().text
                 discard self.advance()
+                let is_abs = self.match_tok(TokKind.ColonColon)
                 var target List[Text] = []
                 while self.check(TokKind.Ident) {
                     target.push(self.advance().text)
                     if !self.match_tok(TokKind.ColonColon) { break }
                 }
                 discard self.expect(TokKind.Semi, "`;` after namespace alias")
-                self.ns_aliases.set(alias, target)
+                if len(self.scopes) == 0 {
+                    self.ns_aliases.set(alias, target)
+                }
+                var nad = DeclNode.empty(DeclKind.NsAlias, nst.file, nst.line, nst.col)
+                nad.name = alias
+                nad.scopes = self.scopes
+                nad.using_ns = target
+                nad.is_extern = is_abs
+                discard self.unit.add_decl(nad)
                 return
             }
             var added = 0
@@ -746,6 +806,7 @@ impl Parser {
                 var ud = DeclNode.empty(DeclKind.UsingDir, nst.file, nst.line, nst.col)
                 ud.scopes = self.scopes
                 ud.using_ns = full_ns_path
+                ud.is_inline = true
                 discard self.unit.add_decl(ud)
             }
             return

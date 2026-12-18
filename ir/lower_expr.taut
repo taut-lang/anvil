@@ -9,6 +9,7 @@
 //   - Variadics (`va_start`/`va_arg`/`va_end`/`va_copy` + libc `printf` promotions)
 
 import std.collections
+import spec
 import layout
 import front
 import sema
@@ -191,6 +192,31 @@ impl LowerCtx {
         self.emit(an)
     }
 
+    /// Returns the effective `this` pointer for a member/field access targeting `target_owner_rid`
+    /// (`-1` means the enclosing class when inside a lambda that captured outer `this`).
+    pure fn lower_effective_this_ptr(inout self, target_owner_rid Int) Int {
+        var cur_tp = self.const_i64(0)
+        match self.lookup_local("this") {
+            Some(ts) => { cur_tp = self.load_ty(ts.addr_val, ts.type_id) }
+            None => { return cur_tp }
+        }
+        if self.cur_rec_id >= 0 && self.cur_rec_id < len(self.cu.records) {
+            let rec = self.cu.records[self.cur_rec_id]
+            if rec.is_lambda && rec.enclosing_rec_id >= 0
+                && (target_owner_rid < 0 || target_owner_rid != self.cur_rec_id)
+            {
+                match self.cu.find_field(self.cur_rec_id, "__carve_outer_this") {
+                    Some(ofld) => {
+                        let oaddr = self.lower_field_addr(cur_tp, ofld)
+                        return self.load_ty(oaddr, ofld.type_id)
+                    }
+                    None => {}
+                }
+            }
+        }
+        cur_tp
+    }
+
     /// Lowers an lvalue expression to its memory address (`I64`).
     pure fn lower_lval_addr(inout self, expr_id Int) Int {
         if expr_id < 0 || expr_id >= len(self.cu.unit.exprs) { return self.const_i64(0) }
@@ -207,7 +233,7 @@ impl LowerCtx {
                     }
                     None => {}
                 }
-                // Implicit `this->field` (or static class member) inside C++ member methods!
+                // Implicit `this->field` (or enclosing class field in a lambda, or static member) inside C++ methods!
                 if self.cur_rec_id >= 0 {
                     match self.cu.find_field(self.cur_rec_id, e.text_val) {
                         Some(f) => {
@@ -225,7 +251,26 @@ impl LowerCtx {
                         }
                         None => {}
                     }
-                    let sr = self.cu.records[self.cur_rec_id]
+                    let cur_rec = self.cu.records[self.cur_rec_id]
+                    if cur_rec.is_lambda && cur_rec.enclosing_rec_id >= 0 {
+                        match self.cu.find_field(cur_rec.enclosing_rec_id, e.text_val) {
+                            Some(ef) => {
+                                let outer_tp = self.lower_effective_this_ptr(cur_rec.enclosing_rec_id)
+                                let f_addr = self.lower_field_addr(outer_tp, ef)
+                                if self.cu.is_ref(ef.type_id) {
+                                    return self.load_ty(f_addr, self.cu.ty_void_ptr)
+                                }
+                                return f_addr
+                            }
+                            None => {}
+                        }
+                    }
+                    let eff_rid = if cur_rec.is_lambda && cur_rec.enclosing_rec_id >= 0 {
+                        cur_rec.enclosing_rec_id
+                    } else {
+                        self.cur_rec_id
+                    }
+                    let sr = self.cu.records[eff_rid]
                     var sscopes = sr.scopes
                     sscopes.push(sr.name)
                     let sqn = join_scopes_ir(sscopes, e.text_val)
@@ -308,8 +353,60 @@ impl LowerCtx {
                     let (pv, _) = self.lower_cxx_operator_expr(expr_id, op_fid, e.a, -1)
                     return pv
                 }
-                let (pv, _) = self.lower_expr(e.a)
-                pv
+                let (pv0, pty0) = self.lower_expr(e.a)
+                if spec.deref_ref_ptr_needs_load(if self.cu.is_ref(pty0) { 1 } else { 0 }) == 1 {
+                    return self.lower_deref_scalar_ref(pv0, pty0).0
+                }
+                pv0
+            }
+            front.ExprKind.Unary if e.op == "++pre" || e.op == "--pre" => {
+                let op_fid = self.cu.call_target_fn.get(expr_id).unwrap_or(-1)
+                let mode = spec.pre_incdec_lval_yields_addr(1, if op_fid >= 0 { 1 } else { 0 })
+                if mode == 2 {
+                    let (pv, _) = self.lower_cxx_operator_expr(expr_id, op_fid, e.a, -1)
+                    return pv
+                }
+                let is_inc = e.op == "++pre"
+                let l_ty = self.cu.strip_ref(self.cu.expr_types[e.a])
+                let lt = self.cu.type_of(l_ty)
+                let addr = self.lower_lval_addr(e.a)
+                let step_amt = if lt.kind == sema.SemaTypeKind.Ptr {
+                    let esz = self.cu.type_of(lt.inner).size
+                    if esz > 0 { esz } else { 1 }
+                } else {
+                    1
+                }
+                if lt.is_atomic && lt.size.match(1 | 2 | 4 | 8) {
+                    discard self.lower_atomic_inc_dec(addr, l_ty, step_amt, is_inc, false)
+                    return addr
+                }
+                let old_v = self.load_ty(addr, l_ty)
+                let new_v = if self.cu.is_float(l_ty) {
+                    let one = self.const_f64((1.0).to_bits())
+                    var fop = IrInst.new(0, if is_inc { IrOp.FAdd } else { IrOp.FSub }, IrTy.F64)
+                    fop.a0 = old_v; fop.a1 = one
+                    self.emit(fop)
+                } else {
+                    let dv = self.const_i64(step_amt)
+                    if lt.kind == sema.SemaTypeKind.Ptr {
+                        var op = IrInst.new(0, if is_inc { IrOp.Add } else { IrOp.Sub }, IrTy.I64)
+                        op.a0 = old_v; op.a1 = dv
+                        self.emit(op)
+                    } else {
+                        self.emit_checked_int_binop(if is_inc { "+" } else { "-" }, old_v, dv, l_ty)
+                    }
+                }
+                self.store_ty(addr, new_v, l_ty, l_ty)
+                addr
+            }
+            front.ExprKind.Assign => {
+                let op_fid = self.cu.call_target_fn.get(expr_id).unwrap_or(-1)
+                if op_fid >= 0 {
+                    let (pv, _) = self.lower_cxx_operator_expr(expr_id, op_fid, e.a, e.b)
+                    return pv
+                }
+                discard self.lower_expr(expr_id)
+                self.lower_lval_addr(e.a)
             }
             front.ExprKind.Index => {
                 let op_fid = self.cu.call_target_fn.get(expr_id).unwrap_or(-1)
@@ -550,18 +647,36 @@ impl LowerCtx {
                 (self.sym_addr(sym), self.cu.decay_type(ty_id))
             }
             front.ExprKind.This => {
-                match self.lookup_local("this") {
-                    Some(ts) => (self.load_ty(ts.addr_val, ts.type_id), ts.type_id)
-                    None => (self.const_i64(0), ty_id)
+                if self.lookup_local("this").is_some() {
+                    (self.lower_effective_this_ptr(-1), ty_id)
+                } else {
+                    (self.const_i64(0), ty_id)
                 }
             }
             front.ExprKind.Ident => {
                 // Enumerators first if not shadowed by local
                 if self.lookup_local(e.text_val).is_none() {
-                    let is_mem = self.cur_rec_id >= 0 && self.cu.find_field(self.cur_rec_id, e.text_val).is_some()
+                    let is_mem = self.cur_rec_id >= 0 && (self.cu.find_field(self.cur_rec_id, e.text_val).is_some()
+                        || (self.cu.records[self.cur_rec_id].is_lambda
+                            && self.cu.records[self.cur_rec_id].enclosing_rec_id >= 0
+                            && self.cu.find_field(self.cu.records[self.cur_rec_id].enclosing_rec_id, e.text_val).is_some()))
                     if !is_mem {
+                        var walk_rid = self.cur_rec_id
+                        var walk_d = 0
+                        while walk_rid >= 0 && walk_rid < len(self.cu.records) && walk_d < 8 {
+                            let owr = self.cu.records[walk_rid]
+                            var own_sc = owr.scopes
+                            own_sc.push(owr.name)
+                            let own_qn = join_scopes_ir(own_sc, e.text_val)
+                            match self.cu.enumerator_vals.get(own_qn) {
+                                Some(ev) => { return (self.const_i64(ev), if ty_id >= 0 { ty_id } else { self.cu.ty_int }) }
+                                None => {}
+                            }
+                            walk_rid = owr.enclosing_rec_id
+                            walk_d += 1
+                        }
                         match self.cu.enumerator_vals.get(e.text_val) {
-                            Some(ev) => { return (self.const_i64(ev), self.cu.ty_int) }
+                            Some(ev) => { return (self.const_i64(ev), if ty_id >= 0 { ty_id } else { self.cu.ty_int }) }
                             None => {}
                         }
                         // Function designator decays to function address
@@ -594,7 +709,7 @@ impl LowerCtx {
             front.ExprKind.ScopedIdent => {
                 let qn = join_scopes_ir(e.scopes, e.text_val)
                 match self.cu.enumerator_vals.get(qn) {
-                    Some(ev) => { return (self.const_i64(ev), self.cu.ty_int) }
+                    Some(ev) => { return (self.const_i64(ev), if ty_id >= 0 { ty_id } else { self.cu.ty_int }) }
                     None => {}
                 }
                 let addr = self.lower_lval_addr(expr_id)
@@ -695,6 +810,7 @@ impl LowerCtx {
                     self.alloca(if t.size > 0 { t.size } else { 8 }, if t.align > 0 { t.align } else { 8 })
                 }
                 let cfid = self.cu.expr_ctor_target.get(expr_id).unwrap_or(-1)
+                let conv_fid = if cfid < 0 { self.cu.call_target_fn.get(expr_id).unwrap_or(-1) } else { -1 }
                 if e.op == "ctor" && cfid >= 0 && e.a >= 0 {
                     let il = self.cu.unit.exprs[e.a]
                     var cargs List[Int] = []
@@ -703,7 +819,14 @@ impl LowerCtx {
                         cargs.push(il.init_elems[k].value)
                         k += 1
                     }
+                    self.maybe_zero_value_init_defaulted_ctor(slot, ty_id, cfid, len(cargs))
                     self.lower_call_ctor(slot, cfid, cargs)
+                } else if e.op == "ctor" && conv_fid >= 0 && conv_fid < len(self.cu.funcs) && e.a >= 0
+                    && len(self.cu.unit.exprs[e.a].init_elems) == 1
+                    && spec.ctor_lit_uses_conv_op(0, 1, 1) == 1
+                {
+                    let (src_v, _) = self.lower_expr(self.cu.unit.exprs[e.a].init_elems[0].value)
+                    discard self.lower_direct_fn_call_to(conv_fid, src_v, [], slot)
                 } else {
                     self.lower_local_init(slot, ty_id, e.a)
                 }
@@ -716,7 +839,7 @@ impl LowerCtx {
                     (self.load_ty(slot, ty_id), ty_id)
                 }
             }
-            front.ExprKind.Cast => self.lower_cxx_cast_expr(e, ty_id)
+            front.ExprKind.Cast => self.lower_cxx_cast_expr(expr_id, e, ty_id)
             front.ExprKind.DynamicCast => self.lower_cxx_dynamic_cast(expr_id)
             front.ExprKind.Member => {
                 match self.try_lower_bitfield_lval(expr_id) {
@@ -949,7 +1072,12 @@ impl LowerCtx {
             return (self.lower_lval_addr(e.a), ty_id)
         }
         if e.op == "*" {
-            let (pv, _) = self.lower_expr(e.a)
+            let (pv0, pty0) = self.lower_expr(e.a)
+            let pv = if spec.deref_ref_ptr_needs_load(if self.cu.is_ref(pty0) { 1 } else { 0 }) == 1 {
+                self.lower_deref_scalar_ref(pv0, pty0).0
+            } else {
+                pv0
+            }
             let t = self.cu.type_of(ty_id)
             if self.cu.is_aggregate(ty_id) || t.kind == sema.SemaTypeKind.Array || t.kind == sema.SemaTypeKind.Func {
                 return (pv, ty_id)
@@ -1083,8 +1211,18 @@ impl LowerCtx {
             return (self.emit(ld), ty_id)
         }
 
-        let (lv_raw, lt_raw) = self.lower_expr(e.a)
-        let (rv_raw, rt_raw) = self.lower_expr(e.b)
+        let (lv0, lt0) = self.lower_expr(e.a)
+        let (rv0, rt0) = self.lower_expr(e.b)
+        let (lv_raw, lt_raw) = if spec.binary_ref_operand_needs_load(if self.cu.is_ref(lt0) { 1 } else { 0 }) == 1 {
+            self.lower_deref_scalar_ref(lv0, lt0)
+        } else {
+            (lv0, lt0)
+        }
+        let (rv_raw, rt_raw) = if spec.binary_ref_operand_needs_load(if self.cu.is_ref(rt0) { 1 } else { 0 }) == 1 {
+            self.lower_deref_scalar_ref(rv0, rt0)
+        } else {
+            (rv0, rt0)
+        }
         let lt = self.cu.decay_type(lt_raw)
         let rt = self.cu.decay_type(rt_raw)
         let l_is_ptr = self.cu.type_of(lt).kind == sema.SemaTypeKind.Ptr
