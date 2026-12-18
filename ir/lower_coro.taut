@@ -26,9 +26,12 @@ import front
 import sema
 
 pub record CoroRaiiEntry {
-    var_off  CoroFrameOff
-    flag_off CoroFrameOff
-    dtor_fid Int
+    var_off    CoroFrameOff
+    flag_off   CoroFrameOff
+    dtor_fid   Int
+    is_array   Bool
+    elem_count Int
+    elem_size  Int
 }
 
 pub record CoroLowerState {
@@ -160,9 +163,9 @@ pure fn coro_scan_stmt_slots(
                 let voff = cur_off
                 var_offs.set(key, CoroFrameOff.from(voff))
                 cur_off += sz
-                if !cu.is_ref(vty) && vt.rec_id >= 0 && vt.rec_id < len(cu.records) {
-                    let dfid = cu.records[vt.rec_id].dtor_fn_id
-                    if dfid >= 0 {
+                if !cu.is_ref(vty) {
+                    let dt = cu.resolve_cxx_dtor_target(vty)
+                    if dt.dtor_fid >= 0 {
                         let foff = cur_off
                         flag_offs.set(key, CoroFrameOff.from(foff))
                         cur_off += 8
@@ -170,7 +173,10 @@ pure fn coro_scan_stmt_slots(
                             CoroRaiiEntry {
                                 var_off = CoroFrameOff.from(voff),
                                 flag_off = CoroFrameOff.from(foff),
-                                dtor_fid = dfid,
+                                dtor_fid = dt.dtor_fid,
+                                is_array = dt.is_array,
+                                elem_count = dt.elem_count,
+                                elem_size = dt.elem_size,
                             },
                         )
                     }
@@ -402,7 +408,12 @@ impl LowerCtx {
             discard self.emit(clr)
             let df = self.cu.funcs[ent.dtor_fid]
             let obj_addr = self.ptr_add_imm(frame_ptr, ent.var_off.raw())
-            discard self.emit_call_or_invoke(df.mangled_name, [obj_addr], [IrTy.Ptr], [], false, df.is_noexcept)
+            if ent.is_array && ent.elem_count > 0 {
+                let cnt_v = self.const_i64(ent.elem_count)
+                self.emit_cxx_array_dtor_loop(obj_addr, df.mangled_name, ent.elem_size, cnt_v)
+            } else {
+                discard self.emit_call_or_invoke(df.mangled_name, [obj_addr], [IrTy.Ptr], [], false, df.is_noexcept)
+            }
             self.jmp(next_bb)
             self.cur_bb = next_bb
             ri -= 1
@@ -522,7 +533,7 @@ impl LowerCtx {
         dp.int_val = 0
         let d_frame = self.emit(dp)
         self.emit_coro_destroy_all_locals(d_frame, raii_entries)
-        if p_rec >= 0 && p_rec < len(self.cu.records) && self.cu.records[p_rec].dtor_fn_id >= 0 {
+        if self.cu.record_needs_dtor_call(p_rec) {
             let pdf = self.cu.funcs[self.cu.records[p_rec].dtor_fn_id]
             let p_addr = self.ptr_add_imm(d_frame, hdr_sz)
             discard self.emit_call_or_invoke(pdf.mangled_name, [p_addr], [IrTy.Ptr], [], false, pdf.is_noexcept)
@@ -869,24 +880,32 @@ impl LowerCtx {
             st.aux = 1
             discard self.emit(st)
             if len(self.raii_scopes) > 0 {
-                let t = self.cu.type_of(ty_id)
-                if t.rec_id >= 0 && t.rec_id < len(self.cu.records) {
-                    let dfid = self.cu.records[t.rec_id].dtor_fn_id
-                    if dfid >= 0 {
-                        let top = len(self.raii_scopes) - 1
-                        var ent = self.raii_scopes[top]
-                        ent.push(RaiiEntry {
-                                addr_val = IrInstId.from(slot),
-                                rec_id = t.rec_id,
-                                dtor_fid = dfid,
-                                is_virtual = false,
-                                coro_flag_off = foff,
-                                guard_slot = -1,
-                                is_ctor_subobj = false,
-                                is_base_subobj = false,
-                        })
-                        self.raii_scopes[top] = ent
+                let dt = self.cu.resolve_cxx_dtor_target(ty_id)
+                if dt.dtor_fid >= 0 {
+                    if dt.is_array && !self.raii_array_meta.contains_key(slot) {
+                        self.raii_array_meta.set(
+                            slot,
+                            RaiiArrayMeta {
+                                elem_rec_id = dt.rec_id,
+                                total_count = dt.elem_count,
+                                elem_size = dt.elem_size,
+                                count_slot = -1,
+                            }
+                        )
                     }
+                    let top = len(self.raii_scopes) - 1
+                    var ent = self.raii_scopes[top]
+                    ent.push(RaiiEntry {
+                            addr_val = IrInstId.from(slot),
+                            rec_id = dt.rec_id,
+                            dtor_fid = dt.dtor_fid,
+                            is_virtual = false,
+                            coro_flag_off = foff,
+                            guard_slot = -1,
+                            is_ctor_subobj = false,
+                            is_base_subobj = false,
+                    })
+                    self.raii_scopes[top] = ent
                 }
             }
             return

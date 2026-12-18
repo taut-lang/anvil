@@ -1,0 +1,1056 @@
+// sema/cxx_triviality.taut — Single-Authority C++ Special-Member Triviality, ABI & Cleanup Queries
+//
+// Owns the SOLE authoritative semantic decisions for C++ record/type triviality, Itanium §3.1.1 /
+// Win64 ABI non-trivial-for-calls classification, and runtime destructor/array/cookie cleanup targets.
+// Every decision delegates to the formally verified `@verify.checkfree @verify.unique_result`
+// kernels in `spec/carve_cxx20_spec.taut` and `spec/carve_spec.taut`.
+//
+// Consumed uniformly by both `sema/` (type traits, `class_needs_implicit_dtor`, `expr_del_dtor`)
+// and `ir/` (`lower_abi`, `lower_cxx`, `lower_cxx_copy`, `lower_cxx_vbase_memptr`, `lower_cxx20`,
+// `lower_eh`, `lower_eh_win64`, `lower_coro`, `lower`) so changing any C++ triviality or cleanup
+// rule requires editing exactly ONE semantic authority.
+
+import std.collections
+import spec
+import front
+
+/// Single-authority C++ runtime destructor cleanup target resolved for any type `ty_id`
+/// (scalars, references, class records, and 1D/multidimensional fixed-size arrays `Obj[2][3]`).
+pub record CxxDtorTarget {
+    pub rec_id     Int  // Element record ID (-1 if not a record or no runtime dtor call needed)
+    pub dtor_fid   Int  // Destructor function ID in `cu.funcs` (-1 if no runtime dtor call needed)
+    pub is_array   Bool // True iff `ty_id` was a 1D/multidimensional fixed-size array of records
+    pub elem_count Int  // Flattened element count (`1` for single record, `N*M...` for arrays, `0` if none)
+    pub elem_ty    Int  // Innermost element SemaType ID (`-1` if none)
+    pub elem_size  Int  // Byte size of one innermost element (`>= 1` when `dtor_fid >= 0`)
+}
+
+impl CxxDtorTarget {
+    pub pure fn none() CxxDtorTarget {
+        CxxDtorTarget {
+            rec_id = -1,
+            dtor_fid = -1,
+            is_array = false,
+            elem_count = 0,
+            elem_ty = -1,
+            elem_size = 0,
+        }
+    }
+}
+
+/// Internal single-pass classification of a C++ record's directly declared special members.
+record CxxRecordSpecials {
+    has_dtor_fn               Bool
+    dtor_is_user_provided     Bool
+    dtor_is_virtual           Bool
+    dtor_is_deleted           Bool
+    has_decl_copy_ctor        Bool
+    has_decl_move_ctor        Bool
+    has_non_del_copy_ctor     Bool
+    has_non_del_move_ctor     Bool
+    has_user_copy_move_ctor   Bool
+    has_decl_copy_assign      Bool
+    has_decl_move_assign      Bool
+    has_non_del_copy_assign   Bool
+    has_non_del_move_assign   Bool
+    has_user_copy_move_assign Bool
+    has_ref_or_const_field    Bool
+}
+
+impl CxxRecordSpecials {
+    pure fn empty() CxxRecordSpecials {
+        CxxRecordSpecials {
+            has_dtor_fn = false,
+            dtor_is_user_provided = false,
+            dtor_is_virtual = false,
+            dtor_is_deleted = false,
+            has_decl_copy_ctor = false,
+            has_decl_move_ctor = false,
+            has_non_del_copy_ctor = false,
+            has_non_del_move_ctor = false,
+            has_user_copy_move_ctor = false,
+            has_decl_copy_assign = false,
+            has_decl_move_assign = false,
+            has_non_del_copy_assign = false,
+            has_non_del_move_assign = false,
+            has_user_copy_move_assign = false,
+            has_ref_or_const_field = false,
+        }
+    }
+}
+
+impl CheckedUnit {
+    /// Unwraps all outer `SemaTypeKind.Array` dimensions (up to depth 16) to the innermost element type.
+    pub pure fn unwrap_array_elem_type(self, ty_id Int) Int {
+        var cur = ty_id
+        var d = 0
+        while cur >= 0 && d < 16 {
+            let t = self.type_of(cur)
+            if t.kind == SemaTypeKind.Array && t.inner >= 0 {
+                cur = t.inner
+                d += 1
+            } else {
+                break
+            }
+        }
+        cur
+    }
+
+    /// Unwraps 1D or multidimensional fixed-size arrays (`Obj[2][3]`) into
+    /// `(is_fixed_array, total_elements, innermost_elem_ty)`.
+    /// Returns `(false, 1, ty_id)` for non-array types, and `(false, 0, innermost)` for VLAs or unbounded/zero arrays.
+    pub pure fn unwrap_cxx_array_dims(self, ty_id Int) (Bool, Int, Int) {
+        var cur = ty_id
+        var total = 1
+        var saw_arr = false
+        var depth = 0
+        while cur >= 0 && depth < 16 {
+            let t = self.type_of(cur)
+            if t.kind != SemaTypeKind.Array {
+                break
+            }
+            if t.vla_len_expr >= 0 || t.array_len <= 0 || t.inner < 0 {
+                return (false, 0, self.unwrap_array_elem_type(cur))
+            }
+            saw_arr = true
+            let alen = t.array_len
+            if alen > 1073741824 || total > 1073741824 / alen {
+                return (false, 0, self.unwrap_array_elem_type(cur))
+            }
+            total = total * alen
+            cur = t.inner
+            depth += 1
+        }
+        (saw_arr, total, cur)
+    }
+
+    /// Classifies `cf` as copy/move constructor of `rec_id` per ISO C++ `[class.copy.ctor]/1`:
+    /// returns `1` for copy ctor (`T&` / `const T&`), `2` for move ctor (`T&&`), or `0` otherwise.
+    pure fn classify_self_ctor_kind(self, rec_id Int, cf SemaFunc) Int {
+        let n_user = len(cf.param_types) - 1
+        if n_user < 1 { return 0 }
+        var pi = 1
+        while pi < n_user {
+            if !(pi < len(cf.param_defaults) && cf.param_defaults[pi] >= 0) {
+                return 0
+            }
+            pi += 1
+        }
+        let p1 = self.type_of(cf.param_types[1])
+        if p1.kind == SemaTypeKind.Ref && self.type_of(p1.inner).rec_id == rec_id {
+            return 1
+        }
+        if p1.kind == SemaTypeKind.RValueRef && self.type_of(p1.inner).rec_id == rec_id {
+            return 2
+        }
+        0
+    }
+
+    /// Classifies `af` (`operator=`) as copy/move assignment operator of `rec_id` per ISO C++ `[class.copy.assign]/1`:
+    /// returns `1` for copy assign (`Self`, `Self&`, `const Self&`), `2` for move assign (`Self&&`), or `0` otherwise.
+    pure fn classify_self_assign_kind(self, rec_id Int, af SemaFunc) Int {
+        if af.owner_rec_id != rec_id || len(af.param_types) < 2 { return 0 }
+        let n_user = len(af.param_types) - 1
+        var pi = 1
+        while pi < n_user {
+            if !(pi < len(af.param_defaults) && af.param_defaults[pi] >= 0) {
+                return 0
+            }
+            pi += 1
+        }
+        let p1 = self.type_of(af.param_types[1])
+        if p1.kind == SemaTypeKind.RValueRef && self.type_of(p1.inner).rec_id == rec_id {
+            return 2
+        }
+        if (p1.kind == SemaTypeKind.Ref && self.type_of(p1.inner).rec_id == rec_id)
+            || ((p1.kind == SemaTypeKind.Struct || p1.kind == SemaTypeKind.Union) && p1.rec_id == rec_id)
+        {
+            return 1
+        }
+        0
+    }
+
+    /// Single-pass scan of `rec_id`'s directly declared destructor, copy/move ctors, copy/move assigns,
+    /// and reference/`const` own data members.
+    pure fn classify_record_specials(self, rec_id Int) CxxRecordSpecials {
+        var sp = CxxRecordSpecials.empty()
+        if rec_id < 0 || rec_id >= len(self.records) { return sp }
+        let r = self.records[rec_id]
+
+        // 1. Destructor
+        if r.dtor_fn_id >= 0 && r.dtor_fn_id < len(self.funcs) {
+            let df = self.funcs[r.dtor_fn_id]
+            sp.has_dtor_fn = true
+            sp.dtor_is_deleted = df.is_deleted
+            sp.dtor_is_virtual = df.is_virtual
+            sp.dtor_is_user_provided = !df.is_defaulted && !df.is_synthesized && !df.is_deleted
+        }
+
+        // 2. Copy & move constructors (scan ALL `r.ctor_ids`, never just overwritten `copy_ctor_id`!)
+        var ci = 0
+        while ci < len(r.ctor_ids) {
+            let cfid = r.ctor_ids[ci]
+            if cfid >= 0 && cfid < len(self.funcs) {
+                let cf = self.funcs[cfid]
+                let ck = self.classify_self_ctor_kind(rec_id, cf)
+                if ck == 1 {
+                    sp.has_decl_copy_ctor = true
+                    if !cf.is_deleted {
+                        sp.has_non_del_copy_ctor = true
+                        if !cf.is_defaulted && !cf.is_synthesized {
+                            sp.has_user_copy_move_ctor = true
+                        }
+                    }
+                } else if ck == 2 {
+                    sp.has_decl_move_ctor = true
+                    if !cf.is_deleted {
+                        sp.has_non_del_move_ctor = true
+                        if !cf.is_defaulted && !cf.is_synthesized {
+                            sp.has_user_copy_move_ctor = true
+                        }
+                    }
+                }
+            }
+            ci += 1
+        }
+
+        // 3. Copy & move assignment operators (`operator=`)
+        let assign_lst = self.method_overloads.get(f"{rec_id}:operator=").unwrap_or([])
+        var ai = 0
+        while ai < len(assign_lst) {
+            let afid = assign_lst[ai]
+            if afid >= 0 && afid < len(self.funcs) {
+                let af = self.funcs[afid]
+                let ak = self.classify_self_assign_kind(rec_id, af)
+                if ak == 1 {
+                    sp.has_decl_copy_assign = true
+                    if !af.is_deleted {
+                        sp.has_non_del_copy_assign = true
+                        if !af.is_defaulted && !af.is_synthesized {
+                            sp.has_user_copy_move_assign = true
+                        }
+                    }
+                } else if ak == 2 {
+                    sp.has_decl_move_assign = true
+                    if !af.is_deleted {
+                        sp.has_non_del_move_assign = true
+                        if !af.is_defaulted && !af.is_synthesized {
+                            sp.has_user_copy_move_assign = true
+                        }
+                    }
+                }
+            }
+            ai += 1
+        }
+
+        // 4. Own reference / `const` data members (which implicitly delete copy assignment)
+        var fi = 0
+        while fi < len(r.fields) {
+            let fl = r.fields[fi]
+            if fl.owner_rec_id == rec_id && fl.name != "__vptr" {
+                let ft = self.type_of(fl.type_id)
+                if ft.kind == SemaTypeKind.Ref || ft.kind == SemaTypeKind.RValueRef {
+                    sp.has_ref_or_const_field = true
+                } else {
+                    let et = self.type_of(self.unwrap_array_elem_type(fl.type_id))
+                    if et.is_const {
+                        sp.has_ref_or_const_field = true
+                    }
+                }
+            }
+            fi += 1
+        }
+        sp
+    }
+
+    // ---------------------------------------------------------------------
+    // 1. Destructibility & Runtime Destructor Cleanup Authority
+    // ---------------------------------------------------------------------
+
+    pure fn is_record_trivially_destructible_rec(self, rec_id Int, depth Int) Bool {
+        if rec_id < 0 || rec_id >= len(self.records) { return true }
+        if depth > 16 { return false }
+        let r = self.records[rec_id]
+        let sp = self.classify_record_specials(rec_id)
+        var sub_nt = false
+        if !sp.dtor_is_user_provided && !sp.dtor_is_virtual && !sp.dtor_is_deleted {
+            var bi = 0
+            while bi < len(r.bases) && !sub_nt {
+                if !r.bases[bi].is_virtual
+                    && !self.is_record_trivially_destructible_rec(r.bases[bi].base_rec_id, depth + 1)
+                {
+                    sub_nt = true
+                }
+                bi += 1
+            }
+            var vbi = 0
+            while vbi < len(r.vbases) && !sub_nt {
+                if !self.is_record_trivially_destructible_rec(r.vbases[vbi].base_rec_id, depth + 1) {
+                    sub_nt = true
+                }
+                vbi += 1
+            }
+            var fi = 0
+            while fi < len(r.fields) && !sub_nt {
+                let fl = r.fields[fi]
+                if fl.owner_rec_id == rec_id && fl.name != "__vptr" {
+                    let ft = self.type_of(fl.type_id)
+                    if ft.kind != SemaTypeKind.Ref && ft.kind != SemaTypeKind.RValueRef {
+                        let et = self.type_of(self.unwrap_array_elem_type(fl.type_id))
+                        if (et.kind == SemaTypeKind.Struct || et.kind == SemaTypeKind.Union)
+                            && et.rec_id >= 0 && et.rec_id < len(self.records)
+                            && !self.is_record_trivially_destructible_rec(et.rec_id, depth + 1)
+                        {
+                            sub_nt = true
+                        }
+                    }
+                }
+                fi += 1
+            }
+        }
+        spec.cxx_record_trivially_destructible(
+            if sp.dtor_is_user_provided { 1 } else { 0 },
+            if sp.dtor_is_virtual { 1 } else { 0 },
+            if sp.dtor_is_deleted { 1 } else { 0 },
+            if sub_nt { 1 } else { 0 }
+        ) == 1
+    }
+
+    /// Single-authority ISO C++ `[class.dtor]/6` trivial destructor check for record `rec_id`.
+    pub pure fn is_record_trivially_destructible(self, rec_id Int) Bool {
+        self.is_record_trivially_destructible_rec(rec_id, 0)
+    }
+
+    /// Single-authority ISO C++ `__is_trivially_destructible(T)` for any type `ty_id`
+    /// (handling references, `void`, functions, bounded/unbounded/multidimensional arrays, and classes).
+    pub pure fn is_trivially_destructible_type(self, ty_id Int) Bool {
+        let t0 = self.type_of(ty_id)
+        if t0.kind == SemaTypeKind.Ref || t0.kind == SemaTypeKind.RValueRef {
+            return true
+        }
+        if t0.kind == SemaTypeKind.Void || t0.kind == SemaTypeKind.Func {
+            return false
+        }
+        var cur = ty_id
+        var depth = 0
+        while cur >= 0 && depth < 16 {
+            let ct = self.type_of(cur)
+            if ct.kind == SemaTypeKind.Array {
+                if ct.array_len < 0 || ct.inner < 0 { return false }
+                cur = ct.inner
+                depth += 1
+            } else {
+                break
+            }
+        }
+        let et = self.type_of(cur)
+        if et.kind == SemaTypeKind.Void || et.kind == SemaTypeKind.Func {
+            return false
+        }
+        if (et.kind == SemaTypeKind.Struct || et.kind == SemaTypeKind.Union)
+            && et.rec_id >= 0 && et.rec_id < len(self.records)
+        {
+            return self.is_record_trivially_destructible(et.rec_id)
+        }
+        true
+    }
+
+    pure fn is_record_destructible_rec(
+        self,
+        rec_id Int,
+        req_nothrow Bool,
+        allow_protected Bool,
+        depth Int
+    ) Bool {
+        if rec_id < 0 || rec_id >= len(self.records) { return true }
+        if depth > 16 { return false }
+        let r = self.records[rec_id]
+        var check_subobjs = true
+        if r.dtor_fn_id >= 0 && r.dtor_fn_id < len(self.funcs) {
+            let df = self.funcs[r.dtor_fn_id]
+            if df.is_deleted { return false }
+            if !df.is_synthesized && !df.ctor_is_accessible(allow_protected) {
+                return false
+            }
+            if req_nothrow && !df.is_noexcept { return false }
+            if !df.is_defaulted && !df.is_synthesized {
+                check_subobjs = false
+            }
+        }
+        if check_subobjs {
+            var bi = 0
+            while bi < len(r.bases) {
+                if !r.bases[bi].is_virtual
+                    && !self.is_record_destructible_rec(r.bases[bi].base_rec_id, req_nothrow, true, depth + 1)
+                {
+                    return false
+                }
+                bi += 1
+            }
+            var vbi = 0
+            while vbi < len(r.vbases) {
+                if !self.is_record_destructible_rec(r.vbases[vbi].base_rec_id, req_nothrow, true, depth + 1) {
+                    return false
+                }
+                vbi += 1
+            }
+            var fi = 0
+            while fi < len(r.fields) {
+                let fl = r.fields[fi]
+                if fl.owner_rec_id == rec_id && fl.name != "__vptr" {
+                    let ft = self.type_of(fl.type_id)
+                    if ft.kind != SemaTypeKind.Ref && ft.kind != SemaTypeKind.RValueRef {
+                        let et = self.type_of(self.unwrap_array_elem_type(fl.type_id))
+                        if (et.kind == SemaTypeKind.Struct || et.kind == SemaTypeKind.Union)
+                            && et.rec_id >= 0 && et.rec_id < len(self.records)
+                            && !self.is_record_destructible_rec(et.rec_id, req_nothrow, false, depth + 1)
+                        {
+                            return false
+                        }
+                    }
+                }
+                fi += 1
+            }
+        }
+        true
+    }
+
+    /// Single-authority ISO C++ `__is_destructible(T)` / `__is_nothrow_destructible(T)` query.
+    pub pure fn is_destructible_type(self, ty_id Int, req_nothrow Bool) Bool {
+        let t0 = self.type_of(ty_id)
+        if t0.kind == SemaTypeKind.Ref || t0.kind == SemaTypeKind.RValueRef {
+            return true
+        }
+        if t0.kind == SemaTypeKind.Void || t0.kind == SemaTypeKind.Func {
+            return false
+        }
+        var cur = ty_id
+        var depth = 0
+        while cur >= 0 && depth < 16 {
+            let ct = self.type_of(cur)
+            if ct.kind == SemaTypeKind.Array {
+                if ct.array_len < 0 || ct.inner < 0 { return false }
+                cur = ct.inner
+                depth += 1
+            } else {
+                break
+            }
+        }
+        let et = self.type_of(cur)
+        if et.kind == SemaTypeKind.Void || et.kind == SemaTypeKind.Func {
+            return false
+        }
+        if (et.kind == SemaTypeKind.Struct || et.kind == SemaTypeKind.Union)
+            && et.rec_id >= 0 && et.rec_id < len(self.records)
+        {
+            return self.is_record_destructible_rec(et.rec_id, req_nothrow, false, 0)
+        }
+        true
+    }
+
+    pure fn has_virtual_destructor_rec(self, rec_id Int, depth Int) Bool {
+        if rec_id < 0 || rec_id >= len(self.records) || depth > 16 { return false }
+        let r = self.records[rec_id]
+        if r.dtor_fn_id >= 0 && r.dtor_fn_id < len(self.funcs) && self.funcs[r.dtor_fn_id].is_virtual {
+            return true
+        }
+        var bi = 0
+        while bi < len(r.bases) {
+            if self.has_virtual_destructor_rec(r.bases[bi].base_rec_id, depth + 1) {
+                return true
+            }
+            bi += 1
+        }
+        var vbi = 0
+        while vbi < len(r.vbases) {
+            if self.has_virtual_destructor_rec(r.vbases[vbi].base_rec_id, depth + 1) {
+                return true
+            }
+            vbi += 1
+        }
+        false
+    }
+
+    /// Single-authority ISO C++ `__has_virtual_destructor(T)` query (including inherited virtual destructors).
+    pub pure fn has_virtual_destructor_type(self, ty_id Int) Bool {
+        let t = self.type_of(ty_id)
+        if (t.kind != SemaTypeKind.Struct && t.kind != SemaTypeKind.Union)
+            || t.rec_id < 0 || t.rec_id >= len(self.records)
+        {
+            return false
+        }
+        self.has_virtual_destructor_rec(t.rec_id, 0)
+    }
+
+    /// Single-authority check: does `rec_id` require an actual runtime destructor call
+    /// (RAII registration, `new[]`/`delete[]` cookie, `delete`, ctor unwind, dtor epilogue, `throw`)?
+    pub pure fn record_needs_dtor_call(self, rec_id Int) Bool {
+        if !self.opts.is_cxx || rec_id < 0 || rec_id >= len(self.records) { return false }
+        let sp = self.classify_record_specials(rec_id)
+        let is_td = if self.is_record_trivially_destructible(rec_id) { 1 } else { 0 }
+        spec.cxx_record_needs_dtor_call(
+            if sp.has_dtor_fn { 1 } else { 0 },
+            if sp.dtor_is_deleted { 1 } else { 0 },
+            is_td
+        ) == 1
+    }
+
+    /// Single-authority cleanup target resolution for ANY C++ type `ty_id`
+    /// (scalars, references, class records, and 1D/multidimensional fixed-size arrays `Obj[2][3]`).
+    pub pure fn resolve_cxx_dtor_target(self, ty_id Int) CxxDtorTarget {
+        if !self.opts.is_cxx || ty_id < 0 { return CxxDtorTarget.none() }
+        let t0 = self.type_of(ty_id)
+        if t0.kind == SemaTypeKind.Ref || t0.kind == SemaTypeKind.RValueRef {
+            return CxxDtorTarget.none()
+        }
+        let (is_arr, elem_cnt, elem_ty) = self.unwrap_cxx_array_dims(ty_id)
+        if t0.kind == SemaTypeKind.Array && (!is_arr || elem_cnt <= 0) {
+            return CxxDtorTarget.none()
+        }
+        let et = self.type_of(elem_ty)
+        if (et.kind != SemaTypeKind.Struct && et.kind != SemaTypeKind.Union)
+            || et.rec_id < 0 || et.rec_id >= len(self.records)
+        {
+            return CxxDtorTarget.none()
+        }
+        if !self.record_needs_dtor_call(et.rec_id) {
+            return CxxDtorTarget.none()
+        }
+        let dfid = self.records[et.rec_id].dtor_fn_id
+        CxxDtorTarget {
+            rec_id = et.rec_id,
+            dtor_fid = dfid,
+            is_array = is_arr,
+            elem_count = if is_arr { elem_cnt } else { 1 },
+            elem_ty,
+            elem_size = if et.size > 0 { et.size } else { 1 },
+        }
+    }
+
+    /// Single-authority check for synthesizing an implicit destructor on `rid`:
+    /// required iff any direct base, virtual base, or own field (including arrays) needs a runtime dtor call.
+    pub pure fn class_needs_implicit_dtor(self, rid Int) Bool {
+        if rid < 0 || rid >= len(self.records) { return false }
+        let r = self.records[rid]
+        var bi = 0
+        while bi < len(r.bases) {
+            if self.record_needs_dtor_call(r.bases[bi].base_rec_id) {
+                return true
+            }
+            bi += 1
+        }
+        var vi = 0
+        while vi < len(r.vbases) {
+            if self.record_needs_dtor_call(r.vbases[vi].base_rec_id) {
+                return true
+            }
+            vi += 1
+        }
+        var fi = 0
+        while fi < len(r.fields) {
+            let f = r.fields[fi]
+            if f.owner_rec_id == rid && f.name != "__vptr" {
+                let ft = self.type_of(f.type_id)
+                if ft.kind != SemaTypeKind.Ref && ft.kind != SemaTypeKind.RValueRef {
+                    let et = self.type_of(self.unwrap_array_elem_type(f.type_id))
+                    if self.record_needs_dtor_call(et.rec_id) {
+                        return true
+                    }
+                }
+            }
+            fi += 1
+        }
+        false
+    }
+
+    // ---------------------------------------------------------------------
+    // 2. Itanium C++ ABI §3.1.1 / Win64 Non-Trivial-for-Calls Authority
+    // ---------------------------------------------------------------------
+
+    pure fn is_cxx_record_nontrivial_for_abi_rec(self, rec_id Int, depth Int) Bool {
+        if !self.opts.is_cxx || rec_id < 0 || rec_id >= len(self.records) { return false }
+        if depth > 16 { return true }
+        let r = self.records[rec_id]
+        let sp = self.classify_record_specials(rec_id)
+        let dtor_nt = if self.is_record_trivially_destructible_rec(rec_id, depth) { 0 } else { 1 }
+        let elig_cm_ctor = spec.cxx_has_eligible_copy_move_ctor(
+            if sp.has_decl_copy_ctor { 1 } else { 0 },
+            if sp.has_decl_move_ctor { 1 } else { 0 },
+            if sp.has_non_del_copy_ctor { 1 } else { 0 },
+            if sp.has_non_del_move_ctor { 1 } else { 0 },
+            if sp.has_decl_move_assign { 1 } else { 0 }
+        )
+        let has_vb = if len(r.vbases) > 0 { 1 } else { 0 }
+        var sub_nt = false
+        if !r.is_polymorphic && has_vb == 0 && dtor_nt == 0 && !sp.has_user_copy_move_ctor && elig_cm_ctor == 1 {
+            var bi = 0
+            while bi < len(r.bases) && !sub_nt {
+                if !r.bases[bi].is_virtual
+                    && self.is_cxx_record_nontrivial_for_abi_rec(r.bases[bi].base_rec_id, depth + 1)
+                {
+                    sub_nt = true
+                }
+                bi += 1
+            }
+            var fi = 0
+            while fi < len(r.fields) && !sub_nt {
+                let fl = r.fields[fi]
+                if fl.owner_rec_id == rec_id && fl.name != "__vptr"
+                    && self.is_cxx_nontrivial_for_abi_rec(fl.type_id, depth + 1)
+                {
+                    sub_nt = true
+                }
+                fi += 1
+            }
+        }
+        spec.cxx_record_nontrivial_for_abi(
+            if r.is_polymorphic { 1 } else { 0 },
+            has_vb,
+            dtor_nt,
+            if sp.has_user_copy_move_ctor { 1 } else { 0 },
+            elig_cm_ctor,
+            if sub_nt { 1 } else { 0 }
+        ) == 1
+    }
+
+    pure fn is_cxx_nontrivial_for_abi_rec(self, ty_id Int, depth Int) Bool {
+        if !self.opts.is_cxx { return false }
+        if depth > 16 { return true }
+        let t = self.type_of(ty_id)
+        if t.kind == SemaTypeKind.Array && t.inner >= 0 {
+            return self.is_cxx_nontrivial_for_abi_rec(t.inner, depth + 1)
+        }
+        if (t.kind != SemaTypeKind.Struct && t.kind != SemaTypeKind.Union)
+            || t.rec_id < 0 || t.rec_id >= len(self.records)
+        {
+            return false
+        }
+        self.is_cxx_record_nontrivial_for_abi_rec(t.rec_id, depth)
+    }
+
+    /// Single-authority Itanium C++ ABI §3.1.1 / Win64 non-trivial-for-calls check for record `rec_id`.
+    pub pure fn is_cxx_record_nontrivial_for_abi(self, rec_id Int) Bool {
+        self.is_cxx_record_nontrivial_for_abi_rec(rec_id, 0)
+    }
+
+    /// Single-authority Itanium C++ ABI §3.1.1 / Win64 non-trivial-for-calls check for any type `ty_id`.
+    pub pure fn is_cxx_nontrivial_for_abi(self, ty_id Int) Bool {
+        self.is_cxx_nontrivial_for_abi_rec(ty_id, 0)
+    }
+
+    // ---------------------------------------------------------------------
+    // 3. Trivially Copyable / Trivial / POD / Relocation / Assignability
+    // ---------------------------------------------------------------------
+
+    pure fn is_record_trivially_copyable_rec(self, rec_id Int, depth Int) Bool {
+        if rec_id < 0 || rec_id >= len(self.records) || depth > 16 { return false }
+        let r = self.records[rec_id]
+        let sp = self.classify_record_specials(rec_id)
+        let dtor_triv = if self.is_record_trivially_destructible_rec(rec_id, depth) { 1 } else { 0 }
+        let elig_ctor = spec.cxx_has_eligible_copy_move_ctor(
+            if sp.has_decl_copy_ctor { 1 } else { 0 },
+            if sp.has_decl_move_ctor { 1 } else { 0 },
+            if sp.has_non_del_copy_ctor { 1 } else { 0 },
+            if sp.has_non_del_move_ctor { 1 } else { 0 },
+            if sp.has_decl_move_assign { 1 } else { 0 }
+        )
+        let elig_assign = spec.cxx_has_eligible_copy_move_assign(
+            if sp.has_decl_copy_assign { 1 } else { 0 },
+            if sp.has_decl_move_assign { 1 } else { 0 },
+            if sp.has_non_del_copy_assign { 1 } else { 0 },
+            if sp.has_non_del_move_assign { 1 } else { 0 },
+            if sp.has_decl_move_ctor { 1 } else { 0 },
+            if sp.has_ref_or_const_field { 1 } else { 0 }
+        )
+        let elig_op = if elig_ctor == 1 || elig_assign == 1 { 1 } else { 0 }
+        let has_vb = if len(r.vbases) > 0 { 1 } else { 0 }
+        var sub_ok = true
+        if !r.is_polymorphic && has_vb == 0 && dtor_triv == 1
+            && !sp.has_user_copy_move_ctor && !sp.has_user_copy_move_assign && elig_op == 1
+        {
+            var bi = 0
+            while bi < len(r.bases) && sub_ok {
+                if !r.bases[bi].is_virtual
+                    && !self.is_record_trivially_copyable_rec(r.bases[bi].base_rec_id, depth + 1)
+                {
+                    sub_ok = false
+                }
+                bi += 1
+            }
+            var fi = 0
+            while fi < len(r.fields) && sub_ok {
+                let fl = r.fields[fi]
+                if fl.owner_rec_id == rec_id && fl.name != "__vptr" {
+                    let ft = self.type_of(fl.type_id)
+                    // Reference data members are trivially copy-constructible & trivially destructible!
+                    if ft.kind != SemaTypeKind.Ref && ft.kind != SemaTypeKind.RValueRef
+                        && !self.is_trivially_copyable_type_rec(fl.type_id, depth + 1)
+                    {
+                        sub_ok = false
+                    }
+                }
+                fi += 1
+            }
+        }
+        spec.cxx_record_trivially_copyable(
+            if r.is_polymorphic { 1 } else { 0 },
+            has_vb,
+            dtor_triv,
+            if sp.has_user_copy_move_ctor { 1 } else { 0 },
+            if sp.has_user_copy_move_assign { 1 } else { 0 },
+            elig_op,
+            if sub_ok { 1 } else { 0 }
+        ) == 1
+    }
+
+    pure fn is_trivially_copyable_type_rec(self, tid Int, depth Int) Bool {
+        if depth > 16 { return false }
+        let t = self.type_of(tid)
+        if t.kind.match(SemaTypeKind.Ref | SemaTypeKind.RValueRef | SemaTypeKind.Void | SemaTypeKind.Func) {
+            return false
+        }
+        if self.is_integer(tid) || self.is_float(tid)
+            || t.kind.match(SemaTypeKind.Ptr | SemaTypeKind.NullPtr | SemaTypeKind.MemberPtr)
+        {
+            return true
+        }
+        if t.kind == SemaTypeKind.Array && t.inner >= 0 {
+            return self.is_trivially_copyable_type_rec(t.inner, depth + 1)
+        }
+        if (t.kind == SemaTypeKind.Struct || t.kind == SemaTypeKind.Union)
+            && t.rec_id >= 0 && t.rec_id < len(self.records)
+        {
+            return self.is_record_trivially_copyable_rec(t.rec_id, depth)
+        }
+        false
+    }
+
+    /// Single-authority ISO C++ `[class.prop]/1` `__is_trivially_copyable(T)` check.
+    pub pure fn is_trivially_copyable_type(self, tid Int) Bool {
+        self.is_trivially_copyable_type_rec(tid, 0)
+    }
+
+    /// Single-authority ISO C++ `[class.prop]/2` `__is_trivial(T)` check:
+    /// trivially copyable AND trivially default-constructible.
+    pub pure fn is_trivial_type(self, tid Int) Bool {
+        if !self.is_trivially_copyable_type(tid) { return false }
+        var def_memo = collections.Map[Int, Bool].new()
+        self.check_type_default_ctor_trait(tid, false, true, 0, def_memo)
+    }
+
+    /// Single-authority ISO C++ `__is_pod(T)` check: trivial AND standard-layout.
+    pub pure fn is_pod_type(self, tid Int) Bool {
+        if !self.is_trivial_type(tid) { return false }
+        let et = self.type_of(self.unwrap_array_elem_type(tid))
+        if et.rec_id >= 0 && et.rec_id < len(self.records) {
+            return !self.records[et.rec_id].is_polymorphic && len(self.records[et.rec_id].vbases) == 0
+        }
+        true
+    }
+
+    /// P2786R13: Checks whether record `rec_id` is trivially relocatable using the formally verified
+    /// `spec.trivial_reloc_eligible(has_vbase, has_user_move, has_user_dtor, explicit_prop)` kernel
+    /// and the single-authority `classify_record_specials` classifier (handling `= default`, bases, and depth).
+    pure fn is_record_trivially_relocatable_rec(self, rec_id Int, depth Int) Bool {
+        if rec_id < 0 || rec_id >= len(self.records) || depth > 16 { return false }
+        let r = self.records[rec_id]
+        let sp = self.classify_record_specials(rec_id)
+        let has_vb = if len(r.vbases) > 0 { 1 } else { 0 }
+        let has_um = if sp.has_user_copy_move_ctor || sp.has_user_copy_move_assign { 1 } else { 0 }
+        let has_ud = if sp.dtor_is_user_provided || sp.dtor_is_deleted { 1 } else { 0 }
+        let exp_p = if r.decl_id >= 0 && r.decl_id < len(self.unit.decls)
+            && self.unit.decls[r.decl_id].is_trivially_reloc
+        {
+            1
+        } else {
+            0
+        }
+        if spec.trivial_reloc_eligible(has_vb, has_um, has_ud, exp_p) == 0 {
+            return false
+        }
+        var bi = 0
+        while bi < len(r.bases) {
+            if !r.bases[bi].is_virtual
+                && !self.is_record_trivially_relocatable_rec(r.bases[bi].base_rec_id, depth + 1)
+            {
+                return false
+            }
+            bi += 1
+        }
+        var fi = 0
+        while fi < len(r.fields) {
+            let fl = r.fields[fi]
+            if fl.owner_rec_id == rec_id && fl.name != "__vptr" {
+                let ft = self.type_of(fl.type_id)
+                if ft.kind != SemaTypeKind.Ref && ft.kind != SemaTypeKind.RValueRef
+                    && !self.is_trivially_relocatable_type_rec(fl.type_id, depth + 1)
+                {
+                    return false
+                }
+            }
+            fi += 1
+        }
+        true
+    }
+
+    pure fn is_trivially_relocatable_type_rec(self, tid Int, depth Int) Bool {
+        if depth > 16 { return false }
+        let t = self.type_of(tid)
+        if t.kind.match(SemaTypeKind.Ref | SemaTypeKind.RValueRef | SemaTypeKind.Void | SemaTypeKind.Func) {
+            return false
+        }
+        if self.is_integer(tid) || self.is_float(tid)
+            || t.kind.match(SemaTypeKind.Ptr | SemaTypeKind.NullPtr | SemaTypeKind.MemberPtr)
+        {
+            return true
+        }
+        if t.kind == SemaTypeKind.Array && t.inner >= 0 {
+            return self.is_trivially_relocatable_type_rec(t.inner, depth + 1)
+        }
+        if (t.kind == SemaTypeKind.Struct || t.kind == SemaTypeKind.Union)
+            && t.rec_id >= 0 && t.rec_id < len(self.records)
+        {
+            return self.is_record_trivially_relocatable_rec(t.rec_id, depth)
+        }
+        false
+    }
+
+    pub pure fn is_trivially_relocatable_type(self, tid Int) Bool {
+        self.is_trivially_relocatable_type_rec(tid, 0)
+    }
+
+    /// P2786R13: Checks whether record `rec_id` is replaceable (`replaceable_if_eligible` / implicit eligibility).
+    pure fn is_record_replaceable_rec(self, rec_id Int, depth Int) Bool {
+        if rec_id < 0 || rec_id >= len(self.records) || depth > 16 { return false }
+        let r = self.records[rec_id]
+        let sp = self.classify_record_specials(rec_id)
+        let has_vb = if len(r.vbases) > 0 { 1 } else { 0 }
+        let has_um = if sp.has_user_copy_move_ctor || sp.has_user_copy_move_assign { 1 } else { 0 }
+        let has_ud = if sp.dtor_is_user_provided || sp.dtor_is_deleted { 1 } else { 0 }
+        let exp_p = if r.decl_id >= 0 && r.decl_id < len(self.unit.decls)
+            && self.unit.decls[r.decl_id].is_replaceable
+        {
+            1
+        } else {
+            0
+        }
+        if spec.trivial_reloc_eligible(has_vb, has_um, has_ud, exp_p) == 0 {
+            return false
+        }
+        var bi = 0
+        while bi < len(r.bases) {
+            if !r.bases[bi].is_virtual
+                && !self.is_record_replaceable_rec(r.bases[bi].base_rec_id, depth + 1)
+            {
+                return false
+            }
+            bi += 1
+        }
+        var fi = 0
+        while fi < len(r.fields) {
+            let fl = r.fields[fi]
+            if fl.owner_rec_id == rec_id && fl.name != "__vptr" {
+                if !self.is_replaceable_type_rec(fl.type_id, depth + 1) {
+                    return false
+                }
+            }
+            fi += 1
+        }
+        true
+    }
+
+    pure fn is_replaceable_type_rec(self, tid Int, depth Int) Bool {
+        if depth > 16 { return false }
+        let t = self.type_of(tid)
+        if t.is_const
+            || t.kind.match(SemaTypeKind.Ref | SemaTypeKind.RValueRef | SemaTypeKind.Void | SemaTypeKind.Func)
+        {
+            return false
+        }
+        if self.is_integer(tid) || self.is_float(tid)
+            || t.kind.match(SemaTypeKind.Ptr | SemaTypeKind.NullPtr | SemaTypeKind.MemberPtr)
+        {
+            return true
+        }
+        if t.kind == SemaTypeKind.Array && t.inner >= 0 {
+            return self.is_replaceable_type_rec(t.inner, depth + 1)
+        }
+        if (t.kind == SemaTypeKind.Struct || t.kind == SemaTypeKind.Union)
+            && t.rec_id >= 0 && t.rec_id < len(self.records)
+        {
+            return self.is_record_replaceable_rec(t.rec_id, depth)
+        }
+        false
+    }
+
+    pub pure fn is_replaceable_type(self, tid Int) Bool {
+        self.is_replaceable_type_rec(tid, 0)
+    }
+
+    /// Recursive check for trivial/nothrow same-record copy/move assignment.
+    pure fn check_record_self_assign_rec(
+        self,
+        rec_id Int,
+        is_rval Bool,
+        req_nothrow Bool,
+        req_trivial Bool,
+        depth Int
+    ) Bool {
+        if rec_id < 0 || rec_id >= len(self.records) || depth > 16 { return false }
+        let r = self.records[rec_id]
+        let sp = self.classify_record_specials(rec_id)
+        let assign_lst = self.method_overloads.get(f"{rec_id}:operator=").unwrap_or([])
+
+        // Check declared copy/move assignment operators first
+        var found_fid = -1
+        var ai = 0
+        while ai < len(assign_lst) {
+            let afid = assign_lst[ai]
+            if afid >= 0 && afid < len(self.funcs) {
+                let ak = self.classify_self_assign_kind(rec_id, self.funcs[afid])
+                if (is_rval && ak == 2) || (!is_rval && ak == 1) {
+                    found_fid = afid
+                    break
+                }
+            }
+            ai += 1
+        }
+        // Rvalue falls back to copy assignment when no move assignment is declared
+        if found_fid < 0 && is_rval && !sp.has_decl_move_assign {
+            ai = 0
+            while ai < len(assign_lst) {
+                let afid = assign_lst[ai]
+                if afid >= 0 && afid < len(self.funcs) {
+                    if self.classify_self_assign_kind(rec_id, self.funcs[afid]) == 1 {
+                        found_fid = afid
+                        break
+                    }
+                }
+                ai += 1
+            }
+        }
+
+        if found_fid >= 0 {
+            let af = self.funcs[found_fid]
+            if af.is_deleted { return false }
+            if !af.is_defaulted && !af.is_synthesized {
+                return !req_trivial && (!req_nothrow || af.is_noexcept)
+            }
+            // Explicitly `= default` copy/move assignment: check triviality/subobjects below
+            if req_trivial && (r.is_polymorphic || len(r.vbases) > 0) { return false }
+            if sp.has_ref_or_const_field { return false }
+            let sub_nothrow = req_nothrow && !af.is_noexcept
+            return self.check_record_implicit_assign_subobjs(rec_id, is_rval, sub_nothrow, req_trivial, depth)
+        }
+
+        // Implicitly-declared copy/move assignment operator
+        if !is_rval && (sp.has_decl_move_ctor || sp.has_decl_move_assign) {
+            return false
+        }
+        if is_rval && (sp.has_decl_copy_assign || sp.has_decl_move_assign || sp.has_decl_move_ctor) {
+            // If only copy assign was declared it was found above; declared move ctor suppresses implicit copy/move assign
+            return false
+        }
+        if sp.has_ref_or_const_field { return false }
+        if req_trivial && (r.is_polymorphic || len(r.vbases) > 0) { return false }
+        self.check_record_implicit_assign_subobjs(rec_id, is_rval, req_nothrow, req_trivial, depth)
+    }
+
+    pure fn check_record_implicit_assign_subobjs(
+        self,
+        rec_id Int,
+        is_rval Bool,
+        req_nothrow Bool,
+        req_trivial Bool,
+        depth Int
+    ) Bool {
+        let r = self.records[rec_id]
+        var bi = 0
+        while bi < len(r.bases) {
+            if !r.bases[bi].is_virtual
+                && !self.check_record_self_assign_rec(r.bases[bi].base_rec_id, is_rval, req_nothrow, req_trivial, depth + 1)
+            {
+                return false
+            }
+            bi += 1
+        }
+        var vbi = 0
+        while vbi < len(r.vbases) {
+            if !self.check_record_self_assign_rec(r.vbases[vbi].base_rec_id, is_rval, req_nothrow, req_trivial, depth + 1) {
+                return false
+            }
+            vbi += 1
+        }
+        var fi = 0
+        while fi < len(r.fields) {
+            let fl = r.fields[fi]
+            if fl.owner_rec_id == rec_id && fl.name != "__vptr" {
+                let et = self.type_of(self.unwrap_array_elem_type(fl.type_id))
+                if (et.kind == SemaTypeKind.Struct || et.kind == SemaTypeKind.Union)
+                    && et.rec_id >= 0 && et.rec_id < len(self.records)
+                    && !self.check_record_self_assign_rec(et.rec_id, is_rval, req_nothrow, req_trivial, depth + 1)
+                {
+                    return false
+                }
+            }
+            fi += 1
+        }
+        true
+    }
+
+    /// Single-authority ISO C++ `__is_assignable` / `__is_trivially_assignable` / `__is_nothrow_assignable`.
+    pub pure fn check_assignable_trait(
+        self,
+        lhs_ty Int,
+        rhs_ty Int,
+        req_nothrow Bool,
+        req_trivial Bool
+    ) Bool {
+        let t0 = self.type_of(lhs_ty)
+        let lhs_raw = self.strip_ref(lhs_ty)
+        let lt = self.type_of(lhs_raw)
+        if lt.is_const || lt.kind.match(SemaTypeKind.Void | SemaTypeKind.Func | SemaTypeKind.Array) {
+            return false
+        }
+        let rhs_raw = self.strip_ref(rhs_ty)
+        let rt = self.type_of(rhs_raw)
+        if rt.kind == SemaTypeKind.Void { return false }
+
+        if (lt.kind == SemaTypeKind.Struct || lt.kind == SemaTypeKind.Union)
+            && lt.rec_id >= 0 && lt.rec_id < len(self.records)
+        {
+            if rt.rec_id == lt.rec_id {
+                let rhs_t = self.type_of(rhs_ty)
+                let is_rval = rhs_t.kind != SemaTypeKind.Ref
+                return self.check_record_self_assign_rec(lt.rec_id, is_rval, req_nothrow, req_trivial, 0)
+            }
+            // Check explicit `operator=(Other)` overload on `lt.rec_id`
+            let cands = self.collect_method_candidates(lt.rec_id, "operator=")
+            if len(cands) > 0 {
+                let rhs_t = self.type_of(rhs_ty)
+                let (afid, _) = self.resolve_overload(
+                    cands,
+                    [rhs_ty],
+                    [rhs_t.kind == SemaTypeKind.Ref],
+                    [rhs_t.kind == SemaTypeKind.RValueRef],
+                    lt.is_const
+                )
+                if afid >= 0 && afid < len(self.funcs) {
+                    let af = self.funcs[afid]
+                    if af.is_deleted { return false }
+                    return !req_trivial && (!req_nothrow || af.is_noexcept)
+                }
+            }
+            // Converting assignment from convertible type via implicit copy/move assign
+            let conv_ok = self.rank_arg_conversion(lhs_raw, rhs_ty, false, false) >= 0
+            if !conv_ok { return false }
+            if req_trivial { return false }
+            return self.check_record_self_assign_rec(lt.rec_id, true, req_nothrow, false, 0)
+        }
+
+        // Scalar assignment requires an lvalue reference LHS (`T&`)
+        if t0.kind != SemaTypeKind.Ref { return false }
+        self.types_equal_unqual(lhs_raw, rhs_raw)
+            || self.rank_arg_conversion(lhs_raw, rhs_ty, false, false) >= 0
+    }
+}

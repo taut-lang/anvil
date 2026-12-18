@@ -215,7 +215,7 @@ impl LowerCtx {
                             self.lower_call_ctor(vb_addr, vbfid, vb_args)
                         }
                     }
-                    if vbrec.dtor_fn_id >= 0 {
+                    if self.cu.record_needs_dtor_call(vb.base_rec_id) {
                         self.register_ctor_subobj_raii(vb_addr, vb.base_rec_id, vbrec.dtor_fn_id)
                     }
                 }
@@ -321,7 +321,7 @@ impl LowerCtx {
                         discard self.emit(mc)
                     }
                 }
-                if brec.dtor_fn_id >= 0 {
+                if self.cu.record_needs_dtor_call(b.base_rec_id) {
                     self.register_ctor_subobj_raii(b_addr, b.base_rec_id, brec.dtor_fn_id)
                 }
             }
@@ -367,29 +367,23 @@ impl LowerCtx {
             None => { return }
         }
 
-        // 1. Destroy own class fields in reverse order
+        // 1. Destroy own class fields & fixed-size object arrays in reverse order via `sema` authority
         var fi = len(rec.fields) - 1
         while fi >= 0 {
             let fl = rec.fields[fi]
             if fl.owner_rec_id == rid && fl.name != "__vptr" {
-                let ft = self.cu.type_of(fl.type_id)
-                let f_addr = self.ptr_add_imm(this_ptr, fl.byte_offset)
-                if ft.rec_id >= 0 && ft.rec_id < len(self.cu.records) && self.cu.records[ft.rec_id].dtor_fn_id >= 0 {
-                    let df = self.cu.funcs[self.cu.records[ft.rec_id].dtor_fn_id]
-                    var dc = IrInst.new(0, IrOp.Call, IrTy.Void)
-                    dc.sym_name = df.mangled_name
-                    dc.args = [f_addr]; dc.arg_tys = [IrTy.Ptr]
-                    discard self.emit(dc)
-                } else {
-                    let (arr_cnt, elem_ty, esz) = unwrap_cxx_object_array(self.cu, fl.type_id)
-                    if arr_cnt > 0 {
-                        let et = self.cu.type_of(elem_ty)
-                        if et.rec_id >= 0 && et.rec_id < len(self.cu.records)
-                            && self.cu.records[et.rec_id].dtor_fn_id >= 0 {
-                            let df = self.cu.funcs[self.cu.records[et.rec_id].dtor_fn_id]
-                            let cnt_v = self.const_i64(arr_cnt)
-                            self.emit_cxx_array_dtor_loop(f_addr, df.mangled_name, esz, cnt_v)
-                        }
+                let dt = self.cu.resolve_cxx_dtor_target(fl.type_id)
+                if dt.dtor_fid >= 0 {
+                    let f_addr = self.ptr_add_imm(this_ptr, fl.byte_offset)
+                    let df = self.cu.funcs[dt.dtor_fid]
+                    if dt.is_array {
+                        let cnt_v = self.const_i64(dt.elem_count)
+                        self.emit_cxx_array_dtor_loop(f_addr, df.mangled_name, dt.elem_size, cnt_v)
+                    } else {
+                        var dc = IrInst.new(0, IrOp.Call, IrTy.Void)
+                        dc.sym_name = df.mangled_name
+                        dc.args = [f_addr]; dc.arg_tys = [IrTy.Ptr]
+                        discard self.emit(dc)
                     }
                 }
             }
@@ -400,17 +394,15 @@ impl LowerCtx {
         var bi = len(rec.bases) - 1
         while bi >= 0 {
             let b = rec.bases[bi]
-            if b.base_rec_id >= 0 && b.base_rec_id < len(self.cu.records) {
+            if self.cu.record_needs_dtor_call(b.base_rec_id) {
                 let brec = self.cu.records[b.base_rec_id]
-                if brec.dtor_fn_id >= 0 {
-                    let df = self.cu.funcs[brec.dtor_fn_id]
-                    let dsym = if len(brec.vbases) > 0 { f"{df.mangled_name}__D2" } else { df.mangled_name }
-                    let b_addr = self.ptr_add_imm(this_ptr, b.byte_offset)
-                    var dc = IrInst.new(0, IrOp.Call, IrTy.Void)
-                    dc.sym_name = dsym
-                    dc.args = [b_addr]; dc.arg_tys = [IrTy.Ptr]
-                    discard self.emit(dc)
-                }
+                let df = self.cu.funcs[brec.dtor_fn_id]
+                let dsym = if len(brec.vbases) > 0 { f"{df.mangled_name}__D2" } else { df.mangled_name }
+                let b_addr = self.ptr_add_imm(this_ptr, b.byte_offset)
+                var dc = IrInst.new(0, IrOp.Call, IrTy.Void)
+                dc.sym_name = dsym
+                dc.args = [b_addr]; dc.arg_tys = [IrTy.Ptr]
+                discard self.emit(dc)
             }
             bi -= 1
         }
@@ -420,9 +412,7 @@ impl LowerCtx {
             var vbi = len(rec.vbases) - 1
             while vbi >= 0 {
                 let vb = rec.vbases[vbi]
-                if vb.base_rec_id >= 0 && vb.base_rec_id < len(self.cu.records)
-                    && self.cu.records[vb.base_rec_id].dtor_fn_id >= 0
-                {
+                if self.cu.record_needs_dtor_call(vb.base_rec_id) {
                     let df = self.cu.funcs[self.cu.records[vb.base_rec_id].dtor_fn_id]
                     let vb_addr = self.ptr_add_imm(this_ptr, vb.byte_offset)
                     var dc = IrInst.new(0, IrOp.Call, IrTy.Void)
@@ -503,7 +493,7 @@ impl LowerCtx {
             let pt = self.cu.type_of(pty)
             let sz = if pt.size > 0 { pt.size } else { 8 }
             let al = if pt.align > 0 { pt.align } else { 8 }
-            let is_nt_indirect = ptr.kind == AbiPassKind.IndirectPtr && is_cxx_nontrivial_for_abi(self.cu, pty)
+            let is_nt_indirect = ptr.kind == AbiPassKind.IndirectPtr && self.cu.is_cxx_nontrivial_for_abi(pty)
             var slot = -1
             if is_nt_indirect {
                 var pp = IrInst.new(0, IrOp.Param, IrTy.I64)
